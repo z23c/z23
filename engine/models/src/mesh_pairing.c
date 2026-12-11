@@ -7,6 +7,7 @@
 #include "base/cleanse.h"
 #include "base/hex.h"
 #include "crypto/sha3.h"
+#include "models/database_lifetime.h"
 #include "net/net.h"
 #include "net/netbase.h"
 #include "platform/rng.h"
@@ -359,13 +360,13 @@ bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
         });
 }
 
-bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
-                                     int64_t now, struct db_mesh_pairing *out)
+static bool mesh_pairing_find_live_noise(sqlite3 *db, const uint8_t key[32],
+                                         int64_t now, struct db_mesh_pairing *out)
 {
     sqlite3_stmt *st = NULL;
-    if (!ndb || !ndb->open || !key || !out || now <= 0)
+    if (!db || !key || !out || now <= 0)
         return false;
-    AR_PREPARE_BOOL(ndb, st,
+    AR_PREPARE_BOOL_DB(db, st,
         "SELECT " MESH_PAIRING_COLS " FROM mesh_pairings "
         "WHERE peer_noise_pubkey=? AND revoked_at=0 AND expires_at>? LIMIT 2");
     struct db_mesh_pairing row;
@@ -378,6 +379,100 @@ bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
         return false;
     *out = row;
     return true;
+}
+
+bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
+                                     int64_t now, struct db_mesh_pairing *out)
+{
+    return ndb && ndb->open && mesh_pairing_find_live_noise(ndb->db, key, now, out);
+}
+
+static bool mesh_pairing_reader_integer(sqlite3 *db, const char *sql, int64_t *value)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (!node_db_prepare_readonly_stmt(db, sql, &stmt))
+        return false;  // raw-return-ok:prepare-reports-the-error
+    bool ok = ar_step_checked(stmt, "bind committed pairing reader", NULL) == ZCL_STEP_ROW;
+    if (ok)
+        *value = sqlite3_column_int64(stmt, 0);
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
+static bool mesh_pairing_reader_matches(sqlite3 *db, const char *key,
+                                        const char *token, size_t len)
+{
+    sqlite3_stmt *st = NULL;
+    AR_PREPARE_BOOL_DB(db, st, "SELECT value FROM main.node_state WHERE key=?");
+    bool ok = AR_BIND_TEXT(st, 1, key) == SQLITE_OK &&
+              ar_step_checked(st, "read pairing reader token", NULL) == ZCL_STEP_ROW &&
+              sqlite3_column_type(st, 0) == SQLITE_BLOB &&
+              sqlite3_column_bytes(st, 0) == (int)len;
+    const void *value = ok ? sqlite3_column_blob(st, 0) : NULL;
+    ok = value && memcmp(value, token, len) == 0;
+    return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static bool mesh_pairing_prove_reader(struct node_db *ndb, sqlite3 *reader)
+{
+    static const char key[] = "pairing_reader_bind";
+    static const char version[] = "PRAGMA main.data_version";
+    uint8_t nonce[16];
+    char token[2 * sizeof(nonce) + 1];
+    int64_t before, after, header;
+    if (!mesh_pairing_reader_integer(reader, "SELECT 1 FROM main.sqlite_master LIMIT 1",
+                                      &header) ||
+        !mesh_pairing_reader_integer(reader, version, &before) ||
+        !rng_host_fill(nonce, sizeof(nonce)))
+        return false;
+    zcl_hex_encode(nonce, sizeof(nonce), token);
+    /* The writer is in autocommit. Require the already-open reader to see
+     * both the new commit and its exact challenge. */
+    return node_db_state_set(ndb, key, token, sizeof(token) - 1) &&
+           mesh_pairing_reader_matches(reader, key, token, sizeof(token) - 1) &&
+           mesh_pairing_reader_integer(reader, version, &after) &&
+           after != before;
+}
+
+void db_mesh_pairing_bind_reader(struct node_db *ndb)
+{
+    const char *path = sqlite3_db_filename(ndb->db, "main");
+    if (!path || !path[0] || ndb->pairing_ro_db ||
+        sqlite3_db_readonly(ndb->db, "main") != 0 ||
+        !sqlite3_get_autocommit(ndb->db) ||
+        sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_NONE)
+        return;
+
+    struct db_lifetime_scope scope;
+    db_lifetime_scope_enter(&scope, "node_db.pairing_reader",
+                            DB_LIFETIME_HANDLE_OWNER, ndb->lifetime_generation);
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(path, &db,
+        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_PRIVATECACHE,
+        NULL);
+    /* A rollback journal EXCLUSIVE lock can block this reader, including
+     * when held by the primary handle itself. Bound the wait under stream locks. */
+    if (rc == SQLITE_OK)
+        rc = sqlite3_busy_timeout(db, 25);
+    if (rc == SQLITE_OK && mesh_pairing_prove_reader(ndb, db))
+        ndb->pairing_ro_db = db;
+    else {
+        LOG_WARN("mesh_pairing", "could not bind committed pairing reader (SQLite rc=%d)",
+                 rc == SQLITE_OK ? sqlite3_errcode(db) : rc);
+        sqlite3_close(db);
+    }
+    db_lifetime_scope_leave(&scope);
+}
+
+bool db_mesh_pairing_find_live_noise_committed(struct node_db *ndb,
+    const uint8_t key[32], int64_t now, struct db_mesh_pairing *out)
+{
+    struct db_lifetime_scope scope;
+    db_lifetime_scope_enter(&scope, "node_db.pairing_reader",
+                            DB_LIFETIME_HANDLE_OWNER, ndb->lifetime_generation);
+    /* The SELECT finalizes on every exit, releasing its read snapshot. */
+    bool ok = mesh_pairing_find_live_noise(ndb->pairing_ro_db, key, now, out);
+    db_lifetime_scope_leave(&scope);
+    return ok;
 }
 
 static bool mesh_pairing_relay_read(sqlite3_stmt *st, uint64_t generation,

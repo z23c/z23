@@ -214,6 +214,7 @@ int tunnel_without_pairing_case(struct tunnel_test_wire *wire,
 int tunnel_growth_case(struct tunnel_test_wire *wire, bool pressure);
 int tunnel_initial_reservation_case(struct tunnel_test_wire *wire);
 int tunnel_direct_burst_case(struct tunnel_test_wire *wire);
+int tunnel_pairing_transactions_case(struct tunnel_test_wire *wire);
 
 enum tunnel_enqueue_mutation {
     TUNNEL_ENQUEUE_EXPIRE,

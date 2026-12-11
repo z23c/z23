@@ -884,7 +884,7 @@ static bool node_db_open_abort(struct node_db *ndb)
             ndb->lifetime_backing_owner ? DB_LIFETIME_BACKING_OWNER
                                         : DB_LIFETIME_HANDLE_OWNER,
             ndb->lifetime_generation);
-        sqlite3_close(ndb->db);
+        node_db_close_runtime_handle(ndb);
         db_lifetime_scope_leave(&scope);
         ndb->db = NULL;
     }
@@ -927,7 +927,7 @@ static bool db_quarantine_and_reopen(struct node_db *ndb, const char *path,
 {
     struct db_lifetime_scope scope;
     if (ndb->db) {
-        sqlite3_close(ndb->db);
+        node_db_close_runtime_handle(ndb);
         ndb->db = NULL;
     }
     if (!db_quarantine_files(path)) return false;
@@ -1108,6 +1108,8 @@ static bool db_finish_open(struct node_db *ndb, const char *path, bool boot_cere
     ndb->open = true;
     db_register_all_validators();
     zcl_db_txn_trace_register(ndb->db, "node_db");
+    if (boot_ceremony)
+        db_mesh_pairing_bind_reader(ndb);
     mesh_pairing_bump_mutation_epoch();
     node_db_note_activity(ndb, "open", SQLITE_OK);
     if (db_register_memory_profile(ndb)) return true;
@@ -1296,7 +1298,6 @@ bool node_db_open_existing_runtime(struct node_db *ndb, const char *path,
         db_lifetime_scope_leave(&open_scope);
         return node_db_open_abort(ndb);
     }
-
     db_register_all_validators();
     zcl_db_txn_trace_register(ndb->db, reason);
     mesh_pairing_bump_mutation_epoch();
@@ -1304,7 +1305,6 @@ bool node_db_open_existing_runtime(struct node_db *ndb, const char *path,
     db_lifetime_scope_leave(&open_scope);
     return true;
 }
-
 void node_db_close(struct node_db *ndb)
 {
     if (!ndb)
@@ -1319,10 +1319,6 @@ void node_db_close(struct node_db *ndb)
     zcl_db_txn_trace_unregister(ndb->db);
     finalize_statements(ndb);
     ndb->wallet_db = NULL;
-    /* sqlite3_close() returns SQLITE_BUSY if any prepared statement/backup on
-     * this handle is un-finalized; a leaked handle keeps its txn + WAL lock
-     * alive for the process (an "unreachable silent halt"). Finalize every
-     * leftover stmt via sqlite3_next_stmt() and retry the close. */
     struct db_lifetime_scope close_scope;
     db_lifetime_scope_enter(
         &close_scope,
@@ -1330,7 +1326,11 @@ void node_db_close(struct node_db *ndb)
         ndb->lifetime_backing_owner ? DB_LIFETIME_BACKING_OWNER
                                     : DB_LIFETIME_HANDLE_OWNER,
         ndb->lifetime_generation);
+    /* Release the reader first so SQLite can checkpoint WAL on ordinary close. */
+    sqlite3_close_v2(ndb->pairing_ro_db);
+    ndb->pairing_ro_db = NULL;
     int close_rc = node_db_close_runtime_handle(ndb);
+    /* Finalize leaked statements and retry before giving up ownership. */
     if (close_rc == SQLITE_BUSY) {
         int leaked = 0;
         sqlite3_stmt *s;
@@ -1342,7 +1342,7 @@ void node_db_close(struct node_db *ndb)
             sqlite3_finalize(s);
             leaked++;
         }
-        close_rc = sqlite3_close(ndb->db);
+        close_rc = node_db_close_runtime_handle(ndb);
         LOG_WARN("db",
             "node_db_close: SQLITE_BUSY on close (%d leaked stmt(s) finalized); "
             "retry rc=%d", leaked, close_rc);

@@ -371,6 +371,7 @@ int test_mesh_tunnel(void)
         "mesh tunnel: same-handle raw revocation after reservation cancels unlocked DATA");
     failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_RAW_OTHER, peer_b, false,
         "mesh tunnel: cross-connection raw revocation after reservation cancels unlocked DATA");
+    failures += tunnel_pairing_transactions_case(&wire);
     failures += tunnel_growth_case(&wire, true);
     failures += tunnel_growth_case(&wire, false);
     failures += tunnel_record_boundary_case(&f);

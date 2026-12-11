@@ -150,6 +150,13 @@ int64_t db_mesh_pairing_committed_noise_expiry(struct node_db *ndb,
                                                const uint8_t key[32], int64_t now);
 bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
                                      int64_t now, struct db_mesh_pairing *out);
+/* Establish the committed reader before exposing a writable node_db. */
+void db_mesh_pairing_bind_reader(struct node_db *ndb);
+
+/* Fresh lookup through the bound committed reader. Caller holds the primary
+ * connection mutex, which serializes access to the dedicated reader. */
+bool db_mesh_pairing_find_live_noise_committed(struct node_db *ndb,
+    const uint8_t key[32], int64_t now, struct db_mesh_pairing *out);
 bool db_mesh_pairing_noise_allows(struct node_db *ndb, const uint8_t key[32],
                                   int64_t now, uint64_t capability);
 /* Return the next live endpoint in pairing-id order. */

@@ -329,7 +329,7 @@ ZCL_MODULE_CAPABILITY("contexts/market/models/src/market_seller_key.c", CAP_FS_W
 ZCL_MODULE_CAPABILITY("engine/models/src/mempool_entry.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/mesh_capability_grant.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/mesh_machine_observation.c", CAP_FS_WRITE|CAP_FS_READ, "")
-ZCL_MODULE_CAPABILITY("engine/models/src/mesh_pairing.c", CAP_FS_WRITE|CAP_FS_READ, "")
+ZCL_MODULE_CAPABILITY("engine/models/src/mesh_pairing.c", CAP_FS_WRITE|CAP_FS_READ|CAP_CLOCK, "Bounds waits for the read-only committed pairing check.")
 ZCL_MODULE_CAPABILITY("engine/models/src/mmb_leaf_store.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/onion_announcement.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("engine/models/src/onion_directory.c", CAP_FS_WRITE|CAP_FS_READ, "")

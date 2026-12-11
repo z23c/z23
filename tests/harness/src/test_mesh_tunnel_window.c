@@ -1,6 +1,8 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
 #include "test/mesh_tunnel_fixture.h"
 
+#include <pthread.h>
+
 static bool tunnel_consume_window_frames(struct tunnel_test_wire *wire, uint64_t id);
 static bool tunnel_reach_window(struct tunnel_test_wire *wire,
                                 const struct tunnel_final_conn *c,
@@ -375,7 +377,7 @@ static bool tunnel_drr_mark(struct mesh_stream *st, void *ctx)
     return true;
 }
 
-static bool tunnel_drr_take_data(struct tunnel_test_wire *wire, uint64_t expected)
+static uint32_t tunnel_take_data_bytes(struct tunnel_test_wire *wire, uint64_t expected)
 {
     uint8_t frame[TUNNEL_TEST_WIRE_MAX], kind = 0;
     uint64_t id = 0;
@@ -383,11 +385,128 @@ static bool tunnel_drr_take_data(struct tunnel_test_wire *wire, uint64_t expecte
     size_t len = tunnel_take(wire->a, wire->a_queue, wire->f->res_term,
                              frame, sizeof(frame), &more);
     const size_t header = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
-    return more && len > header &&
+    if (more && len > header &&
            mesh_stream_test_read_header(frame, len, &kind, &id) &&
-           kind == MESH_STREAM_KIND_DATA && id == expected &&
-           tunnel_feature_frame(wire, wire->a, id, MESH_STREAM_KIND_WINDOW,
-                                (uint32_t)(len - header), false);
+           kind == MESH_STREAM_KIND_DATA && id == expected)
+        return (uint32_t)(len - header);
+    return 0;
+}
+
+static bool tunnel_drr_take_data(struct tunnel_test_wire *wire, uint64_t expected)
+{
+    uint32_t bytes = tunnel_take_data_bytes(wire, expected);
+    return bytes && tunnel_feature_frame(wire, wire->a, expected,
+                                          MESH_STREAM_KIND_WINDOW, bytes, false);
+}
+
+#define TUNNEL_TRANSACTION_WINDOWS 4u
+
+struct tunnel_transaction_transfer {
+    struct tunnel_test_wire *wire;
+    const struct tunnel_final_conn *conn;
+    unsigned completed;
+};
+
+static bool tunnel_send_pinned_chunk(struct tunnel_test_wire *wire,
+                                       const struct tunnel_final_conn *c,
+                                       const char *payload, size_t len)
+{
+    if (platform_socket_send(c->reader, payload, len) != (int)len)
+        return false;
+    size_t sent = 0;
+    while (sent < len) {
+        if (platform_socket_wait_readable(c->attached, TUNNEL_TEST_IO_WAIT_MS) <= 0)
+            return false;
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_drr_mark, NULL);
+        (void)mesh_stream_dispatch_send();
+        uint32_t bytes = tunnel_take_data_bytes(wire, c->id);
+        if (!bytes || bytes > len - sent)
+            return false;
+        sent += bytes;
+    }
+    return true;
+}
+
+static bool tunnel_transfer_pinned_window(struct tunnel_test_wire *wire,
+                                           const struct tunnel_final_conn *c)
+{
+    const char payload[4096] = {"outbound while node.db is pinned"};
+    for (uint32_t sent = 0; sent < MESH_STREAM_EXTENDED_WINDOW; sent += sizeof(payload)) {
+        if (!tunnel_send_pinned_chunk(wire, c, payload, sizeof(payload))) {
+            fprintf(stderr, "pinned tunnel outbound DATA failed after %u bytes (credit=%u)\n",
+                    sent, tunnel_credit_view().send_credit);
+            return false;
+        }
+        if (!tunnel_transfer_small(wire, c) || !tunnel_consume_window_frames(wire, c->id)) {
+            fprintf(stderr, "pinned tunnel inbound DATA/WINDOW failed at %u bytes\n", sent);
+            return false;
+        }
+    }
+    struct tunnel_credit_view exhausted = tunnel_credit_view();
+    return exhausted.streams == 1 && exhausted.send_credit == 0 &&
+           tunnel_feature_frame(wire, wire->a, c->id, MESH_STREAM_KIND_WINDOW,
+                                MESH_STREAM_EXTENDED_WINDOW, false) &&
+           tunnel_credit_view().send_credit == MESH_STREAM_EXTENDED_WINDOW;
+}
+
+static void *tunnel_transfer_under_transaction(void *ctx)
+{
+    struct tunnel_transaction_transfer *transfer = ctx;
+    for (unsigned i = 0; i < TUNNEL_TRANSACTION_WINDOWS; ++i) {
+        if (!tunnel_transfer_pinned_window(transfer->wire, transfer->conn))
+            break;
+        ++transfer->completed;
+    }
+    return NULL;
+}
+
+int tunnel_pairing_transactions_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    sqlite3 *db = wire->f->ndb.db;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    TEST("mesh tunnel: duplex DATA and WINDOW survive pinned background transactions") {
+        mesh_stream_test_reset();
+        ASSERT_EQ(sqlite3_exec(db, "CREATE TABLE tunnel_txn_probe (value INTEGER);"
+                                  "INSERT INTO tunnel_txn_probe VALUES (1)", NULL, NULL, NULL),
+                  SQLITE_OK);
+        ASSERT(tunnel_final_open(wire, &c, false, NULL, 0));
+        uint32_t value;
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_OPEN, c.id, &value));
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_FEATURE_OFFER, c.id, &value));
+        ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
+                                    value, false));
+        ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        uint32_t credit = tunnel_credit_view().send_credit;
+        ASSERT(credit < MESH_STREAM_EXTENDED_WINDOW);
+        ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_WINDOW,
+                                    MESH_STREAM_EXTENDED_WINDOW - credit, false));
+        const char *transactions[] = {
+            "BEGIN; SELECT value FROM tunnel_txn_probe",
+            "BEGIN IMMEDIATE; UPDATE tunnel_txn_probe SET value=2",
+        };
+        for (unsigned i = 0; i < 2; ++i) {
+            ASSERT_EQ(sqlite3_exec(db, transactions[i], NULL, NULL, NULL), SQLITE_OK);
+            ASSERT_EQ(sqlite3_txn_state(db, "main"), i ? SQLITE_TXN_WRITE : SQLITE_TXN_READ);
+            struct tunnel_transaction_transfer transfer = {.wire = wire, .conn = &c};
+            pthread_t worker;
+            ASSERT_EQ(pthread_create(&worker, NULL, tunnel_transfer_under_transaction,
+                                     &transfer), 0);
+            ASSERT_EQ(pthread_join(worker, NULL), 0);
+            ASSERT_EQ(transfer.completed, TUNNEL_TRANSACTION_WINDOWS);
+            ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)1);
+            ASSERT_EQ(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+        }
+        PASS();
+    }
+_test_next:
+    if (!sqlite3_get_autocommit(db))
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    tunnel_final_drop(wire, &c);
+    return failures;
 }
 
 int tunnel_direct_burst_case(struct tunnel_test_wire *wire)

@@ -51,9 +51,18 @@ bool node_db_read_data_version(struct node_db *ndb, int64_t *version)
 
 int node_db_close_runtime_handle(struct node_db *ndb)
 {
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
     sqlite3_finalize(ndb->stmt_data_version);
     ndb->stmt_data_version = NULL;
-    return sqlite3_close(ndb->db);
+    sqlite3_mutex_leave(lock);
+
+    int rc = sqlite3_close(ndb->db);
+    if (rc == SQLITE_OK) {
+        sqlite3_close_v2(ndb->pairing_ro_db);
+        ndb->pairing_ro_db = NULL;
+    }
+    return rc;
 }
 
 /* ── UTXO Lifecycle ────────────────────────────────────────────── */
