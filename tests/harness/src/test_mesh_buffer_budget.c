@@ -417,11 +417,87 @@ static int test_concurrent_handoff(void)
     return failures;
 }
 
+static int test_swarm_profile(void)
+{
+    int failures = 0;
+    struct mesh_buffer_budget budget = {0};
+    struct mesh_buffer_lease swarm = {0}, other = {0}, interactive = {0};
+    const size_t full_response = MESH_BUFFER_BUDGET_SWARM_PEER_MAX;
+    size_t granted = 0;
+
+    TEST("swarm admits one full wire response without granting paired capacity") {
+        ASSERT(mesh_buffer_budget_init(&budget, NULL).ok);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &swarm, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_SWARM,
+            full_response, full_response, &granted).ok);
+        ASSERT_EQ(granted, full_response);
+        ASSERT_EQ(mesh_buffer_budget_reserve(&budget, &other, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_SWARM,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_CAPACITY);
+        ASSERT_EQ(mesh_buffer_budget_reserve(&budget, &other, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_CAPACITY);
+        ASSERT_EQ(mesh_buffer_budget_reserve(&budget, &swarm, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_PAIRED,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_INVALID);
+        ASSERT_EQ(mesh_buffer_budget_reserve(&budget, &interactive, 7,
+            MESH_BUFFER_CLASS_INTERACTIVE, MESH_BUFFER_TIER_SWARM,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_INVALID);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &interactive, 7,
+            MESH_BUFFER_CLASS_INTERACTIVE, MESH_BUFFER_TIER_UNPAIRED,
+            1, 1, &granted).ok);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &other, 8,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_SWARM,
+            full_response, full_response, &granted).ok);
+        ASSERT(mesh_buffer_budget_release_all(&budget, &other).ok);
+        ASSERT(mesh_buffer_budget_transfer(&budget, &swarm, &other, full_response).ok);
+        ASSERT(mesh_buffer_budget_release_all(&budget, &other).ok);
+        ASSERT(mesh_buffer_budget_release_all(&budget, &interactive).ok);
+        struct mesh_buffer_budget_stats stats;
+        ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+        ASSERT_EQ(stats.active_leases, 0u);
+        PASS();
+    } _test_next:;
+    (void)mesh_buffer_budget_destroy(&budget);
+    return failures;
+}
+
+static int test_drain(void)
+{
+    int failures = 0;
+    struct mesh_buffer_budget budget = {0};
+    struct mesh_buffer_lease lease = {0};
+    size_t granted = 0;
+
+    TEST("drain refuses reservations and permits settlement") {
+        ASSERT(mesh_buffer_budget_init(&budget, NULL).ok);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &lease, 1,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED, 1, 1, &granted).ok);
+        ASSERT_EQ(mesh_buffer_budget_begin_drain(&budget), 1u);
+        ASSERT_EQ(mesh_buffer_budget_reserve(&budget, &lease, 1,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_CAPACITY);
+        ASSERT(mesh_buffer_budget_release_all(&budget, &lease).ok);
+        ASSERT_EQ(mesh_buffer_budget_begin_drain(&budget), 0u);
+        mesh_buffer_budget_destroy(&budget);
+        ASSERT(mesh_buffer_budget_init(&budget, NULL).ok);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &lease, 1,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED, 1, 1, &granted).ok);
+        PASS();
+    } _test_next:
+    if (lease.active)
+        (void)mesh_buffer_budget_release_all(&budget, &lease);
+    mesh_buffer_budget_destroy(&budget);
+    return failures;
+}
+
 int test_mesh_buffer_budget(void)
 {
     int failures = 0;
     failures += test_class_isolation();
     failures += test_paired_peer_class_isolation();
+    failures += test_swarm_profile();
+    failures += test_drain();
     failures += test_growth_and_tiers();
     failures += test_transfer_and_ownership();
     failures += test_peer_slots_and_lifecycle();

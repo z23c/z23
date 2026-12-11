@@ -107,7 +107,8 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc);
 
 /* Free the engine + book + ledger and clear the node-global engine.
  * Idempotent. MUST run before vcs_package_store_close_global() (the
- * engine borrows the global store). */
-void boot_zcode_swarm_shutdown(void);
+ * engine borrows the global store). Returns whether all shared buffer
+ * leases were released before budget retirement. */
+bool boot_zcode_swarm_shutdown(void);
 
 #endif /* ZCL_CONFIG_BOOT_ZCODE_SWARM_H */

@@ -16,6 +16,8 @@
 #define MESH_BUFFER_BUDGET_PAIRED_PEER_MAX (16u * 1024u * 1024u)
 #define MESH_BUFFER_BUDGET_UNPAIRED_STREAM_MAX (256u * 1024u)
 #define MESH_BUFFER_BUDGET_UNPAIRED_PEER_MAX (512u * 1024u)
+/* One maximum-size swarm response, including its wire framing. */
+#define MESH_BUFFER_BUDGET_SWARM_PEER_MAX (1024u * 1024u + 96u)
 #define MESH_BUFFER_BUDGET_PAIRED_INTERACTIVE_PEER_MAX (1024u * 1024u)
 #define MESH_BUFFER_BUDGET_UNPAIRED_INTERACTIVE_PEER_MAX (256u * 1024u)
 #define MESH_BUFFER_BUDGET_PEERS_MAX 128u
@@ -28,6 +30,8 @@ enum mesh_buffer_class {
 enum mesh_buffer_tier {
     MESH_BUFFER_TIER_UNPAIRED = 0,
     MESH_BUFFER_TIER_PAIRED = 1,
+    /* Bulk-only request liability for eligible swarm sessions. */
+    MESH_BUFFER_TIER_SWARM = 2,
 };
 
 enum mesh_buffer_budget_error {
@@ -79,6 +83,7 @@ struct mesh_buffer_budget {
     zcl_mutex_t lock;
     const struct mesh_buffer_budget *self;
     uint64_t generation;
+    bool draining;
     struct mesh_buffer_budget_stats stats;
     struct mesh_buffer_budget_peer bulk_peers[MESH_BUFFER_BUDGET_PEERS_MAX];
     struct mesh_buffer_budget_peer interactive_peers[MESH_BUFFER_BUDGET_PEERS_MAX];
@@ -100,11 +105,17 @@ struct zcl_result mesh_buffer_budget_init(
     const struct mesh_buffer_budget_config *config);
 void mesh_buffer_budget_destroy(struct mesh_buffer_budget *budget);
 
+/* Refuse new reservations and return the active lease count at that point.
+ * The caller keeps the budget live for this and all subsequent operations. */
+size_t mesh_buffer_budget_begin_drain(struct mesh_buffer_budget *budget);
+
 /* min_bytes and desired_bytes are increments, and min_bytes must be positive.
  * The caller supplies trusted peer identity, classification and pairing tier.
  * Growth keeps peer and class fixed and permits promotion to paired on grant.
  * Each class has its own node limit, peer slots and per-peer byte caps.
- * Within each class, a peer's unpaired leases also share an unpaired cap.
+ * Within each class, unpaired and swarm leases share unpaired accounting.
+ * A swarm grant may use the larger swarm cap. Ordinary unpaired grants still
+ * use the ordinary cap. Swarm leases cannot change tier.
  * Failed reservations on a live budget count in refusals. The output must
  * point to separate caller-owned storage. */
 struct zcl_result mesh_buffer_budget_reserve(

@@ -877,7 +877,8 @@ static void boot_zcode_store_stop(void *ctx)
     /* The swarm engine borrows the global store: it must be freed
      * BEFORE the store closes. */
     mesh_distcc_shutdown();
-    boot_zcode_swarm_shutdown();
+    /* Budget shutdown logs any outstanding leases and lets borrowers drain. */
+    (void)boot_zcode_swarm_shutdown();
     boot_mesh_pairing_shutdown();
     if (vcs_package_store_global())
         vcs_package_store_close_global();

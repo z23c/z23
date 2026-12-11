@@ -34,6 +34,7 @@ struct zcl_result mesh_buffer_budget_init(
         .interactive_limit_bytes = config->interactive_limit_bytes,
     };
     budget->generation++;
+    budget->draining = false;
     budget->self = budget;
     return ZCL_OK;
 }
@@ -56,6 +57,15 @@ void mesh_buffer_budget_destroy(struct mesh_buffer_budget *budget)
     memset(budget->interactive_peers, 0, sizeof(budget->interactive_peers));
 }
 
+size_t mesh_buffer_budget_begin_drain(struct mesh_buffer_budget *budget)
+{
+    zcl_mutex_lock(&budget->lock);
+    budget->draining = true;
+    size_t active_leases = budget->stats.active_leases;
+    zcl_mutex_unlock(&budget->lock);
+    return active_leases;
+}
+
 static bool lease_empty(const struct mesh_buffer_lease *lease)
 {
     return !lease->active && !lease->reserved_bytes && !lease->self && !lease->owner;
@@ -66,13 +76,16 @@ static bool class_valid(enum mesh_buffer_class class_id)
     return class_id == MESH_BUFFER_CLASS_BULK || class_id == MESH_BUFFER_CLASS_INTERACTIVE;
 }
 
-static bool tier_valid(enum mesh_buffer_tier tier)
+static bool tier_valid(enum mesh_buffer_class class_id, enum mesh_buffer_tier tier)
 {
-    return tier == MESH_BUFFER_TIER_UNPAIRED || tier == MESH_BUFFER_TIER_PAIRED;
+    return tier == MESH_BUFFER_TIER_UNPAIRED || tier == MESH_BUFFER_TIER_PAIRED ||
+           (tier == MESH_BUFFER_TIER_SWARM && class_id == MESH_BUFFER_CLASS_BULK);
 }
 
 static size_t stream_limit(enum mesh_buffer_tier tier)
 {
+    if (tier == MESH_BUFFER_TIER_SWARM)
+        return MESH_BUFFER_BUDGET_SWARM_PEER_MAX;
     return tier == MESH_BUFFER_TIER_PAIRED ? MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX
                                           : MESH_BUFFER_BUDGET_UNPAIRED_STREAM_MAX;
 }
@@ -88,7 +101,8 @@ static bool lease_owned(struct mesh_buffer_budget *budget,
 {
     if (!lease->active || lease->self != lease || lease->owner != budget ||
         lease->generation != budget->generation || !class_valid(lease->class_id) ||
-        !tier_valid(lease->tier) || lease->peer_slot >= MESH_BUFFER_BUDGET_PEERS_MAX ||
+        !tier_valid(lease->class_id, lease->tier) ||
+        lease->peer_slot >= MESH_BUFFER_BUDGET_PEERS_MAX ||
         !lease->reserved_bytes || lease->reserved_bytes > stream_limit(lease->tier))
         return false;
 
@@ -137,7 +151,9 @@ static bool growth_matches(struct mesh_buffer_budget *budget,
                            enum mesh_buffer_class class_id, enum mesh_buffer_tier tier)
 {
     return lease_owned(budget, lease) && lease->peer_id == peer_id &&
-           lease->class_id == class_id && tier >= lease->tier;
+           lease->class_id == class_id &&
+           (tier == lease->tier || (lease->tier == MESH_BUFFER_TIER_UNPAIRED &&
+                                   tier == MESH_BUFFER_TIER_PAIRED));
 }
 
 static size_t available_grant(
@@ -150,13 +166,16 @@ static size_t available_grant(
         : stats->interactive_limit_bytes - stats->interactive_reserved_bytes;
     const size_t peer_limit = bulk ? MESH_BUFFER_BUDGET_PAIRED_PEER_MAX
                                    : MESH_BUFFER_BUDGET_PAIRED_INTERACTIVE_PEER_MAX;
-    const size_t unpaired_limit = bulk ? MESH_BUFFER_BUDGET_UNPAIRED_PEER_MAX
-                                       : MESH_BUFFER_BUDGET_UNPAIRED_INTERACTIVE_PEER_MAX;
+    const size_t unpaired_limit = !bulk ? MESH_BUFFER_BUDGET_UNPAIRED_INTERACTIVE_PEER_MAX
+        : tier == MESH_BUFFER_TIER_SWARM ? MESH_BUFFER_BUDGET_SWARM_PEER_MAX
+                                        : MESH_BUFFER_BUDGET_UNPAIRED_PEER_MAX;
     size_t grant = smaller(desired_bytes, class_available);
     grant = smaller(grant, stream_limit(tier) - lease->reserved_bytes);
     grant = smaller(grant, peer_limit - peer->reserved_bytes);
-    if (tier == MESH_BUFFER_TIER_UNPAIRED)
-        grant = smaller(grant, unpaired_limit - peer->unpaired_bytes);
+    if (tier != MESH_BUFFER_TIER_PAIRED) {
+        const size_t unpaired_used = smaller(unpaired_limit, peer->unpaired_bytes);
+        grant = smaller(grant, unpaired_limit - unpaired_used);
+    }
     return grant;
 }
 
@@ -167,7 +186,7 @@ static void record_grant(
 {
     struct mesh_buffer_budget_stats *stats = &budget->stats;
     struct mesh_buffer_budget_peer *peer = &class_peers(budget, class_id)[slot];
-    if (tier == MESH_BUFFER_TIER_UNPAIRED)
+    if (tier != MESH_BUFFER_TIER_PAIRED)
         peer->unpaired_bytes += grant;
     else if (lease->active && lease->tier == MESH_BUFFER_TIER_UNPAIRED)
         peer->unpaired_bytes -= lease->reserved_bytes;
@@ -201,7 +220,10 @@ static struct zcl_result reserve_locked(
     enum mesh_buffer_tier tier, size_t min_bytes, size_t desired_bytes,
     size_t *granted_out)
 {
-    if (!lease || !granted_out || !class_valid(class_id) || !tier_valid(tier) ||
+    if (budget->draining)
+        return CAPACITY("buffer budget is draining");
+
+    if (!lease || !granted_out || !class_valid(class_id) || !tier_valid(class_id, tier) ||
         !min_bytes || desired_bytes < min_bytes)
         return INVALID("invalid buffer reservation request");
 
@@ -251,7 +273,7 @@ static void settle_release(struct mesh_buffer_budget *budget,
 {
     struct mesh_buffer_budget_peer *peer = &class_peers(budget, lease->class_id)[lease->peer_slot];
     peer->reserved_bytes -= bytes;
-    if (lease->tier == MESH_BUFFER_TIER_UNPAIRED)
+    if (lease->tier != MESH_BUFFER_TIER_PAIRED)
         peer->unpaired_bytes -= bytes;
     if (!peer->reserved_bytes)
         *peer = (struct mesh_buffer_budget_peer){0};

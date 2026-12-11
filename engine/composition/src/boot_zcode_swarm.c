@@ -11,6 +11,7 @@
 #include "config/boot_zcode_dht.h"
 #include "config/boot_internal.h"
 #include "config/boot_fleet_board.h"
+#include "config/boot_mesh_buffer_budget.h"
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_drop.h"
 #include "config/boot_mesh_game.h"
@@ -74,6 +75,7 @@ zcl_mutex_t zcode_swarm_lock_state;
 static atomic_bool s_lock_init;
 static zcl_once_t s_lock_once = ZCL_ONCE_INIT;
 static struct vcs_swarm_engine *s_engine;   /* owned here */
+static struct boot_mesh_buffer_budget_ref *s_engine_budget;
 struct vcs_zcode_work_node *zcode_swarm_work;  /* owned work adapter */
 static struct vcs_service_book *s_book;     /* owned here */
 static struct vcs_reward_ledger *s_ledger;  /* owned; may be NULL */
@@ -816,9 +818,8 @@ static uint64_t boot_zcode_swarm_score(const uint8_t contributor[33],
     return t.earned_score;
 }
 
-/* Lazily create the node-global engine. Caller holds zcode_swarm_lock_state. Returns NULL
- * (named, logged) when hosting is off or setup fails — the swarm stays off
- * for that frame/tick; nothing here is fatal. */
+/* Lazily create the node-global engine under zcode_swarm_lock_state.
+ * Hosting off or setup failure leaves the swarm off for this frame/tick. */
 static struct vcs_swarm_engine *boot_zcode_swarm_ensure(
     struct boot_svc_ctx *svc)
 {
@@ -843,33 +844,23 @@ static struct vcs_swarm_engine *boot_zcode_swarm_ensure(
     s_ledger = vcs_reward_ledger_load(s_zcode_dir);
     s_engine = vcs_swarm_engine_create(store, s_book, s_zcode_dir,
                                        boot_zcode_swarm_score, NULL);
-    if (!s_engine) {
-        vcs_reward_ledger_free(s_ledger);
-        s_ledger = NULL;
-        vcs_service_book_free(s_book);
-        s_book = NULL;
-        LOG_NULL("net.zcode_swarm", "engine create failed; swarm off");
-    }
-    vcs_swarm_engine_set_global(s_engine);
-    zcode_swarm_work = vcs_zcode_work_node_create();
-    if (!zcode_swarm_work) {
-        vcs_swarm_engine_set_global(NULL);
+    const char *failure = NULL;
+    if (!s_engine || !(s_engine_budget = boot_mesh_buffer_budget_attach_swarm(s_engine)))
+        failure = "engine setup failed";
+    else if (!(zcode_swarm_work = vcs_zcode_work_node_create()))
+        failure = "work adapter create failed";
+    else if (!boot_zcode_work_refresh(svc, (int64_t)platform_time_wall_time_t()))
+        failure = "work capability failed";
+    if (failure) {
+        vcs_zcode_work_node_free(zcode_swarm_work); zcode_swarm_work = NULL;
         vcs_swarm_engine_free(s_engine); s_engine = NULL;
+        boot_mesh_buffer_budget_release(&s_engine_budget);
         vcs_reward_ledger_free(s_ledger); s_ledger = NULL;
         vcs_service_book_free(s_book); s_book = NULL;
-        LOG_NULL("net.zcode_swarm", "work adapter create failed; swarm off");
+        LOG_NULL("net.zcode_swarm", "%s; swarm off", failure);
     }
     vcs_zcode_work_node_set_global(zcode_swarm_work);
-    if (!boot_zcode_work_refresh(svc,
-            (int64_t)platform_time_wall_time_t())) {
-        vcs_zcode_work_node_set_global(NULL);
-        vcs_zcode_work_node_free(zcode_swarm_work); zcode_swarm_work = NULL;
-        vcs_swarm_engine_set_global(NULL);
-        vcs_swarm_engine_free(s_engine); s_engine = NULL;
-        vcs_reward_ledger_free(s_ledger); s_ledger = NULL;
-        vcs_service_book_free(s_book); s_book = NULL;
-        LOG_NULL("net.zcode_swarm", "work capability failed; swarm off");
-    }
+    vcs_swarm_engine_set_global(s_engine);
     return s_engine;
 }
 
@@ -1400,7 +1391,9 @@ bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trick
 void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc)
 {
     if (!svc || !svc->msg_processor) return;
-    (void)zcl_once_call(&s_lock_once, boot_zcode_swarm_lock_init);
+    boot_zcode_swarm_lock();
+    boot_mesh_buffer_budget_start();
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
     pthread_mutex_lock(&s_callback_lock);
     s_callbacks_active = true;
@@ -1419,6 +1412,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
         return;
     }
     boot_zcode_swarm_lock();
+    boot_mesh_buffer_budget_start();
     zcode_swarm_svc = svc;
     zcl_mutex_unlock(&zcode_swarm_lock_state);
     boot_mesh_status_wire(svc);
@@ -1450,7 +1444,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
     supervisor_set_progress_max_quiet(s_timer_child, 1800000000);
 }
 
-void boot_zcode_swarm_shutdown(void)
+bool boot_zcode_swarm_shutdown(void)
 {
     boot_zcode_callbacks_stop();
     atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
@@ -1480,6 +1474,8 @@ void boot_zcode_swarm_shutdown(void)
     zcode_swarm_work = NULL;
     if (s_engine) vcs_swarm_engine_free(s_engine);
     s_engine = NULL;
+    boot_mesh_buffer_budget_release(&s_engine_budget);
+    bool budget_drained = boot_mesh_buffer_budget_stop();
     if (s_book) vcs_service_book_free(s_book);
     s_book = NULL;
     if (s_ledger) vcs_reward_ledger_free(s_ledger);
@@ -1496,4 +1492,5 @@ void boot_zcode_swarm_shutdown(void)
     memset(&zcode_swarm_review_slot, 0, sizeof(zcode_swarm_review_slot));
     memset(zcode_swarm_review_pending, 0, sizeof(zcode_swarm_review_pending));
     zcl_mutex_unlock(&zcode_swarm_lock_state);
+    return budget_drained;
 }

@@ -73,6 +73,10 @@
 #include "base/hex.h"
 #include "chain/chainparams.h"
 #include "coins/coins_view.h"
+#include "config/boot_internal.h"
+#include "config/boot_mesh_buffer_budget.h"
+#include "config/boot_zcode_swarm.h"
+#include "config/boot_zcode_swarm_membership.h"
 #include "core/serialize.h"
 #include "core/uint256.h"
 #include "crypto/ed25519.h"
@@ -88,7 +92,9 @@
 #include "net/peer_identity.h"
 #include "net/peer_scoring.h"
 #include "services/package_lifecycle.h"
+#include "services/mesh_buffer_budget.h"
 #include "util/safe_alloc.h"
+#include "util/util.h"
 #include "validation/main_state.h"
 #include "validation/txmempool.h"
 #include "vcs/blob_store.h"
@@ -10320,6 +10326,239 @@ static int zwn_t_playback_slow_tail(const struct chain_params *params)
     return failures;
 }
 
+static bool zwn_boot_budget_announce(struct boot_svc_ctx *svc,
+    struct p2p_node *peer, const struct zwn_pkg *pkg)
+{
+    struct vcs_package_swarm_message announce = {.type = VCS_PACKAGE_SWARM_ANNOUNCE};
+    memcpy(announce.body.announce.package_root, pkg->root, 32);
+    announce.body.announce.manifest_bytes = (uint32_t)pkg->wire_len;
+    announce.body.announce.file_count = (uint32_t)pkg->count;
+    announce.body.announce.total_chunks = (uint32_t)pkg->count;
+    announce.body.announce.total_bytes = pkg->total_bytes;
+    uint8_t wire[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t len = 0;
+    return vcs_package_swarm_serialize(&announce, wire, sizeof(wire), &len) &&
+           boot_zcode_swarm_frame(svc->msg_processor, peer, wire, len, svc);
+}
+
+static bool zwn_budget_has(struct mesh_buffer_budget *budget, size_t bulk,
+                           size_t interactive, size_t leases)
+{
+    struct mesh_buffer_budget_stats stats;
+    return mesh_buffer_budget_stats(budget, &stats).ok &&
+           stats.bulk_reserved_bytes == bulk &&
+           stats.interactive_reserved_bytes == interactive &&
+           stats.active_leases == leases;
+}
+
+#define ZWN_BULK_BLOCKERS (MESH_BUFFER_BUDGET_BULK_DEFAULT / MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX)
+
+static bool zwn_fill_bulk(struct mesh_buffer_budget *budget,
+                          struct mesh_buffer_lease leases[ZWN_BULK_BLOCKERS])
+{
+    const size_t bytes = MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX;
+    for (size_t i = 0; i < ZWN_BULK_BLOCKERS; i++) {
+        size_t granted = 0;
+        if (!mesh_buffer_budget_reserve(budget, &leases[i], i + 10000u,
+                MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_PAIRED,
+                bytes, bytes, &granted).ok)
+            return false;
+    }
+    return true;
+}
+
+static int zwn_t_boot_shared_budget(const struct chain_params *params)
+{
+    int failures = 0;
+    struct zwn_node node = {0};
+    struct zwn_link link = {0};
+    struct zwn_pkg complete = {0}, pending = {0};
+    struct mesh_buffer_lease blockers[ZWN_BULK_BLOCKERS] = {0};
+    struct mesh_buffer_lease interactive = {0};
+    struct boot_mesh_buffer_budget_ref *pin = NULL;
+    struct mesh_buffer_budget *budget = NULL;
+    char dir[256] = {0};
+    struct boot_svc_ctx svc = {.datadir = dir, .msg_processor = &node.mp};
+    struct vcs_package_swarm_object want;
+    struct vcs_swarm_download_status status;
+    const size_t overhead = VCS_PACKAGE_SWARM_MAX_WIRE_BYTES - VCS_PACKAGE_CHUNK_BYTES;
+    const size_t manifest_charge = VCS_PACKAGE_MANIFEST_MAX_WIRE_BYTES + overhead;
+    const size_t control_bytes = MESH_BUFFER_BUDGET_UNPAIRED_INTERACTIVE_PEER_MAX;
+    const char *args[] = {"z23-test", "-packagehost=1"};
+    const char *reset[] = {"z23-test"};
+    bool booted = false, store_open = false;
+    size_t granted = 0;
+    net_manager_init(&node.nm);
+    node.mp.net_mgr = &node.nm;
+    node.mp.params = params;
+    TEST("boot swarm shares bulk admission and drains leases on every exit") {
+        pin = boot_mesh_buffer_budget_acquire();
+        budget = boot_mesh_buffer_budget_ptr(pin);
+        ASSERT(budget == NULL);
+        ASSERT(vcs_package_store_global() == NULL);
+        test_make_tmpdir(dir, sizeof(dir), "zcode_swarm_net", "boot-budget");
+        ASSERT(dir[0]);
+        ParseParameters(2, args);
+        ASSERT(SetDataDir(dir));
+        ASSERT(vcs_package_store_open_global());
+        store_open = true;
+        boot_zcode_swarm_wire_network(&svc);
+        booted = true;
+        pin = boot_mesh_buffer_budget_acquire();
+        ASSERT((budget = boot_mesh_buffer_budget_ptr(pin)) != NULL);
+        ASSERT(zwn_link(&node, &link, 192, 0, 2, 1, "budget-peer"));
+        ASSERT(zwn_make_package(&complete, 1, 41));
+        ASSERT(zwn_make_package(&pending, 2, 42));
+        ASSERT(zwn_boot_budget_announce(&svc, link.node, &complete));
+        ASSERT((node.engine = vcs_swarm_engine_global()) != NULL);
+        const uint64_t peer = boot_zcode_swarm_peer_id(link.node);
+
+        ASSERT(zwn_fill_bulk(budget, blockers));
+        ASSERT_EQ(vcs_swarm_engine_fetch_from(node.engine, complete.root,
+            0, 100, &peer, 1), VCS_SWARM_FETCH_OK);
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 100, 1000000);
+        ASSERT(zwn_playback_empty(&node));
+        ASSERT(mesh_buffer_budget_reserve(budget, &interactive, peer,
+            MESH_BUFFER_CLASS_INTERACTIVE, MESH_BUFFER_TIER_UNPAIRED,
+            control_bytes, control_bytes, &granted).ok);
+        ASSERT(zwn_budget_has(budget, MESH_BUFFER_BUDGET_BULK_DEFAULT,
+                             control_bytes, ZWN_BULK_BLOCKERS + 1u));
+        for (size_t i = 0; i < ZWN_BULK_BLOCKERS; i++)
+            ASSERT(mesh_buffer_budget_release_all(budget, &blockers[i]).ok);
+
+        ASSERT(mesh_buffer_budget_reserve(budget, &blockers[0], peer,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED, 1, 1, &granted).ok);
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 100, 2000000);
+        ASSERT(zwn_playback_empty(&node));
+        ASSERT(zwn_budget_has(budget, 1, control_bytes, 2));
+        ASSERT(mesh_buffer_budget_release_all(budget, &blockers[0]).ok);
+
+        zcl_alloc_fault_fail_next("swarm_buffer_lease");
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 100, 3000000);
+        ASSERT(zcl_alloc_fault_armed_label() == NULL);
+        ASSERT(zwn_playback_empty(&node));
+        ASSERT(zwn_budget_has(budget, 0, control_bytes, 1));
+
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 100, 4000000);
+        ASSERT(zwn_playback_expect_want(&node, peer, UINT32_MAX, &want));
+        ASSERT(zwn_budget_has(budget, manifest_charge, control_bytes, 2));
+        ASSERT_EQ(zwn_playback_data(&node, peer, &complete, &want, 4100000),
+                  VCS_SWARM_PENALTY_NONE);
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 100, 4200000);
+        ASSERT(zwn_playback_expect_want(&node, peer, 0, &want));
+        ASSERT(zwn_budget_has(budget, complete.lens[0] + overhead, control_bytes, 2));
+        ASSERT_EQ(zwn_playback_data(&node, peer, &complete, &want, 4300000),
+                  VCS_SWARM_PENALTY_NONE);
+        ASSERT(vcs_swarm_engine_download_status(node.engine, complete.root, &status));
+        ASSERT_EQ(status.state, VCS_SWARM_DL_COMPLETE);
+        ASSERT_EQ(status.requested_objects, 2u);
+        ASSERT(zwn_budget_has(budget, 0, control_bytes, 1));
+
+        ASSERT_EQ(vcs_swarm_engine_fetch_from(node.engine, pending.root,
+            0, 101, &peer, 1), VCS_SWARM_FETCH_OK);
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 101, 5000000);
+        ASSERT(zwn_budget_has(budget, manifest_charge, control_bytes, 2));
+        ASSERT(vcs_swarm_engine_cancel(node.engine, pending.root, 101));
+        ASSERT(zwn_budget_has(budget, 0, control_bytes, 1));
+
+        ASSERT_EQ(vcs_swarm_engine_fetch_from(node.engine, pending.root,
+            0, 102, &peer, 1), VCS_SWARM_FETCH_OK);
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 102, 6000000);
+        ASSERT(zwn_budget_has(budget, manifest_charge, control_bytes, 2));
+        boot_zcode_swarm_lock();
+        boot_zcode_swarm_sync_membership(&node.mp, node.engine, vcs_zcode_work_node_global());
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
+        ASSERT(!vcs_swarm_engine_peer_known(node.engine, peer));
+        ASSERT(zwn_budget_has(budget, 0, control_bytes, 1));
+
+        ASSERT(zwn_boot_budget_announce(&svc, link.node, &pending));
+        vcs_swarm_engine_schedule_ready_at(node.engine, 0, 103, 7000000);
+        ASSERT(mesh_buffer_budget_release_all(budget, &interactive).ok);
+        ASSERT(zwn_budget_has(budget, manifest_charge, 0, 1));
+        ASSERT(boot_zcode_swarm_shutdown());
+        ASSERT(zwn_budget_has(budget, 0, 0, 0));
+        ASSERT(vcs_swarm_engine_global() == NULL);
+        booted = false;
+        PASS();
+    } _test_next:
+    zcl_alloc_fault_clear();
+    if (budget) {
+        for (size_t i = 0; i < ZWN_BULK_BLOCKERS; i++)
+            (void)mesh_buffer_budget_release_all(budget, &blockers[i]);
+        (void)mesh_buffer_budget_release_all(budget, &interactive);
+    }
+    if (booted)
+        (void)boot_zcode_swarm_shutdown();
+    boot_mesh_buffer_budget_release(&pin);
+    if (store_open)
+        vcs_package_store_close_global();
+    ParseParameters(1, reset);
+    (void)SetDataDir("");
+    zwn_free_package(&pending);
+    zwn_free_package(&complete);
+    zwn_link_free(&link);
+    net_manager_free(&node.nm);
+    if (dir[0])
+        test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int zwn_t_boot_budget_retirement(const struct chain_params *params)
+{
+    (void)params;
+    int failures = 0;
+    struct boot_mesh_buffer_budget_ref *old = NULL, *fresh = NULL;
+    struct mesh_buffer_budget *retiring = NULL, *current = NULL;
+    struct mesh_buffer_lease held = {0}, next = {0};
+    size_t granted = 0;
+
+    TEST("boot budget drains pinned leases across immediate restart") {
+        boot_mesh_buffer_budget_start();
+        old = boot_mesh_buffer_budget_acquire();
+        ASSERT((retiring = boot_mesh_buffer_budget_ptr(old)) != NULL);
+        ASSERT(mesh_buffer_budget_reserve(retiring, &held, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED, 1, 1, &granted).ok);
+        ASSERT(!boot_mesh_buffer_budget_stop());
+        fresh = boot_mesh_buffer_budget_acquire();
+        ASSERT(fresh == NULL);
+
+        boot_mesh_buffer_budget_start();
+        fresh = boot_mesh_buffer_budget_acquire();
+        ASSERT((current = boot_mesh_buffer_budget_ptr(fresh)) != NULL);
+        ASSERT(current != retiring);
+        ASSERT(zwn_budget_has(current, 0, 0, 0));
+        ASSERT_EQ(mesh_buffer_budget_reserve(retiring, &next, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_CAPACITY);
+        ASSERT_EQ(granted, 0u);
+        ASSERT_EQ(mesh_buffer_budget_reserve(retiring, &held, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED,
+            1, 1, &granted).code, MESH_BUFFER_BUDGET_CAPACITY);
+        ASSERT(mesh_buffer_budget_reserve(current, &next, 7,
+            MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_UNPAIRED, 2, 2, &granted).ok);
+        ASSERT(!mesh_buffer_budget_release_all(current, &held).ok);
+        ASSERT(zwn_budget_has(retiring, 1, 0, 1));
+        ASSERT(mesh_buffer_budget_release_all(retiring, &held).ok);
+        ASSERT(zwn_budget_has(retiring, 0, 0, 0));
+        boot_mesh_buffer_budget_release(&old);
+        retiring = NULL;
+        ASSERT(old == NULL);
+        ASSERT(zwn_budget_has(current, 2, 0, 1));
+        ASSERT(mesh_buffer_budget_release_all(current, &next).ok);
+        ASSERT(boot_mesh_buffer_budget_stop());
+        ASSERT(zwn_budget_has(current, 0, 0, 0));
+        PASS();
+    } _test_next:
+    if (retiring)
+        (void)mesh_buffer_budget_release_all(retiring, &held);
+    if (current)
+        (void)mesh_buffer_budget_release_all(current, &next);
+    boot_mesh_buffer_budget_release(&old);
+    boot_mesh_buffer_budget_release(&fresh);
+    (void)boot_mesh_buffer_budget_stop();
+    return failures;
+}
+
 struct zwn_case {
     const char *name;
     int (*run)(const struct chain_params *params);
@@ -10327,6 +10566,8 @@ struct zwn_case {
 };
 #define ZWN_CASE(fn, owner) {#fn, fn, owner}
 static const struct zwn_case g_zwn_cases[] = {
+    ZWN_CASE(zwn_t_boot_shared_budget, 0),
+    ZWN_CASE(zwn_t_boot_budget_retirement, 0),
     ZWN_CASE(zwn_t_playback_slow_tail, 0),
     ZWN_CASE(zwn_t_fixture_abort_reacquire, 4),
     ZWN_CASE(zwn_t_hosting_refresh_foreign_writer, 0),
@@ -10372,6 +10613,8 @@ static const struct zwn_case g_zwn_cases[] = {
  * table: a row dropped from the table, or a sub-suite added to it without an
  * owner, fails the partition instead of silently going unrun. */
 static const char *const g_zwn_original[] = {
+    "zwn_t_boot_shared_budget",
+    "zwn_t_boot_budget_retirement",
     "zwn_t_playback_slow_tail",
     "zwn_t_fixture_abort_reacquire", "zwn_t_hosting_refresh_foreign_writer",
     "zwn_t_golden_plain",
