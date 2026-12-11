@@ -1112,6 +1112,11 @@ static int test_declared_family_expansion(void)
         ASSERT(!zcl_test_group_family_expand("make_lint_gates",
                                              family_expansion_collect, &tiny));
         ASSERT(tiny.overflowed);
+        tiny.overflowed = false;
+        ASSERT(!zcl_test_group_family_expand("api", family_expansion_collect,
+                                             &tiny));
+        ASSERT(tiny.overflowed);
+        ASSERT(zcl_test_group_family_expand("test_api", NULL, NULL));
         PASS();
     } _test_next:;
     return failures;
@@ -1399,6 +1404,50 @@ static int test_selection_only_invalid(void)
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT_EQ(capture_command(command, out, sizeof(out)), 2);
         ASSERT(strstr(out, "SELECTION-ONLY") == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_mixed_plan_union(void)
+{
+    int failures = 0;
+    TEST("plan union validates every token before publishing ordered rows") {
+        const char *ids[] = {"test_group_selector", "test_api", "api",
+                             "test_hex_codec", "test_api"};
+        size_t count = sizeof(ids) / sizeof(ids[0]);
+        char rows[FAMILY_EXPAND_MAX][ZCL_TEST_GROUP_FULL_MAX];
+        bool truncated = true;
+        size_t n = zcl_test_group_expand_plan(ids, count, rows, FAMILY_EXPAND_MAX,
+                                              &truncated);
+        ASSERT(n <= FAMILY_EXPAND_MAX);
+        ASSERT(!truncated);
+        size_t seen = 0;
+        for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
+            const char *full = zcl_test_group_catalog_at(i);
+            bool member = false;
+            for (size_t j = 0; j < count; j++)
+                member |= zcl_test_group_plan_selects(ids[j], full);
+            if (!member) continue;
+            ASSERT(seen < n);
+            ASSERT(strcmp(rows[seen], full) == 0);
+            seen++;
+        }
+        ASSERT(n == seen);
+        size_t immediate = zcl_test_group_expand_plan_immediate(
+            ids, count, rows, FAMILY_EXPAND_MAX, &truncated);
+        ASSERT(!truncated);
+        ASSERT(immediate < n);
+        ASSERT(immediate > 0);
+        for (size_t i = 0; i < immediate; i++)
+            ASSERT(!zcl_test_group_is_integration_only(rows[i]));
+        const char *invalid[] = {"test_hex_codec", "no_such_proof_group"};
+        memcpy(rows[0], "untouched", sizeof("untouched"));
+        truncated = true;
+        ASSERT(zcl_test_group_expand_plan(invalid, 2, rows, 1, &truncated)
+               == SIZE_MAX);
+        ASSERT(!truncated);
+        ASSERT(strcmp(rows[0], "untouched") == 0);
         PASS();
     } _test_next:;
     return failures;
@@ -5010,6 +5059,7 @@ int test_test_group_selector(void)
     failures += test_selection_only_no_acquisition();
     failures += test_selection_only_conflicts();
     failures += test_native_catalog_resolution();
+    failures += test_mixed_plan_union();
     failures += test_process_sensitive_groups_are_catalog_exclusive();
     failures += test_runner_exact_selection();
     failures += test_runner_no_cache_outranks_env();

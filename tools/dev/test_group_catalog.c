@@ -354,6 +354,16 @@ bool zcl_test_group_umbrellas_valid(void)
     return true;
 }
 
+/* The caller has validated both IDs. A legacy token keeps its substring
+ * union even if it happens to start with "test_" or "spec_". */
+static bool resolved_plan_selects(const char *plan_id, bool exact,
+                                  const char *full_id)
+{
+    if (exact) return strcmp(full_id, plan_id) == 0;
+    return strstr(full_id, plan_id) != NULL ||
+           declared_family_selects(plan_id, full_id);
+}
+
 bool zcl_test_group_plan_selects(const char *plan_id, const char *full_id)
 {
     char primary[ZCL_TEST_GROUP_FULL_MAX];
@@ -361,10 +371,8 @@ bool zcl_test_group_plan_selects(const char *plan_id, const char *full_id)
         !zcl_test_group_resolve_exact(plan_id, primary) ||
         !zcl_test_group_catalog_contains(full_id))
         return false;
-    if (strcmp(plan_id, primary) == 0)
-        return strcmp(full_id, primary) == 0;
-    return strstr(full_id, plan_id) != NULL ||
-           declared_family_selects(plan_id, full_id);
+    return resolved_plan_selects(plan_id, strcmp(plan_id, primary) == 0,
+                                 full_id);
 }
 
 struct family_token {
@@ -377,6 +385,15 @@ static bool family_member(const char *full_id, void *ctx)
     return declared_family_selects(token->plan_id, full_id);
 }
 
+static bool has_declared_family(const char *plan_id)
+{
+    for (size_t i = 0; i < sizeof(g_proof_families) /
+                            sizeof(g_proof_families[0]); i++)
+        if (strcmp(g_proof_families[i].plan_id, plan_id) == 0)
+            return true;
+    return false;
+}
+
 bool zcl_test_group_family_expand(const char *plan_id,
                                   zcl_test_group_visit_fn visit, void *ctx)
 {
@@ -384,18 +401,22 @@ bool zcl_test_group_family_expand(const char *plan_id,
     struct family_token token = {plan_id};
     if (!zcl_test_group_resolve_exact(plan_id, primary))
         return false;
+    /* Admission needs only a unique primary. Without a declared family
+     * there are no extra members and no shards to subsume that primary. */
+    if (!visit) return true;
+    if (!has_declared_family(plan_id)) return visit(primary, ctx);
     /* An umbrella whose shards the family carries is their union: visiting
      * it too would run every sub-suite twice, once serially. */
     bool subsumed = zcl_test_group_umbrella_subsumed(primary, family_member,
                                                      &token);
-    if (!subsumed && visit && !visit(primary, ctx))
+    if (!subsumed && !visit(primary, ctx))
         return false;
     for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
         const char *full = g_test_groups[i];
         if (strcmp(full, primary) == 0 ||
             !declared_family_selects(plan_id, full))
             continue;
-        if (visit && !visit(full, ctx))
+        if (!visit(full, ctx))
             return false;
     }
     return true;
@@ -447,21 +468,32 @@ bool zcl_test_group_integration_policy_valid(void)
 }
 
 struct plan_set {
-    const char *const *plan_ids;
-    size_t plan_count;
-    bool immediate_only;
+    bool selected[CATALOG_ROWS];
 };
 
-/* Whether the plan's execution set carries `full_id`, before umbrellas are
- * folded into their shards. */
+/* Resolve each token once. Fold umbrellas only after the whole union is
+ * known, since separate tokens can supply different shards. */
+static bool plan_set_add(struct plan_set *set, const char *id, bool immediate)
+{
+    char primary[ZCL_TEST_GROUP_FULL_MAX];
+    if (!zcl_test_group_resolve_exact(id, primary)) return false;
+    bool exact = strcmp(id, primary) == 0;
+    for (size_t i = 0; i < CATALOG_ROWS; i++) {
+        const char *full = g_test_groups[i];
+        if (set->selected[i] || !resolved_plan_selects(id, exact, full))
+            continue;
+        if (!immediate || !zcl_test_group_is_integration_only(full))
+            set->selected[i] = true;
+    }
+    return true;
+}
+
+/* The umbrella walker passes the catalog's own shard pointers. */
 static bool plan_set_carries(const char *full_id, void *ctx)
 {
     const struct plan_set *set = ctx;
-    if (set->immediate_only && zcl_test_group_is_integration_only(full_id))
-        return false;
-    for (size_t p = 0; p < set->plan_count; p++)
-        if (zcl_test_group_plan_selects(set->plan_ids[p], full_id))
-            return true;
+    for (size_t i = 0; i < CATALOG_ROWS; i++)
+        if (g_test_groups[i] == full_id) return set->selected[i];
     return false;
 }
 
@@ -470,20 +502,18 @@ static size_t expand_plan(
     char (*out)[ZCL_TEST_GROUP_FULL_MAX], size_t cap, bool *truncated,
     bool immediate_only)
 {
-    struct plan_set set = {plan_ids, plan_count, immediate_only};
+    struct plan_set set = {0};
     if (truncated)
         *truncated = false;
     if ((!plan_ids && plan_count > 0) || (!out && cap > 0) || !truncated ||
         (immediate_only && !zcl_test_group_integration_policy_valid()))
         return SIZE_MAX;
-    for (size_t p = 0; p < plan_count; p++) {
-        char primary[ZCL_TEST_GROUP_FULL_MAX];
-        if (!zcl_test_group_resolve_exact(plan_ids[p], primary))
+    for (size_t p = 0; p < plan_count; p++)
+        if (!plan_set_add(&set, plan_ids[p], immediate_only))
             return SIZE_MAX;
-    }
     size_t total = 0;
     for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
-        if (!plan_set_carries(g_test_groups[i], &set) ||
+        if (!set.selected[i] ||
             zcl_test_group_umbrella_subsumed(g_test_groups[i],
                                              plan_set_carries, &set))
             continue;
