@@ -90,10 +90,11 @@ static int utun_datagram_round_trip(const struct mesh_tun_device_port *port, int
                                     uint8_t version, uint8_t family, size_t packet_size)
 {
     int failures = 0;
-    uint8_t packet[40] = {version};
-    packet[packet_size - 1] = 0xa5;
-    uint8_t wire[45];
-    uint8_t received[40];
+    uint8_t packet[1500] = {version};
+    for (size_t i = 1; i < packet_size; ++i)
+        packet[i] = (uint8_t)i;
+    uint8_t wire[sizeof(packet) + MESH_TUN_UTUN_HEADER_SIZE + 1];
+    uint8_t received[sizeof(packet)];
     size_t length = 0;
     TEST_CASE("utun datagram I/O preserves the Darwin PI and the exact IP payload") {
         ASSERT_EQ(port->write_packet(port->self, packet, packet_size), MESH_TUN_OK);
@@ -167,6 +168,8 @@ static int utun_datagram_invalid_arguments(const struct mesh_tun_device_port *po
         ASSERT_EQ(port->write_packet(port->self, packet, 39), MESH_TUN_BAD_FRAME);
         packet[0] = 0x70;
         ASSERT_EQ(port->write_packet(port->self, packet, sizeof(packet)), MESH_TUN_BAD_FRAME);
+        ASSERT_EQ(recv(peer, packet, sizeof(packet), MSG_DONTWAIT), -1);
+        ASSERT(errno == EAGAIN || errno == EWOULDBLOCK);
     } TEST_END
     return failures;
 }
@@ -183,6 +186,10 @@ static int utun_datagram_io(void)
         port.self = &device;
         failures += utun_datagram_round_trip(&port, sockets[1], 0x45, 2, 20);
         failures += utun_datagram_round_trip(&port, sockets[1], 0x60, 30, 40);
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x45, 2, 1400);
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x60, 30, 1400);
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x45, 2, 1500);
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x60, 30, 1500);
         failures += utun_datagram_bad_frames(&port, sockets[1]);
         failures += utun_datagram_invalid_arguments(&port, sockets[1]);
     } TEST_END

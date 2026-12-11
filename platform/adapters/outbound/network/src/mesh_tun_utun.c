@@ -19,6 +19,7 @@
 #include <sys/kern_control.h>
 #include <sys/socket.h>
 #include <sys/sys_domain.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -292,13 +293,17 @@ static enum mesh_tun_status utun_write(void *self, const uint8_t *packet, size_t
     struct mesh_tun_utun *device = self;
     if (!device || device->fd < 0)
         return MESH_TUN_CLOSED;
-    size_t size;
-    if (!mesh_tun_utun_prepend_pi(packet, length, device->send, sizeof(device->send), &size))
+    unsigned version = mesh_tun_packet_version(packet, length);
+    if (!version)
         return MESH_TUN_BAD_FRAME;
-    ssize_t sent = write(device->fd, device->send, size);
-    if (sent < 0 && errno == EINTR)
-        sent = write(device->fd, device->send, size);
-    return mesh_tun_posix_write_status(sent, size);
+    uint32_t family = htonl(version == 4 ? AF_INET : AF_INET6);
+    struct iovec frame[] = {{&family, sizeof(family)}, {(void *)packet, length}};
+    ssize_t sent;
+    do {
+        sent = writev(device->fd, frame, 2);
+    } while (sent < 0 && errno == EINTR);
+    /* A short datagram cannot be continued in a second write. */
+    return mesh_tun_posix_write_status(sent, sizeof(family) + length);
 }
 
 static enum mesh_tun_status utun_wait(void *self)

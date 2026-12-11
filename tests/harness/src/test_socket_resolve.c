@@ -18,6 +18,7 @@
 #include "platform/socket_events.h"
 #include "platform/time_compat.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #endif
@@ -443,6 +444,55 @@ static void *socket_test_waker(void *arg)
     return NULL;
 }
 
+#if defined(__APPLE__)
+static int socket_kqueue_batch_test(void)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    TEST("kqueue: a failed change preserves adjacent filters and a queued wake") {
+        events = zcl_socket_events_create(3, false);
+        ASSERT(events && zcl_socket_events_backend(events) == ZCL_SOCKET_EVENTS_KQUEUE);
+        ASSERT(platform_socket_pair(pair));
+        unsigned both = ZCL_SOCKET_EVENT_READ | ZCL_SOCKET_EVENT_WRITE;
+        zcl_socket_event_token first = zcl_socket_events_add(events, 0, pair[0], both);
+        zcl_socket_event_token bad = zcl_socket_events_add(events, 1, INT_MAX, both);
+        zcl_socket_event_token last = zcl_socket_events_add(events, 2, pair[1], ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(first.value && bad.value && last.value);
+        ASSERT_EQ(platform_socket_send(pair[1], "x", 1), 1);
+        ASSERT(zcl_socket_events_wake(events));
+        zcl_socket_event ready[4];
+        bool woke;
+        int error;
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 4, 0, &woke, &error), -1);
+        ASSERT(error == EBADF && !woke);
+        ASSERT(!zcl_socket_events_current(events, bad));
+        ASSERT(zcl_socket_events_current(events, first));
+        ASSERT(zcl_socket_events_current(events, last));
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 4, 1000, &woke, &error), 3);
+        ASSERT(woke && !error);
+        unsigned flags[3] = {0};
+        for (size_t i = 0; i < 3; ++i) {
+            ASSERT(ready[i].slot < 3 && zcl_socket_events_current(events, ready[i].token));
+            flags[ready[i].slot] |= ready[i].flags;
+        }
+        ASSERT_EQ(flags[0], both);
+        ASSERT_EQ(flags[2], ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(zcl_socket_events_remove(events, first));
+        ASSERT(zcl_socket_events_remove(events, last));
+        zcl_socket_event_token next = zcl_socket_events_add(events, 1, pair[0], ZCL_SOCKET_EVENT_READ);
+        ASSERT(next.value);
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 4, 0, &woke, &error), 1);
+        ASSERT(ready[0].token.value == next.value && ready[0].flags == ZCL_SOCKET_EVENT_READ);
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+#endif
+
 static int socket_events_test(bool force_poll)
 {
     int failures = 0;
@@ -589,6 +639,9 @@ int test_socket_resolve(void)
     failures += socket_vector_test();
     failures += socket_batch_test();
     failures += socket_events_test(false);
+#if defined(__APPLE__)
+    failures += socket_kqueue_batch_test();
+#endif
     failures += socket_wake_test(false);
 #if defined(__linux__) || defined(__APPLE__)
     failures += socket_events_test(true);

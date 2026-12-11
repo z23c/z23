@@ -44,6 +44,10 @@ struct zcl_socket_events {
     struct epoll_event ready[ZCL_SOCKET_EVENTS_MAX];
 #elif defined(ZCL_HAVE_KQUEUE)
     struct kevent ready[ZCL_SOCKET_EVENTS_MAX];
+#ifdef EV_RECEIPT
+    struct kevent changes[ZCL_SOCKET_EVENTS_MAX];
+    int pending;
+#endif
 #endif
 };
 
@@ -190,6 +194,84 @@ zcl_socket_event_capabilities zcl_socket_events_probe(const zcl_socket_events *e
 }
 
 #ifdef ZCL_HAVE_KQUEUE
+#ifdef EV_RECEIPT
+static int kqueue_receipt_error(zcl_socket_events *events)
+{
+    const struct kevent *changes = events->changes;
+    int error = 0;
+    for (int i = 0; i < events->pending; ++i) {
+        const struct kevent *receipt = &events->ready[i];
+        if (!(receipt->flags & EV_ERROR) || receipt->ident != changes[i].ident ||
+            receipt->filter != changes[i].filter)
+            return EIO;
+        int code = (int)receipt->data;
+        if (!code || ((changes[i].flags & EV_DELETE) && (code == ENOENT || code == EBADF)))
+            continue;
+        if (!error)
+            error = code;
+        if (changes[i].flags & EV_ADD) {
+            zcl_socket_event_token token = {(uintptr_t)changes[i].udata};
+            if (zcl_socket_events_current(events, token))
+                events->slots[token_slot(token)].token.value = 0;
+        }
+    }
+    return error;
+}
+
+/* The owner queues changes until wait. Keep receipts separate from readiness
+ * so registration cannot consume a pending EVFILT_USER wake. */
+static bool flush_kqueue(zcl_socket_events *events)
+{
+    int count = events->pending;
+    if (!count)
+        return true;
+    struct kevent *changes = events->changes;
+    /* A removed socket may already have closed or been reused. Replay only
+     * deletes for retired tokens, in order before any replacement add. */
+    for (int i = 0; i < count; ++i) {
+        zcl_socket_event_token token = {(uintptr_t)changes[i].udata};
+        if (!zcl_socket_events_current(events, token))
+            changes[i].flags = EV_DELETE | EV_RECEIPT;
+    }
+    int n = kevent(events->queue_fd, changes, count, events->ready, count, NULL);
+    if (n < 0)
+        return false;
+    /* Adds and deletes are idempotent on retry, including an incomplete reply. */
+    if (n != count) {
+        errno = EIO;
+        return false;
+    }
+    int error = kqueue_receipt_error(events);
+    /* On failure replay in order. Retired adds become deletes, undoing
+     * a successful sibling filter without disturbing a replacement. */
+    if (!error) {
+        events->pending = 0;
+        return true;
+    }
+    errno = error;
+    return false;
+}
+
+static bool change_kqueue(zcl_socket_events *events, platform_socket_t sock,
+    unsigned interests, unsigned short action, zcl_socket_event_token token)
+{
+    if (events->pending > (int)ZCL_SOCKET_EVENTS_MAX - 2 && !flush_kqueue(events))
+        return false;
+    struct kevent *next = events->changes + events->pending;
+    if (interests & ZCL_SOCKET_EVENT_READ) {
+        EV_SET(next, (uintptr_t)sock, EVFILT_READ, action | EV_RECEIPT,
+               0, 0, (void *)(uintptr_t)token.value);
+        ++next;
+    }
+    if (interests & ZCL_SOCKET_EVENT_WRITE) {
+        EV_SET(next, (uintptr_t)sock, EVFILT_WRITE, action | EV_RECEIPT,
+               0, 0, (void *)(uintptr_t)token.value);
+        ++next;
+    }
+    events->pending = (int)(next - events->changes);
+    return true;
+}
+#else
 static bool kqueue_filter(zcl_socket_events *events, platform_socket_t sock,
     short filter, unsigned short action, zcl_socket_event_token token)
 {
@@ -197,12 +279,21 @@ static bool kqueue_filter(zcl_socket_events *events, platform_socket_t sock,
     EV_SET(&change, (uintptr_t)sock, filter, action, 0, 0, (void *)(uintptr_t)token.value);
     return kevent(events->queue_fd, &change, 1, NULL, 0, NULL) == 0;
 }
-#endif
 
-#ifdef ZCL_HAVE_KQUEUE
-static bool register_kqueue(zcl_socket_events *events, platform_socket_t sock,
-    unsigned interests, zcl_socket_event_token token)
+static bool change_kqueue(zcl_socket_events *events, platform_socket_t sock,
+    unsigned interests, unsigned short action, zcl_socket_event_token token)
 {
+    if (action == EV_DELETE) {
+        if ((interests & ZCL_SOCKET_EVENT_READ) &&
+            !kqueue_filter(events, sock, EVFILT_READ, action, token) &&
+            errno != ENOENT && errno != EBADF)
+            return false;
+        if ((interests & ZCL_SOCKET_EVENT_WRITE) &&
+            !kqueue_filter(events, sock, EVFILT_WRITE, action, token) &&
+            errno != ENOENT && errno != EBADF)
+            return false;
+        return true;
+    }
     bool read = (interests & ZCL_SOCKET_EVENT_READ) != 0;
     if (read && !kqueue_filter(events, sock, EVFILT_READ, EV_ADD, token))
         return false;
@@ -216,6 +307,7 @@ static bool register_kqueue(zcl_socket_events *events, platform_socket_t sock,
     }
     return true;
 }
+#endif
 #endif
 
 static bool register_native(zcl_socket_events *events, platform_socket_t sock,
@@ -231,9 +323,8 @@ static bool register_native(zcl_socket_events *events, platform_socket_t sock,
         return epoll_ctl(events->queue_fd, EPOLL_CTL_ADD, sock, &registration) == 0;
     }
 #elif defined(ZCL_HAVE_KQUEUE)
-    if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE) {
-        return register_kqueue(events, sock, interests, token);
-    }
+    if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE)
+        return change_kqueue(events, sock, interests, EV_ADD, token);
 #endif
     (void)events;
     (void)sock;
@@ -278,16 +369,9 @@ bool zcl_socket_events_remove(zcl_socket_events *events, zcl_socket_event_token 
         errno != ENOENT && errno != EBADF)
         return false;
 #elif defined(ZCL_HAVE_KQUEUE)
-    if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE) {
-        if ((slot->interests & ZCL_SOCKET_EVENT_READ) &&
-            !kqueue_filter(events, slot->sock, EVFILT_READ, EV_DELETE, token) &&
-            errno != ENOENT && errno != EBADF)
-            return false;
-        if ((slot->interests & ZCL_SOCKET_EVENT_WRITE) &&
-            !kqueue_filter(events, slot->sock, EVFILT_WRITE, EV_DELETE, token) &&
-            errno != ENOENT && errno != EBADF)
-            return false;
-    }
+    if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE &&
+        !change_kqueue(events, slot->sock, slot->interests, EV_DELETE, token))
+        return false;
 #endif
     slot->token.value = 0;
     return true;
@@ -489,6 +573,12 @@ static int wait_epoll(zcl_socket_events *events, zcl_socket_event *out,
 static int wait_kqueue(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout, bool *woke, int *error)
 {
+#ifdef EV_RECEIPT
+    if (!flush_kqueue(events)) {
+        *error = errno;
+        return -1;
+    }
+#endif
     struct timespec delay = {timeout / 1000, (timeout % 1000) * 1000000L};
     int n = kevent(events->queue_fd, NULL, 0, events->ready, (int)capacity,
                    timeout < 0 ? NULL : &delay);
