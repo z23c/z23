@@ -9,9 +9,9 @@
  * responder's close end sessions honestly. The lane is a service on the
  * mesh stream primitive, so every frame here is a real stream frame
  * carrying one terminal message, decoded by the production stream ingress
- * (the open/send path needs a live node composition context and is
- * covered by the two-node acceptance lane) with real in-process Noise
- * transports from the shared fixture. */
+ * with real in-process Noise transports from the shared fixture. The
+ * requester has a live node context so WINDOW grants queue on the return
+ * path. OPEN is covered by the two-node acceptance lane. */
 
 #include "test/test_core.h"
 
@@ -183,7 +183,8 @@ int test_mesh_terminal_client(void)
     test_make_tmpdir(dir, sizeof(dir), "mesh_terminal_client", "lane");
     struct mesh_term_fixture f;
     bool fixture_open = false;
-    struct p2p_node cnode;  /* requester side: transport = term_peer.ini */
+    struct mesh_term_return_link *return_link = NULL;
+    struct p2p_node *cnode = NULL;  /* requester side: transport = term_peer.ini */
     struct p2p_node wnode;  /* wrong peer side: transport = status_peer.ini */
 
     mesh_term_fill32(CLIENT_TEST_NO_PAIRING, 0x5E);
@@ -192,8 +193,8 @@ int test_mesh_terminal_client(void)
          "clears the table") {
         ASSERT(mesh_term_fixture_open(&f, dir));
         fixture_open = true;
-        memset(&cnode, 0, sizeof(cnode));
-        cnode.transport = f.term_peer.ini;
+        return_link = mesh_term_return_link_open(f.term_peer.ini, false, &cnode);
+        ASSERT(return_link != NULL);
         memset(&wnode, 0, sizeof(wnode));
         wnode.transport = f.status_peer.ini;
         boot_mesh_terminal_client_test_reset();
@@ -260,7 +261,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_OPENING);
         uint8_t early[8];
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 1, "x", 1));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 1, "x", 1));
         ASSERT_EQ(boot_mesh_terminal_client_drain(tid, early, sizeof(early)),
                   (size_t)0);
 
@@ -286,7 +287,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(mesh_terminal_receipt_v1_encode(&receipt, wire, sizeof(wire),
                                                   &wire_len),
                   MESH_TERMINAL_PROTO_OK);
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
                                    wire, wire_len));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_LIVE);
@@ -295,7 +296,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(view.bytes_out, UINT64_C(0));
 
         /* A duplicate OK is refused, not re-armed or double-counted. */
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
                                    wire, wire_len));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_LIVE);
@@ -342,8 +343,8 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_LIVE);
 
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 1, "hello ", 6));
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 2, "world", 5));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 1, "hello ", 6));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 2, "world", 5));
         uint8_t buf[256];
         /* The FIFO is byte-oriented: one drain carries both frames in
          * order, whatever the frame boundaries were. */
@@ -358,14 +359,14 @@ int test_mesh_terminal_client(void)
 
         /* A replayed frame is dropped: strictly increasing, not monotone
          * acceptance. */
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 2, "world", 5));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 2, "world", 5));
         ASSERT_EQ(boot_mesh_terminal_client_drain(tid, buf, sizeof(buf)),
                   (size_t)0);
         /* Gaps are accepted (the responder's drain chunks freely); an
          * OLDER frame after a gap is the replay that is dropped — only the
          * gap frame's byte reaches the FIFO. */
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 5, "!", 1));
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, 3, "x", 1));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 5, "!", 1));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, 3, "x", 1));
         ASSERT_EQ(boot_mesh_terminal_client_drain(tid, buf, sizeof(buf)),
                   (size_t)1);
         ASSERT(buf[0] == '!');
@@ -399,7 +400,7 @@ int test_mesh_terminal_client(void)
         const size_t full_frames =
             MESH_TERMINAL_CLIENT_OUTPUT_MAX / MESH_TERMINAL_DATA_PAYLOAD_MAX;
         for (size_t i = 0; i < full_frames; i++) {
-            ASSERT(client_test_send_data(&f, &cnode, sid, tid, seq, chunk,
+            ASSERT(client_test_send_data(&f, cnode, sid, tid, seq, chunk,
                                          sizeof(chunk)));
             seq++;
         }
@@ -420,7 +421,7 @@ int test_mesh_terminal_client(void)
         }
         ASSERT_EQ(drained, full_frames * MESH_TERMINAL_DATA_PAYLOAD_MAX);
         /* The drain handed the credit back: new output is accepted again. */
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, seq, "ok", 2));
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, seq, "ok", 2));
         seq++;
         ASSERT_EQ(boot_mesh_terminal_client_drain(tid, buf, sizeof(buf)),
                   (size_t)2);
@@ -444,7 +445,7 @@ int test_mesh_terminal_client(void)
         const size_t full_frames =
             MESH_TERMINAL_CLIENT_OUTPUT_MAX / MESH_TERMINAL_DATA_PAYLOAD_MAX;
         for (size_t i = 0; i < full_frames; i++) {
-            ASSERT(client_test_send_data(&f, &cnode, sid, tid, seq, chunk,
+            ASSERT(client_test_send_data(&f, cnode, sid, tid, seq, chunk,
                                          sizeof(chunk)));
             seq++;
         }
@@ -454,7 +455,7 @@ int test_mesh_terminal_client(void)
         /* The reader has read nothing, so the window is spent. One more
          * whole frame is an overrun, and the stream ends by name instead
          * of quietly dropping the bytes. */
-        ASSERT(client_test_send_data(&f, &cnode, sid, tid, seq, chunk,
+        ASSERT(client_test_send_data(&f, cnode, sid, tid, seq, chunk,
                                      sizeof(chunk)));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_ENDED);
@@ -543,7 +544,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(mesh_terminal_receipt_v1_encode(&receipt, wire, sizeof(wire),
                                                   &wire_len),
                   MESH_TERMINAL_PROTO_OK);
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
                                    wire, wire_len));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_REFUSED);
@@ -568,7 +569,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(mesh_terminal_receipt_v1_encode(&receipt, wire, sizeof(wire),
                                                   &wire_len),
                   MESH_TERMINAL_PROTO_OK);
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
                                    wire, wire_len));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_LIVE);
@@ -579,7 +580,7 @@ int test_mesh_terminal_client(void)
         ASSERT_EQ(mesh_terminal_receipt_v1_encode(&receipt, wire, sizeof(wire),
                                                   &wire_len),
                   MESH_TERMINAL_PROTO_OK);
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_RECEIPT,
                                    wire, wire_len));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_ENDED);
@@ -604,7 +605,7 @@ int test_mesh_terminal_client(void)
         uint8_t close_wire[MESH_TERMINAL_CLOSE_V1_WIRE_BYTES];
         ASSERT_EQ(mesh_terminal_close_v1_encode(&close_frame, close_wire),
                   MESH_TERMINAL_PROTO_OK);
-        ASSERT(client_test_deliver_close(&f, &cnode, sid,
+        ASSERT(client_test_deliver_close(&f, cnode, sid,
                                          MESH_TERMINAL_MSG_CLOSE, close_wire,
                                          sizeof(close_wire)));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
@@ -628,7 +629,7 @@ int test_mesh_terminal_client(void)
                                               MESH_TERMINAL_MSG_CLOSE,
                                               junk_close,
                                               sizeof(junk_close)));
-        ASSERT(client_test_deliver(&f, &cnode, sid, MESH_TERMINAL_MSG_CLOSE,
+        ASSERT(client_test_deliver(&f, cnode, sid, MESH_TERMINAL_MSG_CLOSE,
                                    junk_close, sizeof(junk_close)));
         ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view),
                   MESH_TERMINAL_CLIENT_LIVE);
@@ -684,7 +685,7 @@ int test_mesh_terminal_client(void)
         for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
             char cap[320];
             snprintf(cap, sizeof(cap), "%s%s", head, rows[i].tail);
-            ASSERT(client_closed_view(&f, &cnode, (uint8_t)(0x70 + i), cap, &v));
+            ASSERT(client_closed_view(&f, cnode, (uint8_t)(0x70 + i), cap, &v));
             ASSERT(v.evidence_valid);
             ASSERT_STR_EQ(v.evidence_reason, "worker-exited");
             ASSERT_EQ(v.evidence_has_exit, rows[i].has_exit);
@@ -712,7 +713,7 @@ int test_mesh_terminal_client(void)
         snprintf(cap, sizeof(cap),
                  "%s\"bytes_in\":1,\"bytes_out\":2,\"duration_s\":3,"
                  "\"reason\":\"evil-reason\"}", head);
-        ASSERT(client_closed_view(&f, &cnode, 0x61, cap, &v));
+        ASSERT(client_closed_view(&f, cnode, 0x61, cap, &v));
         ASSERT(v.evidence_valid);
         ASSERT_STR_EQ(v.evidence_reason, "unknown");
         const char *bad[] = {
@@ -724,7 +725,7 @@ int test_mesh_terminal_client(void)
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
             snprintf(cap, sizeof(cap), "%s%s,\"reason\":\"requested\"}", head,
                      bad[i]);
-            ASSERT(client_closed_view(&f, &cnode, (uint8_t)(0x62 + i), cap, &v));
+            ASSERT(client_closed_view(&f, cnode, (uint8_t)(0x62 + i), cap, &v));
             ASSERT(!v.evidence_valid);
         }
         PASS();
@@ -732,6 +733,7 @@ int test_mesh_terminal_client(void)
 
 _test_next:
     boot_mesh_terminal_client_test_reset();
+    mesh_term_return_link_close(return_link);
     if (fixture_open)
         mesh_term_fixture_close(&f);
     test_rm_rf_recursive(dir);

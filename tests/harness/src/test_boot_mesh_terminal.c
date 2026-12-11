@@ -63,185 +63,7 @@
 
 #define TERM_WIRE_NOW 2500
 
-static int hub_cli_bad_args(void)
-{
-    int failures = 0;
-    TEST("boot mesh terminal: shell is recognized as a native CLI root") {
-        ASSERT(zcl_native_command_is_root("shell"));
-        PASS();
-    }
-    TEST("boot mesh terminal: malformed hub ports, timeouts and duplicate flags are refused") {
-        static const char *const invalid[] = {
-            "--direct_port=0", "--direct_port=65536", "--listen_port=65536",
-            "--direct_port=+22", "--listen_port= 22", "--max_bytes_in= -1",
-            "--direct_port=22x", "--max_bytes_out=18446744073709551616",
-            "--idle_s=18446744073709551615", "--lifetime_s=0",
-        };
-        struct hub_args args;
-        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)
-            ASSERT(!zcl_native_hub_args_parse(&invalid[i], 1, 0, &args));
-        const char *const duplicate[] = { "--direct_port=22", "--direct_port=23" };
-        ASSERT(!zcl_native_hub_args_parse(duplicate, 2, 0, &args));
-        const char *const valid[] = { "--direct_port=65535", "--listen_port=0", "--idle_s=0" };
-        ASSERT(zcl_native_hub_args_parse(valid, 3, 0, &args));
-        ASSERT(args.have_direct_port && args.direct_port == 65535 && args.listen_port == 0 && args.idle_s == 0);
-
-        const char *const wrong_mode[] = { "connect", "--listen_port=0" };
-        int rc = 0;
-        ASSERT(zcl_native_mesh_terminal_hub_try(wrong_mode, 2, 0, &rc));
-        ASSERT_EQ(rc, ZCL_COMMAND_EXIT_INVALID);
-#if !defined(_WIN32)
-        char arg[18] = "unchanged";
-        ASSERT(!zcl_native_hub_route_arg("/overlong", arg, sizeof arg));
-        ASSERT(strcmp(arg, "unchanged") == 0);
-#endif
-        PASS();
-    }
-_test_next:
-    return failures;
-}
-
-#if defined(__linux__)
-static void hub_cli_pause(void)
-{
-    const struct timespec step = { .tv_nsec = 10000000 };
-    (void)nanosleep(&step, NULL);
-}
-
-static bool hub_cli_raw_seen(int tty)
-{
-    for (unsigned i = 0; i < 200; ++i) {
-        struct termios t;
-        if (tcgetattr(tty, &t) == 0 && !(t.c_lflag & (ICANON | ECHO | ISIG)))
-            return true;
-        hub_cli_pause();
-    }
-    return false;
-}
-
-static bool hub_cli_child_exits(pid_t child, int expected)
-{
-    int status;
-    for (unsigned i = 0; i < 200; ++i) {
-        pid_t waited = waitpid(child, &status, WNOHANG);
-        if (waited == child)
-            return WIFEXITED(status) && WEXITSTATUS(status) == expected;
-        if (waited < 0 && errno != EINTR)
-            return false;
-        hub_cli_pause();
-    }
-    (void)kill(child, SIGKILL);
-    (void)waitpid(child, &status, 0);
-    return false;
-}
-
-static bool hub_cli_termios_same(const struct termios *a, const struct termios *b)
-{
-    return a->c_iflag == b->c_iflag && a->c_oflag == b->c_oflag &&
-           a->c_cflag == b->c_cflag && a->c_lflag == b->c_lflag &&
-           cfgetispeed(a) == cfgetispeed(b) && cfgetospeed(a) == cfgetospeed(b) &&
-           memcmp(a->c_cc, b->c_cc, sizeof a->c_cc) == 0;
-}
-
-static pid_t hub_cli_spawn(const char *key, uint16_t port, int input, int listener)
-{
-    fflush(NULL);
-    pid_t pid = fork();
-    if (pid != 0)
-        return pid;
-    close(listener);
-    if (dup2(input, STDIN_FILENO) < 0)
-        _exit(127);
-    struct sigaction ignored = { .sa_handler = SIG_IGN }, after;
-    sigemptyset(&ignored.sa_mask);
-    if (sigaction(SIGTERM, &ignored, NULL) != 0)
-        _exit(127);
-    struct hub_args args = { .key_file = key, .direct_port = port, .have_direct_port = true };
-    int rc = zcl_native_hub_connect(&args);
-    if (sigaction(SIGTERM, NULL, &after) != 0 || after.sa_handler != SIG_IGN)
-        _exit(127);
-    _exit(rc);
-}
-
-static int hub_cli_accept(int listener, pid_t child)
-{
-    struct pollfd p = { .fd = listener, .events = POLLIN };
-    int peer = child > 0 && poll(&p, 1, 2000) > 0 ? accept(listener, NULL, NULL) : -1;
-    close(listener);
-    return peer;
-}
-
-static bool hub_cli_restored(int input, const struct termios *before)
-{
-    struct termios after = { 0 };
-    return tcgetattr(input, &after) == 0 && hub_cli_termios_same(before, &after);
-}
-
-/* A loopback peer that never answers the handshake. Closing it and
- * interrupting a still-open connection exercise different cleanup paths. */
-static bool hub_cli_cleanup_case(const char *key, int input, bool tty, int sig)
-{
-    struct termios before = { 0 };
-    if (tty && tcgetattr(input, &before) != 0)
-        return false;
-    uint16_t port = 0;
-    int listener = mesh_terminal_hub_listen(0, &port);
-    if (listener < 0)
-        return false;
-    pid_t child = hub_cli_spawn(key, port, input, listener);
-    int peer = hub_cli_accept(listener, child);
-    bool reached = peer >= 0 && (!tty || hub_cli_raw_seen(input));
-    if (reached && sig)
-        reached = kill(child, sig) == 0;
-    else if (peer >= 0) {
-        close(peer);
-        peer = -1;
-    }
-    bool exited = child > 0 && hub_cli_child_exits(child, sig ? 130 : ZCL_COMMAND_EXIT_TRANSIENT);
-    if (peer >= 0)
-        close(peer);
-    bool restored = !tty || hub_cli_restored(input, &before);
-    return reached && exited && restored;
-}
-
-static int hub_cli_open_pty(int master)
-{
-    if (master < 0 || grantpt(master) != 0 || unlockpt(master) != 0)
-        return -1;
-    const char *path = ptsname(master);
-    return path ? open(path, O_RDWR | O_NOCTTY | O_CLOEXEC) : -1;
-}
-
-static int hub_cli_cleanup_cases(const char *dir)
-{
-    int failures = 0;
-    int master = -1, tty = -1, input = -1;
-    char key[512], fp[MESH_TERMINAL_HUB_FINGERPRINT_HEX + 1], why[96];
-    snprintf(key, sizeof key, "%s/hub-connect.key", dir);
-    TEST("boot mesh terminal: connect cleans up non-TTY disconnect, PTY disconnect and interrupted handshake") {
-        ASSERT(mesh_terminal_hub_key_init(key, fp, why, sizeof why));
-        input = open("/dev/null", O_RDONLY | O_CLOEXEC);
-        ASSERT(input >= 0);
-        ASSERT(hub_cli_cleanup_case(key, input, false, 0));
-        master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-        tty = hub_cli_open_pty(master);
-        ASSERT(tty >= 0);
-        ASSERT(hub_cli_cleanup_case(key, tty, true, 0));
-        ASSERT(hub_cli_cleanup_case(key, tty, true, SIGTERM));
-        ASSERT(hub_cli_cleanup_case(key, tty, true, SIGINT));
-        PASS();
-    }
-_test_next:
-    if (input >= 0)
-        close(input);
-    if (tty >= 0)
-        close(tty);
-    if (master >= 0)
-        close(master);
-    unlink(key);
-    return failures;
-}
-#endif
+#include "test/boot_mesh_terminal_cases.h"
 
 #if !defined(_WIN32)
 /* ── Responder keyboard path: a shell that stops reading ───────────────
@@ -337,7 +159,17 @@ _test_next:
 }
 #endif
 
-[[maybe_unused]] static int kb_stall_cases(void)
+static void kb_stream_bind(struct mesh_stream *st,
+                           const struct noise_transport_snapshot *session)
+{
+    st->used = true;
+    st->service = MESH_STREAM_SERVICES_MAX - 1u; /* no service hooks */
+    memcpy(st->peer_static, session->remote_static, sizeof(st->peer_static));
+    memcpy(st->transcript_hash, session->transcript_hash, sizeof(st->transcript_hash));
+    st->connection_generation = session->connection_generation;
+}
+
+[[maybe_unused]] static int kb_stall_cases(const struct noise_transport_snapshot *session)
 {
     int failures = 0, fds[2] = { -1, -1 };
     uint8_t tid[32], msg[MESH_TERMINAL_MSG_MAX], last[KB_PAYLOAD];
@@ -351,8 +183,7 @@ _test_next:
         ASSERT(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
         ASSERT(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
         kb_worker(&w, fds[1]);
-        st.used = true;
-        st.service = MESH_STREAM_SERVICES_MAX - 1u; /* no service hooks */
+        kb_stream_bind(&st, session);
         ASSERT(boot_mesh_terminal_test_attach(&st, &w, tid));
         kb_fill_pipe(fds[1]);
         size_t len = kb_message(tid, 1, 0x71, msg, sizeof(msg));
@@ -424,7 +255,7 @@ _test_next:
     return failures;
 }
 
-static int kb_exited_cases(void)
+static int kb_exited_cases(const struct noise_transport_snapshot *session)
 {
     int failures = 0;
 #if defined(__APPLE__)
@@ -443,8 +274,7 @@ static int kb_exited_cases(void)
          "leaves the session to the tick, which names the shell's exit") {
         ASSERT(fd >= 0);
         kb_worker(&w, fd);
-        st.used = true;
-        st.service = MESH_STREAM_SERVICES_MAX - 1u;
+        kb_stream_bind(&st, session);
         ASSERT(boot_mesh_terminal_test_attach(&st, &w, tid));
         int reason_before = boot_mesh_terminal_test_close_reason(&st);
         size_t len = kb_message(tid, 1, 0x73, msg, sizeof(msg));
@@ -460,6 +290,24 @@ _test_next:
     if (fd >= 0)
         close(fd);
     boot_mesh_terminal_test_detach(&st);
+    return failures;
+}
+
+static int kb_credit_cases(struct mesh_term_fixture *fixture)
+{
+    struct mesh_term_return_link *link =
+        mesh_term_return_link_open(fixture->res_term, true, NULL);
+    if (!link)
+        return 1;
+    const struct noise_transport_snapshot *session = &fixture->term_peer.res_snap;
+    int failures = kb_exited_cases(session);
+#if defined(__linux__) || defined(__APPLE__)
+    failures += kb_stall_cases(session);
+    failures += kb_deadline_cases();
+#else
+    failures += kb_unsupported_case();
+#endif
+    mesh_term_return_link_close(link);
     return failures;
 }
 #endif
@@ -760,19 +608,7 @@ int test_boot_mesh_terminal(void)
     struct mesh_term_fixture f;
     bool fixture_open = false;
 
-    failures += hub_cli_bad_args();
-#if !defined(_WIN32)
-#if defined(__linux__)
-    failures += hub_cli_cleanup_cases(dir);
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-    failures += kb_stall_cases();
-    failures += kb_deadline_cases();
-#else
-    failures += kb_unsupported_case();
-#endif
-    failures += kb_exited_cases();
-#endif
+    failures += boot_mesh_terminal_cli_cases(dir);
 
     TEST("boot mesh terminal: the flag x shell x platform matrix decides the "
          "lane") {
@@ -1558,6 +1394,9 @@ _test_next:
         failures += owner_terminal_cases(&f);
 #if defined(__linux__) || defined(__APPLE__)
         failures += owner_terminal_live_cases(&f, dir);
+#endif
+#if !defined(_WIN32)
+        failures += kb_credit_cases(&f);
 #endif
         mesh_term_fixture_close(&f);
     }

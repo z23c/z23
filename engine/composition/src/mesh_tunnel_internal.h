@@ -26,7 +26,6 @@ struct mesh_tunnel_session {
     size_t poll_index;
     bool connecting;
     bool read_hangup; /* drain queued TCP reads on credit before closing */
-    bool bulk_send_paused;
     uint64_t listener_id;
     char peer[65];
     uint16_t target_port;
@@ -37,12 +36,18 @@ struct mesh_tunnel_session {
     uint32_t prefix_off;
     uint64_t bytes_to_peer;
     uint64_t bytes_from_peer;
+    int64_t send_retry_ms;
     uint8_t prefix[32];
     uint8_t *pending;
     uint32_t receive_capacity;
-    uint32_t target_window; /* initial capacity plus successfully granted growth */
-    uint32_t consumed_pending;
-    uint64_t growth_at_written;
+    uint32_t target_bytes;
+    uint64_t delivered_sample_bytes;
+    uint64_t rate_Bps;
+    uint64_t min_rtt_ns;
+    int64_t rtt_epoch_ns;
+    int64_t next_rtt_check_ns;
+    int64_t sample_start_ns;
+    int64_t last_progress_ns;
     struct mesh_buffer_lease receive_lease;
     struct mesh_buffer_lease drain_lease;
     int64_t last_byte_unix;
@@ -60,13 +65,15 @@ bool mesh_tunnel_budget_start_locked(const struct mesh_buffer_budget_config *con
 void mesh_tunnel_budget_stop_locked(void);
 bool mesh_tunnel_reserve_initial(struct mesh_tunnel_session *s,
                                  const uint8_t peer_static[32],
-                                 enum mesh_buffer_tier tier);
+                                 enum mesh_buffer_tier tier, uint32_t capacity);
 /* Caller holds the tunnel mutex while reclaiming a session. */
 void mesh_tunnel_session_free(struct mesh_tunnel_session *s);
 void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
                               bool flush_remainder);
 void mesh_tunnel_session_retire(struct mesh_tunnel_session *s);
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s);
+enum mesh_stream_send_state mesh_tunnel_drain_socket(
+    struct mesh_stream *st, uint32_t allowance, void *ctx);
 void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
                               size_t payload_len, void *ctx);
 
@@ -89,8 +96,6 @@ enum mesh_tunnel_refusal mesh_tunnel_admit_inbound(
 bool mesh_tunnel_recheck_inbound(const uint8_t peer_static[32],
                                  const char *peer_id, uint16_t port);
 void mesh_tunnel_note_stream_opened(void);
-void mesh_tunnel_drain_socket(struct mesh_stream *st,
-                              struct mesh_tunnel_session *s);
 
 /* 1-hop relay tunnel lifecycle and fallback open (mesh_tunnel_relay.c). */
 void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc);

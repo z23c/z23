@@ -7,16 +7,75 @@
 #include "test/mesh_term_fixture.h"
 
 #include "base/cleanse.h"
+#include "base/safe_alloc.h"
+#include "chain/chainparams.h"
+#include "config/boot_internal.h"
+#include "config/mesh_stream.h"
 #include "crypto/ed25519.h"
 #include "models/zid_identity.h"
 #include "net/v2_identity.h"
 #include "platform/private_directory.h"
 #include "services/mesh_pairing_service.h"
+#include "test/mesh_stream_loopback.h"
 #include "validation/main_constants.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+struct mesh_term_return_link {
+    struct net_manager net;
+    struct msg_processor processor;
+    struct boot_svc_ctx services;
+    struct p2p_node *node;
+    struct send_segment *queue;
+};
+
+struct mesh_term_return_link *mesh_term_return_link_open(
+    struct noise_transport *transport, bool inbound, struct p2p_node **node_out)
+{
+    struct mesh_term_return_link *link = zcl_calloc(1, sizeof(*link), "term_return_link");
+    if (!link)
+        return NULL;
+    zcl_mutex_init(&link->net.cs_nodes);
+    zcl_mutex_init(&link->net.cs_last_node_id);
+    struct net_address address = {0};
+    link->node = p2p_node_create(&link->net, ZCL_INVALID_SOCKET, &address,
+                                "terminal-return", inbound);
+    link->queue = link->node ? mesh_loop_sentinel(link->node) : NULL;
+    link->processor.params = chain_params_get();
+    if (!link->queue || !link->processor.params) {
+        mesh_term_return_link_close(link);
+        return NULL;
+    }
+    link->node->transport = transport;
+    atomic_store(&link->node->state, PEER_HANDSHAKE_COMPLETE);
+    link->net.nodes = &link->node;
+    link->net.num_nodes = 1;
+    link->net.noise_enabled = true;
+    link->processor.net_mgr = &link->net;
+    link->services.msg_processor = &link->processor;
+    mesh_stream_test_bind(&link->services);
+    if (node_out)
+        *node_out = link->node;
+    return link;
+}
+
+void mesh_term_return_link_close(struct mesh_term_return_link *link)
+{
+    if (!link)
+        return;
+    if (link->services.msg_processor)
+        mesh_stream_test_bind(NULL);
+    if (link->node) {
+        mesh_loop_free_queue(link->node, link->queue);
+        p2p_node_free(link->node);
+    }
+    free(link->queue);
+    zcl_mutex_destroy(&link->net.cs_last_node_id);
+    zcl_mutex_destroy(&link->net.cs_nodes);
+    free(link);
+}
 
 void mesh_term_fill32(uint8_t out[32], uint8_t value)
 {

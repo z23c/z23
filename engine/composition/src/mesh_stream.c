@@ -9,6 +9,7 @@
 // crosses the wire. Drop/refusal logging happens at the frame edge.
 
 #include "config/mesh_stream.h"
+#include "mesh_stream_drr.h"
 #include "mesh_stream_internal.h"
 #include "boot_mesh_status_internal.h"
 
@@ -56,8 +57,7 @@ static struct stream_tick_schedule g_interactive_cursor;
 static struct stream_tick_schedule g_bulk_cursor;
 static uint64_t g_stream_schedule_generation;
 
-/* Quiet-drop counters: in-namespace garbage and unauthenticated probes are
- * local policy events, never offences against the peer. */
+/* Quiet-drop counters are local policy events. */
 static _Atomic uint64_t g_dropped_unauthenticated;
 static _Atomic uint64_t g_dropped_malformed;
 static _Atomic uint64_t g_dropped_unknown_kind;
@@ -226,12 +226,7 @@ static struct mesh_stream *stream_oldest_ended_locked(void)
     return best;
 }
 
-/* The slot the next stream will take: a free one, else the lingering
- * verdict that is oldest, so one peer's ended streams can never keep every
- * other OPEN out of the table for the linger period. Live streams are never
- * picked. Picking changes nothing: the caller runs every refusal first and
- * only then calls stream_claim_slot_locked, so an OPEN that fails leaves
- * the ended slot and its verdict as they were. */
+/* Pick a free slot or the oldest verdict. Release it only when OPEN commits. */
 static struct mesh_stream *stream_pick_slot_locked(void)
 {
     for (size_t i = 0; i < MESH_STREAM_TABLE_MAX; i++)
@@ -240,15 +235,7 @@ static struct mesh_stream *stream_pick_slot_locked(void)
     return stream_oldest_ended_locked();
 }
 
-/* The commit point of a pick: an ended verdict gives up its slot now. */
-static void stream_claim_slot_locked(struct mesh_stream *slot)
-{
-    if (slot->used)
-        mesh_stream_release(slot);
-}
-
-/* Streams that still carry frames. A half-closed slot is a verdict, not a
- * channel, so it never keeps a peer from opening a new stream. */
+/* Count only streams that still carry frames. */
 static size_t stream_peer_count_locked(const uint8_t peer_static[32])
 {
     size_t n = 0;
@@ -444,6 +431,8 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
     if (payload_len == 0 || payload_len > MESH_STREAM_PAYLOAD_MAX)
         LOG_FAIL("net.mesh_stream", "send: payload %zu out of bounds",
                  payload_len);
+    if (!mesh_stream_drr_send_allowed(st, payload_len))
+        return false;
     int64_t now = (int64_t)platform_time_wall_time_t();
     if (!stream_feature_pairing_current(st, now)) {
         mesh_stream_close(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
@@ -469,10 +458,25 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
     if (!ok)
         return false;
     st->send_credit -= (uint32_t)payload_len;
+    mesh_stream_drr_sent(st, &g_services[st->service], (uint32_t)payload_len);
     st->bytes_sent += payload_len;
     st->last_activity_unix = now;
     mesh_stream_note_credit_send_locked(st);
     return true;
+}
+
+void mesh_stream_mark_send_ready(struct mesh_stream *st)
+{
+    if (st->used && !st->ended)
+        mesh_stream_drr_ready(st, &g_services[st->service]);
+}
+
+bool mesh_stream_dispatch_send(void)
+{
+    stream_lock();
+    bool pending = mesh_stream_drr_turn();
+    zcl_mutex_unlock(&g_stream_lock);
+    return pending;
 }
 
 static bool stream_grant(struct mesh_stream *st, uint32_t credit, bool retryable)
@@ -515,6 +519,7 @@ static void stream_close_locked(struct mesh_stream *st,
     if (!st || !st->used || st->ended)
         return;
     st->ended = true;
+    mesh_stream_drr_detach(st);
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;
@@ -555,6 +560,7 @@ void mesh_stream_release(struct mesh_stream *st)
     if (!st || !st->used)
         return;
     st->used = false; /* re-entry guard: on_release can never recurse here */
+    mesh_stream_drr_detach(st);
     const struct mesh_stream_service *service =
         g_service_used[st->service] ? &g_services[st->service] : NULL;
     if (service && service->on_release)
@@ -721,7 +727,7 @@ static enum mesh_stream_refusal stream_open_impl(
         zcl_mutex_unlock(&g_stream_lock);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
-    stream_claim_slot_locked(slot);
+    mesh_stream_release(slot);
     memset(slot, 0, sizeof(*slot));
     slot->used = true;
     slot->local_initiator = true;
@@ -833,7 +839,7 @@ static void stream_receive_open(struct msg_processor *mp,
 
     /* Reserve the slot before the service decides, so the service may
      * send on its own stream from inside on_open. */
-    stream_claim_slot_locked(slot);
+    mesh_stream_release(slot);
     memset(slot, 0, sizeof(*slot));
     slot->used = true;
     slot->local_initiator = false;
@@ -860,8 +866,8 @@ static void stream_receive_open(struct msg_processor *mp,
     if (reply_len > sizeof(reply))
         reply_len = 0; /* a service can never widen its own reply bound */
     if (verdict != MESH_STREAM_OK) {
-        /* The service explained its refusal; the evidence rides the CLOSE
-         * and the slot is released — a refused stream is never reserved. */
+        /* The refusal evidence rides the CLOSE. */
+        mesh_stream_drr_detach(slot);
         memset(slot, 0, sizeof(*slot));
         zcl_mutex_unlock(&g_stream_lock);
         atomic_fetch_add(&g_opens_refused, 1);
@@ -1385,7 +1391,7 @@ bool mesh_stream_test_inject(const char *service_name,
         zcl_mutex_unlock(&g_stream_lock);
         return false;
     }
-    stream_claim_slot_locked(slot);
+    mesh_stream_release(slot);
     memset(slot, 0, sizeof(*slot));
     slot->used = true;
     slot->local_initiator = local_initiator;

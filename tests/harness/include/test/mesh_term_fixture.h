@@ -49,6 +49,14 @@ struct mesh_term_fixture {
 bool mesh_term_fixture_open(struct mesh_term_fixture *f, const char *dir);
 void mesh_term_fixture_close(struct mesh_term_fixture *f);
 
+struct mesh_term_return_link;
+struct p2p_node;
+
+/* Bind the stream lane to a real Noise peer with a queue for outbound frames. */
+struct mesh_term_return_link *mesh_term_return_link_open(
+    struct noise_transport *transport, bool inbound, struct p2p_node **node_out);
+void mesh_term_return_link_close(struct mesh_term_return_link *link);
+
 /* The open as a legitimate requester composes it: bound to the live
  * session snapshot and the peer's own delegation identity. */
 void mesh_term_compose_open(const struct mesh_term_fixture *f,

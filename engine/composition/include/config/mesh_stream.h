@@ -58,6 +58,8 @@ struct boot_svc_ctx;
 struct msg_processor;
 struct p2p_node;
 struct noise_transport_snapshot;
+struct mesh_stream_drr;
+struct mesh_stream_service;
 
 #define MESH_STREAM_FRAME_PREFIX "ZSTRM"
 #define MESH_STREAM_FRAME_PREFIX_LEN 5u
@@ -173,6 +175,13 @@ struct mesh_stream {
     uint64_t connection_generation;
     uint32_t send_credit; /* bytes this node may still send */
     uint32_t recv_credit; /* bytes the peer may still send */
+    uint32_t deficit_bytes;
+    uint32_t quantum_bytes;
+    struct mesh_stream_drr *send_schedule;
+    const struct mesh_stream_service *send_service;
+    struct mesh_stream *send_ready_next;
+    bool send_ready_queued;
+    bool send_turn_active;
     bool feature_offer_pending;
     uint32_t negotiated_features;
     char feature_pairing_id[65];
@@ -194,6 +203,12 @@ struct mesh_stream {
 enum mesh_stream_priority {
     MESH_STREAM_PRIO_BULK = 0,
     MESH_STREAM_PRIO_INTERACTIVE = 1,
+};
+
+enum mesh_stream_send_state {
+    MESH_STREAM_SEND_IDLE,    /* queue empty; discard unused deficit */
+    MESH_STREAM_SEND_READY,   /* backlogged, including a frame too large for this turn */
+    MESH_STREAM_SEND_BLOCKED, /* await a readiness edge; retain unused deficit */
 };
 
 /* One service. `name` is the wire tag inside OPEN;
@@ -243,6 +258,9 @@ struct mesh_stream_service {
     enum mesh_stream_priority priority;
     /* Bulk services may opt in once their receive capacity backs all credit. */
     bool allow_extended_window;
+    /* Optional DATA producer. Send at most allowance bytes with mesh_stream_send. */
+    enum mesh_stream_send_state (*on_send_ready)(struct mesh_stream *st,
+                                              uint32_t allowance, void *ctx);
 };
 
 /* Register one service. Names are unique; a second registration of the
@@ -289,6 +307,11 @@ enum mesh_stream_refusal mesh_stream_open_bound(
  * callback or a visitor). */
 bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
                       size_t payload_len);
+
+/* Mark a pull producer ready under the lane lock. Dispatch one producer
+ * callback from outside the lock and report whether ready work remains. */
+void mesh_stream_mark_send_ready(struct mesh_stream *st);
+bool mesh_stream_dispatch_send(void);
 
 /* Grant the peer `credit` more bytes toward this node, up to the ceiling.
  * Local receive credit is restored even if WINDOW cannot be queued. The

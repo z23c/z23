@@ -5,9 +5,13 @@
 #include "mesh_stream_internal.h"
 #include "mesh_tcp_poll.h"
 #include "mesh_receive_ring.h"
+#include "boot_mesh_status_internal.h"
 
+#include "config/boot_internal.h"
 #include "base/cleanse.h"
 #include "base/safe_alloc.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 
@@ -16,6 +20,14 @@
 #include <string.h>
 
 #define TUNNEL_DRAIN_MS 5000
+#define TUNNEL_NS_PER_SECOND UINT64_C(1000000000)
+#define TUNNEL_RTT_MIN_NS UINT64_C(1000000)
+#define TUNNEL_RTT_FALLBACK_NS UINT64_C(10000000)
+#define TUNNEL_RTT_MAX_NS TUNNEL_NS_PER_SECOND
+#define TUNNEL_RTT_EXPIRY_NS INT64_C(30000000000)
+#define TUNNEL_RTT_CHECK_NS INT64_C(250000000)
+#define TUNNEL_IDLE_NS INT64_C(2000000000)
+#define TUNNEL_SEND_QUEUE_HIGH (8u * MESH_STREAM_FRAME_MAX)
 
 static _Atomic unsigned g_sessions;
 static struct mesh_tunnel_session *g_drains;
@@ -286,29 +298,71 @@ static uint32_t tunnel_ring_span(const struct mesh_tunnel_session *s)
     return s->pending_len < tail ? s->pending_len : tail;
 }
 bool mesh_tunnel_reserve_initial(struct mesh_tunnel_session *s,
-    const uint8_t peer[32], enum mesh_buffer_tier tier)
+    const uint8_t peer[32], enum mesh_buffer_tier tier, uint32_t capacity)
 {
     bool ok = receive_reserve(&s->receive_lease, &s->pending,
         &s->receive_capacity, &s->pending_off, s->pending_len, peer, tier,
-        MESH_TUNNEL_WINDOW, MESH_TUNNEL_WINDOW, "mesh_tunnel_receive_ring");
+        capacity, capacity, "mesh_tunnel_receive_ring");
     if (ok)
-        s->target_window = MESH_TUNNEL_WINDOW;
+        s->target_bytes = capacity;
     return ok;
 }
-static void tunnel_grow_receive(struct mesh_tunnel_session *s)
+static uint32_t tunnel_window_cap(const struct mesh_stream *st,
+                                  const struct mesh_tunnel_session *s)
 {
-    uint8_t peer[32];
+    uint32_t cap = mesh_stream_window_limit(st);
     receive_lock();
-    memcpy(peer, g_receive_peers[s->receive_lease.peer_id - 1u].noise_static, 32);
+    struct mesh_buffer_budget_stats stats = {0};
+    bool ok = zcl_result_is_ok(mesh_buffer_budget_stats(&g_receive_budget, &stats));
+    size_t peer_sessions = g_receive_peers[s->receive_lease.peer_id - 1u].sessions;
     zcl_mutex_unlock(&g_receive_lock);
-    uint32_t increment = s->receive_capacity;
-    if (increment > MESH_STREAM_EXTENDED_WINDOW - s->receive_capacity)
-        increment = MESH_STREAM_EXTENDED_WINDOW - s->receive_capacity;
+    if (!ok || !stats.active_leases || !peer_sessions)
+        return MESH_TUNNEL_WINDOW;
+    size_t node_share = stats.bulk_limit_bytes / stats.active_leases;
+    size_t peer_limit = s->receive_lease.tier == MESH_BUFFER_TIER_PAIRED ||
+                        cap > MESH_STREAM_INITIAL_WINDOW
+        ? MESH_BUFFER_BUDGET_PAIRED_PEER_MAX : MESH_BUFFER_BUDGET_UNPAIRED_PEER_MAX;
+    size_t peer_share = peer_limit / peer_sessions;
+    size_t share = node_share < peer_share ? node_share : peer_share;
+    if (share < MESH_TUNNEL_WINDOW)
+        return MESH_TUNNEL_WINDOW; /* already backed at admission */
+    return share < cap ? (uint32_t)share : cap;
+}
+
+static void tunnel_grow_receive(const struct mesh_stream *st,
+                                struct mesh_tunnel_session *s, uint32_t capacity)
+{
+    uint32_t increment = capacity - s->receive_capacity;
     uint32_t minimum = increment < MESH_TUNNEL_WINDOW_BATCH_MIN
         ? increment : MESH_TUNNEL_WINDOW_BATCH_MIN;
+    enum mesh_buffer_tier tier = mesh_stream_window_limit(st) > MESH_STREAM_INITIAL_WINDOW
+        ? MESH_BUFFER_TIER_PAIRED : s->receive_lease.tier;
     (void)receive_reserve(&s->receive_lease, &s->pending, &s->receive_capacity,
-        &s->pending_off, s->pending_len, peer, MESH_BUFFER_TIER_PAIRED,
+        &s->pending_off, s->pending_len, st->peer_static, tier,
         minimum, increment, "mesh_tunnel_receive_ring");
+}
+
+static void tunnel_shrink_receive(struct mesh_tunnel_session *s, uint32_t capacity)
+{
+    uint8_t *ring = zcl_malloc(capacity, "mesh_tunnel_receive_ring");
+    if (!ring)
+        return;
+    uint32_t tail = s->receive_capacity - s->pending_off;
+    uint32_t span = s->pending_len < tail ? s->pending_len : tail;
+    memcpy(ring, s->pending + s->pending_off, span);
+    memcpy(ring + span, s->pending, s->pending_len - span);
+    memory_cleanse(s->pending, s->receive_capacity);
+    free(s->pending);
+    s->pending = ring;
+    s->pending_off = 0;
+    uint32_t released = s->receive_capacity - capacity;
+    s->receive_capacity = capacity;
+    receive_lock();
+    bool ok = zcl_result_is_ok(mesh_buffer_budget_release(
+        &g_receive_budget, &s->receive_lease, released));
+    zcl_mutex_unlock(&g_receive_lock);
+    if (!ok)
+        LOG_ERROR("net.mesh_tunnel", "receive backing shrank but lease release failed");
 }
 
 /* Detached sessions retain their reservation against the total tunnel limit. */
@@ -358,6 +412,71 @@ static void tunnel_note_write(struct mesh_tunnel_session *s, uint32_t n)
     s->last_byte_unix = mesh_tunnel_now_unix();
 }
 
+static struct p2p_node *tunnel_bound_peer(const struct mesh_stream *st,
+                                         const struct boot_svc_ctx *svc)
+{
+    if (!svc || !svc->msg_processor)
+        return NULL;
+    struct noise_transport_snapshot snapshot;
+    return boot_mesh_find_session_bound(svc->msg_processor->net_mgr, st->peer_static,
+        st->transcript_hash, st->connection_generation, &snapshot);
+}
+
+static bool tunnel_send_queue_full(struct p2p_node *peer)
+{
+    if (p2p_node_bulk_send_congested(peer))
+        return true;
+    zcl_mutex_lock(&peer->cs_send);
+    bool full = net_send_over_budget(peer) ||
+                peer->send_size - peer->send_offset >= TUNNEL_SEND_QUEUE_HIGH;
+    zcl_mutex_unlock(&peer->cs_send);
+    return full;
+}
+
+/* Socket reads run under the stream lane lock, including readiness visitors. */
+static uint8_t g_tunnel_read_buffer[MESH_TUNNEL_READ_CHUNK];
+
+/* Pull only when both the scheduler and the bound peer queue have room.
+ * The poll worker retries queue pressure on a bounded timeout. */
+enum mesh_stream_send_state mesh_tunnel_drain_socket(
+    struct mesh_stream *st, uint32_t allowance, void *ctx)
+{
+    struct mesh_tunnel_session *s = st->service_state;
+    struct p2p_node *peer = tunnel_bound_peer(st, ctx);
+    if (!peer) {
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        return MESH_STREAM_SEND_IDLE;
+    }
+    bool full = tunnel_send_queue_full(peer);
+    p2p_node_release(peer);
+    if (full) {
+        s->send_retry_ms = platform_time_monotonic_ms() + 1;
+        return MESH_STREAM_SEND_BLOCKED;
+    }
+    size_t take = allowance < sizeof(g_tunnel_read_buffer)
+        ? allowance : sizeof(g_tunnel_read_buffer);
+    int n = platform_socket_receive(s->sock, g_tunnel_read_buffer, take);
+    if (n <= 0) {
+        if (n == 0 || !mesh_tcp_socket_retry_later())
+            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        return MESH_STREAM_SEND_IDLE;
+    }
+    bool sent = mesh_stream_send(st, g_tunnel_read_buffer, (size_t)n);
+    memory_cleanse(g_tunnel_read_buffer, (size_t)n);
+    if (!sent) {
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        return MESH_STREAM_SEND_IDLE;
+    }
+    s->bytes_to_peer += (uint64_t)n;
+    s->last_byte_unix = mesh_tunnel_now_unix();
+    if (!st->send_credit) {
+        mesh_stream_arm_credit_wake(st, 1u);
+        return platform_socket_wait_readable(s->sock, 0) > 0
+            ? MESH_STREAM_SEND_BLOCKED : MESH_STREAM_SEND_IDLE;
+    }
+    return MESH_STREAM_SEND_READY;
+}
+
 static bool tunnel_output_pending(const struct mesh_tunnel_session *s)
 {
     return s->prefix_off < s->prefix_len || s->pending_len > 0;
@@ -387,31 +506,152 @@ static int tunnel_flush_output(struct mesh_tunnel_session *s, uint32_t limit)
     return n;
 }
 
+static void tunnel_reset_sample(struct mesh_tunnel_session *s)
+{
+    s->sample_start_ns = 0;
+    s->delivered_sample_bytes = 0;
+}
+
+static uint64_t tunnel_rtt_observation(struct p2p_node *peer, int64_t now,
+                                       int64_t *observed_ns)
+{
+    int64_t sent_us = peer->ping_usec_start;
+    int64_t rtt_us = peer->ping_nonce_sent ? 0 : peer->ping_usec_time;
+    int64_t now_us = now / 1000;
+    if (sent_us <= 0 || sent_us > now_us || rtt_us <= 0 || rtt_us > now_us - sent_us)
+        return 0;
+    *observed_ns = (sent_us + rtt_us) * 1000;
+    if (now - *observed_ns >= TUNNEL_RTT_EXPIRY_NS)
+        return 0;
+    uint64_t rtt = (uint64_t)rtt_us > TUNNEL_RTT_MAX_NS / 1000u
+        ? TUNNEL_RTT_MAX_NS : (uint64_t)rtt_us * 1000u;
+    return rtt < TUNNEL_RTT_MIN_NS ? TUNNEL_RTT_MIN_NS : rtt;
+}
+
+/* DATA and pong run on the connman message thread. Read its RTT fields here
+ * and publish only the tunnel's estimator under the stream lane lock. */
+static void tunnel_read_rtt(const struct mesh_stream *st,
+                            struct mesh_tunnel_session *s,
+                            const struct boot_svc_ctx *svc, int64_t now)
+{
+    if (now < s->next_rtt_check_ns)
+        return;
+    s->next_rtt_check_ns = now + TUNNEL_RTT_CHECK_NS;
+    struct p2p_node *peer = tunnel_bound_peer(st, svc);
+    if (!peer)
+        return;
+    int64_t observed_ns = 0;
+    uint64_t rtt = tunnel_rtt_observation(peer, now, &observed_ns);
+    p2p_node_release(peer);
+    if (!rtt)
+        return;
+    /* Keep the measured minimum until a fresh pong starts a new epoch. */
+    if (!s->min_rtt_ns || observed_ns - s->rtt_epoch_ns >= TUNNEL_RTT_EXPIRY_NS) {
+        s->min_rtt_ns = rtt;
+        s->rtt_epoch_ns = observed_ns;
+        tunnel_reset_sample(s);
+    } else if (rtt < s->min_rtt_ns) {
+        s->min_rtt_ns = rtt;
+    }
+}
+
+static void tunnel_update_target(const struct mesh_stream *st,
+                                 struct mesh_tunnel_session *s,
+                                 uint64_t rtt, uint64_t delivered)
+{
+    uint64_t bdp = 2u * s->rate_Bps * rtt / TUNNEL_NS_PER_SECOND;
+    uint32_t cap = tunnel_window_cap(st, s);
+    uint32_t target = bdp > cap ? cap : (uint32_t)bdp;
+    if (target < MESH_TUNNEL_WINDOW)
+        target = MESH_TUNNEL_WINDOW;
+    uint32_t hysteresis = s->target_bytes / 8u;
+    if (target + hysteresis < s->target_bytes || s->target_bytes > cap ||
+        (target > s->target_bytes + hysteresis && delivered >= s->target_bytes / 2u))
+        s->target_bytes = target;
+}
+
+static void tunnel_sample_delivery(const struct mesh_stream *st,
+                                   struct mesh_tunnel_session *s, uint32_t n,
+                                   const struct boot_svc_ctx *svc, int64_t now)
+{
+    if (now <= 0)
+        return;
+    tunnel_read_rtt(st, s, svc, now);
+    uint64_t rtt = s->min_rtt_ns ? s->min_rtt_ns : TUNNEL_RTT_FALLBACK_NS;
+    int64_t gap = now - s->last_progress_ns;
+    s->last_progress_ns = now;
+    if (!s->sample_start_ns || gap < 0 || (uint64_t)gap > 4u * rtt) {
+        s->sample_start_ns = now;
+        s->delivered_sample_bytes = 0;
+        return;
+    }
+    const uint64_t ceiling = UINT64_MAX / TUNNEL_NS_PER_SECOND;
+    uint64_t delivered = s->delivered_sample_bytes + n;
+    s->delivered_sample_bytes = delivered < ceiling ? delivered : ceiling;
+    uint64_t elapsed = (uint64_t)(now - s->sample_start_ns);
+    if (elapsed < rtt)
+        return;
+    uint64_t rate = s->delivered_sample_bytes * TUNNEL_NS_PER_SECOND / elapsed;
+    const uint64_t max_rate = MESH_STREAM_EXTENDED_WINDOW *
+        TUNNEL_NS_PER_SECOND / (2u * TUNNEL_RTT_MIN_NS);
+    if (rate > max_rate)
+        rate = max_rate;
+    s->rate_Bps = s->rate_Bps ? (3u * s->rate_Bps + rate) / 4u : rate;
+    tunnel_update_target(st, s, rtt, s->delivered_sample_bytes);
+    s->sample_start_ns = now;
+    s->delivered_sample_bytes = 0;
+}
+
+static void tunnel_idle_target(struct mesh_tunnel_session *s, int64_t now)
+{
+    if (s->last_progress_ns > 0 && now - s->last_progress_ns >= TUNNEL_IDLE_NS) {
+        if (s->target_bytes > MESH_TUNNEL_WINDOW)
+            s->target_bytes = MESH_TUNNEL_WINDOW;
+        s->rate_Bps = 0;
+        tunnel_reset_sample(s);
+    }
+}
+
 void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
                               bool flush_remainder)
 {
-    struct mesh_receive_credit credit = {
-        .target = s->target_window,
-        .pending = s->consumed_pending,
-        .total_consumed = s->bytes_from_peer,
-        .growth_at = s->growth_at_written,
-    };
-    if (mesh_receive_credit_wants_growth(&credit, st, s->receive_capacity))
-        tunnel_grow_receive(s);
-    (void)mesh_receive_credit_flush(&credit, st, s->receive_capacity,
-                                    flush_remainder, mesh_stream_grant_retryable);
-    s->target_window = credit.target;
-    s->consumed_pending = credit.pending;
-    s->growth_at_written = credit.growth_at;
+    if (flush_remainder) {
+        tunnel_idle_target(s, clock_now_monotonic_ns());
+        uint32_t cap = tunnel_window_cap(st, s);
+        if (s->target_bytes > cap)
+            s->target_bytes = cap;
+    }
+    uint32_t committed = s->pending_len + st->recv_credit;
+    uint32_t target = s->target_bytes;
+    uint32_t needed = committed > target ? committed : target;
+    if (needed < MESH_TUNNEL_WINDOW)
+        needed = MESH_TUNNEL_WINDOW;
+    if (needed > s->receive_capacity) {
+        tunnel_grow_receive(st, s, needed);
+    } else if (needed < s->receive_capacity &&
+               (needed == target || needed <= s->receive_capacity / 2u)) {
+        tunnel_shrink_receive(s, needed);
+    }
+    uint32_t backed = target < s->receive_capacity ? target : s->receive_capacity;
+    if (committed >= backed)
+        return;
+    uint32_t credit = backed - committed;
+    uint32_t threshold = backed / 8u;
+    if (threshold < MESH_TUNNEL_WINDOW_BATCH_MIN)
+        threshold = MESH_TUNNEL_WINDOW_BATCH_MIN;
+    if (flush_remainder || credit >= threshold || st->recv_credit <= backed / 4u)
+        (void)mesh_stream_grant_retryable(st, credit);
 }
 
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s)
 {
+    int64_t now = clock_now_monotonic_ns();
+    tunnel_idle_target(s, now);
     int n = tunnel_flush_output(s, MESH_TUNNEL_CHUNK);
     if (n < 0)
         mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
     if (n > 0) {
-        s->consumed_pending += (uint32_t)n;
+        s->last_progress_ns = now;
         mesh_tunnel_flush_credit(st, s, false);
     }
 }
@@ -421,7 +661,6 @@ void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session 
 void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
                               size_t payload_len, void *ctx)
 {
-    (void)ctx;
     struct mesh_tunnel_session *s = st->service_state;
     if (!s)
         return;
@@ -433,6 +672,8 @@ void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
         mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_CAP);
         return;
     }
+    int64_t now = clock_now_monotonic_ns();
+    tunnel_idle_target(s, now);
     if (!s->connecting && !s->read_hangup && !tunnel_output_pending(s)) {
         int n = tunnel_write(s->sock, payload, payload_len);
         if (n < 0) {
@@ -441,12 +682,17 @@ void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
         }
         if (n > 0) {
             tunnel_note_write(s, (uint32_t)n);
-            s->consumed_pending += (uint32_t)n;
+            if ((size_t)n == payload_len)
+                tunnel_sample_delivery(st, s, (uint32_t)n, ctx, now);
+            else
+                s->last_progress_ns = now;
             payload += n;
             payload_len -= (size_t)n;
         }
     }
     if (payload_len) {
+        tunnel_reset_sample(s);
+        s->rate_Bps = 0;
         uint32_t tail = (s->pending_off + s->pending_len) % s->receive_capacity;
         size_t span = s->receive_capacity - tail;
         if (span > payload_len)
@@ -561,35 +807,6 @@ void mesh_tunnel_cancel_drains(uint64_t listener_id, const char *peer,
         else
             link = &(*link)->next_drain;
     }
-}
-
-/* Socket reads run under the stream lane lock, including readiness visitors. */
-static uint8_t g_tunnel_read_buffer[MESH_TUNNEL_READ_CHUNK];
-
-void mesh_tunnel_drain_socket(struct mesh_stream *st,
-                              struct mesh_tunnel_session *s)
-{
-    s->bulk_send_paused = mesh_stream_bulk_send_congested_locked(st);
-    if (s->bulk_send_paused)
-        return;
-    size_t take = st->send_credit < MESH_TUNNEL_READ_CHUNK
-                    ? st->send_credit : MESH_TUNNEL_READ_CHUNK;
-    int n = platform_socket_receive(s->sock, g_tunnel_read_buffer, take);
-    if (n <= 0) {
-        if (n == 0 || !mesh_tcp_socket_retry_later())
-            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-        return;
-    }
-    bool sent = mesh_stream_send(st, g_tunnel_read_buffer, (size_t)n);
-    memory_cleanse(g_tunnel_read_buffer, (size_t)n);
-    if (!sent) {
-        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
-        return;
-    }
-    s->bytes_to_peer += (uint64_t)n;
-    s->last_byte_unix = mesh_tunnel_now_unix();
-    if (st->send_credit == 0)
-        mesh_stream_arm_credit_wake(st, 1u);
 }
 
 #ifdef ZCL_TESTING
