@@ -767,9 +767,9 @@ else ifeq ($(ZCL_PROOF_BUNDLE_NODE_ONLY),1)
 ZCL_EPOCH_PROFILES := dev test-fast node-c23
 else ifeq ($(words $(ZCL_PROFILE_GOALS)),1)
 ZCL_EPOCH_SINGLE_GOAL := $(firstword $(ZCL_PROFILE_GOALS))
-ifneq ($(filter help dev-package-verifier-ensure,$(ZCL_EPOCH_SINGLE_GOAL)),)
-# Neither goal compiles. Ensure still captures source and its nested verifier
-# make selects the dev profile; do not freeze zero toolchain IDs into it.
+ifneq ($(filter help dev-package-verifier-ensure gen-stamps-selftest,$(ZCL_EPOCH_SINGLE_GOAL)),)
+# These goals consume no profile objects. Keep source capture and let child
+# makes select their own profiles without freezing zero toolchain IDs.
 ZCL_EPOCH_PROFILES :=
 else ifneq ($(filter docs-capability-inventory presentation-macos-smoke,$(ZCL_EPOCH_SINGLE_GOAL)),)
 # These standalone targets use direct CC recipes and declared source/header
@@ -1542,7 +1542,10 @@ NODE_ENTRY_SRCS = engine/entry/main.c engine/entry/main_research.c engine/entry/
 MIND_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(sort $(wildcard tools/mind/*.c)))
 
-ALL_SRCS = $(APP_SRCS) $(REDUCER_SRCS) $(CONFIG_SRCS) $(LIB_SRCS) \
+# Resolve the ordered inventory once per parse. Every link rule would
+# otherwise repeat the same directory scans and ephemeral-source filters.
+# A Make restart after bootstrap reads the directories again.
+ALL_SRCS := $(APP_SRCS) $(REDUCER_SRCS) $(CONFIG_SRCS) $(LIB_SRCS) \
 	$(CORE_SRCS) $(DOMAIN_SRCS) $(APPLICATION_SRCS) $(ADAPTERS_SRCS) \
 	$(DEVLOOP_SRCS) $(COMMAND_SRCS) $(MIND_SRCS)
 ALL_OBJS = $(patsubst %.c,$(OBJ_DIR)/%.o,$(ALL_SRCS))
@@ -2676,8 +2679,8 @@ ZCL_DEPFILE_SINGLE_GOAL := $(firstword $(ZCL_PROFILE_GOALS))
 ifneq ($(filter help print-CFLAGS print-DEV-CFLAGS print-LDFLAGS print-DEV-LDFLAGS print-build-flags print-zcode-monolith-lib-sources print-node-c23-srcs print-game-closure,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 # These queries read configuration or list sources, without profile objects.
 ZCL_DEPFILE_PROFILES :=
-else ifeq ($(ZCL_DEPFILE_SINGLE_GOAL),docs-capability-inventory)
-# The generator is compiled directly; no profile %.o depfile graph is consumed.
+else ifneq ($(filter docs-capability-inventory gen-stamps-selftest site-css,$(ZCL_DEPFILE_SINGLE_GOAL)),)
+# Direct generators and their fixture driver consume no profile depfiles.
 ZCL_DEPFILE_PROFILES :=
 else ifeq ($(ZCL_DEPFILE_SINGLE_GOAL),vendor-ready)
 # Keep the audit tool's direct source/header prerequisites, not unrelated
@@ -4332,7 +4335,8 @@ TEST_SRCS_NO_MAIN = $(filter-out tests/harness/src/test.c tests/harness/src/test
 	$(TEST_DEV_EXECUTOR_SRCS) $(TEST_LINT_SELECTION_SRCS)
 # Reuse the test loader's embedded SHA when present; otherwise link the package.
 TEST_HUD_SHA_SRCS := $(if $(filter tests/harness/src/test_skycombat_macho_loader.c,$(TEST_SRCS_NO_MAIN)),,contexts/commons/packages/zsha256/src/zsha256.c)
-TEST_SRCS_NO_MAIN += $(TEST_HUD_SHA_SRCS)
+# The loader decision above completes the shared harness inventory.
+TEST_SRCS_NO_MAIN := $(TEST_SRCS_NO_MAIN) $(TEST_HUD_SHA_SRCS)
 TEST_FAST_OBJ_ROOT = $(BUILD_DIR)/test-obj
 override TEST_FAST_CANDIDATE_ROOT = $(BIN_DIR)/test-fast
 ifneq ($(filter proof-compile-changed-locked,$(MAKECMDGOALS)),)
@@ -4836,9 +4840,9 @@ templates-no-touch-selftest: $(VIEW_GEN_HEADERS)
 # and Tor copied from this checkout) before its first make; a fresh worktree
 # otherwise rebuilds them inside that make, which took ~200 s. Each step prints
 # one progress line first, so the group output never goes silent for long.
-# The private CSS-copy consumer has no node or vendor dependency. Suppress
-# unrelated bootstrap only for that goal, and keep failing script sentinels
-# (including original metadata for Make's readers) to prove it stays isolated.
+# Attach the private copy to the normal site-css goal so it still runs the
+# view bootstrap and restart. An unknown top-level path selects all profiles.
+# Keep the bootstrap sentinels, including original metadata for Make's readers.
 .PHONY: gen-stamps-selftest
 gen-stamps-selftest:
 	@set -eu; t0=$$(date +%s); p() { echo "gen-stamps-selftest: $$1 (+$$(( $$(date +%s) - t0 ))s)"; }; \
@@ -4940,8 +4944,11 @@ gen-stamps-selftest:
 	  { printf '%s\n' '#!/bin/sh' "echo '$$script' >> '$$d/bootstrap-calls'" 'exit 97'; cat "$$d/$$script"; } > "$$w/tools/scripts/$$script"; \
 	  chmod +x "$$w/tools/scripts/$$script"; \
 	done; \
-	printf '%s: %s\n\t@cp $$< $$@\n' "$$d/css-copy" "$(SITE_CSS_GEN)" >"$$d/consumer.mk"; \
-	consumer() { (cd "$$w" && $(MAKE) --no-print-directory -s ZCL_TOR=stub VENDOR_MISSING_INPUTS= -f Makefile -f "$$d/consumer.mk" "$$d/css-copy"); }; \
+	printf 'site-css: %s\n%s: %s\n\t@cp $$< $$@\n' "$$d/css-copy" "$$d/css-copy" "$(SITE_CSS_GEN)" >"$$d/consumer.mk"; \
+	printf '%s\n' 'ifneq ($$(strip $$(ZCL_EPOCH_PROFILES) $$(ZCL_DEPFILE_PROFILES)),)' \
+	  '$$(error CSS consumer selected object profiles)' 'endif' >>"$$d/consumer.mk"; \
+	consumer() { (cd "$$w" && $(MAKE) --no-print-directory -s ZCL_TOR=stub VENDOR_MISSING_INPUTS= \
+	  VIEW_GEN_HEADERS="$(SITE_CSS_GEN)" -f Makefile -f "$$d/consumer.mk" site-css); }; \
 	consumer || fail "initial CSS consumer"; \
 	[ ! -s "$$d/bootstrap-calls" ] || fail "CSS consumer invoked unrelated bootstrap"; \
 	printf '\n.gen-stamps-proof { display: block; }\n' >>"$$w/$(SITE_CSS_SRC)"; \
