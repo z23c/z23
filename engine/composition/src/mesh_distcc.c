@@ -110,8 +110,7 @@ static bool distcc_buf_append(struct mesh_distcc_session *s,
             }
             cap *= 2u;
         }
-        if (s->in_expected > 0 && s->in_expected <= hard_cap &&
-            cap > s->in_expected)
+        if (s->in_expected >= need && cap > s->in_expected)
             cap = s->in_expected;
         uint8_t *nb = zcl_realloc(s->in_buf, cap, "mesh_distcc_in_buf");
         if (!nb)
@@ -208,27 +207,6 @@ static void distcc_server_send_refusal(struct mesh_stream *st,
         mesh_distcc_flush_outbound(st, s, true);
 }
 
-static enum vcs_dist_wire_status distcc_server_validate_req(
-    const struct mesh_distcc_session *s)
-{
-    struct vcs_dist_wire_req req;
-    if (!vcs_dist_wire_req_decode(s->in_buf, s->in_len, &req))
-        return VCS_DIST_STATUS_MALFORMED;
-    uint8_t local_fp[32];
-    if (!mesh_distcc_local_toolchain_fp(local_fp))
-        return VCS_DIST_STATUS_CONFINEMENT_FAILED;
-    if (memcmp(local_fp, req.toolchain_fp, 32) != 0)
-        return VCS_DIST_STATUS_TOOLCHAIN_MISMATCH;
-    char rows[VCS_DIST_MAX_FLAGS][VCS_DIST_FLAG_MAX_LEN];
-    size_t flag_count = 0;
-    uint8_t flags_sha3[32];
-    if (!vcs_dist_flags_parse_file_buf((const char *)req.flags_bytes,
-                                       req.flags_len, rows, &flag_count,
-                                       flags_sha3))
-        return VCS_DIST_STATUS_DISALLOWED_FLAGS;
-    return VCS_DIST_STATUS_OK;
-}
-
 void mesh_distcc_server_accept_bytes(struct mesh_stream *st,
                                      struct mesh_distcc_session *s,
                                      const uint8_t *payload, size_t len)
@@ -259,11 +237,8 @@ void mesh_distcc_server_accept_bytes(struct mesh_stream *st,
     }
     if (s->in_len < s->in_expected)
         return;
-    enum vcs_dist_wire_status verdict = distcc_server_validate_req(s);
-    if (verdict != VCS_DIST_STATUS_OK) {
-        distcc_server_send_refusal(st, s, verdict);
-        return;
-    }
+    /* The session owns the complete frame. The bounded worker verifies it
+     * before it can reach either cache lookup or compilation. */
     if (!mesh_distcc_worker_dispatch(s)) {
         if (s->relay_handle != 0)
             mesh_distcc_relay_flush(s, true);
@@ -495,5 +470,31 @@ void mesh_distcc_test_tick(void)
 bool mesh_distcc_test_wait_idle(uint32_t timeout_ms)
 {
     return mesh_distcc_worker_wait_idle(timeout_ms);
+}
+
+bool mesh_distcc_test_request_status(const uint8_t *wire, size_t wire_len,
+                                      enum vcs_dist_wire_status *status_out,
+                                      bool *dispatched_out)
+{
+    struct mesh_distcc_session *s =
+        mesh_distcc_session_new(MESH_DISTCC_ROLE_SERVER, 1u);
+    if (!s)
+        return false;
+    const size_t split = VCS_DIST_WIRE_REQ_HDR_LEN - 1u;
+    if (wire_len > split) {
+        mesh_distcc_server_accept_bytes(NULL, s, wire, split);
+        mesh_distcc_server_accept_bytes(NULL, s, wire + split, 1u);
+        wire += VCS_DIST_WIRE_REQ_HDR_LEN;
+        wire_len -= VCS_DIST_WIRE_REQ_HDR_LEN;
+    }
+    mesh_distcc_server_accept_bytes(NULL, s, wire, wire_len);
+    *dispatched_out = s->worker_started;
+    struct vcs_dist_wire_resp resp;
+    bool ok = mesh_distcc_worker_wait_idle(2000) &&
+              vcs_dist_wire_resp_decode(s->out_buf, s->out_len, &resp);
+    if (ok)
+        *status_out = (enum vcs_dist_wire_status)resp.status;
+    mesh_distcc_session_unref(s);
+    return ok;
 }
 #endif

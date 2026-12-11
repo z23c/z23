@@ -1014,6 +1014,89 @@ _test_next:
 }
 
 #if !defined(_WIN32)
+static int distcc_test_worker_validation(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc worker: raw v1 ingress, fail-closed validation and recovery") {
+        static const uint8_t flags[] = "-std=c23\n-O2\n";
+        static const uint8_t rejected_flags[] = "-include\n";
+        static const uint8_t tu[] = "int distcc_fixture(void) { return 23; }\n";
+        uint8_t fp[32];
+        memset(fp, 0x42, sizeof(fp));
+        mesh_distcc_test_set_toolchain_fp(fp);
+        mesh_distcc_test_set_verifier_path("/dev/null/z23-distcc-verifier");
+
+        struct vcs_dist_wire_req req = {
+            .version = VCS_DIST_WIRE_VERSION,
+            .flags_len = sizeof(flags) - 1u,
+            .flags_bytes = flags,
+            .preproc_len = sizeof(tu) - 1u,
+            .preproc_bytes = tu,
+        };
+        memcpy(req.toolchain_fp, fp, sizeof(fp));
+        uint8_t wire[512];
+        size_t len = 0;
+        enum vcs_dist_wire_status status;
+        bool dispatched;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &len));
+
+        wire[0] ^= 1u;
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(!dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_MALFORMED);
+        wire[0] ^= 1u;
+
+        uint8_t trailing[4097] = { 0 };
+        memcpy(trailing, wire, len);
+        ASSERT(mesh_distcc_test_request_status(trailing, sizeof(trailing),
+                                              &status, &dispatched));
+        ASSERT(!dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_MALFORMED);
+
+        wire[len - 1u] ^= 1u;
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_MALFORMED);
+        wire[len - 1u] ^= 1u;
+
+        zcl_write_u32_le(wire + 16, VCS_DIST_WIRE_MAX_PREPROC + 1u);
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(!dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_OVERSIZED);
+
+        req.toolchain_fp[0] ^= 1u;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &len));
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_TOOLCHAIN_MISMATCH);
+        req.toolchain_fp[0] ^= 1u;
+
+        req.flags_len = sizeof(rejected_flags) - 1u;
+        req.flags_bytes = rejected_flags;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &len));
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_DISALLOWED_FLAGS);
+
+        struct mesh_distcc_worker_stats before, after;
+        mesh_distcc_worker_get_stats(&before);
+        ASSERT_EQ(before.cache_misses, UINT64_C(0));
+        req.flags_len = sizeof(flags) - 1u;
+        req.flags_bytes = flags;
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &len));
+        ASSERT(mesh_distcc_test_request_status(wire, len, &status, &dispatched));
+        ASSERT(dispatched);
+        ASSERT_EQ(status, VCS_DIST_STATUS_CONFINEMENT_FAILED);
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.cache_misses, UINT64_C(1));
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_set_verifier_path(NULL);
+    mesh_distcc_test_clear_toolchain_fp();
+    return failures;
+}
+
 static int distcc_test_ipc_local_obs_wire(void)
 {
     int failures = 0;
@@ -1138,6 +1221,7 @@ int test_mesh_distcc(void)
     failures += distcc_test_peer_calibration_status();
     failures += distcc_test_busy_cooldown();
 #if !defined(_WIN32)
+    failures += distcc_test_worker_validation();
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
     failures += distcc_test_zcc_peer_close();

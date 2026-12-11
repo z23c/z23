@@ -129,6 +129,9 @@ void mesh_distcc_test_set_admit_policy(const char *admit_dir,
                                        uint32_t max_slots);
 void mesh_distcc_test_tick(void);
 bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
+bool mesh_distcc_test_request_status(const uint8_t *wire, size_t wire_len,
+                                      enum vcs_dist_wire_status *status_out,
+                                      bool *dispatched_out);
 void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
 void mesh_distcc_test_set_busy_clock(int64_t now_ms);
 void mesh_distcc_test_record_busy_result(const uint8_t peer_pk[32],
