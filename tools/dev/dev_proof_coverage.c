@@ -1018,7 +1018,7 @@ bool zcl_dev_coverage_envelope_blob_len(const uint8_t *envelope_wire,
  * extract (group, key, listed roots) per row. `listed` points into `blob`
  * and dies with it; the row arrays are caller-freed. */
 static bool cov_verify_rows_extract(const uint8_t *blob, size_t blob_len,
-    uint32_t row_count,
+    uint32_t row_count, bool report_duplicates,
     const uint8_t coverage_root[ZCL_DEV_PROOF_ROOT_BYTES],
     struct zcl_dev_coverage_log_row **rows_out,
     const uint8_t (***listed_out)[ZCL_DEV_PROOF_ROOT_BYTES],
@@ -1063,11 +1063,14 @@ static bool cov_verify_rows_extract(const uint8_t *blob, size_t blob_len,
         rows[r].unqualified = n_listed[r] == 0;
         /* One row per group, in canonical order: a second encoding of the
          * same executed set, or a group counted twice, is not this blob. */
-        if (r > 0 && cov_group_cmp(&rows[r - 1], &rows[r]) >= 0) {
+        int order = r ? cov_group_cmp(&rows[r - 1], &rows[r]) : -1;
+        if (order >= 0) {
             free(rows);
             free(listed);
             free(n_listed);
-            return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
+            return cov_fail(why, why_len, report_duplicates && order == 0
+                ? ZCL_DEV_COVERAGE_WHY_GROUP_DUPLICATE
+                : ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
         }
     }
     *rows_out = rows;
@@ -1106,10 +1109,59 @@ static bool cov_verify_resolve(const char *store_root, uint32_t row_count,
     return ok;
 }
 
-bool zcl_dev_coverage_manifest_verify(const char *store_root,
+/* Both lists are strictly ordered. At equal cardinality the first
+ * difference is a substitution, regardless of its lexical direction. */
+static bool cov_match_required(const struct zcl_dev_coverage_log_row *rows,
+    size_t count, const struct zcl_dev_coverage_log_row *required,
+    size_t n, char *why, size_t why_len)
+{
+    size_t j = 0;
+    const char *missing = NULL;
+    for (size_t i = 0; i < count; i++) {
+        while (j < n && cov_group_cmp(&required[j], &rows[i]) < 0) {
+            if (!missing) missing = required[j].group;
+            j++;
+        }
+        if (j == n || cov_group_cmp(&rows[i], &required[j]) != 0)
+            return cov_fail_group(why, why_len,
+                                  ZCL_DEV_COVERAGE_WHY_GROUP_UNEXPECTED,
+                                  rows[i].group);
+        j++;
+    }
+    if (missing || j < n)
+        return cov_fail_group(why, why_len, ZCL_DEV_COVERAGE_WHY_GROUP_MISSING,
+                              missing ? missing : required[j].group);
+    for (size_t i = 0; i < n; i++) {
+        if (required[i].unqualified || rows[i].unqualified ||
+            cov_root_is_zero(required[i].key))
+            return cov_fail_group(why, why_len, ZCL_DEV_COVERAGE_WHY_EXECUTE,
+                                  required[i].group);
+        if (!cov_ct_eq(required[i].key, rows[i].key, sizeof(rows[i].key)))
+            return cov_fail_group(why, why_len, ZCL_DEV_COVERAGE_WHY_KEY_MISMATCH,
+                                  required[i].group);
+    }
+    return true;
+}
+
+/* Even a correctly signed empty receipt cannot discharge required work. */
+static bool cov_verify_empty(size_t blob_len, const uint8_t *coverage_root,
+    const struct zcl_dev_coverage_log_row *required, char *why, size_t why_len)
+{
+    uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
+    cov_coverage_root(NULL, 0, derived);
+    if (blob_len || !cov_ct_eq(derived, coverage_root, sizeof(derived)))
+        return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
+    if (required)
+        return cov_fail_group(why, why_len, ZCL_DEV_COVERAGE_WHY_GROUP_MISSING,
+                              required[0].group);
+    return true;
+}
+
+static bool cov_manifest_verify(const char *store_root,
     const uint8_t *envelope_wire, size_t envelope_len,
     const uint8_t *blob, size_t blob_len,
     const struct zcl_dev_coverage_binding *binding, uint32_t expected_rows,
+    const struct zcl_dev_coverage_log_row *required, size_t required_count,
     char *why, size_t why_len)
 {
     if (!binding)
@@ -1128,14 +1180,8 @@ bool zcl_dev_coverage_manifest_verify(const char *store_root,
      * not stand in for a receipt that ran groups. */
     if (row_count != expected_rows)
         return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_COUNT_MISMATCH);
-    if (row_count == 0) {
-        /* The empty mandatory set has exactly one encoding. */
-        uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
-        cov_coverage_root(blob, 0, derived);
-        return (blob_len == 0 &&
-                cov_ct_eq(derived, coverage_root, ZCL_DEV_PROOF_ROOT_BYTES)) ||
-               cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID);
-    }
+    if (row_count == 0)
+        return cov_verify_empty(blob_len, coverage_root, required, why, why_len);
 
     /* Parse the blob rows back into (group, key) pairs and resolve each
      * against the store. The byte-bound root check already pins the blob;
@@ -1143,16 +1189,55 @@ bool zcl_dev_coverage_manifest_verify(const char *store_root,
     struct zcl_dev_coverage_log_row *rows = NULL;
     const uint8_t (**listed)[ZCL_DEV_PROOF_ROOT_BYTES] = NULL;
     size_t *n_listed = NULL;
-    if (!cov_verify_rows_extract(blob, blob_len, row_count, coverage_root,
-                                 &rows, &listed, &n_listed, why, why_len))
+    if (!cov_verify_rows_extract(blob, blob_len, row_count, required != NULL,
+                                 coverage_root, &rows, &listed, &n_listed,
+                                 why, why_len))
         return false;
     bool ok = cov_verify_resolve(store_root, row_count, rows, listed, n_listed,
                                  why, why_len);
+    /* Resolve first so a cold-only row cannot hide a retained conflict. */
+    if (ok && required)
+        ok = cov_match_required(rows, row_count, required, required_count,
+                                why, why_len);
     free(n_listed);
     free(listed);
     free(rows);
     if (ok && why && why_len) why[0] = 0;
     return ok;
+}
+
+bool zcl_dev_coverage_manifest_verify(const char *store_root,
+    const uint8_t *envelope_wire, size_t envelope_len,
+    const uint8_t *blob, size_t blob_len,
+    const struct zcl_dev_coverage_binding *binding, uint32_t expected_rows,
+    char *why, size_t why_len)
+{
+    return cov_manifest_verify(store_root, envelope_wire, envelope_len, blob,
+        blob_len, binding, expected_rows, NULL, 0, why, why_len);
+}
+
+bool zcl_dev_coverage_manifest_verify_required(const char *store_root,
+    const uint8_t *envelope_wire, size_t envelope_len,
+    const uint8_t *blob, size_t blob_len,
+    const struct zcl_dev_coverage_binding *binding, uint32_t expected_rows,
+    const struct zcl_dev_coverage_log_row *required, size_t required_count,
+    char *why, size_t why_len)
+{
+    if (!required || !required_count || required_count > ZCL_DEV_COVERAGE_MAX_ROWS)
+        return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_ARGUMENTS);
+    for (size_t i = 0; i < required_count; i++) {
+        if (!cov_blob_group_canonical((const uint8_t *)required[i].group,
+                                      required[i].group_len))
+            return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_ARGUMENTS);
+        if (!i) continue;
+        int order = cov_group_cmp(&required[i - 1], &required[i]);
+        if (order == 0)
+            return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_GROUP_DUPLICATE);
+        if (order > 0)
+            return cov_fail(why, why_len, ZCL_DEV_COVERAGE_WHY_ARGUMENTS);
+    }
+    return cov_manifest_verify(store_root, envelope_wire, envelope_len, blob,
+        blob_len, binding, expected_rows, required, required_count, why, why_len);
 }
 
 /* ── Query mode ───────────────────────────────────────────────────────── */
@@ -1187,8 +1272,9 @@ static bool cov_inspect_rows(const struct cov_store *store,
     struct zcl_dev_coverage_log_row *rows = NULL;
     const uint8_t (**listed)[ZCL_DEV_PROOF_ROOT_BYTES] = NULL;
     size_t *n_listed = NULL;
-    if (!cov_verify_rows_extract(blob, blob_len, row_count, coverage_root,
-                                 &rows, &listed, &n_listed, why, why_len))
+    if (!cov_verify_rows_extract(blob, blob_len, row_count, false,
+                                 coverage_root, &rows, &listed, &n_listed,
+                                 why, why_len))
         return false;
     uint8_t (*pass_roots)[ZCL_DEV_PROOF_ROOT_BYTES] =
         zcl_malloc(ZCL_DEV_COVERAGE_MAX_ROW_ROOTS * 32u,

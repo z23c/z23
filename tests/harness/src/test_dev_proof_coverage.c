@@ -23,6 +23,7 @@
 
 #include "base/hex.h"
 #include "platform/directory_compat.h"
+#include "sha3/sha3.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -215,6 +216,11 @@ static int test_dpc_zero_rows(void)
                                                 sizeof(envelope), NULL, 0,
                                                 &binding, 0, why,
                                                 sizeof(why)));
+        struct zcl_dev_coverage_log_row required = {.group = "alpha", .group_len = 5};
+        dpc_key(required.key, 1);
+        ASSERT(!zcl_dev_coverage_manifest_verify_required(NULL, envelope,
+            sizeof(envelope), NULL, 0, &binding, 0, &required, 1, why, sizeof(why)));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_MISSING ":alpha") == 0);
         free(blob);
     }
     TEST_END
@@ -886,6 +892,138 @@ static bool dpc_resign(uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES])
         &signer_why);
 }
 
+/* Recommit the altered fixture so duplicate rejection actually reaches
+ * the canonical row check behind the signature and blob digest. */
+static bool dpc_duplicate_row(uint8_t *envelope, uint8_t *blob, size_t len)
+{
+    static const uint8_t domain[] = "zcl.dev_proof_coverage.v1";
+    size_t row = 1u + ZCL_DEV_VERDICT_LEAF_GROUP_BYTES +
+                 ZCL_DEV_VERDICT_LEAF_KEY_BYTES + 2u + ZCL_DEV_PROOF_ROOT_BYTES;
+    if (len != 2 * row) return false;
+    memcpy(blob + row, blob, row);
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, domain, sizeof(domain));
+    sha3_256_write(&sha, blob, len);
+    sha3_256_finalize(&sha, envelope + DPC_OFF_COVERAGE_ROOT);
+    return dpc_resign(envelope);
+}
+
+static int test_dpc_required(void)
+{
+    int failures = 0;
+    char root[4096], store[4096], log_path[4096], why[160] = {0};
+    test_make_tmpdir(root, sizeof(root), "dev_proof_coverage", "required");
+    dpc_isolate("required");
+    (void)snprintf(store, sizeof(store), "%s/store", root);
+    (void)snprintf(log_path, sizeof(log_path), "%s/test.log", root);
+    struct zcl_dev_coverage_binding binding;
+    struct zcl_dev_coverage_log_row all[] = {
+        {.group = "alpha", .group_len = 5},
+        {.group = "beta", .group_len = 4},
+        {.group = "gamma", .group_len = 5},
+    };
+    uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES], *blob = NULL;
+    size_t len = 0;
+#define DPC_REUSE(set, count) zcl_dev_coverage_manifest_verify_required( \
+    store, envelope, sizeof(envelope), blob, len, &binding, 2, \
+    (set), (count), why, sizeof(why))
+    TEST_CASE("dev_proof_coverage: only the receiver's exact keyed set is reusable") {
+        ASSERT(dpc_binding(&binding));
+        ASSERT(platform_directory_ensure(store, 0700));
+        uint8_t roots[3][32];
+        for (size_t i = 0; i < 3; i++) {
+            dpc_key(all[i].key, (uint8_t)(i + 1));
+            ASSERT(dpc_record(store, all[i].key, all[i].group,
+                              ZCL_DEV_VERDICT_LEAF_PASS, i + 1, roots[i]));
+        }
+        FILE *f = fopen(log_path, "w");
+        ASSERT(f != NULL);
+        ASSERT(dpc_log_line(f, "gamma", all[2].key, roots[2]));
+        ASSERT(dpc_log_line(f, "alpha", all[0].key, roots[0]));
+        ASSERT(fclose(f) == 0);
+        ASSERT(dpc_derive(store, log_path, &binding, 2, envelope, &blob, &len,
+                          why, sizeof(why)));
+        ASSERT(zcl_dev_coverage_manifest_verify(store, envelope, sizeof(envelope),
+            blob, len, &binding, 2, why, sizeof(why)));
+        ASSERT(!DPC_REUSE(all, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_UNEXPECTED ":gamma") == 0);
+        ASSERT(!DPC_REUSE(all, 3));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_MISSING ":beta") == 0);
+        ASSERT(!DPC_REUSE(all, 1));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_UNEXPECTED ":gamma") == 0);
+        ASSERT(!DPC_REUSE(all, 0));
+        ASSERT(!DPC_REUSE(NULL, 2));
+        struct zcl_dev_coverage_log_row pair[] = {all[0], all[0]};
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_DUPLICATE) == 0);
+        pair[0] = all[2];
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_ARGUMENTS) == 0);
+        pair[0] = all[0];
+        pair[1] = all[2];
+        ASSERT(DPC_REUSE(pair, 2));
+        const struct zcl_dev_coverage_log_row malformed[] = {
+            {.group = "", .group_len = 0},
+            {.group = "gamma", .group_len = ZCL_DEV_VERDICT_LEAF_GROUP_MAX + 1u},
+            {.group = "ga-ma", .group_len = 5},
+            {.group = "ga\0ma", .group_len = 5},
+            {.group = "gamma\0x", .group_len = 5},
+        };
+        for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); i++) {
+            memcpy(pair[1].group, malformed[i].group, sizeof(pair[1].group));
+            pair[1].group_len = malformed[i].group_len;
+            ASSERT(!DPC_REUSE(pair, 2));
+            ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_ARGUMENTS) == 0);
+        }
+        pair[1] = all[2];
+        pair[1].key[31] ^= 1;
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_KEY_MISMATCH ":gamma") == 0);
+        pair[1] = all[2];
+        pair[1].unqualified = true;
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_EXECUTE ":gamma") == 0);
+        pair[1] = all[2];
+
+        char hex[65], object[4096];
+        zcl_hex_encode(roots[2], 32, hex);
+        (void)snprintf(object, sizeof(object), "%s/.zvcs/objects/%.2s/%s",
+                       store, hex, hex + 2);
+        ASSERT(unlink(object) == 0);
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_MISSING ":gamma") == 0);
+        ASSERT(dpc_duplicate_row(envelope, blob, len));
+        ASSERT(!zcl_dev_coverage_manifest_verify(store, envelope, sizeof(envelope),
+            blob, len, &binding, 2, why, sizeof(why)));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_BLOB_INVALID) == 0);
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_GROUP_DUPLICATE) == 0);
+        free(blob);
+        blob = NULL;
+
+        f = fopen(log_path, "w");
+        ASSERT(f != NULL);
+        ASSERT(dpc_log_line(f, "alpha", all[0].key, roots[0]));
+        ASSERT(dpc_unqualified_line(f, "gamma", "missing"));
+        ASSERT(fclose(f) == 0);
+        ASSERT(dpc_derive(store, log_path, &binding, 2, envelope, &blob, &len,
+                          why, sizeof(why)));
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_EXECUTE ":gamma") == 0);
+        ASSERT(dpc_record(store, all[0].key, "alpha", ZCL_DEV_VERDICT_LEAF_FAIL,
+                          9, roots[0]));
+        ASSERT(!DPC_REUSE(pair, 2));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_CONFLICT ":alpha") == 0);
+    }
+    TEST_END
+#undef DPC_REUSE
+    free(blob);
+    dpc_restore();
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 /* A leaf-shaped symlink beside the real objects. The name is 62 hex
  * characters, the CAS leaf width under a two-character shard. */
 static bool dpc_plant_leaf_symlink(const char *store, const uint8_t root[32])
@@ -1025,6 +1163,7 @@ static int test_dpc_single_bit_roots(void)
 int test_dev_proof_coverage(void)
 {
     int failures = 0;
+    failures += test_dpc_required();
     failures += test_dpc_symlink_log();
     failures += test_dpc_symlink_leaf();
     failures += test_dpc_single_bit_roots();

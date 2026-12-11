@@ -59,6 +59,11 @@
 #define ZCL_DEV_COVERAGE_WHY_OBSERVATION_REFUSED "coverage_observation_refused"
 #define ZCL_DEV_COVERAGE_WHY_OBSERVATION_FAIL "coverage_observation_fail"
 #define ZCL_DEV_COVERAGE_WHY_COUNT_MISMATCH "coverage_count_mismatch"
+#define ZCL_DEV_COVERAGE_WHY_GROUP_MISSING "coverage_group_missing"
+#define ZCL_DEV_COVERAGE_WHY_GROUP_UNEXPECTED "coverage_group_unexpected"
+#define ZCL_DEV_COVERAGE_WHY_GROUP_DUPLICATE "coverage_group_duplicate"
+#define ZCL_DEV_COVERAGE_WHY_KEY_MISMATCH "coverage_key_mismatch"
+#define ZCL_DEV_COVERAGE_WHY_EXECUTE "coverage_independent_execution_required"
 #define ZCL_DEV_COVERAGE_WHY_STORE_INCOMPLETE "coverage_store_incomplete"
 #define ZCL_DEV_COVERAGE_WHY_STORE_TOO_MANY "coverage_store_too_many_roots"
 #define ZCL_DEV_COVERAGE_WHY_EMITTED_MISSING "coverage_emitted_root_missing"
@@ -132,7 +137,8 @@ bool zcl_dev_coverage_envelope_blob_len(const uint8_t *envelope_wire,
                                         size_t envelope_len,
                                         uint32_t *blob_len_out);
 
-/* Receiver side: verify a stored manifest (the fixed envelope wire and its
+/* Receipt consistency only. For reuse call _verify_required below.
+ * Verify a stored manifest (the fixed envelope wire and its
  * canonical blob) against the binding, the receipt's executed-group count
  * (`expected_rows`, the test dimension's ran count) and a complete local
  * enumeration of the same observation CAS. Refuses by name; never aborts. */
@@ -140,6 +146,18 @@ bool zcl_dev_coverage_manifest_verify(const char *store_root,
     const uint8_t *envelope_wire, size_t envelope_len,
     const uint8_t *blob, size_t blob_len,
     const struct zcl_dev_coverage_binding *binding, uint32_t expected_rows,
+    char *why, size_t why_len);
+
+/* Reuse requires a nonempty receiver-derived set, strictly increasing by
+ * bytewise group name (zero padded). Supply group, group_len, exact key
+ * and unqualified from local policy, never from the producer. The root
+ * field is ignored. An unqualified group or absent key requires independent
+ * execution. expected_rows remains the separate receipt count. */
+bool zcl_dev_coverage_manifest_verify_required(const char *store_root,
+    const uint8_t *envelope_wire, size_t envelope_len,
+    const uint8_t *blob, size_t blob_len,
+    const struct zcl_dev_coverage_binding *binding, uint32_t expected_rows,
+    const struct zcl_dev_coverage_log_row *required, size_t required_count,
     char *why, size_t why_len);
 
 /* ── Query mode (the lifecycle query interface) ─────────────────────────
