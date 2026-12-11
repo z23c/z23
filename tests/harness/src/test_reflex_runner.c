@@ -62,6 +62,10 @@ int test_reflex_runner(void)
 
 #include "devloop_reflex_runner.h"
 #include "devloop_reflex_runner_wire.h"
+#include "devloop_hotfork_shape.h"
+#include "devloop.h"
+#include "json/json.h"
+#include "codeindex/codeindex.h"
 #include "component_receiver.h"
 #include "vcs/build_action.h"
 #include "vcs/build_artifact_manifest.h"
@@ -998,6 +1002,272 @@ static int t_runner_resets_inherited_sigchld_ignore(void)
     return failures;
 }
 
+static bool rr_vector_write(const char *directory, const char *name,
+    const uint8_t *bytes, size_t len)
+{
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(bytes, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+static bool rr_closure_index(const char *root)
+{
+    struct codeindex *ci = codeindex_open(root);
+    if (!ci) return false;
+    codeindex_close(ci);
+    return true;
+}
+
+static bool rr_closure_write(const char *root, const char *name, const char *text)
+{
+    return rr_vector_write(root, name, (const uint8_t *)text, strlen(text));
+}
+
+void zcl_hotfork_test_closure_stats(size_t *hits, size_t *misses, size_t *walks);
+
+static bool rr_closure_check(const char *root, const char *entry, bool hit,
+                              bool admit, char why[512])
+{
+    size_t h, m, w, hits, misses, walks;
+    zcl_hotfork_test_closure_stats(&h, &m, &w);
+    bool actual = zcl_hotfork_shape_closure_admit(root, "tools/dev/owner.c",
+                                                  "", entry, why, 512);
+    zcl_hotfork_test_closure_stats(&hits, &misses, &walks);
+    return actual == admit && hits == h + hit && misses == m + !hit &&
+           (hit ? walks == w : walks > w);
+}
+
+#define RR_EPOCH "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define RR_OBJECTS "build/dev-obj/epochs/" RR_EPOCH
+#define RR_POLICY "contexts/commons/modules/vcs/src/package_policy"
+#define RR_FLAGS "-DZCL_DEV_BUILD -std=c23 -Iengine/modules/hotswap/include " \
+    "-Icontexts/commons/modules/vcs/include -Iplatform/modules/base/include"
+
+/* Reproduce the resident and its frozen plan in a private checkout. Only
+ * the red candidate changes the weekly boundary after the resident build. */
+static bool rr_policy_fixture(const char *root, bool red)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-ec",
+              "cp -R --parents engine/modules/hotswap/include "
+              "contexts/commons/modules/vcs/include platform/modules/base/include "
+              RR_POLICY ".c tools/dev/hotfork_stories/package_policy_boundary_calculation_v1.inc \"$1\"\n"
+              "cd \"$1\"\n"
+              "mkdir -p engine/composition build/hotswap-fast "
+              RR_OBJECTS "/contexts/commons/modules/vcs/src\n"
+              "touch Makefile\n"
+              "for def in hotswap_swappable hotswap_islands hotswap_services "
+              "hotswap_shadow_owners hotfork_capsules; do touch engine/composition/$def.def; done\n"
+              "find engine contexts platform -type f -exec touch -d @1600000000 {} +\n"
+              "cc " RR_FLAGS " -MMD -c " RR_POLICY ".c -o " RR_OBJECTS "/" RR_POLICY ".o\n"
+              "touch -d @1600000001 " RR_OBJECTS "/" RR_POLICY ".o\n"
+              "if [ \"$2\" = red ]; then sed -i 's/publishes_this_week >= /publishes_this_week > /' "
+              RR_POLICY ".c; fi\n", "sh", root, red ? "red" : "green", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        rr_closure_write(root, "build/dev-obj/.current-epoch", RR_EPOCH "\n") &&
+        rr_closure_write(root, RR_OBJECTS "/.build-session",
+            "schema=zcl.build_epoch_session.v1\ncomplete=1\ncompiler_id=" RR_EPOCH
+            "\nepoch=" RR_EPOCH "\nprofile=dev-v2\nflags_sha256=" RR_EPOCH "\n") &&
+        rr_closure_write(root, "build/hotswap-fast/flags.env",
+            "CC=cc\nCXX=g++\nCOMPILER_ID=" RR_EPOCH "\nDEV_CFLAGS=" RR_FLAGS
+            "\nHOTSWAP_MODULE_LDFLAGS=-shared -nostartfiles -Wl,-Bsymbolic\n") &&
+        rr_closure_index(root);
+}
+
+struct rr_policy_result {
+    char image[65];
+    char observation[65];
+};
+
+static bool rr_policy_verdict(const struct json_value *doc, bool red,
+                              struct rr_policy_result *out)
+{
+    const struct json_value *r = json_get(doc, "resident");
+    const char *phase = json_get_str(json_get(doc, "phase"));
+    const char *loaded = json_get_str(json_get(r, "loaded_mapping_root"));
+    const char *result = json_get_str(json_get(r, "observation_root"));
+    if (!phase || strcmp(phase, red ? "STORY_RED" : "STORY_GREEN") ||
+        !json_get_bool(json_get(r, "candidate_bytes_executed")) ||
+        json_get_int(json_get(r, "story_checks_run")) != 15 ||
+        json_get_int(json_get(r, "story_checks_passed")) != (red ? 14 : 15) ||
+        !loaded || strlen(loaded) != 64 || !result || strlen(result) != 64)
+        return false;
+    memcpy(out->image, loaded, sizeof(out->image));
+    memcpy(out->observation, result, sizeof(out->observation));
+    return true;
+}
+
+static bool rr_policy_read(const char *root, bool red, struct rr_policy_result *out)
+{
+    char wire[16384];
+    size_t len = 0;
+    struct json_value doc = {0};
+    bool ok = zcl_devloop_cycle_state_read(root, wire, sizeof(wire), &len,
+                  NULL, NULL, 0) == ZCL_DEVLOOP_STATE_FOUND &&
+              json_read(&doc, wire, len) && rr_policy_verdict(&doc, red, out);
+    json_free(&doc);
+    return ok;
+}
+
+static bool rr_policy_pair(const char *root, bool red)
+{
+    const char *paths[] = {RR_POLICY ".c"};
+    struct rr_policy_result saves[2];
+    char why[256];
+    if (!zcl_devloop_cycle_stream_reset(root, 0, why, sizeof(why)))
+        return false;
+    for (unsigned hit = 0; hit < 2; hit++) {
+        char epoch[65];
+        size_t h, m, w, hits, misses, walks;
+        snprintf(epoch, sizeof(epoch), "%064x", 1 + hit);
+        if (!zcl_devloop_event_edit_epoch_set(epoch))
+            return false;
+        zcl_hotfork_test_closure_stats(&h, &m, &w);
+        int event = zcl_devloop_hotfork_batch_event(
+            root, paths, 1, ZCL_DEVLOOP_PUBLISH_VERIFY_ONLY);
+        zcl_hotfork_test_closure_stats(&hits, &misses, &walks);
+        (void)zcl_devloop_event_edit_epoch_set("");
+        bool ok = hits == h + hit && misses == m + !hit &&
+            (hit ? walks == w : walks > w) &&
+            event == (red ? ZCL_DEVLOOP_RESTART_EVENT_FINAL :
+                            ZCL_DEVLOOP_RESTART_EVENT_PROOF_PENDING) &&
+            rr_policy_read(root, red, &saves[hit]);
+        if (!ok) {
+            fprintf(stderr, "policy red=%d hit=%u event=%d hits=%zu misses=%zu walks=%zu\n",
+                    red, hit, event, hits - h, misses - m, walks - w);
+            return false;
+        }
+    }
+    return !strcmp(saves[0].image, saves[1].image) &&
+           !strcmp(saves[0].observation, saves[1].observation);
+}
+
+static int t_closure_story(void)
+{
+    int failures = 0;
+    char root[256], cache[256];
+    TEST("reflex: cold and warm admission run the same green and red candidates") {
+        for (int red = 0; red <= 1; red++) {
+            test_make_tmpdir(root, sizeof(root), "reflex", "policy");
+            test_make_tmpdir(cache, sizeof(cache), "reflex", "artifacts");
+            pid_t pid = fork();
+            if (pid == 0) {
+                bool ok = setenv("HOME", cache, 1) == 0 &&
+                    setenv("ZCL_DEV_ARTIFACT_CACHE", cache, 1) == 0 &&
+                    setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0 &&
+                    rr_policy_fixture(root, red) && rr_policy_pair(root, red);
+                zcl_reflex_runner_shutdown();
+                _exit(ok ? 0 : 1);
+            }
+            int status;
+            bool passed = pid > 0 && waitpid(pid, &status, 0) == pid &&
+                          WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            (void)test_rm_rf_recursive(root);
+            (void)test_rm_rf_recursive(cache);
+            ASSERT(passed);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int t_closure_reuse(void)
+{
+    int failures = 0;
+    char root[256] = {0}, path[512], why[512];
+    static const char *const dirs[] = {
+        "tools", "tools/dev", "tools/dev/hotfork_stories", "build",
+        "build/dev-obj", "build/dev-obj/epochs", RR_OBJECTS,
+        RR_OBJECTS "/tools", RR_OBJECTS "/tools/dev"
+    };
+    const char *owner = "#include \"bridge.h\"\n"
+                        "int rr_owner(void) { return rr_bridge() + rr_future(); }\n";
+    char cold[512];
+    TEST("reflex: warm closure follows identifiers, index and resident objects") {
+        test_make_tmpdir(root, sizeof(root), "reflex", "closure");
+        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+            ASSERT(snprintf(path, sizeof(path), "%s/%s", root, dirs[i]) <
+                   (int)sizeof(path));
+            ASSERT(mkdir(path, 0700) == 0);
+        }
+        ASSERT(rr_closure_write(root, "build/dev-obj/.current-epoch", RR_EPOCH));
+        /* Identical seeds in nine adapters isolate the entry key and FIFO. */
+        for (int i = 0; i <= 8; i++) {
+            snprintf(path, sizeof(path), "tools/dev/hotfork_stories/probe%d.inc", i);
+            ASSERT(rr_closure_write(root, path, "rr_owner();\n"));
+        }
+        ASSERT(rr_closure_write(root, "tools/dev/owner.c", owner));
+        ASSERT(rr_closure_write(root, "tools/dev/bridge.h",
+                                "static inline int rr_bridge(void) { return 1; }\n"));
+        ASSERT(rr_closure_write(root, "tools/dev/model.c",
+                                "int rr_known(void) { return 1; }\n"));
+        ASSERT(rr_closure_index(root));
+        for (int i = 0; i <= 7; i++) {
+            snprintf(path, sizeof(path), "probe%d", i);
+            ASSERT(rr_closure_check(root, path, false, true, why));
+        }
+        ASSERT(rr_closure_check(root, "probe0", true, true, why));
+        ASSERT(rr_closure_check(root, "probe8", false, true, why));
+        ASSERT(rr_closure_check(root, "probe1", true, true, why));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+
+        ASSERT(rr_closure_write(root, RR_OBJECTS "/tools/dev/owner.d",
+                                "owner.o: tools/dev/owner.c tools/dev/bridge.h\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+        ASSERT(rr_closure_check(root, "probe0", true, true, why));
+        /* Both paths tokenize as just "c". Leave the compiler depfile
+         * untouched and change only the quoted path in the capsule. */
+        ASSERT(rr_closure_write(root, "tools/dev/1.c", "int rr_one(void) { return 1; }\n"));
+        ASSERT(rr_closure_write(root, "tools/dev/2.c", "int rr_two(void) { return 2; }\n"));
+        ASSERT(rr_closure_write(root, RR_OBJECTS "/tools/dev/2.o", "new"));
+        ASSERT(rr_closure_write(root, "tools/dev/owner.c",
+                                "#include \"1.c\"\nint rr_owner(void) { return 1; }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+        ASSERT(rr_closure_check(root, "probe0", true, true, why));
+        ASSERT(rr_closure_write(root, "tools/dev/owner.c",
+                                "#include \"2.c\"\nint rr_owner(void) { return 1; }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, false, why));
+        ASSERT(strstr(why, "tools/dev/2.c"));
+        ASSERT(rr_closure_check(root, "probe0", true, false, why));
+        ASSERT(rr_closure_write(root, "tools/dev/owner.c",
+                                "int rr_owner(void) { return rr_known(); }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+        ASSERT(rr_closure_write(root, RR_OBJECTS "/tools/dev/model.o", "new"));
+        ASSERT(rr_closure_check(root, "probe0", true, false, why));
+        ASSERT(strstr(why, "tools/dev/model.c"));
+        ASSERT(rr_closure_write(root, "tools/dev/owner.c", owner));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+
+        /* No explicit index refresh. Only the header adds the resident call. */
+        ASSERT(rr_closure_write(root, "tools/dev/bridge.h",
+                                "static inline int rr_bridge(void) { return rr_known(); }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, false, cold));
+        ASSERT(strstr(cold, "tools/dev/model.c"));
+        ASSERT(rr_closure_check(root, "probe0", true, false, why));
+        ASSERT(strcmp(cold, why) == 0);
+
+        ASSERT(rr_closure_write(root, "tools/dev/bridge.h",
+                                "static inline int rr_bridge(void) { return 2; }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, true, why));
+        ASSERT(rr_closure_write(root, "tools/dev/model.c",
+                                "int rr_future(void) { return 2; }\n"));
+        ASSERT(rr_closure_check(root, "probe0", false, false, why));
+        ASSERT(strstr(why, "tools/dev/model.c"));
+        PASS();
+    } _test_next:;
+    (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 #if defined(__x86_64__)
 static bool rr_component_prepare(struct vcs_package_store *store,
     struct rr_component *c, unsigned revision, const char *target,
@@ -1014,18 +1284,6 @@ static bool rr_component_prepare(struct vcs_package_store *store,
     memcpy(c->object_sha, ZCL_REFLEX_FIXTURE_OBJECT_ROOT, sizeof(c->object_sha));
     c->request.execution = legacy.spec;
     return rr_component_assemble(store, c, target, wrong_action, wrong_shape);
-}
-
-static bool rr_vector_write(const char *directory, const char *name,
-    const uint8_t *bytes, size_t len)
-{
-    char path[512];
-    int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
-    if (n < 0 || (size_t)n >= sizeof(path)) return false;
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    bool ok = fwrite(bytes, 1, len, f) == len;
-    return fclose(f) == 0 && ok;
 }
 
 static bool rr_vector_copy(const char *directory, const char *name,
@@ -1196,6 +1454,8 @@ int test_reflex_runner(void)
 {
     printf("\n=== clean-zygote reflex runner: real candidate images ===\n");
     int failures = 0;
+    failures += t_closure_reuse();
+    failures += t_closure_story();
     failures += t_hostile_candidate_sees_fresh_closed_world();
     failures += t_green_then_regression_keeps_accepted_root();
     failures += t_hang_and_crash_do_not_kill_runner();

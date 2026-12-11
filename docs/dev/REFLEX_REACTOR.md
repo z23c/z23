@@ -307,6 +307,32 @@ scans and full-program links. Local candidate artifacts are content-addressed
 inputs, not acceptance. The foreground has no call edge into ZVCS, DHT, P2P,
 wallet or runtime activation.
 
+### Reuse the resident call graph on Linux
+
+For each `HOT_FORK` save, read the story adapter and its translation units
+again. Check the live source inventory and active compiler depfiles before
+reusing reachable paths. Bind each capsule source by its scanned definitions
+and calls plus the full text of directive lines, including quoted and angled
+includes. Bind other indexed files by content. Include the checkout, entry,
+ordered identifiers and both published index roots in the key. A comparison
+edit can preserve the graph while changing the story result.
+<!-- claim: symbol-present shape_graph_inputs tools/dev/devloop_hotfork_shape.c -->
+<!-- claim: symbol-present shape_closure_key tools/dev/devloop_hotfork_shape.c -->
+
+On a miss, open the full index and verify freshness before walking the graph.
+Refuse the story if the index is missing, refresh is refused, or the walk
+is incomplete. Keep up to eight complete path lists of at most 128 KiB each
+in insertion order. Recheck resident objects and their dependencies even
+on hits. Run the story again for every admitted edit.
+<!-- claim: symbol-present shape_closure_resolve tools/dev/devloop_hotfork_shape.c -->
+<!-- claim: symbol-present shape_closure_check tools/dev/devloop_hotfork_shape.c -->
+
+Run `make -j8 t-fast-exact ONLY=reflex_runner` to
+check traversal counts, entry isolation, eviction, include, header and depfile
+invalidation, and matching cold and warm story verdicts for the same image.
+<!-- claim: symbol-present t_closure_story tests/harness/src/test_reflex_runner.c -->
+<!-- claim: symbol-present t_closure_reuse tests/harness/src/test_reflex_runner.c -->
+
 ## General development substrate
 
 Recent-edit coverage is measured, not inferred, by `make
