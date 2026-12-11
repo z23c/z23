@@ -23,16 +23,6 @@
 #include <unistd.h>
 
 
-struct mesh_tun_utun {
-    int fd;
-    int stop[2];
-    unsigned int if_index;
-    bool configured;
-    char name[IFNAMSIZ];
-    uint8_t receive[MESH_TUN_PACKET_MAX + MESH_TUN_UTUN_HEADER_SIZE + 1];
-    uint8_t send[MESH_TUN_PACKET_MAX + MESH_TUN_UTUN_HEADER_SIZE];
-};
-
 static void utun_reset(void *self)
 {
     struct mesh_tun_utun *device = self;
@@ -60,6 +50,23 @@ static void utun_close(void **self)
     }
 }
 
+void mesh_tun_utun_raise_socket_buffer(int fd, int option,
+    int (*get_option)(int, int, int, void *, socklen_t *),
+    int (*set_option)(int, int, int, const void *, socklen_t))
+{
+    int current = 0;
+    socklen_t size = sizeof(current);
+    if (get_option(fd, SOL_SOCKET, option, &current, &size) != 0 ||
+        size != sizeof(current) || current < 0)
+        return;
+
+    for (int target = 4 * 1024 * 1024; target >= 512 * 1024 && target > current;
+         target /= 2) {
+        if (set_option(fd, SOL_SOCKET, option, &target, sizeof(target)) == 0)
+            return;
+    }
+}
+
 static enum mesh_tun_status utun_connect(struct mesh_tun_utun *device,
                                          struct mesh_tun_error *error)
 {
@@ -78,6 +85,9 @@ static enum mesh_tun_status utun_connect(struct mesh_tun_utun *device,
     /* Unit zero asks the kernel for a fresh interface. */
     if (connect(device->fd, (const struct sockaddr *)&address, sizeof(address)) < 0)
         return mesh_tun_fail(error, "connect utun control (requires privilege)", errno);
+    /* The kernel control sets its defaults during connect. */
+    mesh_tun_utun_raise_socket_buffer(device->fd, SO_RCVBUF, getsockopt, setsockopt);
+    mesh_tun_utun_raise_socket_buffer(device->fd, SO_SNDBUF, getsockopt, setsockopt);
     socklen_t name_length = sizeof(device->name);
     if (getsockopt(device->fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME,
                    device->name, &name_length) < 0)

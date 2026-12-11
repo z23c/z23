@@ -30,6 +30,22 @@ struct mesh_tun_l3_result mesh_tun_apply_l3(void *self, bool configured,
     const struct mesh_tun_l3_ops *ops);
 
 #if defined(__APPLE__)
+#include <net/if.h>
+#include <sys/socket.h>
+
+struct mesh_tun_utun {
+    int fd;
+    int stop[2];
+    unsigned int if_index;
+    bool configured;
+    char name[IFNAMSIZ];
+    uint8_t receive[MESH_TUN_PACKET_MAX + MESH_TUN_UTUN_HEADER_SIZE + 1];
+    uint8_t send[MESH_TUN_PACKET_MAX + MESH_TUN_UTUN_HEADER_SIZE];
+};
+
+void mesh_tun_utun_raise_socket_buffer(int fd, int option,
+    int (*get_option)(int, int, int, void *, socklen_t *),
+    int (*set_option)(int, int, int, const void *, socklen_t));
 enum mesh_tun_conflict mesh_tun_utun_inspect_routes(unsigned int if_index,
     const struct mesh_tun_l3 *config, struct mesh_tun_error *error);
 bool mesh_tun_utun_verify_route(unsigned int if_index, const struct mesh_tun_l3 *config,

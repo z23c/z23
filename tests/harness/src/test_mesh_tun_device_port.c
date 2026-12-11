@@ -11,6 +11,11 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#if defined(__APPLE__)
+#include <errno.h>
+#include <unistd.h>
+#endif
+
 static int utun_round_trip(unsigned version, uint8_t family, size_t packet_size)
 {
     int failures = 0;
@@ -79,6 +84,207 @@ static int utun_wrong_family(void)
     } TEST_END
     return failures;
 }
+
+#if defined(__APPLE__)
+static int utun_datagram_round_trip(const struct mesh_tun_device_port *port, int peer,
+                                    uint8_t version, uint8_t family, size_t packet_size)
+{
+    int failures = 0;
+    uint8_t packet[40] = {version};
+    packet[packet_size - 1] = 0xa5;
+    uint8_t wire[45];
+    uint8_t received[40];
+    size_t length = 0;
+    TEST_CASE("utun datagram I/O preserves the Darwin PI and the exact IP payload") {
+        ASSERT_EQ(port->write_packet(port->self, packet, packet_size), MESH_TUN_OK);
+        ssize_t wire_size = recv(peer, wire, sizeof(wire), MSG_DONTWAIT);
+        ASSERT_EQ(wire_size, (ssize_t)(MESH_TUN_UTUN_HEADER_SIZE + packet_size));
+        ASSERT_EQ(memcmp(wire, (uint8_t[]){0, 0, 0, family}, MESH_TUN_UTUN_HEADER_SIZE), 0);
+        ASSERT_EQ(memcmp(wire + MESH_TUN_UTUN_HEADER_SIZE, packet, packet_size), 0);
+        ASSERT_EQ(send(peer, wire, (size_t)wire_size, 0), wire_size);
+        ASSERT_EQ(port->read_packet(port->self, received, packet_size, &length),
+                  MESH_TUN_OK);
+        ASSERT_EQ(length, packet_size);
+        ASSERT_EQ(memcmp(received, packet, length), 0);
+    } TEST_END
+    return failures;
+}
+
+static int utun_datagram_bad_frames(const struct mesh_tun_device_port *port, int peer)
+{
+    int failures = 0;
+    static const struct {
+        size_t wire_size;
+        size_t capacity;
+        uint8_t family;
+        uint8_t version;
+    } cases[] = {
+        {3, 40, 2, 0x45}, {4, 40, 2, 0x45},
+        {23, 40, 2, 0x45}, {43, 40, 30, 0x60},
+        {44, 40, 10, 0x60}, {44, 40, 2, 0x60}, {44, 40, 30, 0x45},
+        {25, 20, 2, 0x45}, {44, 20, 2, 0x45},
+    };
+    TEST_CASE("utun datagram reads drop malformed and oversize datagrams within capacity") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            uint8_t wire[44] = {0, 0, 0, cases[i].family, cases[i].version};
+            uint8_t guarded[42];
+            memset(guarded, 0xa5, sizeof(guarded));
+            size_t length = sizeof(guarded);
+            ASSERT_EQ(send(peer, wire, cases[i].wire_size, 0), (ssize_t)cases[i].wire_size);
+            ASSERT_EQ(port->read_packet(port->self, guarded + 1, cases[i].capacity, &length),
+                      MESH_TUN_BAD_FRAME);
+            ASSERT_EQ(length, 0u);
+            for (size_t j = 0; j < sizeof(guarded); ++j)
+                ASSERT_EQ(guarded[j], 0xa5);
+        }
+    } TEST_END
+    return failures;
+}
+
+static int utun_datagram_invalid_arguments(const struct mesh_tun_device_port *port, int peer)
+{
+    int failures = 0;
+    uint8_t packet[40] = {0x45};
+    const uint8_t wire[24] = {0, 0, 0, 2, 0x45};
+    size_t length = sizeof(packet);
+    TEST_CASE("utun datagram I/O preserves read statuses and rejects invalid packets") {
+        ASSERT_EQ(send(peer, wire, 0, 0), 0);
+        ASSERT_EQ(port->read_packet(port->self, packet, sizeof(packet), &length), MESH_TUN_CLOSED);
+        ASSERT_EQ(length, 0u);
+        ASSERT_EQ(send(peer, wire, sizeof(wire), 0), (ssize_t)sizeof(wire));
+        ASSERT_EQ(port->read_packet(port->self, NULL, sizeof(packet), &length),
+                  MESH_TUN_BAD_FRAME);
+        ASSERT_EQ(length, 0u);
+        ASSERT_EQ(send(peer, wire, sizeof(wire), 0), (ssize_t)sizeof(wire));
+        ASSERT_EQ(port->read_packet(port->self, packet, 0, &length), MESH_TUN_BAD_FRAME);
+        ASSERT_EQ(port->read_packet(port->self, packet, sizeof(packet), &length),
+                  MESH_TUN_AGAIN);
+        ASSERT_EQ(port->write_packet(port->self, NULL, sizeof(packet)), MESH_TUN_BAD_FRAME);
+        ASSERT_EQ(port->write_packet(port->self, packet, 19), MESH_TUN_BAD_FRAME);
+        ASSERT_EQ(port->write_packet(port->self, packet, MESH_TUN_PACKET_MAX + 1u),
+                  MESH_TUN_BAD_FRAME);
+        packet[0] = 0x60;
+        ASSERT_EQ(port->write_packet(port->self, packet, 39), MESH_TUN_BAD_FRAME);
+        packet[0] = 0x70;
+        ASSERT_EQ(port->write_packet(port->self, packet, sizeof(packet)), MESH_TUN_BAD_FRAME);
+    } TEST_END
+    return failures;
+}
+
+static int utun_datagram_io(void)
+{
+    int failures = 0;
+    int sockets[2] = {-1, -1};
+    TEST_CASE("utun datagram I/O uses an unprivileged datagram socket pair") {
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM, 0, sockets), 0);
+        ASSERT(mesh_tun_posix_set_fd_flags(sockets[0]));
+        struct mesh_tun_utun device = {.fd = sockets[0], .stop = {-1, -1}};
+        struct mesh_tun_device_port port = mesh_tun_utun_device();
+        port.self = &device;
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x45, 2, 20);
+        failures += utun_datagram_round_trip(&port, sockets[1], 0x60, 30, 40);
+        failures += utun_datagram_bad_frames(&port, sockets[1]);
+        failures += utun_datagram_invalid_arguments(&port, sockets[1]);
+    } TEST_END
+    if (sockets[0] >= 0)
+        close(sockets[0]);
+    if (sockets[1] >= 0)
+        close(sockets[1]);
+    return failures;
+}
+
+static struct {
+    int option;
+    int current;
+    int limit;
+    int set_error;
+    int get_result;
+    socklen_t get_size;
+    int attempts[4];
+    size_t count;
+} utun_buffer_fixture;
+
+static int utun_get_buffer(int fd, int level, int option, void *value, socklen_t *size)
+{
+    if (fd != 1 || level != SOL_SOCKET || option != utun_buffer_fixture.option ||
+        *size != sizeof(int))
+        return -1;
+    if (utun_buffer_fixture.get_result != 0)
+        return utun_buffer_fixture.get_result;
+    *size = utun_buffer_fixture.get_size;
+    *(int *)value = utun_buffer_fixture.current;
+    return 0;
+}
+
+static int utun_set_buffer(int fd, int level, int option, const void *value, socklen_t size)
+{
+    if (fd != 1 || level != SOL_SOCKET || option != utun_buffer_fixture.option ||
+        size != sizeof(int) || utun_buffer_fixture.count >= 4)
+        return -1;
+    int target = *(const int *)value;
+    utun_buffer_fixture.attempts[utun_buffer_fixture.count++] = target;
+    if (target > utun_buffer_fixture.limit) {
+        errno = utun_buffer_fixture.set_error;
+        return -1;
+    }
+    utun_buffer_fixture.current = target;
+    return 0;
+}
+
+static int utun_socket_buffer_steps(int option, int current, int limit, int set_error,
+                                    size_t expected_count, int expected_size)
+{
+    int failures = 0;
+    utun_buffer_fixture.option = option;
+    utun_buffer_fixture.current = current;
+    utun_buffer_fixture.limit = limit;
+    utun_buffer_fixture.set_error = set_error;
+    utun_buffer_fixture.get_result = 0;
+    utun_buffer_fixture.get_size = sizeof(int);
+    utun_buffer_fixture.count = 0;
+    TEST_CASE("utun socket buffer sizing steps down without lowering the current size") {
+        mesh_tun_utun_raise_socket_buffer(1, option, utun_get_buffer, utun_set_buffer);
+        ASSERT_EQ(utun_buffer_fixture.count, expected_count);
+        for (size_t i = 0; i < expected_count; ++i)
+            ASSERT_EQ(utun_buffer_fixture.attempts[i], (4 * 1024 * 1024) >> i);
+        ASSERT_EQ(utun_buffer_fixture.current, expected_size);
+    } TEST_END
+    return failures;
+}
+
+static int utun_socket_buffer_invalid_get(int option, int get_result, socklen_t get_size,
+                                          int current)
+{
+    int failures = 0;
+    utun_buffer_fixture.option = option;
+    utun_buffer_fixture.current = current;
+    utun_buffer_fixture.limit = 4 * 1024 * 1024;
+    utun_buffer_fixture.set_error = 0;
+    utun_buffer_fixture.get_result = get_result;
+    utun_buffer_fixture.get_size = get_size;
+    utun_buffer_fixture.count = 0;
+    TEST_CASE("utun socket buffer sizing refuses failed, malformed, or negative getsockopt") {
+        mesh_tun_utun_raise_socket_buffer(1, option, utun_get_buffer, utun_set_buffer);
+        ASSERT_EQ(utun_buffer_fixture.count, 0u);
+        ASSERT_EQ(utun_buffer_fixture.current, current);
+    } TEST_END
+    return failures;
+}
+
+static int utun_socket_buffers(void)
+{
+    const int mib = 1024 * 1024;
+    int failures = utun_socket_buffer_steps(SO_RCVBUF, 128 * 1024, mib, ENOBUFS, 3, mib);
+    failures += utun_socket_buffer_steps(SO_SNDBUF, 128 * 1024, mib / 2, EINVAL, 4, mib / 2);
+    failures += utun_socket_buffer_steps(SO_SNDBUF, 128 * 1024, 0, EPERM, 4, 128 * 1024);
+    failures += utun_socket_buffer_steps(SO_RCVBUF, 3 * mib, 2 * mib, ENOBUFS, 1, 3 * mib);
+    failures += utun_socket_buffer_steps(SO_SNDBUF, 8 * mib, 4 * mib, ENOBUFS, 0, 8 * mib);
+    failures += utun_socket_buffer_invalid_get(SO_RCVBUF, 0, sizeof(int), -1);
+    failures += utun_socket_buffer_invalid_get(SO_SNDBUF, -1, sizeof(int), 128 * 1024);
+    failures += utun_socket_buffer_invalid_get(SO_RCVBUF, 0, sizeof(int) - 1, 128 * 1024);
+    return failures;
+}
+#endif
 
 struct tun_configuration_mock {
     enum mesh_tun_conflict conflict;
@@ -761,6 +967,10 @@ int test_mesh_tun_device_port(void)
     failures += utun_round_trip(6, 30, 40);
     failures += utun_short_frames();
     failures += utun_wrong_family();
+#if defined(__APPLE__)
+    failures += utun_datagram_io();
+    failures += utun_socket_buffers();
+#endif
     failures += tun_configuration_refusal(MESH_TUN_CONFLICT_OVERLAP);
     failures += tun_configuration_refusal(MESH_TUN_CONFLICT_UNCERTAIN);
     failures += tun_configuration_rollback(true);
