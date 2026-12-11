@@ -143,20 +143,36 @@ static zcl_sock_io_result vector_io(platform_socket_t sock, socket_vector *vecto
     return vector_result(bytes, error, false, false);
 }
 #else
+static zcl_sock_io_result vector_io_finish(ssize_t rc, const struct msghdr *msg,
+    zcl_socket_endpoint *endpoint, bool receive, bool zero_capacity)
+{
+    if (rc < 0)
+        return vector_result(0, errno, false, false);
+    if (receive && endpoint)
+        endpoint->len = msg->msg_namelen;
+    bool truncated = receive &&
+        ((msg->msg_flags & MSG_TRUNC) || (zero_capacity && rc > 0));
+    return vector_result(zero_capacity ? 0 : (size_t)rc, 0, truncated,
+                         receive && !endpoint);
+}
+
 static zcl_sock_io_result vector_io(platform_socket_t sock, socket_vector *vector,
                                    zcl_socket_endpoint *endpoint, bool receive)
 {
     size_t len = endpoint ? (receive ? sizeof(endpoint->address) : endpoint->len) : 0;
     struct msghdr msg = message_header(vector, endpoint, len);
+    char scratch;
+    struct iovec empty = {.iov_base = &scratch, .iov_len = receive ? 1 : 0};
+    bool zero_capacity = receive && !vector->count;
+    if (!vector->count) {
+        /* Darwin rejects sends with no iovec and can report success on a
+         * zero-capacity receive even when the UDP queue is empty. */
+        msg.msg_iov = &empty;
+        msg.msg_iovlen = 1;
+    }
     ssize_t rc = receive ? recvmsg(sock, &msg, MSG_DONTWAIT)
                          : sendmsg(sock, &msg, send_flags());
-    int error = rc < 0 ? errno : 0;
-    if (rc < 0)
-        return vector_result(0, error, false, false);
-    if (receive && endpoint)
-        endpoint->len = msg.msg_namelen;
-    return vector_result((size_t)rc, 0, receive && (msg.msg_flags & MSG_TRUNC),
-                         receive && !endpoint);
+    return vector_io_finish(rc, &msg, endpoint, receive, zero_capacity);
 }
 #endif
 
