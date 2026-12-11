@@ -2206,9 +2206,11 @@ static bool shape_compare(struct shape_run *run, char *why, size_t why_len)
  * closure cannot vouch for the resident. A TU with no epoch object was not
  * linked into the image, so the image holds no copy of it to go stale. */
 
+struct shape_graph;
 struct shape_closure {
     const struct zcl_hotfork_shape *shape;
     struct codeindex *ci;
+    struct shape_graph *graph;
     char (*rows)[256];
     struct shape_names seeds; /* distinct identifiers in first-seen order */
     struct shape_names tus;   /* closure translation units */
@@ -2223,6 +2225,14 @@ static bool shape_call_unknown(char *why, size_t why_len, const char *subject,
 
 #ifdef ZCL_TESTING
 static _Thread_local size_t closure_hits, closure_misses, closure_walks;
+static _Thread_local char closure_paths[4096];
+static _Thread_local size_t closure_len;
+
+bool zcl_hotfork_test_closure_equal(const char *paths, size_t len);
+bool zcl_hotfork_test_closure_equal(const char *paths, size_t len)
+{
+    return len && len == closure_len && !memcmp(paths, closure_paths, len);
+}
 
 void zcl_hotfork_test_closure_stats(size_t *hits, size_t *misses, size_t *walks);
 void zcl_hotfork_test_closure_stats(size_t *hits, size_t *misses, size_t *walks)
@@ -2232,6 +2242,158 @@ void zcl_hotfork_test_closure_stats(size_t *hits, size_t *misses, size_t *walks)
     *walks = closure_walks;
 }
 #endif
+
+/* Share immutable query results within one verified handle. Keep a separate
+ * BFS per seed: a multi-source distance can hide a truncated long chain.
+ * Match codeindex_forward_closure's batch, symbol and depth limits. If the
+ * union outgrows this workspace, resume ordinary per-root queries. */
+enum {
+    SHAPE_BATCH = 4096, SHAPE_DEPTH = 256, SHAPE_SYMBOLS = 50000,
+    SHAPE_EDGES = 262144
+};
+
+struct shape_node {
+    size_t visit;
+    unsigned first, end;
+    bool expanded;
+};
+
+struct shape_graph {
+    struct shape_names symbols, files, definitions;
+    struct shape_node *nodes;
+    unsigned edges[SHAPE_EDGES], queue[SHAPE_SYMBOLS];
+    unsigned used;
+    struct ci_ref refs[SHAPE_BATCH];
+    struct ci_symbol defs[SHAPE_BATCH];
+    char includes[SHAPE_BATCH][256];
+    char *paths[CI_IMPACT_CLOSURE_MAX_FILES];
+};
+
+static void shape_graph_free(struct shape_graph *g)
+{
+    if (!g)
+        return;
+    shape_names_free(&g->symbols);
+    shape_names_free(&g->files);
+    shape_names_free(&g->definitions);
+    free(g->nodes);
+    free(g);
+}
+
+static struct shape_graph *shape_graph_new(void)
+{
+    struct shape_graph *g = zcl_calloc(1, sizeof(*g), "HOT_FORK call graph");
+    if (!g)
+        return NULL;
+    if (shape_names_rehash(&g->symbols, SHAPE_SYMBOLS))
+        g->nodes = zcl_calloc(g->symbols.mask + 1, sizeof(*g->nodes),
+                              "HOT_FORK nodes");
+    if (!g->nodes) {
+        shape_graph_free(g);
+        return NULL;
+    }
+    return g;
+}
+
+/* Reserve the hash table once. Slot numbers stay stable even when the
+ * string arena moves. Leave the exact symbol limit to the reference walk. */
+static bool shape_graph_id(struct shape_graph *g, const char *name, unsigned *id)
+{
+    struct shape_names *s = &g->symbols;
+    if (!shape_names_add(s, name) || s->count >= SHAPE_SYMBOLS)
+        return false;
+    *id = (unsigned)shape_names_slot(s->slots, s->mask, s->arena, name,
+                                    strlen(name));
+    return true;
+}
+
+static bool shape_graph_files(struct shape_graph *g, struct codeindex *ci,
+                              const char *name)
+{
+    int n = 0;
+    if (codeindex_find_exact_checked(ci, name, g->defs, SHAPE_BATCH, &n) !=
+        CODEINDEX_EXACT_COMPLETE || n == SHAPE_BATCH)
+        return false;
+    for (int i = 0; i < n; i++) {
+        const char *path = g->defs[i].def_path;
+        if (!*path || shape_names_has(&g->definitions, path, strlen(path)))
+            continue;
+        if (!shape_names_add(&g->definitions, path) ||
+            !shape_names_add(&g->files, path))
+            return false;
+        int m = codeindex_includes_of_file(ci, path, g->includes, SHAPE_BATCH);
+        if (m < 0 || m == SHAPE_BATCH)
+            return false;
+        for (int j = 0; j < m; j++)
+            if (*g->includes[j] && !shape_names_add(&g->files, g->includes[j]))
+                return false;
+        if (g->files.count > CI_IMPACT_CLOSURE_MAX_FILES)
+            return false;
+    }
+    return true;
+}
+
+static bool shape_graph_expand(struct shape_graph *g, struct codeindex *ci,
+                               unsigned id)
+{
+    struct shape_node *node = &g->nodes[id];
+    const char *name = g->symbols.arena + (g->symbols.slots[id] - 1);
+    if (!shape_graph_files(g, ci, name))
+        return false;
+    int n = codeindex_callees(ci, name, g->refs, SHAPE_BATCH);
+    if (n < 0 || n == SHAPE_BATCH || (unsigned)n > SHAPE_EDGES - g->used)
+        return false;
+    node->first = g->used;
+    for (int i = 0; i < n; i++) {
+        const char *callee = g->refs[i].callee;
+        if (*callee && !shape_graph_id(g, callee, &g->edges[g->used++]))
+            return false;
+    }
+    node->end = g->used;
+    node->expanded = true;
+    return true;
+}
+
+static bool shape_graph_walk(struct shape_graph *g, struct shape_closure *c,
+                             const char *name)
+{
+    size_t start = g->files.len, head = 0, tail = 1;
+    if (!shape_graph_id(g, name, &g->queue[0]))
+        return false;
+    g->nodes[g->queue[0]].visit = c->placed;
+    for (int depth = 0; head < tail; depth++) {
+        if (depth == SHAPE_DEPTH)
+            return false;
+        size_t end = tail;
+        while (head < end) {
+            unsigned id = g->queue[head++];
+            struct shape_node *node = &g->nodes[id];
+            if (!node->expanded && !shape_graph_expand(g, c->ci, id))
+                return false;
+            for (unsigned i = node->first; i < node->end; i++) {
+                unsigned child = g->edges[i];
+                if (g->nodes[child].visit != c->placed) {
+                    g->nodes[child].visit = c->placed;
+                    g->queue[tail++] = child;
+                }
+            }
+        }
+    }
+    /* The reference appends each seed's sorted paths, skipping duplicates.
+     * Only newly discovered paths can change the ordered union. */
+    size_t n = 0;
+    for (size_t off = start; off < g->files.len;) {
+        char *path = g->files.arena + off;
+        if (codeindex_path_is_translation_unit(path))
+            g->paths[n++] = path;
+        off += strlen(path) + 1;
+    }
+    qsort(g->paths, n, sizeof(*g->paths), shape_path_cmp);
+    for (size_t i = 0; i < n; i++)
+        if (!shape_names_add(&c->tus, g->paths[i]))
+            return false;
+    return true;
+}
 
 static bool shape_closure_seed(struct shape_closure *c, const char *name,
                                char *why, size_t why_len)
@@ -2247,6 +2409,17 @@ static bool shape_closure_seed(struct shape_closure *c, const char *name,
 #ifdef ZCL_TESTING
     closure_walks++;
 #endif
+    c->placed++;
+    if (c->graph && shape_graph_walk(c->graph, c, name))
+        return true;
+    shape_graph_free(c->graph);
+    c->graph = NULL;
+    if (!c->rows)
+        c->rows = zcl_malloc(sizeof(*c->rows) * CI_IMPACT_CLOSURE_MAX_FILES,
+                             "HOT_FORK call closure");
+    if (!c->rows)
+        return shape_call_unknown(why, why_len, name,
+                                  "out of memory querying the call closure");
     int n = codeindex_forward_closure(c->ci, name, c->rows,
                                       CI_IMPACT_CLOSURE_MAX_FILES, &truncated,
                                       &root_found);
@@ -2254,7 +2427,6 @@ static bool shape_closure_seed(struct shape_closure *c, const char *name,
         return shape_refuse(why, why_len, "CALL_CLOSURE_TRUNCATED", name,
                             "the forward call closure the story reaches "
                             "through this symbol is incomplete");
-    c->placed++;
     for (int i = 0; i < n; i++)
         if (codeindex_path_is_translation_unit(c->rows[i]) &&
             !shape_names_add(&c->tus, c->rows[i]))
@@ -2504,11 +2676,8 @@ static bool shape_closure_resolve(struct shape_closure *c, char *why,
     if (!c->ci || !codeindex_is_stale(c->ci, &stale) || stale)
         return shape_call_unknown(why, why_len, c->shape->source_tu,
                                   "cannot verify current call graph inputs");
-    c->rows = zcl_malloc(sizeof(*c->rows) * CI_IMPACT_CLOSURE_MAX_FILES,
-                         "HOT_FORK call closure");
-    if (!c->rows)
-        return shape_call_unknown(why, why_len, c->shape->source_tu,
-                                  "out of memory querying the call closure");
+    (void)codeindex_enable_bulk_reads(c->ci);
+    c->graph = shape_graph_new();
     for (size_t off = 0; off < c->seeds.len;
          off += strlen(c->seeds.arena + off) + 1)
         if (!shape_closure_seed(c, c->seeds.arena + off, why, why_len))
@@ -2601,12 +2770,18 @@ static bool shape_closure_check(const struct zcl_hotfork_shape *shape,
                                  "bounded");
     ok = ok && shape_closure_seed_all(&c, why, why_len) &&
          shape_closure_resolve(&c, why, why_len);
+#ifdef ZCL_TESTING
+    closure_len = ok && c.tus.len <= sizeof(closure_paths) ? c.tus.len : 0;
+    if (closure_len)
+        memcpy(closure_paths, c.tus.arena, closure_len);
+#endif
     for (size_t off = 0; ok && off < c.tus.len;
          off += strlen(c.tus.arena + off) + 1)
         ok = shape_closure_tu(shape, c.tus.arena + off, &resident, why,
                               why_len);
     if (c.ci)
         codeindex_close(c.ci);
+    shape_graph_free(c.graph);
     free(c.rows);
     shape_names_free(&c.seeds);
     shape_names_free(&c.tus);

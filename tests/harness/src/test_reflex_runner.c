@@ -1180,6 +1180,105 @@ static int t_closure_story(void)
     return failures;
 }
 
+bool zcl_hotfork_test_closure_equal(const char *paths, size_t len);
+
+/* The second seed shares the cycle and both file-local definitions,
+ * adding paths on either side of the first seed's sorted range. */
+static bool rr_graph_fixture(const char *root)
+{
+    char path[128], text[256];
+    if (!rr_closure_write(root, "tools/dev/owner.c",
+            "int rr_owner(void) { return rr_hop0() + rr_hop40(); }\n"))
+        return false;
+    for (int i = 0; i < 96; i++) {
+        snprintf(path, sizeof(path), "tools/dev/hop%d.c", i);
+        snprintf(text, sizeof(text), "int rr_hop%d(void) { return rr_hop%d()%s; }\n",
+                 i, (i + 1) % 96, i == 95 ? " + rr_twice()" : "");
+        if (!rr_closure_write(root, path, text))
+            return false;
+    }
+    const char *duplicate = "static int rr_twice(void) { return 7; }\n";
+    return rr_closure_write(root, "tools/dev/hotfork_stories/probe0.inc",
+                            "rr_owner(); rr_extra();\n") &&
+           rr_closure_write(root, "tools/dev/0.c",
+                            "int rr_extra(void) { return rr_owner() + rr_last(); }\n") &&
+           rr_closure_write(root, "tools/dev/zz.c",
+                            "int rr_last(void) { return 1; }\n") &&
+           rr_closure_write(root, "tools/dev/a.c", duplicate) &&
+           rr_closure_write(root, "tools/dev/z.c", duplicate) &&
+           rr_closure_write(root, RR_OBJECTS "/tools/dev/z.o", "new");
+}
+
+static bool rr_graph_append(struct codeindex *ci, const char *seed,
+                            char *expected, size_t cap, size_t *len, int added)
+{
+    char rows[128][256];
+    bool truncated = false, found = false;
+    int count = codeindex_forward_closure(ci, seed, rows, 128,
+                                          &truncated, &found);
+    if (truncated || !found || count < 99)
+        return false;
+    for (int i = 0; i < count; i++) {
+        if (!codeindex_path_is_translation_unit(rows[i]))
+            continue;
+        size_t off = 0;
+        while (off < *len && strcmp(expected + off, rows[i]))
+            off += strlen(expected + off) + 1;
+        if (off < *len)
+            continue;
+        size_t n = strlen(rows[i]) + 1;
+        if (n > cap - *len)
+            return false;
+        memcpy(expected + *len, rows[i], n);
+        *len += n;
+        added--;
+    }
+    return added == 0;
+}
+
+static bool rr_graph_parity(const char *root)
+{
+    char why[512], cold[512], expected[4096];
+    struct codeindex *ci = codeindex_open(root);
+    if (!ci)
+        return false;
+    size_t len = 0;
+    bool ok = rr_graph_append(ci, "rr_owner", expected, sizeof(expected), &len, 99);
+    size_t tail = len;
+    ok = ok && rr_graph_append(ci, "rr_extra", expected, sizeof(expected), &len, 2);
+    codeindex_close(ci);
+    static const char extra[] = "tools/dev/0.c\0tools/dev/zz.c";
+    return ok && len - tail == sizeof(extra) &&
+           !memcmp(expected + tail, extra, sizeof(extra)) &&
+           rr_closure_check(root, "probe0", false, false, cold) &&
+           strstr(cold, "tools/dev/z.c") &&
+           zcl_hotfork_test_closure_equal(expected, len) &&
+           rr_closure_check(root, "probe0", true, false, why) &&
+           !strcmp(cold, why) && zcl_hotfork_test_closure_equal(expected, len);
+}
+
+/* Starting at both ends of this chain would mask the owner's depth limit. */
+static bool rr_graph_depth(const char *root)
+{
+    char text[16384], why[512];
+    size_t used = 0;
+    for (int i = 0; i < 256; i++) {
+        int n = snprintf(text + used, sizeof(text) - used,
+                         "int rr_step%d(void) { return rr_step%d(); }\n", i, i + 1);
+        if (n < 0 || (size_t)n >= sizeof(text) - used)
+            return false;
+        used += (size_t)n;
+    }
+    return rr_closure_write(root, "tools/dev/hotfork_stories/probe0.inc",
+                            "rr_middle(); rr_owner();\n") &&
+           rr_closure_write(root, "tools/dev/steps.c", text) &&
+           rr_closure_write(root, "tools/dev/owner.c",
+                            "int rr_owner(void) { return rr_step0(); }\n"
+                            "int rr_middle(void) { return rr_step128(); }\n") &&
+           rr_closure_check(root, "probe0", false, false, why) &&
+           strstr(why, "CALL_CLOSURE_TRUNCATED rr_owner");
+}
+
 static int t_closure_reuse(void)
 {
     int failures = 0;
@@ -1235,9 +1334,10 @@ static int t_closure_reuse(void)
         ASSERT(rr_closure_check(root, "probe0", true, true, why));
         ASSERT(rr_closure_write(root, "tools/dev/owner.c",
                                 "#include \"2.c\"\nint rr_owner(void) { return 1; }\n"));
-        ASSERT(rr_closure_check(root, "probe0", false, false, why));
-        ASSERT(strstr(why, "tools/dev/2.c"));
+        ASSERT(rr_closure_check(root, "probe0", false, false, cold));
+        ASSERT(strstr(cold, "tools/dev/2.c"));
         ASSERT(rr_closure_check(root, "probe0", true, false, why));
+        ASSERT(!strcmp(cold, why));
         ASSERT(rr_closure_write(root, "tools/dev/owner.c",
                                 "int rr_owner(void) { return rr_known(); }\n"));
         ASSERT(rr_closure_check(root, "probe0", false, true, why));
@@ -1262,6 +1362,9 @@ static int t_closure_reuse(void)
                                 "int rr_future(void) { return 2; }\n"));
         ASSERT(rr_closure_check(root, "probe0", false, false, why));
         ASSERT(strstr(why, "tools/dev/model.c"));
+        ASSERT(rr_graph_fixture(root));
+        ASSERT(rr_graph_parity(root));
+        ASSERT(rr_graph_depth(root));
         PASS();
     } _test_next:;
     (void)test_rm_rf_recursive(root);

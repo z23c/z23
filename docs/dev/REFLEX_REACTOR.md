@@ -320,6 +320,17 @@ edit can preserve the graph while changing the story result.
 <!-- claim: symbol-present shape_closure_key tools/dev/devloop_hotfork_shape.c -->
 
 On a miss, open the full index and verify freshness before walking the graph.
+Share callee lists and checked definitions across seeds for this walk only.
+Expand includes once per definition file, even when the file was already
+seen as an include. Walk each seed breadth first with its own visited marks
+and depth limit. Append newly reached translation units in path order for
+each seed to preserve the first stale input reported. If the shared workspace
+fills or a query is incomplete, retry that seed and the remaining seeds
+with the index's individual forward walks.
+<!-- claim: symbol-present shape_graph_walk tools/dev/devloop_hotfork_shape.c -->
+<!-- claim: symbol-present shape_graph_files tools/dev/devloop_hotfork_shape.c -->
+<!-- claim: symbol-present shape_closure_seed tools/dev/devloop_hotfork_shape.c -->
+
 Refuse the story if the index is missing, refresh is refused, or the walk
 is incomplete. Keep up to eight complete path lists of at most 128 KiB each
 in insertion order. Recheck resident objects and their dependencies even
@@ -330,6 +341,11 @@ on hits. Run the story again for every admitted edit.
 Run `make -j8 t-fast-exact ONLY=reflex_runner` to
 check traversal counts, entry isolation, eviction, include, header and depfile
 invalidation, and matching cold and warm story verdicts for the same image.
+Compare the ordered cold and warm paths with a reference walk through a
+96-hop cycle with duplicate definitions. Check that overlapping seeds
+cannot hide a truncated chain.
+<!-- claim: symbol-present rr_graph_parity tests/harness/src/test_reflex_runner.c -->
+<!-- claim: symbol-present rr_graph_depth tests/harness/src/test_reflex_runner.c -->
 <!-- claim: symbol-present t_closure_story tests/harness/src/test_reflex_runner.c -->
 <!-- claim: symbol-present t_closure_reuse tests/harness/src/test_reflex_runner.c -->
 
