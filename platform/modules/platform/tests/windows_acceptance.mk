@@ -109,6 +109,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	wallet_restore_refusal \
 	watcher_lease \
 	watcher_store \
+	win_mem_storage \
 	workpool \
 	z23wallet_headless \
 	zcode_benchmark_executor_refusal
@@ -470,6 +471,21 @@ ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_FLAGS := \
 	-ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_mesh_status_compute_LIBS := \
+	-Wl,--gc-sections -lpsapi -lshell32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_win_mem_storage_SOURCES := \
+	platform/modules/platform/tests/win_mem_storage_windows_acceptance.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/platform/src/allocator_compat.c \
+	platform/modules/platform/src/file_clone.c \
+	platform/modules/platform/src/logical_cpu.c \
+	platform/modules/platform/src/os_proc_mem.c \
+	platform/modules/util/src/cpu_topology.c \
+	platform/modules/util/src/hw_profile.c
+ZCL_WINDOWS_ACCEPTANCE_win_mem_storage_FLAGS := \
+	-DZCL_TESTING -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
+ZCL_WINDOWS_ACCEPTANCE_win_mem_storage_LIBS := \
 	-Wl,--gc-sections -lpsapi -lshell32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_mesh_terminal_hub_key_SOURCES := \
 	tests/harness/src/mesh_terminal_hub_key_windows_acceptance.c \

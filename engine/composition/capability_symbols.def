@@ -1751,6 +1751,10 @@ ZCL_CAPABILITY_SYMBOL("GetTempPathW", CAP_FS_READ,
     "Reads the operator-selected temporary directory path.")
 ZCL_CAPABILITY_SYMBOL("GetVolumeInformationByHandleW", CAP_FS_READ,
     "Reads filesystem and volume properties through an acquired handle.")
+ZCL_CAPABILITY_SYMBOL("GetVolumeNameForVolumeMountPointW", CAP_FS_READ,
+    "Reads the volume GUID beneath a mount point.")
+ZCL_CAPABILITY_SYMBOL("GetVolumePathNameW", CAP_FS_READ,
+    "Resolves the mount point beneath a supplied path.")
 ZCL_CAPABILITY_SYMBOL("MapViewOfFile", CAP_FS_READ, "Windows mmap family.")
 ZCL_CAPABILITY_SYMBOL("ReadDirectoryChangesW", CAP_FS_READ,
     "Observes changes below a directory handle.")
@@ -1805,6 +1809,8 @@ ZCL_CAPABILITY_SYMBOL("pthread_cond_timedwait64", CAP_CLOCK,
     "MinGW timed-wait ABI.")
 
 /* ---- WINDOWS COFF CAP_PRIVILEGE ---- */
+ZCL_CAPABILITY_SYMBOL("DeviceIoControl", CAP_PRIVILEGE,
+    "The device control request and its authority are invisible to nm.")
 ZCL_CAPABILITY_SYMBOL("OpenProcessToken", CAP_PRIVILEGE,
     "Opens the authority token attached to a process.")
 ZCL_CAPABILITY_SYMBOL("SetInformationJobObject", CAP_PRIVILEGE,
@@ -2058,6 +2064,12 @@ ZCL_CAPABILITY_SYMBOL("_assert", CAP_HARMLESS, "Runtime assertion helper.")
 ZCL_CAPABILITY_SYMBOL("_errno", CAP_HARMLESS, "Per-thread errno slot.")
 ZCL_CAPABILITY_SYMBOL("_get_osfhandle", CAP_HARMLESS,
     "Inspects a descriptor already held, like fileno.")
+ZCL_CAPABILITY_SYMBOL("_heapmin", CAP_HARMLESS, "Releases free CRT heap pages.")
+ZCL_CAPABILITY_SYMBOL("GetProcessHeap", CAP_HARMLESS,
+    "Returns the current process's existing heap handle.")
+ZCL_CAPABILITY_SYMBOL("HeapCompact", CAP_HARMLESS, "Compacts a local heap.")
+ZCL_CAPABILITY_SYMBOL("_set_thread_local_invalid_parameter_handler", CAP_HARMLESS,
+    "Sets the current thread's CRT parameter validation callback.")
 ZCL_CAPABILITY_SYMBOL("_gmtime64_s", CAP_HARMLESS,
     "Formats a supplied time value; it does not read the clock.")
 ZCL_CAPABILITY_SYMBOL("_localtime64", CAP_HARMLESS,

@@ -14,7 +14,8 @@
  *   4. Datadir storage rotational flag — stat(datadir).st_dev -> major:minor
  *      -> resolve /sys/dev/block/<maj>:<min> -> if it's a partition (has a
  *      "partition" sibling file) walk up to the parent whole-disk dir ->
- *      read queue/rotational.
+ *      read queue/rotational. Windows queries the volume's seek-penalty
+ *      property after checking that its driver reports a direct storage bus.
  *
  * PORTABILITY AND HONESTY. This profile is published over the wire: peers
  * fetch a node's mesh observation document and compose their own verdict
@@ -23,11 +24,8 @@
  * substitute — a composing peer handles "unknown" correctly and cannot
  * detect an invented value. Concretely: RAM stays 0 when no primitive
  * answers, and the rotational flag's `known` out-parameter stays false
- * wherever the sysfs walk above is unavailable (macOS, Windows, containers,
- * tmpfs, no datadir). The rotational probe itself is written against POSIX
- * (stat + realpath), so it compiles and runs on Darwin — where it finds no
- * /sys and honestly reports unknown — and is compiled out only on Windows,
- * which has neither realpath() nor major()/minor().
+ * wherever the volume query or sysfs walk is unavailable (for example on
+ * macOS, tmpfs, or when there is no datadir).
  *
  * Everything below the probes is pure/allocation-free so the derived
  * tunables and the monotonicity properties they promise are directly
@@ -80,6 +78,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winioctl.h>
+#include <wchar.h>
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -259,30 +259,184 @@ static bool probe_rotational_under(const char *block_root, dev_t dev,
     *out = (buf[0] == '1');
     return true;
 }
+#else
+/* USB bridges, RAID and virtual devices can synthesize a misleading answer.
+ * Generic SCSI can also describe an emulated controller. Allow only buses
+ * whose reported identity is specific enough to use the seek-penalty bit. */
+static bool windows_storage_bus_is_direct(DWORD bus)
+{
+    return bus == BusTypeAta || bus == BusTypeSata ||
+           bus == BusTypeSas || bus == BusTypeNvme;
+}
+
+static bool windows_is_guid_char(size_t index, wchar_t c)
+{
+    if (index == 8 || index == 13 || index == 18 || index == 23)
+        return c == L'-';
+    return c != L'\0' && wcschr(L"0123456789abcdefABCDEF", c) != NULL;
+}
+
+static bool windows_is_drive_root(const wchar_t *path)
+{
+    bool letter = (path[0] >= L'A' && path[0] <= L'Z') ||
+                  (path[0] >= L'a' && path[0] <= L'z');
+    return letter && path[1] == L':' && path[2] == L'\\';
+}
+
+/* Return the first component after an absolute local root. Keep mounted
+ * directory components so GetVolumePathNameW can resolve the actual volume. */
+static const wchar_t *windows_datadir_components(const wchar_t *path)
+{
+    bool extended = wcsncmp(path, L"\\\\?\\", 4) == 0;
+    if (extended) path += 4;
+    if (windows_is_drive_root(path))
+        return path + 3;
+    if (!extended || _wcsnicmp(path, L"Volume{", 7) != 0)
+        return NULL;
+    path += 7;
+    for (size_t i = 0; i < 36; i++) {
+        if (!windows_is_guid_char(i, path[i]))
+            return NULL;
+    }
+    return path[36] == L'}' && path[37] == L'\\' ? path + 38 : NULL;
+}
+
+static bool windows_normalize_datadir(const char *datadir, wchar_t *full_path,
+                                      DWORD capacity)
+{
+    wchar_t path[32768];
+    if (!datadir || !*datadir ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, datadir, -1,
+                             path, sizeof(path) / sizeof(*path)))
+        return false;
+
+    /* GetVolumePathNameW can resolve an unqualified path to the boot volume. */
+    DWORD length = GetFullPathNameW(path, capacity, full_path, NULL);
+    if (!length || length >= capacity) return false;
+    const wchar_t *component = windows_datadir_components(full_path);
+    if (!component) return false;
+    for (; *component; component++)
+        if (*component < L' ' || wcschr(L"<>:\"|?*/", *component)) return false;
+    return true;
+}
+
+static HANDLE windows_datadir_volume(const char *datadir)
+{
+    wchar_t full_path[32768], path[32768], volume[MAX_PATH];
+    if (!windows_normalize_datadir(datadir, full_path,
+                                   sizeof(full_path) / sizeof(*full_path)))
+        return INVALID_HANDLE_VALUE;
+    DWORD attributes = GetFileAttributesW(full_path);
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        !GetVolumePathNameW(full_path, path, sizeof(path) / sizeof(*path)) ||
+        !GetVolumeNameForVolumeMountPointW(path, volume, MAX_PATH))
+        return INVALID_HANDLE_VALUE;
+
+    /* Drop the trailing slash so CreateFileW opens the volume device. */
+    size_t volume_length = wcslen(volume);
+    if (volume_length == 0 || volume[volume_length - 1] != L'\\')
+        return INVALID_HANDLE_VALUE;
+    volume[volume_length - 1] = L'\0';
+    return CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                       OPEN_EXISTING, 0, NULL);
+}
+
+static int windows_storage_parse_bus(const STORAGE_DEVICE_DESCRIPTOR *desc,
+                                     DWORD received)
+{
+    if (received < sizeof(*desc) || desc->Version != sizeof(*desc) ||
+        desc->Size < sizeof(*desc) || desc->Size > received)
+        return -1;
+    return (int)desc->BusType;
+}
+
+static int windows_storage_parse_penalty(const DEVICE_SEEK_PENALTY_DESCRIPTOR *desc,
+                                         DWORD received)
+{
+    if (received < sizeof(*desc) || desc->Version != sizeof(*desc) ||
+        desc->Size < sizeof(*desc) || desc->Size > received ||
+        desc->IncursSeekPenalty > 1)
+        return -1;
+    return desc->IncursSeekPenalty;
+}
+
+static int windows_storage_bus(HANDLE volume)
+{
+    STORAGE_PROPERTY_QUERY query = {
+        .PropertyId = StorageDeviceProperty, .QueryType = PropertyStandardQuery,
+    };
+    union {
+        STORAGE_DEVICE_DESCRIPTOR descriptor;
+        unsigned char bytes[1024];
+    } data = {0};
+    DWORD received = 0;
+    if (!DeviceIoControl(volume, IOCTL_STORAGE_QUERY_PROPERTY, &query,
+                         sizeof(query), &data, sizeof(data), &received, NULL) ||
+        received > sizeof(data))
+        return -1;
+    return windows_storage_parse_bus(&data.descriptor, received);
+}
+
+static int windows_storage_seek_penalty(HANDLE volume)
+{
+    STORAGE_PROPERTY_QUERY query = {
+        .PropertyId = StorageDeviceSeekPenaltyProperty,
+        .QueryType = PropertyStandardQuery,
+    };
+    DEVICE_SEEK_PENALTY_DESCRIPTOR desc = {0};
+    DWORD received = 0;
+    if (!DeviceIoControl(volume, IOCTL_STORAGE_QUERY_PROPERTY, &query,
+                         sizeof(query), &desc, sizeof(desc), &received, NULL) ||
+        received > sizeof(desc))
+        return -1;
+    return windows_storage_parse_penalty(&desc, received);
+}
+
+static bool windows_storage_rotational(int bus, int penalty, bool *out)
+{
+    bool known = bus >= 0 && windows_storage_bus_is_direct((DWORD)bus) && penalty >= 0;
+    *out = known && penalty != 0;
+    return known;
+}
+
+static bool probe_windows_datadir_rotational(const char *datadir, bool *out)
+{
+    HANDLE volume = windows_datadir_volume(datadir);
+    int bus = -1, penalty = -1;
+    if (volume != INVALID_HANDLE_VALUE) {
+        bus = windows_storage_bus(volume);
+        if (bus >= 0 && windows_storage_bus_is_direct((DWORD)bus))
+            penalty = windows_storage_seek_penalty(volume);
+        CloseHandle(volume);
+    }
+    return windows_storage_rotational(bus, penalty, out);
+}
+
+#ifdef ZCL_TESTING
+bool hw_profile_windows_path_for_testing(const char *datadir, wchar_t *path,
+                                         unsigned long capacity)
+{
+    return windows_normalize_datadir(datadir, path, capacity);
+}
+
+bool hw_profile_windows_storage_for_testing(const void *device, unsigned long device_bytes,
+                                            const void *seek, unsigned long seek_bytes,
+                                            bool *rotational)
+{
+    return windows_storage_rotational(windows_storage_parse_bus(device, device_bytes),
+                                      windows_storage_parse_penalty(seek, seek_bytes),
+                                      rotational);
+}
+#endif
 #endif
 
 static bool probe_datadir_rotational(const char *block_root,
                                      const char *datadir, bool *out)
 {
 #if defined(_WIN32)
-    /* NOT OBSERVABLE with what this module is willing to do, so it reports
-     * unknown --- *out is left untouched and the caller's `rotational_known`
-     * stays false. The Windows answer exists, but only behind a much heavier
-     * path than a stat(): open a handle on the volume (\\.\X:) and issue
-     * DeviceIoControl(IOCTL_STORAGE_QUERY_PROPERTY) with
-     * StorageDeviceSeekPenaltyProperty, reading DEVICE_SEEK_PENALTY_DESCRIPTOR
-     * .IncursSeekPenalty --- and even that is a driver self-report that is
-     * wrong on several USB bridges and on storage behind a RAID or
-     * virtualization layer. Until that is implemented AND measured against
-     * real Windows spindles and SSDs, guessing "not rotational" here would be
-     * a lie with consequences: a peer composing a verdict from this node's
-     * published observation cannot tell an invented flag from an observed
-     * one, and an SSD-shaped assumption is exactly what grades an honest
-     * slow-disk box as failing. Unknown is the correct, composable answer. */
     (void)block_root;
-    (void)datadir;
-    (void)out;
-    return false;
+    return probe_windows_datadir_rotational(datadir, out);
 #else
     if (!block_root || !*block_root || !datadir || !*datadir || !out) return false;
     struct stat st;

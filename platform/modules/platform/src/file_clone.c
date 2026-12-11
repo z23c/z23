@@ -100,8 +100,8 @@ static bool cloned_shape_refused(const struct stat *source,
            source->st_size != destination->st_size;
 }
 
-enum platform_file_clone_result platform_file_clone_fd(int source_fd,
-                                                        int destination_fd)
+static enum platform_file_clone_result clone_fd(int source_fd,
+                                                int destination_fd)
 {
     struct stat source_before, destination_before;
     int inspection_error = 0;
@@ -511,8 +511,8 @@ static enum platform_file_clone_result apple_publish(
     return PLATFORM_FILE_CLONE_CLONED;
 }
 
-enum platform_file_clone_result platform_file_clone_fd(int source_fd,
-                                                        int destination_fd)
+static enum platform_file_clone_result clone_fd(int source_fd,
+                                                int destination_fd)
 {
     struct apple_clone_req req;
     enum platform_file_clone_result failure = PLATFORM_FILE_CLONE_REFUSED;
@@ -520,12 +520,316 @@ enum platform_file_clone_result platform_file_clone_fd(int source_fd,
         return failure;
     return apple_publish(source_fd, destination_fd, &req);
 }
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <winternl.h>
+
+/* MinGW-w64 11.0.1 provides the control code but omits DUPLICATE_EXTENTS_DATA. */
+struct windows_duplicate_extents {
+    HANDLE file;
+    LARGE_INTEGER source_offset;
+    LARGE_INTEGER destination_offset;
+    LARGE_INTEGER byte_count;
+};
+static_assert(offsetof(struct windows_duplicate_extents, source_offset) == 8 &&
+              offsetof(struct windows_duplicate_extents, destination_offset) == 16 &&
+              offsetof(struct windows_duplicate_extents, byte_count) == 24 &&
+              sizeof(struct windows_duplicate_extents) == 32,
+              "DUPLICATE_EXTENTS_DATA ABI");
+
+typedef NTSTATUS (NTAPI *windows_query_file_fn)(
+    HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+typedef NTSTATUS (NTAPI *windows_query_volume_fn)(
+    HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FS_INFORMATION_CLASS);
+
+static enum platform_file_clone_result windows_refused(const char *reason,
+                                                        DWORD error)
+{
+    fprintf(stderr, /* obs-ok:platform-primitive */
+            "[platform] file_clone_fd: %s win32=%lu\n", reason,
+            (unsigned long)error);
+    return PLATFORM_FILE_CLONE_REFUSED;
+}
+
+#if defined(_UCRT)
+/* MinGW declares the handler type but omits the UCRT thread-local setter. */
+_CRTIMP _invalid_parameter_handler __cdecl
+_set_thread_local_invalid_parameter_handler(_invalid_parameter_handler handler);
+
+static void __cdecl windows_ignore_invalid_fd(const wchar_t *, const wchar_t *,
+                                               const wchar_t *, unsigned int,
+                                               uintptr_t)
+{
+}
+#endif
+
+static HANDLE windows_clone_handle(int fd)
+{
+    if (fd < 0) return INVALID_HANDLE_VALUE;
+#if defined(_UCRT)
+    _invalid_parameter_handler previous =
+        _set_thread_local_invalid_parameter_handler(windows_ignore_invalid_fd);
+#endif
+    intptr_t native = _get_osfhandle(fd);
+#if defined(_UCRT)
+    _set_thread_local_invalid_parameter_handler(previous);
+#endif
+    return native == -1 || native == -2 ? INVALID_HANDLE_VALUE : (HANDLE)native;
+}
+
+static bool windows_clone_info(HANDLE file, BY_HANDLE_FILE_INFORMATION *info)
+{
+    return file != INVALID_HANDLE_VALUE && GetFileType(file) == FILE_TYPE_DISK &&
+           GetFileInformationByHandle(file, info) &&
+           !(info->dwFileAttributes &
+             (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+static bool windows_same_file(const BY_HANDLE_FILE_INFORMATION *a,
+                              const BY_HANDLE_FILE_INFORMATION *b)
+{
+    return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber &&
+           a->nFileIndexHigh == b->nFileIndexHigh &&
+           a->nFileIndexLow == b->nFileIndexLow;
+}
+
+static LONGLONG windows_clone_size(const BY_HANDLE_FILE_INFORMATION *info)
+{
+    LARGE_INTEGER size = {.LowPart = info->nFileSizeLow,
+                          .HighPart = (LONG)info->nFileSizeHigh};
+    return size.QuadPart;
+}
+
+static bool windows_clone_source_unchanged(HANDLE source,
+                                            const BY_HANDLE_FILE_INFORMATION *before)
+{
+    BY_HANDLE_FILE_INFORMATION after;
+    return windows_clone_info(source, &after) && windows_same_file(before, &after) &&
+           after.nFileSizeHigh == before->nFileSizeHigh &&
+           after.nFileSizeLow == before->nFileSizeLow &&
+           after.ftLastWriteTime.dwHighDateTime == before->ftLastWriteTime.dwHighDateTime &&
+           after.ftLastWriteTime.dwLowDateTime == before->ftLastWriteTime.dwLowDateTime;
+}
+
+static bool windows_clone_access(HANDLE file, windows_query_file_fn query,
+                                 ACCESS_MASK needed)
+{
+    IO_STATUS_BLOCK status = {0};
+    FILE_ACCESS_INFORMATION access = {0};
+    FILE_MODE_INFORMATION mode = {0};
+    return query(file, &status, &access, sizeof(access), FileAccessInformation) == 0 &&
+           (access.AccessFlags & needed) == needed &&
+           query(file, &status, &mode, sizeof(mode), FileModeInformation) == 0 &&
+           (mode.Mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
+}
+
+static LONGLONG windows_clone_cluster_size(HMODULE ntdll, HANDLE file)
+{
+    FARPROC symbol = GetProcAddress(ntdll, "NtQueryVolumeInformationFile");
+    windows_query_volume_fn query;
+    static_assert(sizeof(query) == sizeof(symbol), "Windows function pointer ABI");
+    memcpy(&query, &symbol, sizeof(query));
+    IO_STATUS_BLOCK status = {0};
+    FILE_FS_SIZE_INFORMATION size = {0};
+    if (!query || query(file, &status, &size, sizeof(size), FileFsSizeInformation) != 0)
+        return 0;
+    uint64_t bytes = (uint64_t)size.SectorsPerAllocationUnit * size.BytesPerSector;
+    return bytes <= INT64_MAX ? (LONGLONG)bytes : 0;
+}
+
+static bool windows_set_clone_size(HANDLE file, LONGLONG size)
+{
+    FILE_END_OF_FILE_INFO eof = {.EndOfFile.QuadPart = size};
+    return SetFileInformationByHandle(file, FileEndOfFileInfo, &eof, sizeof(eof));
+}
+
+static bool windows_clone_destination(HANDLE file,
+                                      const BY_HANDLE_FILE_INFORMATION *before,
+                                      LONGLONG expected_size)
+{
+    BY_HANDLE_FILE_INFORMATION after;
+    return windows_clone_info(file, &after) && windows_same_file(before, &after) &&
+           after.nNumberOfLinks == 1 && windows_clone_size(&after) == expected_size;
+}
+
+static enum platform_file_clone_result windows_clone_failed(
+    HANDLE file, const BY_HANDLE_FILE_INFORMATION *before, const char *reason, DWORD error)
+{
+    BY_HANDLE_FILE_INFORMATION after;
+    if (!windows_clone_info(file, &after) || !windows_same_file(before, &after) ||
+        after.nNumberOfLinks != 1)
+        return windows_refused("destination changed during clone", error);
+    if (windows_clone_size(&after) != 0 &&
+        (!windows_set_clone_size(file, 0) ||
+         !windows_clone_destination(file, before, 0)))
+        return windows_refused("destination rollback failed", GetLastError());
+    if (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+        error == ERROR_NOT_SAME_DEVICE)
+        return PLATFORM_FILE_CLONE_UNAVAILABLE;
+    return windows_refused(reason, error);
+}
+
+typedef bool (*windows_clone_extent_fn)(HANDLE, HANDLE, int64_t, int64_t);
+
+static bool windows_duplicate_extent(HANDLE source, HANDLE destination,
+                                      int64_t offset, int64_t count)
+{
+    struct windows_duplicate_extents extent = {
+        .file = source,
+        .source_offset.QuadPart = offset,
+        .destination_offset.QuadPart = offset,
+        .byte_count.QuadPart = count,
+    };
+    DWORD returned;
+    return DeviceIoControl(destination, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                           &extent, sizeof(extent), NULL, 0, &returned, NULL);
+}
+
+static bool windows_clone_extents(HANDLE source, HANDLE destination,
+                                  LONGLONG extent_size, LONGLONG chunk_size,
+                                  windows_clone_extent_fn duplicate)
+{
+    for (LONGLONG offset = 0; offset < extent_size;) {
+        LONGLONG count = extent_size - offset;
+        if (count > chunk_size) count = chunk_size;
+        if (!duplicate(source, destination, offset, count)) return false;
+        offset += count;
+    }
+    return true;
+}
+
+static enum platform_file_clone_result windows_clone_locked(
+    HANDLE source, HANDLE destination, const BY_HANDLE_FILE_INFORMATION *src,
+    const BY_HANDLE_FILE_INFORMATION *dst, LONGLONG cluster, LONGLONG max_chunk,
+    windows_clone_extent_fn duplicate)
+{
+    if (!windows_clone_source_unchanged(source, src))
+        return PLATFORM_FILE_CLONE_UNAVAILABLE;
+    LONGLONG size = windows_clone_size(src);
+    if (size == 0) return PLATFORM_FILE_CLONE_CLONED;
+    if (cluster <= 0 || cluster > max_chunk || size < 0)
+        return PLATFORM_FILE_CLONE_UNAVAILABLE;
+    LONGLONG padding = (cluster - size % cluster) % cluster;
+    if (size > INT64_MAX - padding) return PLATFORM_FILE_CLONE_UNAVAILABLE;
+
+    /* ReFS requires whole clusters, with the target range already inside EOF.
+     * The last source cluster can extend to its allocation boundary. */
+    LONGLONG rounded = size + padding;
+    if (!windows_clone_destination(destination, dst, 0))
+        return windows_refused("destination changed before cloning", 0);
+    if (!windows_set_clone_size(destination, rounded) ||
+        !windows_clone_extents(source, destination, rounded,
+                              max_chunk - max_chunk % cluster, duplicate) ||
+        (padding != 0 && !windows_set_clone_size(destination, size)))
+        return windows_clone_failed(destination, dst, "clone I/O failed", GetLastError());
+
+    if (!windows_clone_source_unchanged(source, src))
+        return windows_clone_failed(destination, dst, "source changed during clone",
+                                    ERROR_INVALID_DATA);
+    if (!windows_clone_destination(destination, dst, size))
+        return windows_clone_failed(destination, dst, "destination verification failed",
+                                    ERROR_INVALID_DATA);
+    return PLATFORM_FILE_CLONE_CLONED;
+}
+
+static enum platform_file_clone_result windows_clone_supported(
+    HANDLE source, HANDLE destination, const BY_HANDLE_FILE_INFORMATION *src,
+    const BY_HANDLE_FILE_INFORMATION *dst, LONGLONG cluster, LONGLONG max_chunk,
+    windows_clone_extent_fn duplicate)
+{
+    /* Deny write sharing for the entire operation, including writable file
+     * mappings, which bypass byte-range locks. Reopen the file by handle so
+     * the guard and extent requests refer to the original file object. */
+    HANDLE guard = ReOpenFile(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+    if (guard == INVALID_HANDLE_VALUE) return PLATFORM_FILE_CLONE_UNAVAILABLE;
+
+    OVERLAPPED lock = {0};
+    enum platform_file_clone_result result = PLATFORM_FILE_CLONE_UNAVAILABLE;
+    if (LockFileEx(guard, LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &lock)) {
+        result = windows_clone_locked(guard, destination, src, dst, cluster,
+                                      max_chunk, duplicate);
+        if (!UnlockFileEx(guard, 0, MAXDWORD, MAXDWORD, &lock)) {
+            DWORD error = GetLastError();
+            if (result == PLATFORM_FILE_CLONE_CLONED)
+                result = windows_clone_failed(destination, dst, "source unlock failed", error);
+            if (result != PLATFORM_FILE_CLONE_REFUSED)
+                result = windows_refused("source unlock failed", error);
+        }
+    }
+    CloseHandle(guard);
+    return result;
+}
+
+#ifdef ZCL_TESTING
+enum platform_file_clone_result platform_file_clone_windows_for_testing(
+    int source_fd, int destination_fd, windows_clone_extent_fn duplicate)
+{
+    HANDLE source = windows_clone_handle(source_fd);
+    HANDLE destination = windows_clone_handle(destination_fd);
+    BY_HANDLE_FILE_INFORMATION src, dst;
+    if (!windows_clone_info(source, &src) || !windows_clone_info(destination, &dst) ||
+        windows_same_file(&src, &dst) || dst.nNumberOfLinks != 1 ||
+        windows_clone_size(&dst) != 0)
+        return PLATFORM_FILE_CLONE_REFUSED;
+    return windows_clone_supported(source, destination, &src, &dst, 4096, 4096,
+                                   duplicate);
+}
+#endif
+
+static enum platform_file_clone_result clone_fd(int source_fd,
+                                                int destination_fd)
+{
+    HANDLE source = windows_clone_handle(source_fd);
+    HANDLE destination = windows_clone_handle(destination_fd);
+    BY_HANDLE_FILE_INFORMATION src, dst;
+    if (!windows_clone_info(source, &src) || !windows_clone_info(destination, &dst) ||
+        windows_same_file(&src, &dst) || dst.nNumberOfLinks != 1 ||
+        windows_clone_size(&dst) != 0)
+        return windows_refused("descriptor shape refused", 0);
+
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC symbol = ntdll ? GetProcAddress(ntdll, "NtQueryInformationFile") : NULL;
+    windows_query_file_fn query;
+    static_assert(sizeof(query) == sizeof(symbol), "Windows function pointer ABI");
+    memcpy(&query, &symbol, sizeof(query));
+    if (!query || !windows_clone_access(source, query, FILE_READ_DATA) ||
+        !windows_clone_access(destination, query, FILE_WRITE_DATA))
+        return windows_refused("descriptor access mode refused", 0);
+
+    if (src.dwVolumeSerialNumber != dst.dwVolumeSerialNumber)
+        return PLATFORM_FILE_CLONE_UNAVAILABLE;
+    DWORD flags;
+    if (!GetVolumeInformationByHandleW(destination, NULL, 0, NULL, NULL,
+                                       &flags, NULL, 0) ||
+        !(flags & FILE_SUPPORTS_BLOCK_REFCOUNTING))
+        return PLATFORM_FILE_CLONE_UNAVAILABLE;
+    return windows_clone_supported(source, destination, &src, &dst,
+                                   windows_clone_cluster_size(ntdll, destination),
+                                   1024 * 1024 * 1024, windows_duplicate_extent);
+}
 #else
-enum platform_file_clone_result platform_file_clone_fd(int source_fd,
-                                                        int destination_fd)
+static enum platform_file_clone_result clone_fd(int source_fd,
+                                                int destination_fd)
 {
     (void)source_fd;
     (void)destination_fd;
     return PLATFORM_FILE_CLONE_UNAVAILABLE;
 }
 #endif
+
+enum platform_file_clone_result platform_file_clone_fd(int source_fd,
+                                                        int destination_fd)
+{
+    return clone_fd(source_fd, destination_fd);
+}

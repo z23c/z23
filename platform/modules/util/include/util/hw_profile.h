@@ -73,6 +73,15 @@ void hw_profile_reset_for_testing(void);
  * "/sys/dev/block") that the storage-rotational probe resolves
  * major:minor symlinks under. Pass NULL to restore the default. */
 void hw_profile_set_block_root_for_testing(const char *root);
+#if defined(_WIN32)
+/* Exercise local path normalization and decode typed Windows storage query
+ * responses with explicit returned byte counts. */
+bool hw_profile_windows_path_for_testing(const char *datadir, wchar_t *path,
+                                         unsigned long capacity);
+bool hw_profile_windows_storage_for_testing(const void *device, unsigned long device_bytes,
+                                            const void *seek, unsigned long seek_bytes,
+                                            bool *rotational);
+#endif
 #endif
 
 /* ── Queries (call hw_profile_init() internally if not yet probed) ──── */
