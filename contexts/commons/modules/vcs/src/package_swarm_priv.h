@@ -21,6 +21,10 @@
 #include <string.h>
 
 #define SWARM_DL_INFLIGHT_MAX 32u
+#define SWARM_MANIFEST_CHUNK UINT32_MAX
+#define SWARM_US_PER_SECOND UINT64_C(1000000)
+#define SWARM_TIMEOUT_US (VCS_SWARM_REQUEST_TIMEOUT_TICKS * SWARM_US_PER_SECOND)
+#define SWARM_HEDGE_WINDOWS (2u * VCS_SWARM_MAX_PEERS)
 
 enum vcs_swarm_fetch_result vcs_swarm_fetch_internal(
     struct vcs_swarm_engine *engine, const uint8_t package_root[32],
@@ -33,11 +37,18 @@ struct swarm_req {
     uint32_t global_chunk; /* SWARM_MANIFEST_CHUNK for the manifest */
     uint64_t peer;
     uint64_t deadline;
+    uint64_t issued_us;
+    uint64_t predicted_us;
+    uint64_t bytes;
+    void *lease;
+    bool monotonic_timeout;
+    bool speculative;
     struct vcs_package_swarm_object want; /* the exact outstanding WANT */
 };
 
 struct swarm_tombstone {
     uint64_t id;
+    uint64_t peer;
     bool fulfilled; /* fulfilled: replay offence; cancelled: quiet drop */
     /* Only timeout tombstones retain a bounded, exact chunk request.
      * used marks grace eligibility, not an in-flight request slot. */
@@ -58,10 +69,16 @@ struct swarm_download {
     uint8_t *have;           /* verified-present bitmap */
     uint64_t *peer_failed;   /* per-chunk bitmask of failed peer slots */
     uint32_t *chunk_attempts;
+    uint8_t *hedged;          /* one speculative assignment per plan chunk */
+    bool scheduled;
+    struct vcs_swarm_object_schedule schedule;
+    struct vcs_swarm_chunk_schedule overrides[VCS_SWARM_MAX_SCHEDULED_CHUNKS];
+    size_t override_count;
     uint64_t chunk_timeouts, chunk_invalid;
     bool exhausted_chunk_known;
     uint32_t exhausted_chunk, exhausted_attempts;
     uint32_t have_count;
+    uint32_t inflight;
     uint64_t manifest_failed_mask; /* peer slots that served a bad manifest */
     uint32_t manifest_attempts;
     struct swarm_req reqs[SWARM_DL_INFLIGHT_MAX];
@@ -120,6 +137,9 @@ struct swarm_peer {
     size_t ann_ring_pos;
     size_t ann_ring_count;
     uint32_t inflight;
+    uint64_t queued_bytes, queued_chunk_bytes;
+    uint64_t service_rtt_us, goodput_bps;
+    uint64_t timeout_penalty_us, last_timeout_us;
     uint64_t burst_start;
     uint32_t burst_count;
     uint64_t announce_start;
@@ -145,8 +165,15 @@ struct swarm_peer {
 
 struct swarm_outbound {
     uint64_t peer;
+    uint64_t want_id;
     uint8_t len;
     uint8_t bytes[VCS_SWARM_OUTBOUND_FRAME_MAX];
+};
+
+struct swarm_retired_request {
+    uint64_t id, peer;
+    uint8_t root[32];
+    bool fulfilled;
 };
 
 /* Direct-mapped public-hosting verdict cache. One announce sweep touches
@@ -174,6 +201,13 @@ struct swarm_served_receipt {
     uint64_t at;
 };
 
+struct swarm_hedge_window {
+    uint64_t window;
+    uint64_t verified_bytes, hedge_bytes;
+    uint8_t key[33];
+    bool used;
+};
+
 struct vcs_swarm_engine {
     pthread_mutex_t lock;
     struct vcs_package_store *store; /* borrowed */
@@ -183,13 +217,20 @@ struct vcs_swarm_engine {
     vcs_swarm_score_fn score_fn;
     void *score_ctx;
     struct swarm_peer peers[VCS_SWARM_MAX_PEERS];
+    struct swarm_hedge_window hedge_windows[SWARM_HEDGE_WINDOWS];
     struct swarm_download dls[VCS_SWARM_MAX_DOWNLOADS];
     uint64_t next_request_id;
     struct swarm_outbound outq[VCS_SWARM_OUTBOUND_MAX];
-    size_t outq_pos;
     size_t outq_count;
+    uint32_t inflight;
     uint64_t last_tick;
     bool ticked;
+    uint64_t monotonic_us, last_tick_us;
+    struct package_swarm_budget_ops budget;
+    void *budget_ctx;
+    unsigned bulk_deficit;
+    struct swarm_retired_request retired[VCS_SWARM_GLOBAL_INFLIGHT_MAX * 4u];
+    size_t retired_pos;
     /* Touched only by the tick: the disk generation whose catalog refresh was
      * last refused and when, so a persistent refusal is retried once a minute
      * (or as soon as the disk moves again) instead of on every tick. */
@@ -263,6 +304,9 @@ static inline enum vcs_swarm_fetch_result vcs_swarm_cached_fetch_result(
 
 /* Lock held. Implemented in package_swarm_node.c. */
 bool peer_advertises(const struct swarm_peer *peer, const uint8_t root[32]);
+int vcs_swarm_peer_slot(const struct vcs_swarm_engine *engine, uint64_t peer);
+bool vcs_swarm_peer_offers_download(const struct swarm_download *dl,
+                          const struct swarm_peer *peer);
 uint32_t advertisers_of(const struct vcs_swarm_engine *engine,
                         const struct swarm_download *dl);
 bool vcs_swarm_queue_frame(struct vcs_swarm_engine *engine, uint64_t peer,
@@ -279,21 +323,47 @@ void vcs_swarm_cancel_outstanding(struct vcs_swarm_engine *engine,
                                   struct swarm_download *dl);
 void vcs_swarm_record_delete_dl(struct vcs_swarm_engine *engine,
                                 const struct swarm_download *dl);
+void vcs_swarm_dl_fail(struct vcs_swarm_engine *engine, struct swarm_download *dl,
+             const char *rule);
+uint32_t vcs_swarm_dl_inflight(const struct swarm_download *dl);
+uint32_t vcs_swarm_global_inflight(const struct vcs_swarm_engine *engine);
+uint64_t vcs_swarm_chunk_len(const struct swarm_download *dl, uint32_t chunk);
+bool vcs_swarm_issue_want(struct vcs_swarm_engine *engine,
+    struct swarm_download *dl, struct swarm_peer *peer, uint32_t chunk,
+    uint64_t now, uint64_t predicted_us, bool timed, bool speculative);
+void vcs_swarm_cancel_request(struct vcs_swarm_engine *engine,
+    struct swarm_download *dl, struct swarm_req *req);
+void vcs_swarm_schedule_locked(struct vcs_swarm_engine *engine, int64_t day,
+                               uint64_t now);
+void vcs_swarm_expire_locked(struct vcs_swarm_engine *engine);
+void vcs_swarm_note_timeout(struct vcs_swarm_engine *engine,
+                            const struct swarm_req *req);
+void vcs_swarm_note_verified(struct vcs_swarm_engine *engine,
+    struct swarm_peer *peer, const struct swarm_req *req, uint64_t bytes);
+bool vcs_swarm_has_request(const struct swarm_download *dl, uint32_t chunk);
+uint64_t vcs_swarm_request_elapsed(const struct vcs_swarm_engine *engine,
+                                   const struct swarm_req *req);
+const struct vcs_swarm_object_schedule *vcs_swarm_chunk_schedule(
+    const struct swarm_download *dl, uint32_t chunk);
+bool vcs_swarm_schedule_expired(const struct vcs_swarm_object_schedule *schedule,
+                                uint64_t monotonic_us);
 
 /* Implemented in package_swarm_download.c: release, reset, and
  * build of a download's manifest-derived coordinate maps. */
 /* Request lifetime helpers; caller holds the engine lock. */
 bool vcs_swarm_bitmap_get(const uint8_t *map, uint32_t bit);
+void vcs_swarm_bitmap_set(uint8_t *map, uint32_t bit);
 bool vcs_swarm_provider_allowed(bool restricted, const uint64_t *allowed,
                                 size_t count, uint64_t peer);
-void vcs_swarm_req_finish(struct vcs_swarm_engine *engine,
+/* Returns true when a live WANT had already left the outbound queue. */
+bool vcs_swarm_req_finish(struct vcs_swarm_engine *engine,
                           struct swarm_download *dl, struct swarm_req *req,
                           bool tombstone, bool fulfilled);
 void vcs_swarm_timeout_grace_clear(struct swarm_download *dl, uint64_t peer);
 struct swarm_tombstone *vcs_swarm_find_tombstone(struct swarm_download *dl, uint64_t id);
 void vcs_swarm_timeouts_locked(struct vcs_swarm_engine *engine, uint64_t now);
 struct swarm_req *vcs_swarm_data_request(struct swarm_download *dl, uint64_t peer,
-                                         uint64_t id, uint64_t now, struct swarm_req *late);
+    uint64_t id, uint64_t now, uint64_t monotonic_us, struct swarm_req *late);
 
 void dl_free_maps(struct swarm_download *dl);
 void dl_reset(struct swarm_download *dl);

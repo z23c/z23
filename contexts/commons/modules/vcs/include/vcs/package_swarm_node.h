@@ -56,8 +56,8 @@
  * is staged), then chunks rarest-first ACROSS downloads (downloads with
  * fewer advertising peers schedule first — package-level announcements
  * carry no per-chunk bitfield, so that is the rarity the wire honestly
- * supports) and spread least-in-flight-first across advertising peers
- * within a download. Per-peer in-flight is bounded
+ * supports). Local playback plans add earliest-deadline scheduling and
+ * adaptive peer selection over the same wire. Per-peer in-flight is bounded
  * (VCS_SWARM_PEER_INFLIGHT_MAX), requests carry distinct nonzero ids
  * with a timeout and bounded attempts (each retry is a FRESH request id
  * — a repeated id is always a replay), cancellation queues CANCEL
@@ -117,10 +117,50 @@
 #define VCS_SWARM_ANNOUNCE_WINDOW_TICKS 3600u /* announce rate: 1 h @1s */
 #define VCS_SWARM_ANNOUNCE_RETRY_TICKS 60u   /* lost-frame membership retry */
 #define VCS_SWARM_RECORD_WIRE_BYTES 59u
+#define VCS_SWARM_MAX_SCHEDULED_CHUNKS 16u
+#define VCS_SWARM_BULK_INTERVAL 4u
+#define VCS_SWARM_HEDGE_WINDOW_US UINT64_C(600000000)
 
 struct vcs_package_store;
 struct vcs_service_book;
 struct vcs_swarm_engine;
+
+/* Optional buffer admission, called under the swarm mutex. The callbacks
+ * must not reenter the swarm. Each successful reserve has one release,
+ * including a successful reservation with a NULL lease. Manifest WANTs
+ * reserve the maximum manifest size because their exact size is unknown. */
+struct package_swarm_budget_ops {
+    bool (*reserve)(void *ctx, uint64_t peer, uint64_t bytes, bool is_timed,
+                    void **lease_out);
+    void (*release)(void *ctx, void *lease);
+};
+
+/* Copy the callback pair (NULL restores no-op admission). Set before
+ * issuing requests. Refuses changes while any request is outstanding.
+ * The caller keeps ctx alive through engine destruction. */
+bool vcs_swarm_engine_set_budget(struct vcs_swarm_engine *engine,
+    const struct package_swarm_budget_ops *ops, void *ctx);
+
+struct vcs_swarm_object_schedule {
+    uint64_t group_id;
+    uint64_t object_id;
+    uint64_t monotonic_deadline_us; /* zero means untimed */
+    uint32_t priority;             /* lower values go first at equal deadlines */
+    bool skippable;                /* false means required, even after deadline */
+};
+
+struct vcs_swarm_chunk_schedule {
+    uint32_t chunk; /* flattened coordinate in verified manifest order */
+    struct vcs_swarm_object_schedule schedule;
+};
+
+struct vcs_swarm_playback_plan {
+    struct vcs_swarm_object_schedule download; /* manifest and default chunks */
+    const struct vcs_swarm_chunk_schedule *chunks; /* optional overrides */
+    size_t chunk_count;
+    const uint64_t *provider_peers; /* optional directed provider set */
+    size_t provider_count;
+};
 
 /* Earned-score lookup for tier resolution (the caller reads the reward
  * ledger; transport pseudo-keys normally resolve to zero). */
@@ -379,6 +419,13 @@ struct vcs_swarm_frame_result vcs_swarm_engine_handle_frame(
     struct vcs_swarm_engine *engine, uint64_t peer, const uint8_t *frame,
     size_t frame_len, int64_t day, uint64_t now);
 
+/* Supply a nonzero monotonic microsecond timestamp from the same clock
+ * for playback admission, tick, ready scheduling and DATA delivery.
+ * The existing now parameter retains its wall-time semantics. */
+struct vcs_swarm_frame_result vcs_swarm_engine_handle_frame_at(
+    struct vcs_swarm_engine *engine, uint64_t peer, const uint8_t *frame,
+    size_t frame_len, int64_t day, uint64_t now, uint64_t monotonic_us);
+
 /* ── operator fetch / cancel ────────────────────────────────────────── */
 
 enum vcs_swarm_fetch_result {
@@ -403,6 +450,16 @@ const char *vcs_swarm_fetch_result_string(enum vcs_swarm_fetch_result r);
 enum vcs_swarm_fetch_result vcs_swarm_engine_fetch(
     struct vcs_swarm_engine *engine, const uint8_t package_root[32],
     int64_t day, uint64_t now);
+
+/* Register a session-local plan and copy its descriptors. An already
+ * active root returns BOUND_NOT_OWNED. An expired skippable download
+ * deadline returns TERMINAL without creating interest. Chunk overrides
+ * may be skipped independently. A skipped object never counts toward
+ * package completeness. Verified CAS objects remain reusable by a later
+ * ordinary fetch, which may also supersede an active playback plan. */
+enum vcs_swarm_fetch_result vcs_swarm_engine_fetch_scheduled(
+    struct vcs_swarm_engine *engine, const uint8_t package_root[32],
+    int64_t day, uint64_t monotonic_us, const struct vcs_swarm_playback_plan *plan);
 
 /* Provider-directed form used by semantic discovery. The root is permanently
  * marked restricted in its resumable record; only these current authenticated
@@ -444,6 +501,8 @@ bool vcs_swarm_engine_cancel(struct vcs_swarm_engine *engine,
  * deadlines and windows are in the caller's tick units. */
 void vcs_swarm_engine_tick(struct vcs_swarm_engine *engine, int64_t day,
                            uint64_t now);
+void vcs_swarm_engine_tick_at(struct vcs_swarm_engine *engine, int64_t day,
+                              uint64_t now, uint64_t monotonic_us);
 
 /* Event-driven scheduler edge. Issues assignments that are ready from facts
  * already held by the engine, but deliberately does NOT advance timeouts,
@@ -451,6 +510,8 @@ void vcs_swarm_engine_tick(struct vcs_swarm_engine *engine, int64_t day,
  * verified DATA frame; repeated calls deduplicate against in-flight requests. */
 void vcs_swarm_engine_schedule_ready(struct vcs_swarm_engine *engine,
                                      int64_t day, uint64_t now);
+void vcs_swarm_engine_schedule_ready_at(struct vcs_swarm_engine *engine,
+    int64_t day, uint64_t now, uint64_t monotonic_us);
 
 /* Pop one queued outbound frame (ANNOUNCE/WANT/CANCEL, bounded
  * VCS_SWARM_OUTBOUND_FRAME_MAX). peer_filter != 0 pops only frames for

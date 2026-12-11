@@ -4,7 +4,8 @@
  * no-credit, never reaches the CAS); unrequested DATA and duplicate-
  * response replay; the honest CANCELLED/peer-drop race; announce-only
  * earning nothing, the announce inventory bound, and the announce-
- * flood rate limit; and the ordinary C23 library shelf announce walk.
+ * flood rate limit; the ordinary C23 library shelf announce walk;
+ * the offence-count disconnect threshold; and blob transfer.
  *
  * Split out of test_zcode_swarm.c (which keeps the includes, the
  * fixture helpers shared across siblings, and the group entry point)
@@ -1087,3 +1088,215 @@ int t_swarm_c23_shelf_announce(void)
     return failures;
 }
 
+
+/* ── disconnect threshold ─────────────────────────────────────────── */
+
+int t_swarm_disconnect_threshold(void)
+{
+    int failures = 0;
+    struct sw_node n;
+    struct sw_pkg p;
+    uint8_t key[33];
+    sw_key(51, key);
+    if (!sw_node_open(&n, "threshold", sw_score_contributor) ||
+        !sw_make_package(&p, 1, 3))
+        return 1;
+    const uint64_t peer = 9001;
+    SW_CHECK("peer add", vcs_swarm_engine_peer_add(n.engine, peer, key));
+    size_t len = 0;
+    const uint8_t *bytes = sw_chunk_bytes(&p, 0, &len);
+    bool flagged = false;
+    for (uint32_t i = 0;
+         i < VCS_POLICY_OFFENCE_DISCONNECT_THRESHOLD + 2; i++) {
+        struct vcs_package_swarm_message data;
+        memset(&data, 0, sizeof(data));
+        data.type = VCS_PACKAGE_SWARM_DATA;
+        data.body.data.object.request_id = 50000 + i;
+        memcpy(data.body.data.object.package_root, p.root, 32);
+        data.body.data.object.object_kind =
+            VCS_PACKAGE_SWARM_OBJECT_CHUNK;
+        data.body.data.object.file_index = 0;
+        data.body.data.object.chunk_index = 0;
+        memcpy(data.body.data.object.expected_hash,
+               p.manifest.files[0].chunk_hashes, 32);
+        data.body.data.bytes = bytes;
+        data.body.data.bytes_len = (uint32_t)len;
+        uint8_t frame[8 + 96 + SW_MAX_FILE];
+        size_t frame_len = 0;
+        vcs_package_swarm_serialize(&data, frame, sizeof(frame),
+                                    &frame_len);
+        struct vcs_swarm_frame_result res =
+            vcs_swarm_engine_handle_frame(n.engine, peer, frame, frame_len,
+                                          SW_DAY, 1);
+        if (res.disconnect_peer)
+            flagged = true;
+    }
+    SW_CHECK("offence threshold flags disconnect", flagged);
+    struct vcs_service_key_totals totals;
+    SW_CHECK("offences accumulated",
+             vcs_service_key_totals(n.book, key, SW_DAY, &totals) &&
+             totals.offence_total >= VCS_POLICY_OFFENCE_DISCONNECT_THRESHOLD);
+    sw_free_package(&p);
+    sw_node_close(&n);
+    test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
+/* ── 11: content-addressed blob over the UNCHANGED swarm wire ─────── */
+
+/* Two real engines, two real stores, zero protocol change: the seeder
+ * puts a blob (a one-file/one-chunk content.v2 package), ANNOUNCEs it
+ * with the existing frame, and the leecher's vcs_blob_fetch_via drives
+ * the frozen WANT(manifest) -> WANT(chunk) -> DATA path to a verified
+ * copy. Nothing here knows a "blob" message exists, because none does. */
+static int blob_case_seed_and_register(struct sw_node *seed,
+                                        struct sw_node *leech,
+                                        uint64_t peer_leech,
+                                        uint64_t peer_seed,
+                                        const uint8_t *key_leech,
+                                        const uint8_t *key_seed,
+                                        uint8_t blob[300], uint8_t root[32])
+{
+    int failures = 0;
+    for (size_t i = 0; i < 300; i++)
+        blob[i] = (uint8_t)(i * 13u + 5u);
+    SW_CHECK("blob: seeder admits the blob",
+             vcs_blob_put_to(seed->store, blob, 300, root) == VCS_BLOB_OK);
+    struct vcs_package_store_status pst;
+    SW_CHECK("blob: seeded package is complete + single chunk",
+             vcs_package_store_package_status(seed->store, root, &pst) &&
+             pst.complete && pst.total_chunks == 1);
+    SW_CHECK("blob: leecher does not have it yet",
+             !vcs_package_store_package_status(leech->store, root, &pst));
+
+    SW_CHECK("blob: peers register on both engines",
+             vcs_swarm_engine_peer_add(seed->engine, peer_leech,
+                                       key_leech) &&
+             vcs_swarm_engine_peer_add(leech->engine, peer_seed, key_seed));
+    return failures;
+}
+
+static int blob_case_announce_and_drain(struct sw_node *seed,
+                                         struct sw_node *leech,
+                                         uint64_t peer_leech,
+                                         uint64_t peer_seed,
+                                         const uint8_t root[32])
+{
+    int failures = 0;
+    /* ANNOUNCE over the existing frame: no new message type. */
+    size_t announced = vcs_blob_announce_via(seed->engine);
+    SW_CHECK("blob: announce queued on the existing wire", announced >= 1);
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t frame_len = 0;
+    uint64_t target = 0;
+    size_t delivered = 0;
+    while (vcs_swarm_engine_next_outbound(seed->engine, peer_leech, &target,
+                                          frame, &frame_len)) {
+        struct vcs_swarm_frame_result r = vcs_swarm_engine_handle_frame(
+            leech->engine, peer_seed, frame, frame_len, SW_DAY, 1);
+        free(r.reply);
+        if (r.penalty == VCS_SWARM_PENALTY_NONE)
+            delivered++;
+    }
+    SW_CHECK("blob: announce accepted unpenalized", delivered >= 1);
+    struct vcs_swarm_peer_info infos[VCS_SWARM_MAX_PEERS];
+    SW_CHECK("blob: leecher sees an advertiser for the root",
+             vcs_swarm_engine_peers_for(leech->engine, root, infos,
+                                        VCS_SWARM_MAX_PEERS) == 1);
+    return failures;
+}
+
+static int blob_case_drive_to_complete(struct sw_node *seed,
+                                        struct sw_node *leech,
+                                        uint64_t peer_leech,
+                                        uint64_t peer_seed,
+                                        const uint8_t root[32])
+{
+    int failures = 0;
+    SW_CHECK("blob: fetch by root accepted",
+             vcs_blob_fetch_via(leech->engine, root, SW_DAY, 2) ==
+                 VCS_BLOB_OK);
+
+    /* Drive: leecher WANT -> seeder engine DATA reply -> leecher. */
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t frame_len = 0;
+    uint64_t target = 0;
+    bool complete = false;
+    for (int round = 0; round < 32 && !complete; round++) {
+        vcs_swarm_engine_tick(leech->engine, SW_DAY, (uint64_t)(round + 3));
+        while (vcs_swarm_engine_next_outbound(leech->engine, peer_seed,
+                                              &target, frame, &frame_len)) {
+            struct vcs_swarm_frame_result served =
+                vcs_swarm_engine_handle_frame(seed->engine, peer_leech,
+                                              frame, frame_len, SW_DAY,
+                                              (uint64_t)(round + 3));
+            if (served.reply && served.reply_len > 0) {
+                struct vcs_swarm_frame_result got =
+                    vcs_swarm_engine_handle_frame(
+                        leech->engine, peer_seed, served.reply,
+                        served.reply_len, SW_DAY, (uint64_t)(round + 3));
+                free(got.reply);
+            }
+            free(served.reply);
+        }
+        struct vcs_swarm_download_status ds;
+        if (vcs_swarm_engine_download_status(leech->engine, root, &ds) &&
+            ds.state == VCS_SWARM_DL_COMPLETE)
+            complete = true;
+    }
+    SW_CHECK("blob: download completes over the unchanged wire", complete);
+    return failures;
+}
+
+static int blob_case_verify_bytes(struct sw_node *leech,
+                                   const uint8_t root[32],
+                                   const uint8_t blob[300])
+{
+    int failures = 0;
+    uint8_t out[300];
+    size_t out_len = 0;
+    memset(out, 0, sizeof(out));
+    SW_CHECK("blob: leecher reads back the exact bytes",
+             vcs_blob_get_from(leech->store, root, out, sizeof(out),
+                               &out_len) == VCS_BLOB_OK &&
+             out_len == 300 &&
+             memcmp(out, blob, 300) == 0);
+    uint8_t rederived[32];
+    SW_CHECK("blob: transferred bytes re-derive the same root",
+             vcs_blob_root(out, out_len, rederived) &&
+             memcmp(rederived, root, 32) == 0);
+    return failures;
+}
+
+int t_swarm_blob_transfer(void)
+{
+    int failures = 0;
+    struct sw_node seed, leech;
+    const uint64_t peer_leech = 7;  /* leecher's handle on the seeder */
+    const uint64_t peer_seed = 9;   /* seeder's handle on the leecher */
+    uint8_t key_leech[33], key_seed[33];
+    sw_key(71, key_leech);
+    sw_key(72, key_seed);
+    if (!sw_node_open(&seed, "blobseed", sw_score_contributor) ||
+        !sw_node_open(&leech, "blobleech", sw_score_contributor)) {
+        printf("  zcode_swarm: blob fixture nodes... FAIL\n");
+        return failures + 1;
+    }
+
+    uint8_t blob[300];
+    uint8_t root[32];
+    failures += blob_case_seed_and_register(&seed, &leech, peer_leech,
+                                            peer_seed, key_leech, key_seed,
+                                            blob, root);
+    failures += blob_case_announce_and_drain(&seed, &leech, peer_leech,
+                                             peer_seed, root);
+    failures += blob_case_drive_to_complete(&seed, &leech, peer_leech,
+                                            peer_seed, root);
+    failures += blob_case_verify_bytes(&leech, root, blob);
+
+    sw_node_close(&seed);
+    sw_node_close(&leech);
+    test_rm_rf_recursive(seed.datadir);
+    test_rm_rf_recursive(leech.datadir);
+    return failures;
+}

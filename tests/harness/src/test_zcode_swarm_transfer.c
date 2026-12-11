@@ -3,8 +3,7 @@
  * rarest-first, per-peer in-flight bound, multi-peer spread), timeout
  * retry with a fresh request id, disconnect requeue, resume after
  * restart from CAS presence, serving inbound WANTs with upload credit
- * and burst/allowance limits, the offence-count disconnect threshold,
- * and blob transfer (vcs/blob_store.h) over the unchanged swarm wire.
+ * and burst/allowance limits, and playback scheduling.
  *
  * Split out of test_zcode_swarm.c (which keeps the includes, the
  * fixture helpers shared across siblings, and the group entry point)
@@ -18,7 +17,6 @@
 #include "base/serialize_le.h"
 #include "command/native_command.h"
 #include "config/boot_zcode_dht.h"
-#include "vcs/blob_store.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_public_shape.h"
 #include "vcs/package_release.h"
@@ -48,6 +46,9 @@
 #include "test/test_zcode_swarm_priv.h"
 
 /* ── 6: scheduler shape + end-to-end ──────────────────────────────── */
+static int playback_scheduler_case(void);
+static int playback_wrong_kind_case(void);
+static int playback_reconnect_case(void);
 
 static int scheduler_case_rarest_first_order(struct sw_node *n,
                                               struct sw_pkg *common,
@@ -177,6 +178,9 @@ int t_swarm_scheduler_order(void)
 
     failures += scheduler_case_rarest_first_order(&n, &common, &rare, d);
     scheduler_case_drive_to_complete(&n, a, b, c, d, &common, &rare);
+    failures += playback_scheduler_case();
+    failures += playback_wrong_kind_case();
+    failures += playback_reconnect_case();
     failures += scheduler_case_verify_complete(&n, &common, &rare, k1, k2,
                                                k3);
 
@@ -195,8 +199,16 @@ static struct vcs_swarm_frame_result chunk_answer(struct sw_node *n, uint64_t pe
     const struct vcs_package_swarm_object *want, const uint8_t *bytes, size_t len, uint64_t now,
     bool wrong_kind);
 
+static bool chunk_add_provider(struct sw_node *n, const struct sw_pkg *p,
+    uint64_t peer, const uint8_t key[33])
+{
+    if (!vcs_swarm_engine_peer_add(n->engine, peer, key)) return false;
+    sw_announce(n->engine, peer, p);
+    return true;
+}
+
 static bool chunk_final_want(struct sw_node *n, struct sw_pkg *p, uint64_t peer,
-                             struct vcs_package_swarm_object *first,
+                             const uint8_t key[33], struct vcs_package_swarm_object *first,
                              struct vcs_package_swarm_object *last, uint64_t *now, bool mixed)
 {
     struct sw_pump_stats st = {0};
@@ -216,7 +228,10 @@ static bool chunk_final_want(struct sw_node *n, struct sw_pkg *p, uint64_t peer,
         if (mixed && i == 0) {
             size_t len = 0; const uint8_t *bytes = sw_chunk_bytes(p, 0, &len);
             struct vcs_swarm_frame_result r = chunk_answer(n, peer, &want, bytes, len, *now, true);
-            if (r.penalty != VCS_SWARM_PENALTY_INVALID_DATA) return false;
+            /* The retry must come from a fresh session. Share the accounting
+             * key so credit assertions still cover every response. */
+            if (r.penalty != VCS_SWARM_PENALTY_INVALID_DATA ||
+                !chunk_add_provider(n, p, ++peer, key)) return false;
         }
         if (i + 1 < VCS_SWARM_MAX_CHUNK_ATTEMPTS) {
             *now += VCS_SWARM_REQUEST_TIMEOUT_TICKS + 1u;
@@ -320,10 +335,11 @@ static int chunk_final_result(struct sw_node *n, struct sw_pkg *p, uint64_t peer
 {
     int failures = 0;
     struct vcs_package_swarm_object first = {0}, last = {0}; uint64_t now = 0;
-    if (!chunk_final_want(n, p, peer, &first, &last, &now, mixed)) {
+    if (!chunk_final_want(n, p, peer, key, &first, &last, &now, mixed)) {
         SW_CHECK("eighth chunk WANT remains outstanding", false);
         return failures;
     }
+    if (mixed) peer++;
     size_t len = 0; const uint8_t *bytes = sw_chunk_bytes(p, 0, &len);
     if (answer) {
         struct vcs_swarm_frame_result result = chunk_answer(n, peer, &last, bytes, len, now, false);
@@ -363,8 +379,7 @@ static int chunk_final_case(bool answer, bool mixed)
         sw_free_package(&p); sw_node_close(&n); test_rm_rf_recursive(n.datadir); return 1;
     }
     const uint64_t peer = 5047;
-    bool ready = vcs_swarm_engine_peer_add(n.engine, peer, key);
-    if (ready) sw_announce(n.engine, peer, &p);
+    bool ready = chunk_add_provider(&n, &p, peer, key);
     ready = ready && vcs_swarm_engine_fetch(n.engine, p.root, SW_DAY, 1) == VCS_SWARM_FETCH_OK;
     if (ready) failures += chunk_final_result(&n, &p, peer, key, answer, mixed);
     else failures++;
@@ -390,6 +405,7 @@ static bool chunk_retire_requests(struct sw_node *n, struct sw_pkg *p, uint64_t 
         } else {
             struct vcs_swarm_frame_result r = chunk_answer(n, peer, &want, bytes, len, now + 1u, true);
             if (r.penalty != VCS_SWARM_PENALTY_INVALID_DATA) return false;
+            if (i + 1 < count && !chunk_add_provider(n, p, ++peer, key)) return false;
         }
     }
     return true;
@@ -429,8 +445,7 @@ static int chunk_retired_case(bool disconnect)
     if (!sw_make_package(&p, 1, 62)) {
         sw_free_package(&p); sw_node_close(&n); test_rm_rf_recursive(n.datadir); return 1;
     }
-    bool ready = vcs_swarm_engine_peer_add(n.engine, peer, key);
-    if (ready) sw_announce(n.engine, peer, &p);
+    bool ready = chunk_add_provider(&n, &p, peer, key);
     ready = ready && vcs_swarm_engine_fetch(n.engine, p.root, SW_DAY, 1) == VCS_SWARM_FETCH_OK;
     struct sw_pump_stats st = {0};
     if (ready) { vcs_swarm_engine_tick(n.engine, SW_DAY, 2); sw_pump(&n, peer, &p, SW_SERVE_HONEST, false, 2, &st); }
@@ -1066,214 +1081,408 @@ int t_swarm_serving_and_allowance(void)
     return failures;
 }
 
-/* ── disconnect threshold ─────────────────────────────────────────── */
+struct playback_budget {
+    bool deny;
+    uint64_t deny_peer;
+    bool leases[VCS_SWARM_GLOBAL_INFLIGHT_MAX];
+    unsigned held, reserved, released, denied, timed, errors;
+};
 
-int t_swarm_disconnect_threshold(void)
+static bool playback_reserve(void *ctx, uint64_t peer, uint64_t bytes,
+                             bool timed, void **lease)
 {
-    int failures = 0;
-    struct sw_node n;
-    struct sw_pkg p;
-    uint8_t key[33];
-    sw_key(51, key);
-    if (!sw_node_open(&n, "threshold", sw_score_contributor) ||
-        !sw_make_package(&p, 1, 3))
-        return 1;
-    const uint64_t peer = 9001;
-    SW_CHECK("peer add", vcs_swarm_engine_peer_add(n.engine, peer, key));
+    struct playback_budget *budget = ctx;
+    if (budget->deny || peer == budget->deny_peer) {
+        budget->denied++;
+        return false;
+    }
+    if (!peer || !bytes) budget->errors++;
+    for (size_t i = 0; i < VCS_SWARM_GLOBAL_INFLIGHT_MAX; i++) {
+        if (budget->leases[i]) continue;
+        budget->leases[i] = true;
+        *lease = &budget->leases[i];
+        budget->held++;
+        budget->reserved++;
+        if (timed) budget->timed++;
+        return true;
+    }
+    return false;
+}
+
+static void playback_release(void *ctx, void *lease)
+{
+    struct playback_budget *budget = ctx;
+    bool *held = lease;
+    if (!held || !*held) {
+        budget->errors++;
+        return;
+    }
+    *held = false;
+    budget->held--;
+    budget->released++;
+}
+
+static bool playback_pop(struct sw_node *node, uint64_t *peer,
+                         struct vcs_package_swarm_message *msg)
+{
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
     size_t len = 0;
-    const uint8_t *bytes = sw_chunk_bytes(&p, 0, &len);
-    bool flagged = false;
-    for (uint32_t i = 0;
-         i < VCS_POLICY_OFFENCE_DISCONNECT_THRESHOLD + 2; i++) {
-        struct vcs_package_swarm_message data;
-        memset(&data, 0, sizeof(data));
-        data.type = VCS_PACKAGE_SWARM_DATA;
-        data.body.data.object.request_id = 50000 + i;
-        memcpy(data.body.data.object.package_root, p.root, 32);
-        data.body.data.object.object_kind =
-            VCS_PACKAGE_SWARM_OBJECT_CHUNK;
-        data.body.data.object.file_index = 0;
-        data.body.data.object.chunk_index = 0;
-        memcpy(data.body.data.object.expected_hash,
-               p.manifest.files[0].chunk_hashes, 32);
-        data.body.data.bytes = bytes;
-        data.body.data.bytes_len = (uint32_t)len;
-        uint8_t frame[8 + 96 + SW_MAX_FILE];
-        size_t frame_len = 0;
-        vcs_package_swarm_serialize(&data, frame, sizeof(frame),
-                                    &frame_len);
-        struct vcs_swarm_frame_result res =
-            vcs_swarm_engine_handle_frame(n.engine, peer, frame, frame_len,
-                                          SW_DAY, 1);
-        if (res.disconnect_peer)
-            flagged = true;
+    return vcs_swarm_engine_next_outbound(node->engine, 0, peer, frame, &len) &&
+           vcs_package_swarm_parse(frame, len, msg);
+}
+
+static enum vcs_swarm_penalty playback_data(struct sw_node *node, uint64_t peer,
+    const struct sw_pkg *pkg, struct vcs_package_swarm_object object,
+    uint64_t playback_us)
+{
+    size_t len = pkg->wire_len, wire_len = 0;
+    const uint8_t *bytes = pkg->wire;
+    if (object.object_kind == VCS_PACKAGE_SWARM_OBJECT_CHUNK)
+        bytes = sw_chunk_bytes(pkg, object.file_index, &len);
+    struct vcs_package_swarm_message msg = {.type = VCS_PACKAGE_SWARM_DATA};
+    msg.body.data = (struct vcs_package_swarm_data){
+        .object = object, .bytes = bytes, .bytes_len = (uint32_t)len,
+    };
+    uint8_t wire[SW_MAX_FILES * SW_MAX_FILE + 128u];
+    if (!bytes || !vcs_package_swarm_serialize(&msg, wire, sizeof(wire), &wire_len))
+        return VCS_SWARM_PENALTY_MALFORMED;
+    return vcs_swarm_engine_handle_frame_at(
+        node->engine, peer, wire, wire_len, SW_DAY, 42, playback_us).penalty;
+}
+
+static enum vcs_swarm_penalty playback_wrong_kind(struct sw_node *node, uint64_t peer,
+    const struct sw_pkg *pkg, struct vcs_package_swarm_object object, uint64_t now)
+{
+    if (object.object_kind == VCS_PACKAGE_SWARM_OBJECT_MANIFEST) {
+        object.object_kind = VCS_PACKAGE_SWARM_OBJECT_CHUNK;
+        object.file_index = object.chunk_index = 0;
+        memcpy(object.expected_hash, pkg->manifest.files[0].chunk_hashes, 32);
+    } else {
+        object.object_kind = VCS_PACKAGE_SWARM_OBJECT_MANIFEST;
+        object.file_index = object.chunk_index = UINT32_MAX;
+        memset(object.expected_hash, 0, sizeof(object.expected_hash));
     }
-    SW_CHECK("offence threshold flags disconnect", flagged);
-    struct vcs_service_key_totals totals;
-    SW_CHECK("offences accumulated",
-             vcs_service_key_totals(n.book, key, SW_DAY, &totals) &&
-             totals.offence_total >= VCS_POLICY_OFFENCE_DISCONNECT_THRESHOLD);
-    sw_free_package(&p);
-    sw_node_close(&n);
-    test_rm_rf_recursive(n.datadir);
-    return failures;
+    return playback_data(node, peer, pkg, object, now);
 }
 
-/* ── 11: content-addressed blob over the UNCHANGED swarm wire ─────── */
-
-/* Two real engines, two real stores, zero protocol change: the seeder
- * puts a blob (a one-file/one-chunk content.v2 package), ANNOUNCEs it
- * with the existing frame, and the leecher's vcs_blob_fetch_via drives
- * the frozen WANT(manifest) -> WANT(chunk) -> DATA path to a verified
- * copy. Nothing here knows a "blob" message exists, because none does. */
-static int blob_case_seed_and_register(struct sw_node *seed,
-                                        struct sw_node *leech,
-                                        uint64_t peer_leech,
-                                        uint64_t peer_seed,
-                                        const uint8_t *key_leech,
-                                        const uint8_t *key_seed,
-                                        uint8_t blob[300], uint8_t root[32])
+static bool playback_denied(struct sw_node *node, const struct playback_budget *budget)
 {
-    int failures = 0;
-    for (size_t i = 0; i < 300; i++)
-        blob[i] = (uint8_t)(i * 13u + 5u);
-    SW_CHECK("blob: seeder admits the blob",
-             vcs_blob_put_to(seed->store, blob, 300, root) == VCS_BLOB_OK);
-    struct vcs_package_store_status pst;
-    SW_CHECK("blob: seeded package is complete + single chunk",
-             vcs_package_store_package_status(seed->store, root, &pst) &&
-             pst.complete && pst.total_chunks == 1);
-    SW_CHECK("blob: leecher does not have it yet",
-             !vcs_package_store_package_status(leech->store, root, &pst));
-
-    SW_CHECK("blob: peers register on both engines",
-             vcs_swarm_engine_peer_add(seed->engine, peer_leech,
-                                       key_leech) &&
-             vcs_swarm_engine_peer_add(leech->engine, peer_seed, key_seed));
-    return failures;
+    struct vcs_package_swarm_message msg = {0};
+    uint64_t peer = 0;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 1000000);
+    uint8_t roots[2][32], key[33];
+    struct vcs_service_key_totals totals = {0};
+    sw_key(51, key);
+    (void)vcs_service_key_totals(node->book, key, SW_DAY, &totals);
+    return budget->denied && !budget->held && !playback_pop(node, &peer, &msg) &&
+        totals.offence_total == 0 &&
+        vcs_swarm_engine_unadvertised_roots(node->engine, roots, 2) == 0;
 }
-
-static int blob_case_announce_and_drain(struct sw_node *seed,
-                                         struct sw_node *leech,
-                                         uint64_t peer_leech,
-                                         uint64_t peer_seed,
-                                         const uint8_t root[32])
+struct playback_want {
+    struct vcs_package_swarm_object want;
+    uint64_t peer;
+};
+static int playback_order(struct sw_node *node, const struct sw_pkg *media,
+    const struct sw_pkg *bulk, struct playback_want issued[2])
 {
     int failures = 0;
-    /* ANNOUNCE over the existing frame: no new message type. */
-    size_t announced = vcs_blob_announce_via(seed->engine);
-    SW_CHECK("blob: announce queued on the existing wire", announced >= 1);
-    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
-    size_t frame_len = 0;
-    uint64_t target = 0;
-    size_t delivered = 0;
-    while (vcs_swarm_engine_next_outbound(seed->engine, peer_leech, &target,
-                                          frame, &frame_len)) {
-        struct vcs_swarm_frame_result r = vcs_swarm_engine_handle_frame(
-            leech->engine, peer_seed, frame, frame_len, SW_DAY, 1);
-        free(r.reply);
-        if (r.penalty == VCS_SWARM_PENALTY_NONE)
-            delivered++;
+    struct vcs_package_swarm_message msg = {0};
+    uint64_t peer = 0;
+    const uint32_t order[] = {7, 1, 5, 0, 4, 3, 2, 1, 6};
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+        bool is_bulk = i == 3 || i == 7;
+        SW_CHECK("EDF deadline/priority/group/object order with fourth-slot bulk floor",
+            playback_pop(node, &peer, &msg) && msg.type == VCS_PACKAGE_SWARM_WANT &&
+            msg.body.want.file_index == order[i] &&
+            !memcmp(msg.body.want.package_root, is_bulk ? bulk->root : media->root, 32));
+        if (i < 2) issued[i] = (struct playback_want){msg.body.want, peer};
     }
-    SW_CHECK("blob: announce accepted unpenalized", delivered >= 1);
-    struct vcs_swarm_peer_info infos[VCS_SWARM_MAX_PEERS];
-    SW_CHECK("blob: leecher sees an advertiser for the root",
-             vcs_swarm_engine_peers_for(leech->engine, root, infos,
-                                        VCS_SWARM_MAX_PEERS) == 1);
+    SW_CHECK("pre-expired chunk never requested", !playback_pop(node, &peer, &msg));
+    return failures;
+}
+static bool playback_skipped(struct sw_node *node, const struct sw_pkg *media)
+{
+    struct vcs_swarm_download_status status;
+    return vcs_swarm_engine_download_status(node->engine, media->root, &status) &&
+        status.state == VCS_SWARM_DL_FAILED && status.rule &&
+        !strcmp(status.rule, "playback-deadline-skipped") &&
+        status.present_chunks == 1 && status.chunk_timeouts == 0 && status.chunk_invalid == 0;
+}
+static int playback_order_and_expiry(struct sw_node *node, const struct sw_pkg *media,
+    const struct sw_pkg *bulk, struct playback_budget *budget)
+{
+    int failures = 0;
+    struct playback_want issued[2] = {0};
+    struct vcs_package_swarm_message msg;
+    uint64_t peer = 0;
+    SW_CHECK("buffer denial defers without a peer offence or discovery stall",
+        playback_denied(node, budget));
+    budget->deny = false;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 1000000);
+    failures += playback_order(node, media, bulk, issued);
+    SW_CHECK("WANTs hold leases", budget->held == 9 && budget->timed == 7);
+    SW_CHECK("overdue required object commits and releases its lease",
+        playback_data(node, issued[0].peer, media, issued[0].want, 1005000) == VCS_SWARM_PENALTY_NONE &&
+        budget->held == 8);
+    SW_CHECK("DATA at expiry is dropped and sends CANCEL without an offence",
+        playback_data(node, issued[1].peer, media, issued[1].want, 1010000) == VCS_SWARM_PENALTY_NONE &&
+        budget->held == 7 && playback_pop(node, &peer, &msg) &&
+        peer == issued[1].peer && msg.type == VCS_PACKAGE_SWARM_CANCEL &&
+        msg.body.cancel.request_id == issued[1].want.request_id);
+    vcs_swarm_engine_tick_at(node->engine, SW_DAY, 42, 3000000);
+    vcs_swarm_engine_tick_at(node->engine, SW_DAY, 42, 9000000);
+    SW_CHECK("same-wall-second ticks expire playback without consuming retries",
+        budget->held == 2 && playback_skipped(node, media));
     return failures;
 }
 
-static int blob_case_drive_to_complete(struct sw_node *seed,
-                                        struct sw_node *leech,
-                                        uint64_t peer_leech,
-                                        uint64_t peer_seed,
-                                        const uint8_t root[32])
+static bool playback_restart(struct sw_node *node, const struct sw_pkg *media)
+{
+    vcs_swarm_engine_free(node->engine);
+    node->engine = vcs_swarm_engine_create(node->store, node->book, node->zcode_dir,
+                                           sw_score_contributor, NULL);
+    struct vcs_swarm_download_status status;
+    return node->engine && vcs_swarm_engine_active_downloads(node->engine) == 1 &&
+        vcs_swarm_engine_download_status(node->engine, media->root, &status) &&
+        status.state == VCS_SWARM_DL_INACTIVE;
+}
+
+static int playback_scheduler_case(void)
 {
     int failures = 0;
-    SW_CHECK("blob: fetch by root accepted",
-             vcs_blob_fetch_via(leech->engine, root, SW_DAY, 2) ==
-                 VCS_BLOB_OK);
+    struct sw_node node;
+    struct sw_pkg media = {0}, bulk = {0};
+    struct playback_budget budget = {.deny = true};
+    const struct package_swarm_budget_ops ops = {playback_reserve, playback_release};
+    if (!sw_node_open(&node, "playback_edf", sw_score_contributor)) return 1;
+    if (!sw_make_package(&media, 8, 93) || !sw_make_package(&bulk, 2, 94)) {
+        failures++;
+        goto cleanup;
+    }
+    const struct vcs_swarm_chunk_schedule chunks[] = {
+        {0, {.monotonic_deadline_us = 1000000, .skippable = true}},
+        {1, {.monotonic_deadline_us = 1010000, .skippable = true}},
+        {2, {1, 1, 4000000, 1, true}}, {3, {2, 1, 4000000, 0, true}},
+        {4, {1, 3, 4000000, 0, true}}, {5, {1, 2, 4000000, 0, true}},
+        {7, {.monotonic_deadline_us = 1000000}},
+    };
+    struct vcs_swarm_playback_plan plan = {
+        .download = {.monotonic_deadline_us = 1000000, .skippable = true},
+        .chunks = chunks, .chunk_count = sizeof(chunks) / sizeof(chunks[0]),
+    };
+    uint8_t key[33] = {0};
+    for (uint64_t peer = 1; peer <= 4; peer++) {
+        sw_key((uint8_t)(50 + peer), key);
+        SW_CHECK("scripted peer registered", vcs_swarm_engine_peer_add(node.engine, peer, key));
+        sw_announce(node.engine, peer, peer == 4 ? &bulk : &media);
+    }
+    SW_CHECK("inject buffer admission", vcs_swarm_engine_set_budget(node.engine, &ops, &budget));
+    SW_CHECK("expired download admission creates no interest",
+        vcs_swarm_engine_fetch_scheduled(node.engine, media.root, SW_DAY, 1000000, &plan) ==
+        VCS_SWARM_FETCH_TERMINAL && !vcs_swarm_engine_active_downloads(node.engine));
+    plan.download.monotonic_deadline_us = 9000000;
+    SW_CHECK("stage playback manifest and admit bounded plan",
+        vcs_package_store_put_manifest(node.store, media.wire, media.wire_len, NULL) ==
+        VCS_PACKAGE_STORE_OK &&
+        vcs_swarm_engine_fetch_scheduled(node.engine, media.root, SW_DAY, 1000000, &plan) ==
+        VCS_SWARM_FETCH_OK);
+    SW_CHECK("admit competing untimed fetch",
+        vcs_package_store_put_manifest(node.store, bulk.wire, bulk.wire_len, NULL) ==
+        VCS_PACKAGE_STORE_OK &&
+        vcs_swarm_engine_fetch(node.engine, bulk.root, SW_DAY, 42) == VCS_SWARM_FETCH_OK);
+    failures += playback_order_and_expiry(&node, &media, &bulk, &budget);
+    vcs_swarm_engine_peer_drop(node.engine, 4);
+    SW_CHECK("disconnect releases the remaining leases", !budget.held);
+    SW_CHECK("bulk peer reconnects", vcs_swarm_engine_peer_add(node.engine, 4, key));
+    sw_announce(node.engine, 4, &bulk);
+    vcs_swarm_engine_schedule_ready_at(node.engine, SW_DAY, 42, 9000001);
+    SW_CHECK("operator cancel releases the requeued leases", budget.held == 2 &&
+        vcs_swarm_engine_cancel(node.engine, bulk.root, 42) && !budget.held);
+    SW_CHECK("bulk fetch can restart after cancel",
+        vcs_swarm_engine_fetch(node.engine, bulk.root, SW_DAY, 42) == VCS_SWARM_FETCH_OK);
+    vcs_swarm_engine_schedule_ready_at(node.engine, SW_DAY, 42, 9000002);
+    SW_CHECK("teardown begins with live leases", budget.held == 2);
+    SW_CHECK("restart resumes only the ordinary durable fetch",
+        playback_restart(&node, &media) && !budget.held);
+cleanup:
+    sw_free_package(&media);
+    sw_free_package(&bulk);
+    sw_node_close(&node);
+    SW_CHECK("no leaked or double-released leases", !budget.held && !budget.errors &&
+        budget.reserved == budget.released);
+    test_rm_rf_recursive(node.datadir);
+    return failures;
+}
 
-    /* Drive: leecher WANT -> seeder engine DATA reply -> leecher. */
-    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
-    size_t frame_len = 0;
-    uint64_t target = 0;
-    bool complete = false;
-    for (int round = 0; round < 32 && !complete; round++) {
-        vcs_swarm_engine_tick(leech->engine, SW_DAY, (uint64_t)(round + 3));
-        while (vcs_swarm_engine_next_outbound(leech->engine, peer_seed,
-                                              &target, frame, &frame_len)) {
-            struct vcs_swarm_frame_result served =
-                vcs_swarm_engine_handle_frame(seed->engine, peer_leech,
-                                              frame, frame_len, SW_DAY,
-                                              (uint64_t)(round + 3));
-            if (served.reply && served.reply_len > 0) {
-                struct vcs_swarm_frame_result got =
-                    vcs_swarm_engine_handle_frame(
-                        leech->engine, peer_seed, served.reply,
-                        served.reply_len, SW_DAY, (uint64_t)(round + 3));
-                free(got.reply);
-            }
-            free(served.reply);
+static bool playback_add_peer(struct sw_node *node, uint64_t peer, uint8_t identity)
+{
+    uint8_t key[33];
+    sw_key(identity, key);
+    return vcs_swarm_engine_peer_add(node->engine, peer, key);
+}
+
+static bool playback_train(struct sw_node *node, struct sw_pkg *training, uint64_t *bytes)
+{
+    if (!sw_make_package(training, SW_MAX_FILES, 200) ||
+        vcs_package_store_put_manifest(node->store, training->wire, training->wire_len, NULL) !=
+            VCS_PACKAGE_STORE_OK)
+        return false;
+    sw_announce(node->engine, 1, training);
+    if (vcs_swarm_engine_fetch(node->engine, training->root, SW_DAY, 42) != VCS_SWARM_FETCH_OK)
+        return false;
+    uint64_t now = 1000000;
+    for (size_t done = 0; done < training->count;) {
+        struct vcs_package_swarm_object wants[VCS_SWARM_PEER_INFLIGHT_MAX];
+        vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, now);
+        size_t count = sw_drain_wants(node, 1, wants, VCS_SWARM_PEER_INFLIGHT_MAX);
+        if (!count) return false;
+        for (size_t i = 0; i < count; i++) {
+            if (playback_data(node, 1, training, wants[i], now + 2000) != VCS_SWARM_PENALTY_NONE)
+                return false;
+            *bytes += training->lens[wants[i].file_index];
         }
-        struct vcs_swarm_download_status ds;
-        if (vcs_swarm_engine_download_status(leech->engine, root, &ds) &&
-            ds.state == VCS_SWARM_DL_COMPLETE)
-            complete = true;
+        done += count;
+        now += 4000;
     }
-    SW_CHECK("blob: download completes over the unchanged wire", complete);
+    return true;
+}
+
+static bool playback_start_media(struct sw_node *node, const struct sw_pkg *pkg, uint64_t now)
+{
+    const struct vcs_swarm_playback_plan plan = {
+        .download = {.monotonic_deadline_us = now + 5000000},
+    };
+    return vcs_package_store_put_manifest(node->store, pkg->wire, pkg->wire_len, NULL) ==
+           VCS_PACKAGE_STORE_OK &&
+           vcs_swarm_engine_fetch_scheduled(node->engine, pkg->root, SW_DAY, now, &plan) ==
+           VCS_SWARM_FETCH_OK;
+}
+
+static int playback_wrong_manifest(struct sw_node *node, struct sw_pkg *pkg)
+{
+    int failures = 0;
+    struct vcs_package_swarm_object want;
+    if (!sw_make_package(pkg, 2, 52)) return 1;
+    sw_announce(node->engine, 1, pkg);
+    if (vcs_swarm_engine_fetch(node->engine, pkg->root, SW_DAY, 42) != VCS_SWARM_FETCH_OK)
+        return 1;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 2000000);
+    SW_CHECK("wrong-kind manifest fixture starts with a manifest WANT",
+        sw_drain_wants(node, 1, &want, 1) == 1 &&
+        want.object_kind == VCS_PACKAGE_SWARM_OBJECT_MANIFEST);
+    if (failures) return failures;
+    SW_CHECK("chunk DATA cannot satisfy a manifest WANT",
+        playback_wrong_kind(node, 1, pkg, want, 2002000) == VCS_SWARM_PENALTY_INVALID_DATA);
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 2003000);
+    struct vcs_swarm_download_status status;
+    SW_CHECK("wrong-kind manifest peer is excluded immediately",
+        sw_drain_wants(node, 0, &want, 1) == 0 &&
+        vcs_swarm_engine_download_status(node->engine, pkg->root, &status) &&
+        status.state == VCS_SWARM_DL_FAILED && status.rule && !strcmp(status.rule, "no-serving-peer"));
+    if (failures) (void)vcs_swarm_engine_cancel(node->engine, pkg->root, 42);
     return failures;
 }
 
-static int blob_case_verify_bytes(struct sw_node *leech,
-                                   const uint8_t root[32],
-                                   const uint8_t blob[300])
+static int playback_wrong_chunk(struct sw_node *node, const struct sw_pkg *media,
+    uint64_t credit, struct playback_budget *budget)
 {
     int failures = 0;
-    uint8_t out[300];
-    size_t out_len = 0;
-    memset(out, 0, sizeof(out));
-    SW_CHECK("blob: leecher reads back the exact bytes",
-             vcs_blob_get_from(leech->store, root, out, sizeof(out),
-                               &out_len) == VCS_BLOB_OK &&
-             out_len == 300 &&
-             memcmp(out, blob, 300) == 0);
-    uint8_t rederived[32];
-    SW_CHECK("blob: transferred bytes re-derive the same root",
-             vcs_blob_root(out, out_len, rederived) &&
-             memcmp(rederived, root, 32) == 0);
+    struct vcs_package_swarm_object want;
+    const struct package_swarm_budget_ops ops = {playback_reserve, playback_release};
+    sw_announce(node->engine, 1, media);
+    if (!vcs_swarm_engine_set_budget(node->engine, &ops, budget) ||
+        !playback_start_media(node, media, 3000000)) return 1;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3000000);
+    SW_CHECK("trained peer starts as primary with enough credit to hedge this chunk",
+        sw_drain_wants(node, 1, &want, 1) == 1 && want.file_index == 1 &&
+        media->lens[1] <= credit / 20u);
+    if (failures) return failures;
+    SW_CHECK("manifest DATA cannot satisfy a chunk WANT",
+        playback_wrong_kind(node, 1, media, want, 3002000) == VCS_SWARM_PENALTY_INVALID_DATA);
+    if (!playback_add_peer(node, 2, 42)) return failures + 1;
+    sw_announce(node->engine, 2, media);
+    /* If the scheduler tries peer 1, deny its lease so peer 2 still
+     * becomes primary and the hedge check can run independently. */
+    budget->deny_peer = 1;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3003000);
+    SW_CHECK("wrong-kind chunk peer is excluded from the primary retry",
+        !budget->denied && sw_drain_wants(node, 1, &want, 1) == 0 &&
+        sw_drain_wants(node, 2, &want, 1) == 1 && want.file_index == 1);
+    budget->deny_peer = 0;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3503000);
+    SW_CHECK("wrong-kind chunk peer is excluded from the hedge",
+        sw_drain_wants(node, 1, &want, 1) == 0);
     return failures;
 }
 
-int t_swarm_blob_transfer(void)
+static int playback_wrong_kind_case(void)
 {
     int failures = 0;
-    struct sw_node seed, leech;
-    const uint64_t peer_leech = 7;  /* leecher's handle on the seeder */
-    const uint64_t peer_seed = 9;   /* seeder's handle on the leecher */
-    uint8_t key_leech[33], key_seed[33];
-    sw_key(71, key_leech);
-    sw_key(72, key_seed);
-    if (!sw_node_open(&seed, "blobseed", sw_score_contributor) ||
-        !sw_node_open(&leech, "blobleech", sw_score_contributor)) {
-        printf("  zcode_swarm: blob fixture nodes... FAIL\n");
-        return failures + 1;
+    struct sw_node node;
+    struct sw_pkg training = {0}, manifest = {0}, media = {0};
+    struct playback_budget budget = {0};
+    uint64_t credit = 0;
+    if (!sw_node_open(&node, "playback_wrong_kind", sw_score_contributor)) return 1;
+    if (playback_add_peer(&node, 1, 41) && playback_train(&node, &training, &credit) &&
+        sw_make_package(&media, 2, 51)) {
+        failures += playback_wrong_manifest(&node, &manifest);
+        failures += playback_wrong_chunk(&node, &media, credit, &budget);
+    } else {
+        failures++;
     }
+    sw_free_package(&media);
+    sw_free_package(&manifest);
+    sw_free_package(&training);
+    sw_node_close(&node);
+    test_rm_rf_recursive(node.datadir);
+    return failures;
+}
 
-    uint8_t blob[300];
-    uint8_t root[32];
-    failures += blob_case_seed_and_register(&seed, &leech, peer_leech,
-                                            peer_seed, key_leech, key_seed,
-                                            blob, root);
-    failures += blob_case_announce_and_drain(&seed, &leech, peer_leech,
-                                             peer_seed, root);
-    failures += blob_case_drive_to_complete(&seed, &leech, peer_leech,
-                                            peer_seed, root);
-    failures += blob_case_verify_bytes(&leech, root, blob);
+static int playback_reconnect_hedges(struct sw_node *node, const struct sw_pkg *media, uint64_t credit)
+{
+    int failures = 0;
+    struct vcs_package_swarm_object wants[2];
+    SW_CHECK("reconnect fixture permits either hedge individually, but not both",
+        media->lens[1] <= credit / 20u && media->lens[2] <= credit / 20u &&
+        media->lens[1] + media->lens[2] > credit / 20u);
+    vcs_swarm_engine_peer_drop(node->engine, 1);
+    if (!playback_add_peer(node, 2, 42)) return failures + 1;
+    sw_announce(node->engine, 2, media);
+    if (!playback_start_media(node, media, 3000000)) return failures + 1;
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3000000);
+    SW_CHECK("unanswered primaries are both sent to peer 2",
+        sw_drain_wants(node, 2, wants, 2) == 2 &&
+        wants[0].file_index == 1 && wants[1].file_index == 2);
 
-    sw_node_close(&seed);
-    sw_node_close(&leech);
-    test_rm_rf_recursive(seed.datadir);
-    test_rm_rf_recursive(leech.datadir);
+    if (!playback_add_peer(node, 3, 41)) return failures + 1;
+    sw_announce(node->engine, 3, media);
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3500000);
+    SW_CHECK("verified primary bytes still fund exactly one hedge after reconnect",
+        sw_drain_wants(node, 3, wants, 2) == 1 && wants[0].file_index == 1);
+
+    /* Drop the outstanding hedge before DATA. Its issued bytes still count. */
+    vcs_swarm_engine_peer_drop(node->engine, 3);
+    if (!playback_add_peer(node, 4, 41)) return failures + 1;
+    sw_announce(node->engine, 4, media);
+    vcs_swarm_engine_schedule_ready_at(node->engine, SW_DAY, 42, 3600000);
+    SW_CHECK("reconnecting with a third session ID preserves the charge and cap",
+        sw_drain_wants(node, 4, wants, 2) == 0);
+    return failures;
+}
+
+static int playback_reconnect_case(void)
+{
+    struct sw_node node;
+    struct sw_pkg training = {0}, media = {0};
+    uint64_t credit = 0;
+    if (!sw_node_open(&node, "playback_reconnect", sw_score_contributor)) return 1;
+    int failures = 1;
+    if (playback_add_peer(&node, 1, 41) && playback_train(&node, &training, &credit) &&
+        sw_make_package(&media, 3, 70))
+        failures = playback_reconnect_hedges(&node, &media, credit);
+    sw_free_package(&media);
+    sw_free_package(&training);
+    sw_node_close(&node);
+    test_rm_rf_recursive(node.datadir);
     return failures;
 }

@@ -10085,6 +10085,241 @@ static int zwn_t_hosting_refresh_foreign_writer(
     return failures;
 }
 
+/* Send the existing wire at deterministic microsecond timestamps. Keeping
+ * wall time fixed also exercises subsecond scheduling and retry clocks. */
+static bool zwn_playback_pop(struct zwn_node *node, uint64_t *peer,
+                            struct vcs_package_swarm_message *msg)
+{
+    uint8_t wire[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t len = 0;
+    return vcs_swarm_engine_next_outbound(node->engine, 0, peer, wire, &len) &&
+           vcs_package_swarm_parse(wire, len, msg);
+}
+
+static enum vcs_swarm_penalty zwn_playback_data(struct zwn_node *node,
+    uint64_t peer, const struct zwn_pkg *pkg,
+    const struct vcs_package_swarm_object *want, uint64_t playback_us)
+{
+    bool manifest = want->object_kind == VCS_PACKAGE_SWARM_OBJECT_MANIFEST;
+    if (!manifest && want->file_index >= pkg->count)
+        return VCS_SWARM_PENALTY_MALFORMED;
+    struct vcs_package_swarm_message data = {.type = VCS_PACKAGE_SWARM_DATA};
+    data.body.data = (struct vcs_package_swarm_data){
+        .object = *want,
+        .bytes = manifest ? pkg->wire : pkg->contents[want->file_index],
+        .bytes_len = (uint32_t)(manifest ? pkg->wire_len : pkg->lens[want->file_index]),
+    };
+    uint8_t wire[4096];
+    size_t len = 0;
+    if (!vcs_package_swarm_serialize(&data, wire, sizeof(wire), &len))
+        return VCS_SWARM_PENALTY_MALFORMED;
+    return vcs_swarm_engine_handle_frame_at(
+        node->engine, peer, wire, len, 0, 100, playback_us).penalty;
+}
+
+static bool zwn_playback_train(struct zwn_node *node, uint64_t peer,
+    const struct zwn_pkg *pkg, uint64_t *stamp, uint64_t latency)
+{
+    if (vcs_swarm_engine_fetch_from(node->engine, pkg->root, 0, 100, &peer, 1) !=
+        VCS_SWARM_FETCH_OK) return false;
+    for (unsigned batch = 0; batch < 4; batch++) {
+        uint64_t target = 0;
+        struct vcs_package_swarm_message want;
+        vcs_swarm_engine_schedule_ready_at(node->engine, 0, 100, *stamp);
+        *stamp += latency;
+        while (zwn_playback_pop(node, &target, &want)) {
+            if (want.type != VCS_PACKAGE_SWARM_WANT) continue;
+            if (target != peer || zwn_playback_data(node, peer, pkg,
+                    &want.body.want, *stamp) != VCS_SWARM_PENALTY_NONE)
+                return false;
+        }
+        enum vcs_swarm_download_state state;
+        if (zwn_download_done(node, pkg->root, &state))
+            return state == VCS_SWARM_DL_COMPLETE;
+    }
+    return false;
+}
+
+struct zwn_playback_budget {
+    uint64_t deny_peer;
+    unsigned live, releases, denials;
+};
+
+static bool zwn_playback_reserve(void *ctx, uint64_t peer, uint64_t bytes,
+                                bool timed, void **lease)
+{
+    struct zwn_playback_budget *budget = ctx;
+    if (peer == budget->deny_peer || !timed || !bytes) {
+        budget->denials++;
+        return false;
+    }
+    budget->live++;
+    *lease = NULL; /* A successful reservation may carry a NULL token. */
+    return true;
+}
+
+static void zwn_playback_release(void *ctx, void *lease)
+{
+    struct zwn_playback_budget *budget = ctx;
+    (void)lease;
+    budget->live--;
+    budget->releases++;
+}
+
+static uint64_t zwn_playback_credit(struct zwn_node *node, uint8_t id)
+{
+    uint8_t key[33] = {2, id};
+    struct vcs_service_key_totals totals = {0};
+    return vcs_service_key_totals(node->book, key, 0, &totals)
+        ? totals.verified_bytes_downloaded : 0;
+}
+
+#define ZWN_PLAYBACK_START UINT64_C(5000000)
+
+static bool zwn_playback_expect_want(struct zwn_node *node, uint64_t expected_peer,
+    uint32_t chunk, struct vcs_package_swarm_object *want)
+{
+    uint64_t peer = 0;
+    struct vcs_package_swarm_message msg;
+    if (!zwn_playback_pop(node, &peer, &msg) || peer != expected_peer ||
+        msg.type != VCS_PACKAGE_SWARM_WANT || msg.body.want.file_index != chunk)
+        return false;
+    *want = msg.body.want;
+    return true;
+}
+
+static bool zwn_playback_empty(struct zwn_node *node)
+{
+    uint64_t peer = 0;
+    struct vcs_package_swarm_message msg;
+    return !zwn_playback_pop(node, &peer, &msg);
+}
+
+static bool zwn_playback_primaries(struct zwn_node *node, const struct zwn_pkg *media,
+    struct zwn_playback_budget *budget, struct vcs_package_swarm_object wants[2])
+{
+    const uint64_t providers[] = {1, 2, 3, 4};
+    const struct package_swarm_budget_ops ops = {zwn_playback_reserve, zwn_playback_release};
+    const struct vcs_swarm_playback_plan plan = {
+        .download = {.monotonic_deadline_us = ZWN_PLAYBACK_START + 45000000},
+        .provider_peers = providers, .provider_count = 4,
+    };
+    if (vcs_package_store_put_manifest(node->store, media->wire, media->wire_len, NULL) !=
+        VCS_PACKAGE_STORE_OK || !vcs_swarm_engine_set_budget(node->engine, &ops, budget))
+        return false;
+    if (vcs_swarm_engine_fetch_scheduled(node->engine, media->root, 0,
+            ZWN_PLAYBACK_START, &plan) != VCS_SWARM_FETCH_OK) return false;
+    vcs_swarm_engine_tick_at(node->engine, 0, 100, ZWN_PLAYBACK_START);
+    return zwn_playback_expect_want(node, 1, 1, &wants[0]) &&
+           zwn_playback_expect_want(node, 1, 2, &wants[1]) &&
+           zwn_playback_empty(node) && budget->live == 2;
+}
+
+/* The formerly fast primary goes silent. Denying the alternate's lease
+ * leaves it eligible to hedge when admission reopens on the next edge. */
+static bool zwn_playback_try_hedge(struct zwn_node *node,
+    struct zwn_playback_budget *budget, const struct vcs_package_swarm_object *primary,
+    struct vcs_package_swarm_object *hedge)
+{
+    budget->deny_peer = 2;
+    vcs_swarm_engine_tick_at(node->engine, 0, 100, ZWN_PLAYBACK_START + 500000);
+    if (!budget->denials || budget->live != 2 || !zwn_playback_empty(node)) return false;
+    budget->deny_peer = 0;
+    vcs_swarm_engine_tick_at(node->engine, 0, 100, ZWN_PLAYBACK_START + 501000);
+    return zwn_playback_expect_want(node, 2, primary->file_index, hedge) &&
+           hedge->request_id != primary->request_id && budget->live == 3 &&
+           zwn_playback_empty(node);
+}
+
+static bool zwn_playback_hedge_wins(struct zwn_node *node, const struct zwn_pkg *media,
+    struct zwn_playback_budget *budget, const struct vcs_package_swarm_object *primary,
+    const struct vcs_package_swarm_object *hedge)
+{
+    if (zwn_playback_data(node, 2, media, hedge, ZWN_PLAYBACK_START + 521000) !=
+        VCS_SWARM_PENALTY_NONE || budget->live != 1 || budget->releases != 2)
+        return false;
+    uint64_t peer = 0;
+    struct vcs_package_swarm_message cancel;
+    return zwn_playback_pop(node, &peer, &cancel) && peer == 1 &&
+           cancel.type == VCS_PACKAGE_SWARM_CANCEL &&
+           cancel.body.cancel.request_id == primary->request_id &&
+           zwn_playback_data(node, 1, media, primary, ZWN_PLAYBACK_START + 600000) ==
+               VCS_SWARM_PENALTY_NONE;
+}
+
+static bool zwn_playback_retry(struct zwn_node *node, const struct zwn_pkg *media,
+    struct zwn_playback_budget *budget, const struct vcs_package_swarm_object *primary)
+{
+    /* The cap prevents the second hedge. A real timeout then steers the
+     * primary retry to the verified alternate. */
+    vcs_swarm_engine_tick_at(node->engine, 0, 100, ZWN_PLAYBACK_START + 700000);
+    if (!zwn_playback_empty(node)) return false;
+    vcs_swarm_engine_tick_at(node->engine, 0, 100, ZWN_PLAYBACK_START + 30000000);
+    struct vcs_package_swarm_object retry;
+    return zwn_playback_expect_want(node, 2, 2, &retry) &&
+           retry.request_id != primary->request_id && budget->live == 1 &&
+           zwn_playback_data(node, 2, media, &retry, ZWN_PLAYBACK_START + 30020000) ==
+               VCS_SWARM_PENALTY_NONE && !budget->live && budget->releases == 4;
+}
+
+static bool zwn_playback_complete(struct zwn_node *node, const struct zwn_pkg *media)
+{
+    struct vcs_swarm_download_status status;
+    return vcs_swarm_engine_download_status(node->engine, media->root, &status) &&
+           status.state == VCS_SWARM_DL_COMPLETE && status.chunk_timeouts == 1 &&
+           status.chunk_invalid == 0 && status.requested_objects == 4 &&
+           status.transferred_objects == 2;
+}
+
+static bool zwn_playback_train_peers(struct zwn_node *node, struct zwn_pkg *fast,
+    struct zwn_pkg *alternate, struct zwn_pkg *slow)
+{
+    for (uint8_t id = 1; id <= 4; id++) {
+        uint8_t key[33] = {2, id};
+        if (!vcs_swarm_engine_peer_add(node->engine, id, key)) return false;
+    }
+    if (!zwn_make_package(fast, 2, 2) || !zwn_make_package(alternate, 13, 11) ||
+        !zwn_make_package(slow, 2, 30)) return false;
+    uint64_t stamp = 1000000;
+    return zwn_playback_train(node, 1, fast, &stamp, 2000) &&
+           zwn_playback_train(node, 2, alternate, &stamp, 20000) &&
+           zwn_playback_train(node, 3, slow, &stamp, 500000);
+}
+
+static int zwn_t_playback_slow_tail(const struct chain_params *params)
+{
+    int failures = 0;
+    struct zwn_node node = {0};
+    struct zwn_pkg fast = {0}, alternate = {0}, slow = {0}, media = {0};
+    struct zwn_playback_budget budget = {0};
+    if (!zwn_node_init(&node, "playback_tail", params)) return 1;
+    TEST("verified bimodal peer scores, capped hedge, and exactly-once credit") {
+        ASSERT(zwn_playback_train_peers(&node, &fast, &alternate, &slow));
+        ASSERT(zwn_make_package(&media, 3, 75));
+        uint64_t fast_before = zwn_playback_credit(&node, 1);
+        uint64_t alt_before = zwn_playback_credit(&node, 2);
+        ASSERT(media.lens[1] <= alt_before / 20u && media.lens[2] <= alt_before / 20u &&
+               media.lens[1] + media.lens[2] > alt_before / 20u);
+        struct vcs_package_swarm_object wants[2], hedge;
+        ASSERT(zwn_playback_primaries(&node, &media, &budget, wants));
+        ASSERT(zwn_playback_try_hedge(&node, &budget, &wants[0], &hedge));
+        ASSERT(zwn_playback_hedge_wins(&node, &media, &budget, &wants[0], &hedge));
+        ASSERT(zwn_playback_credit(&node, 1) == fast_before &&
+               zwn_playback_credit(&node, 2) - alt_before == media.lens[1]);
+        ASSERT(zwn_playback_retry(&node, &media, &budget, &wants[1]));
+        ASSERT(zwn_playback_complete(&node, &media) &&
+               zwn_playback_credit(&node, 2) - alt_before == media.lens[1] + media.lens[2]);
+        PASS();
+    } _test_next:
+    zwn_free_package(&media);
+    zwn_free_package(&slow);
+    zwn_free_package(&alternate);
+    zwn_free_package(&fast);
+    zwn_node_free(&node);
+    test_rm_rf_recursive(node.datadir);
+    return failures;
+}
+
 struct zwn_case {
     const char *name;
     int (*run)(const struct chain_params *params);
@@ -10092,6 +10327,7 @@ struct zwn_case {
 };
 #define ZWN_CASE(fn, owner) {#fn, fn, owner}
 static const struct zwn_case g_zwn_cases[] = {
+    ZWN_CASE(zwn_t_playback_slow_tail, 0),
     ZWN_CASE(zwn_t_fixture_abort_reacquire, 4),
     ZWN_CASE(zwn_t_hosting_refresh_foreign_writer, 0),
 #if defined(__linux__) && defined(__x86_64__) && defined(ZCL_TESTING)
@@ -10136,6 +10372,7 @@ static const struct zwn_case g_zwn_cases[] = {
  * table: a row dropped from the table, or a sub-suite added to it without an
  * owner, fails the partition instead of silently going unrun. */
 static const char *const g_zwn_original[] = {
+    "zwn_t_playback_slow_tail",
     "zwn_t_fixture_abort_reacquire", "zwn_t_hosting_refresh_foreign_writer",
     "zwn_t_golden_plain",
 #if defined(__linux__) && defined(__x86_64__) && defined(ZCL_TESTING)

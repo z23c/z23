@@ -2,8 +2,7 @@
  *
  * package_swarm_download — per-download map lifecycle for the slice-12 swarm
  * engine: request timeout lifecycle, lookup, and manifest-derived coordinate maps
- * (file_of, chunk_of, have, peer_failed, chunk_attempts). Moved verbatim
- * out of package_swarm_node.c. */
+ * (file_of, chunk_of, have, peer_failed, chunk_attempts). */
 
 #include "package_swarm_priv.h"
 
@@ -54,11 +53,13 @@ void dl_free_maps(struct swarm_download *dl)
     free(dl->have);
     free(dl->peer_failed);
     free(dl->chunk_attempts);
+    free(dl->hedged);
     dl->file_of = NULL;
     dl->chunk_of = NULL;
     dl->have = NULL;
     dl->peer_failed = NULL;
     dl->chunk_attempts = NULL;
+    dl->hedged = NULL;
     dl->total_chunks = 0;
     dl->have_count = 0;
 }
@@ -75,8 +76,31 @@ static size_t dl_map_slots(const struct swarm_download *dl)
     return dl->total_chunks ? dl->total_chunks : 1;
 }
 
-/* Build the flattened coordinate maps after dl->manifest was loaded.
- * False (logged) on allocation failure. */
+static bool allocate_maps(struct swarm_download *dl)
+{
+    size_t bitmap_bytes = (dl_map_slots(dl) + 7u) / 8u;
+    dl->file_of = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
+                             "vcs_swarm_file_of");
+    dl->chunk_of = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
+                              "vcs_swarm_chunk_of");
+    dl->have = zcl_malloc(bitmap_bytes, "vcs_swarm_have");
+    dl->peer_failed = zcl_malloc(dl_map_slots(dl) * sizeof(uint64_t),
+                                 "vcs_swarm_peer_failed");
+    dl->chunk_attempts = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
+                                    "vcs_swarm_chunk_attempts");
+    if (dl->scheduled)
+        dl->hedged = zcl_malloc(bitmap_bytes, "vcs_swarm_hedged");
+    if (!dl->file_of || !dl->chunk_of || !dl->have || !dl->peer_failed ||
+        !dl->chunk_attempts || (dl->scheduled && !dl->hedged))
+        LOG_FAIL(SWARM_LOG, "download map allocation failed");
+    if (dl->hedged) memset(dl->hedged, 0, bitmap_bytes);
+    memset(dl->have, 0, bitmap_bytes);
+    memset(dl->peer_failed, 0, dl_map_slots(dl) * sizeof(uint64_t));
+    memset(dl->chunk_attempts, 0, dl_map_slots(dl) * sizeof(uint32_t));
+    return true;
+}
+
+/* Build the flattened coordinate maps after dl->manifest was loaded. */
 bool dl_build_maps(struct swarm_download *dl)
 {
     uint64_t total = 0;
@@ -85,23 +109,7 @@ bool dl_build_maps(struct swarm_download *dl)
     if (total > VCS_PACKAGE_MAX_TOTAL_CHUNKS)
         LOG_FAIL(SWARM_LOG, "manifest chunk count over the wire bound");
     dl->total_chunks = (uint32_t)total;
-    size_t bitmap_bytes = ((size_t)dl->total_chunks + 7u) / 8u;
-    dl->file_of = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
-                             "vcs_swarm_file_of");
-    dl->chunk_of = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
-                              "vcs_swarm_chunk_of");
-    dl->have = zcl_malloc(bitmap_bytes ? bitmap_bytes : 1u,
-                          "vcs_swarm_have");
-    dl->peer_failed = zcl_malloc(dl_map_slots(dl) * sizeof(uint64_t),
-                                 "vcs_swarm_peer_failed");
-    dl->chunk_attempts = zcl_malloc(dl_map_slots(dl) * sizeof(uint32_t),
-                                    "vcs_swarm_chunk_attempts");
-    if (!dl->file_of || !dl->chunk_of || !dl->have || !dl->peer_failed ||
-        !dl->chunk_attempts)
-        LOG_FAIL(SWARM_LOG, "download map allocation failed");
-    memset(dl->have, 0, bitmap_bytes ? bitmap_bytes : 1u);
-    memset(dl->peer_failed, 0, dl_map_slots(dl) * sizeof(uint64_t));
-    memset(dl->chunk_attempts, 0, dl_map_slots(dl) * sizeof(uint32_t));
+    if (!allocate_maps(dl)) return false;
     uint32_t g = 0;
     for (size_t i = 0; i < dl->manifest.count; i++)
         for (uint32_t c = 0; c < dl->manifest.files[i].chunk_count; c++) {
@@ -128,6 +136,94 @@ struct swarm_tombstone *vcs_swarm_find_tombstone(struct swarm_download *dl,
     return NULL;
 }
 
+bool vcs_swarm_has_request(const struct swarm_download *dl, uint32_t chunk)
+{
+    for (size_t r = 0; r < SWARM_DL_INFLIGHT_MAX; r++)
+        if (dl->reqs[r].used && dl->reqs[r].global_chunk == chunk)
+            return true;
+    return false;
+}
+
+const struct vcs_swarm_object_schedule *vcs_swarm_chunk_schedule(
+    const struct swarm_download *dl, uint32_t chunk)
+{
+    for (size_t i = 0; i < dl->override_count; i++)
+        if (dl->overrides[i].chunk == chunk) return &dl->overrides[i].schedule;
+    return &dl->schedule;
+}
+
+bool vcs_swarm_schedule_expired(const struct vcs_swarm_object_schedule *schedule,
+                                uint64_t monotonic_us)
+{
+    return schedule->skippable && schedule->monotonic_deadline_us != 0 &&
+        monotonic_us >= schedule->monotonic_deadline_us;
+}
+
+static uint32_t expired_missing(const struct swarm_download *dl, uint64_t now)
+{
+    uint32_t expired = 0;
+    bool default_expired = vcs_swarm_schedule_expired(&dl->schedule, now);
+    if (default_expired) expired = dl->total_chunks - dl->have_count;
+    for (size_t i = 0; i < dl->override_count; i++) {
+        uint32_t g = dl->overrides[i].chunk;
+        if (g >= dl->total_chunks || vcs_swarm_bitmap_get(dl->have, g)) continue;
+        bool skipped = vcs_swarm_schedule_expired(&dl->overrides[i].schedule, now);
+        if (skipped && !default_expired) expired++;
+        if (!skipped && default_expired) expired--;
+    }
+    return expired;
+}
+
+void vcs_swarm_expire_locked(struct vcs_swarm_engine *engine)
+{
+    uint64_t now = engine->monotonic_us;
+    for (size_t i = 0; i < VCS_SWARM_MAX_DOWNLOADS; i++) {
+        struct swarm_download *dl = &engine->dls[i];
+        if (!dl->scheduled) continue;
+        if (dl->state == VCS_SWARM_DL_WANT_MANIFEST) {
+            if (!vcs_swarm_schedule_expired(&dl->schedule, now)) continue;
+        } else if (dl->state == VCS_SWARM_DL_CHUNKS) {
+            uint32_t expired = expired_missing(dl, now);
+            if (!expired) continue;
+            for (size_t r = 0; r < SWARM_DL_INFLIGHT_MAX; r++) {
+                struct swarm_req *req = &dl->reqs[r];
+                if (req->used && vcs_swarm_schedule_expired(
+                    vcs_swarm_chunk_schedule(dl, req->global_chunk), now))
+                    vcs_swarm_cancel_request(engine, dl, req);
+            }
+            if (expired != dl->total_chunks - dl->have_count) continue;
+        } else {
+            continue;
+        }
+        vcs_swarm_cancel_outstanding(engine, dl);
+        dl->state = VCS_SWARM_DL_FAILED;
+        dl->rule = "playback-deadline-skipped";
+    }
+}
+
+static void timeout_request(struct vcs_swarm_engine *engine,
+    struct swarm_download *dl, struct swarm_req *req, uint64_t wall)
+{
+    uint64_t clock = req->monotonic_timeout ? engine->monotonic_us : wall;
+    if (!req->used || clock < req->deadline) return;
+    uint32_t chunk = req->global_chunk;
+    struct swarm_req expired = *req;
+    /* Legacy wall-time callers count a queued WANT toward their existing
+     * retry limit. For playback, an undispatched WANT is local deferral. */
+    if (!vcs_swarm_req_finish(engine, dl, req, true, false) && dl->scheduled)
+        return;
+    vcs_swarm_note_timeout(engine, &expired);
+    if (chunk == SWARM_MANIFEST_CHUNK) {
+        dl->manifest_attempts++;
+        return;
+    }
+    struct swarm_tombstone *t = vcs_swarm_find_tombstone(dl, expired.want.request_id);
+    expired.lease = NULL;
+    if (t) t->expired = expired;
+    if (!vcs_swarm_has_request(dl, chunk)) dl->chunk_attempts[chunk]++;
+    if (dl->chunk_timeouts != UINT64_MAX) ++dl->chunk_timeouts;
+}
+
 void vcs_swarm_timeouts_locked(struct vcs_swarm_engine *engine, uint64_t now)
 {
     for (size_t i = 0; i < VCS_SWARM_MAX_DOWNLOADS; i++) {
@@ -136,22 +232,8 @@ void vcs_swarm_timeouts_locked(struct vcs_swarm_engine *engine, uint64_t now)
             (dl->state != VCS_SWARM_DL_WANT_MANIFEST &&
              dl->state != VCS_SWARM_DL_CHUNKS))
             continue;
-        for (size_t r = 0; r < SWARM_DL_INFLIGHT_MAX; r++) {
-            struct swarm_req *req = &dl->reqs[r];
-            if (!req->used || now < req->deadline)
-                continue;
-            uint32_t g = req->global_chunk;
-            struct swarm_req expired = *req;
-            vcs_swarm_req_finish(engine, dl, req, true, false);
-            if (g == UINT32_MAX)
-                dl->manifest_attempts++;
-            else {
-                struct swarm_tombstone *t = vcs_swarm_find_tombstone(dl, expired.want.request_id);
-                if (t) t->expired = expired;
-                dl->chunk_attempts[g]++;
-                if (dl->chunk_timeouts != UINT64_MAX) ++dl->chunk_timeouts;
-            }
-        }
+        for (size_t r = 0; r < SWARM_DL_INFLIGHT_MAX; r++)
+            timeout_request(engine, dl, &dl->reqs[r], now);
     }
 }
 
@@ -168,7 +250,7 @@ static struct swarm_req *find_outstanding(struct swarm_download *dl,
 /* Retain exact authorization for one retry interval, never revive a
  * canceled session, terminal download, manifest, or already stored chunk. */
 static bool timeout_chunk_request(struct swarm_download *dl, uint64_t peer,
-    uint64_t id, uint64_t now, struct swarm_req *out)
+    uint64_t id, uint64_t now, uint64_t monotonic_us, struct swarm_req *out)
 {
     if (dl->state != VCS_SWARM_DL_CHUNKS || !dl->manifest_loaded ||
         !vcs_swarm_provider_allowed(dl->provider_restricted, dl->provider_peers,
@@ -177,8 +259,11 @@ static bool timeout_chunk_request(struct swarm_download *dl, uint64_t peer,
     if (!t || t->fulfilled || !t->expired.used || t->expired.peer != peer)
         return false;
     const struct swarm_req *r = &t->expired;
-    if (now < r->deadline || now - r->deadline >= VCS_SWARM_REQUEST_TIMEOUT_TICKS ||
-        r->global_chunk >= dl->total_chunks || vcs_swarm_bitmap_get(dl->have, r->global_chunk))
+    uint64_t clock = r->monotonic_timeout ? monotonic_us : now;
+    uint64_t limit = r->monotonic_timeout ? SWARM_TIMEOUT_US : VCS_SWARM_REQUEST_TIMEOUT_TICKS;
+    if (clock < r->deadline || clock - r->deadline >= limit ||
+        r->global_chunk >= dl->total_chunks || vcs_swarm_bitmap_get(dl->have, r->global_chunk) ||
+        vcs_swarm_schedule_expired(vcs_swarm_chunk_schedule(dl, r->global_chunk), monotonic_us))
         return false;
     *out = *r;
     /* The timeout already released its slot and in-flight count. */
@@ -188,10 +273,21 @@ static bool timeout_chunk_request(struct swarm_download *dl, uint64_t peer,
 }
 
 struct swarm_req *vcs_swarm_data_request(struct swarm_download *dl,
-    uint64_t peer, uint64_t id, uint64_t now, struct swarm_req *late)
+    uint64_t peer, uint64_t id, uint64_t now, uint64_t monotonic_us,
+    struct swarm_req *late)
 {
     if (!dl) return NULL;
     struct swarm_req *req = find_outstanding(dl, peer, id);
     if (req) return req;
-    return timeout_chunk_request(dl, peer, id, now, late) ? late : NULL;
+    return timeout_chunk_request(dl, peer, id, now, monotonic_us, late) ? late : NULL;
+}
+/* The exact byte length of chunk g (the final chunk of a file may be
+ * short). */
+uint64_t vcs_swarm_chunk_len(const struct swarm_download *dl, uint32_t g)
+{
+    const struct vcs_package_file *file = &dl->manifest.files[dl->file_of[g]];
+    uint64_t done = (uint64_t)dl->chunk_of[g] * VCS_PACKAGE_CHUNK_BYTES;
+    uint64_t rest = file->size - done;
+    return rest < VCS_PACKAGE_CHUNK_BYTES ? rest
+                                          : VCS_PACKAGE_CHUNK_BYTES;
 }
