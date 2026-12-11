@@ -103,6 +103,8 @@ bool platform_private_file_replace(struct platform_private_file *file,
 bool platform_private_file_publish_no_clobber(
     struct platform_private_file *file, const char *staging_path,
     const char *destination_path, bool *already_exists);
+/* Windows legacy retirement can close file and return false while the name
+ * remains delete-pending until the last reader closes. */
 bool platform_private_file_retire(struct platform_private_file *file,
                                   const char *path);
 /* Delete exactly the regular file held by `file`, refusing if its identity no

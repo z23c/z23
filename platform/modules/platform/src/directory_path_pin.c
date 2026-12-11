@@ -6,8 +6,6 @@
 #include "platform/windows_path.h"
 #include "private_acl_internal.h"
 #include "base/safe_alloc.h"
-#include <aclapi.h>
-#include <sddl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,38 +19,33 @@ struct path_pin_state {
     HANDLE components[];
 };
 
-static bool path_sid_trusted(PSID sid, PSID user, PSID installer)
-{
-    return EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) ||
-           IsWellKnownSid(sid, WinBuiltinAdministratorsSid) ||
-           (installer && EqualSid(sid, installer));
-}
-
-static bool path_ace_safe(const ACE_HEADER *header, PSID user, PSID installer, DWORD unsafe)
+static bool path_ace_safe(const ACE_HEADER *header, PSID user,
+                          bool allow_installer, DWORD unsafe)
 {
     if (header->AceFlags & INHERIT_ONLY_ACE) return true;
     if (header->AceType == ACCESS_DENIED_ACE_TYPE) return true;
     if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
     const ACCESS_ALLOWED_ACE *ace = (const ACCESS_ALLOWED_ACE *)header;
-    return !(ace->Mask & unsafe) || path_sid_trusted((PSID)&ace->SidStart, user, installer);
+    return !(ace->Mask & unsafe) ||
+           platform_private_acl_path_sid_trusted((PSID)&ace->SidStart, user,
+                                                 allow_installer);
 }
 
-static bool path_acl_safe(HANDLE h, PSID user, PSID installer, bool parent)
+static bool path_acl_safe(HANDLE h, PSID user, bool parent)
 {
     PSID owner = NULL;
     PACL dacl = NULL;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
-    if (GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &owner, NULL, &dacl, NULL, &descriptor) != ERROR_SUCCESS) return false;
+    struct platform_private_acl_snapshot snapshot;
     DWORD unsafe = DELETE | FILE_DELETE_CHILD | WRITE_OWNER | WRITE_DAC | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA |
                    GENERIC_WRITE | GENERIC_ALL;
     if (parent) unsafe |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
-    bool ok = dacl && owner && path_sid_trusted(owner, user, installer);
+    bool ok = platform_private_acl_read(h, &snapshot, &owner, &dacl) &&
+              platform_private_acl_path_sid_trusted(owner, user, !parent);
     for (DWORD i = 0; ok && i < dacl->AceCount; ++i) {
         void *raw = NULL;
-        ok = GetAce(dacl, i, &raw) && path_ace_safe(raw, user, installer, unsafe);
+        ok = GetAce(dacl, i, &raw) && path_ace_safe(raw, user, !parent, unsafe);
     }
-    LocalFree(descriptor);
+    platform_private_acl_release(&snapshot);
     return ok;
 }
 
@@ -63,8 +56,8 @@ static bool path_name_matches(HANDLE h, const wchar_t *path)
                                             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     return count && count < 32768 && wcscmp(actual, path) == 0;
 }
-static bool path_component_add(struct path_pin_state *s, const wchar_t *path, PSID user,
-                               PSID installer, bool parent)
+static bool path_component_add(struct path_pin_state *s, const wchar_t *path,
+                               PSID user, bool parent)
 {
     HANDLE h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
@@ -74,7 +67,7 @@ static bool path_component_add(struct path_pin_state *s, const wchar_t *path, PS
     bool ok = GetFileInformationByHandle(h, &info) &&
               (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
               !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-              path_acl_safe(h, user, parent ? NULL : installer, parent) &&
+              path_acl_safe(h, user, parent) &&
               (!parent || path_name_matches(h, path));
     if (ok) s->components[s->count++] = h;
     else CloseHandle(h);
@@ -92,14 +85,14 @@ void platform_directory_path_pin_close(struct platform_directory_path_pin *pin)
     pin->state = NULL;
 }
 
-static bool path_pin_walk(struct path_pin_state *s, wchar_t *path, PSID user, PSID installer)
+static bool path_pin_walk(struct path_pin_state *s, wchar_t *path, PSID user)
 {
     /* Drive root includes its trailing separator. Open from the root down
      * while each earlier directory remains held without delete sharing. */
     for (wchar_t *end = path + 7; ; ) {
         wchar_t saved = *end;
         *end = 0;
-        bool ok = path_component_add(s, path, user, installer, !saved);
+        bool ok = path_component_add(s, path, user, !saved);
         *end = saved;
         if (!ok || !saved) return ok;
         wchar_t *start = end + (saved == L'\\');
@@ -134,14 +127,8 @@ bool platform_directory_path_pin_parent(const char *canonical_parent,
     s->parent = zcl_malloc(bytes, "directory_pin_parent_name");
     if (!s->parent) { platform_directory_path_pin_close(pin); return false; }
     memcpy(s->parent, path, bytes);
-    struct platform_private_acl acl;
-    PSID installer = NULL;
-    /* NT SERVICE\TrustedInstaller owns the standard system drive root. */
-    bool ok = platform_private_acl_create(&acl) && ConvertStringSidToSidW(
-        L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &installer) &&
-        path_pin_walk(s, path, acl.user->User.Sid, installer);
-    if (installer) LocalFree(installer);
-    platform_private_acl_destroy(&acl);
+    PSID user = platform_private_acl_process_user_sid();
+    bool ok = user && path_pin_walk(s, path, user);
     if (!ok) platform_directory_path_pin_close(pin);
     return ok;
 }

@@ -1802,6 +1802,8 @@ ZCL_CAPABILITY_SYMBOL("SetThreadPriority", CAP_PRIVILEGE,
  * twins above carry the applicable capability. */
 ZCL_CAPABILITY_SYMBOL("AcquireSRWLockExclusive", CAP_HARMLESS, "Local synchronization.")
 ZCL_CAPABILITY_SYMBOL("AcquireSRWLockShared", CAP_HARMLESS, "Local synchronization.")
+ZCL_CAPABILITY_SYMBOL("AddAccessAllowedAce", CAP_HARMLESS,
+    "Adds an ACE to a caller-owned ACL.")
 ZCL_CAPABILITY_SYMBOL("AddVectoredExceptionHandler", CAP_HARMLESS,
     "Installs a handler whose code is already in this image.")
 ZCL_CAPABILITY_SYMBOL("AllocateAndInitializeSid", CAP_HARMLESS,
@@ -1827,6 +1829,7 @@ ZCL_CAPABILITY_SYMBOL("ConvertSidToStringSidW", CAP_HARMLESS, "Identity formatti
 ZCL_CAPABILITY_SYMBOL("ConvertStringSidToSidW", CAP_HARMLESS, "Parses a SID value in memory.")
 ZCL_CAPABILITY_SYMBOL("ConvertStringSecurityDescriptorToSecurityDescriptorW", CAP_HARMLESS,
     "Parses a descriptor into caller-owned memory.")
+ZCL_CAPABILITY_SYMBOL("CopySid", CAP_HARMLESS, "Copies a SID into caller-owned memory.")
 ZCL_CAPABILITY_SYMBOL("CreateBitmap", CAP_HARMLESS, "Local presentation object.")
 ZCL_CAPABILITY_SYMBOL("CreateCompatibleDC", CAP_HARMLESS, "Local presentation object.")
 ZCL_CAPABILITY_SYMBOL("CreateDCW", CAP_HARMLESS, "Local presentation object.")
@@ -1908,6 +1911,7 @@ ZCL_CAPABILITY_SYMBOL("GetModuleHandleW", CAP_HARMLESS,
     "Finds an image already loaded; it loads no new code.")
 ZCL_CAPABILITY_SYMBOL("GetMonitorInfoA", CAP_HARMLESS, "Local display inventory.")
 ZCL_CAPABILITY_SYMBOL("GetMonitorInfoW", CAP_HARMLESS, "Local display inventory.")
+ZCL_CAPABILITY_SYMBOL("GetLengthSid", CAP_HARMLESS, "Reports the size of a supplied SID.")
 ZCL_CAPABILITY_SYMBOL("GetOverlappedResult", CAP_HARMLESS,
     "Observes I/O on a handle already acquired.")
 ZCL_CAPABILITY_SYMBOL("GetProcessWindowStation", CAP_HARMLESS,
@@ -1918,6 +1922,10 @@ ZCL_CAPABILITY_SYMBOL("GetSecurityDescriptorControl", CAP_HARMLESS,
     "Inspects a supplied security descriptor.")
 ZCL_CAPABILITY_SYMBOL("GetSecurityDescriptorDacl", CAP_HARMLESS,
     "Inspects a supplied security descriptor.")
+ZCL_CAPABILITY_SYMBOL("GetSecurityDescriptorOwner", CAP_HARMLESS,
+    "Inspects a supplied security descriptor.")
+ZCL_CAPABILITY_SYMBOL("GetKernelObjectSecurity", CAP_HARMLESS,
+    "Reads security metadata from a handle already acquired.")
 ZCL_CAPABILITY_SYMBOL("GetSecurityInfo", CAP_HARMLESS,
     "Reads security metadata from a handle already acquired.")
 ZCL_CAPABILITY_SYMBOL("GetSidIdentifierAuthority", CAP_HARMLESS, "Inspects a SID.")
@@ -1939,8 +1947,11 @@ ZCL_CAPABILITY_SYMBOL("GlobalFree", CAP_HARMLESS, "Releases process memory.")
 ZCL_CAPABILITY_SYMBOL("GlobalLock", CAP_HARMLESS, "Maps process memory.")
 ZCL_CAPABILITY_SYMBOL("GlobalMemoryStatusEx", CAP_HARMLESS, "Static host inventory.")
 ZCL_CAPABILITY_SYMBOL("GlobalUnlock", CAP_HARMLESS, "Unmaps process memory.")
+ZCL_CAPABILITY_SYMBOL("InitializeAcl", CAP_HARMLESS, "Initializes a caller-owned ACL.")
 ZCL_CAPABILITY_SYMBOL("InitializeConditionVariable", CAP_HARMLESS, "Local synchronization.")
 ZCL_CAPABILITY_SYMBOL("InitializeCriticalSection", CAP_HARMLESS, "Local synchronization.")
+ZCL_CAPABILITY_SYMBOL("InitializeSecurityDescriptor", CAP_HARMLESS,
+    "Initializes a caller-owned security descriptor.")
 ZCL_CAPABILITY_SYMBOL("InitOnceExecuteOnce", CAP_HARMLESS, "Local synchronization.")
 ZCL_CAPABILITY_SYMBOL("IsValidSid", CAP_HARMLESS, "Validates a SID in memory.")
 ZCL_CAPABILITY_SYMBOL("IsWindowVisible", CAP_HARMLESS, "Local window state.")
@@ -1985,6 +1996,12 @@ ZCL_CAPABILITY_SYMBOL("SetEvent", CAP_HARMLESS, "Local synchronization.")
 ZCL_CAPABILITY_SYMBOL("SetFocus", CAP_HARMLESS, "Local window state.")
 ZCL_CAPABILITY_SYMBOL("SetForegroundWindow", CAP_HARMLESS, "Local window state.")
 ZCL_CAPABILITY_SYMBOL("SetLastError", CAP_HARMLESS, "Per-thread error slot.")
+ZCL_CAPABILITY_SYMBOL("SetSecurityDescriptorControl", CAP_HARMLESS,
+    "Sets flags in a caller-owned security descriptor.")
+ZCL_CAPABILITY_SYMBOL("SetSecurityDescriptorDacl", CAP_HARMLESS,
+    "Assigns a DACL to a caller-owned security descriptor.")
+ZCL_CAPABILITY_SYMBOL("SetSecurityDescriptorOwner", CAP_HARMLESS,
+    "Assigns an owner SID to a caller-owned security descriptor.")
 ZCL_CAPABILITY_SYMBOL("SetLayeredWindowAttributes", CAP_HARMLESS, "Local window state.")
 ZCL_CAPABILITY_SYMBOL("SetProcessDPIAware", CAP_HARMLESS, "Local presentation policy.")
 ZCL_CAPABILITY_SYMBOL("SetPropW", CAP_HARMLESS, "Local window state.")

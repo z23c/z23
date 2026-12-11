@@ -1,10 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: Windows-only internal helper shared by private_directory.c and
- * directory_transaction.c — builds the owner+SYSTEM-exclusive security
- * descriptor stamped on a new private directory/file, and validates that an
- * already-open handle's real owner and DACL still match it (no inherited or
- * extra ACEs). Compiles to an empty translation unit on POSIX, where
- * private-ness is enforced by mode bits instead. */
+ * Purpose: Windows-only internal helpers for stamping owner+SYSTEM security
+ * descriptors and validating the owner and DACL on retained handles.
+ * POSIX enforces privacy through mode bits. */
 #ifndef ZCL_PLATFORM_PRIVATE_ACL_INTERNAL_H
 #define ZCL_PLATFORM_PRIVATE_ACL_INTERNAL_H
 
@@ -15,11 +12,26 @@
 #include <windows.h>
 
 struct platform_private_acl {
-    HANDLE token;
-    TOKEN_USER *user;
+    PSID user_sid;
     PSECURITY_DESCRIPTOR descriptor;
 };
 
+struct platform_private_acl_snapshot {
+    alignas(SECURITY_DESCRIPTOR) BYTE storage[512];
+    PSECURITY_DESCRIPTOR descriptor;
+};
+
+bool platform_private_acl_read(HANDLE handle,
+                               struct platform_private_acl_snapshot *snapshot,
+                               PSID *owner, PACL *dacl);
+void platform_private_acl_release(struct platform_private_acl_snapshot *snapshot);
+
+/* Borrowed process-lifetime data. Win32 takes mutable pointer types for
+ * these inputs, but callers must treat the SID and descriptors as read-only. */
+PSID platform_private_acl_process_user_sid(void);
+PSECURITY_DESCRIPTOR platform_private_acl_file_descriptor(void);
+bool platform_private_acl_path_sid_trusted(PSID sid, PSID user,
+                                           bool allow_installer);
 void platform_private_acl_init_empty(struct platform_private_acl *acl);
 bool platform_private_acl_create(struct platform_private_acl *acl);
 void platform_private_acl_destroy(struct platform_private_acl *acl);

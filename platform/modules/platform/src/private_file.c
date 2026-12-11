@@ -34,7 +34,6 @@ static atomic_ulong g_pf_flush_events;
 #endif
 #include <windows.h>
 #include "platform/windows_path.h"
-#include <sddl.h>
 #include "private_acl_internal.h"
 
 static HANDLE pf_handle(const struct platform_private_file *file) {
@@ -73,7 +72,7 @@ static bool pf_wide(const char *utf8, wchar_t out[32768]) {
     wmemcpy(out + 8, plain + 2, (size_t)n - 2);
     return true;
   }
-  if (plain[0] && plain[1] == L':' && (plain[2] == L'\\' || plain[2] == L'/')) {
+  if (plain[0] && plain[1] == L':' && plain[2] == L'\\') {
     if ((size_t)n + 4 >= 32768)
       return false;
     wmemcpy(out, L"\\\\?\\", 4);
@@ -82,36 +81,6 @@ static bool pf_wide(const char *utf8, wchar_t out[32768]) {
   }
   wmemcpy(out, plain, (size_t)n);
   return true;
-}
-
-static PSECURITY_DESCRIPTOR pf_private_descriptor(void) {
-  HANDLE token = NULL;
-  DWORD bytes = 0;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
-    return NULL;
-  (void)GetTokenInformation(token, TokenUser, NULL, 0, &bytes);
-  TOKEN_USER *user = bytes
-      ? zcl_malloc(bytes, "platform-private-file-token-user") : NULL;
-  if (!user || !GetTokenInformation(token, TokenUser, user, bytes, &bytes)) {
-    free(user);
-    CloseHandle(token);
-    return NULL;
-  }
-  LPWSTR sid = NULL;
-  bool sid_ok = ConvertSidToStringSidW(user->User.Sid, &sid) != 0;
-  free(user);
-  CloseHandle(token);
-  if (!sid_ok) return NULL;
-  wchar_t rule[512];
-  int n = swprintf(rule, sizeof(rule) / sizeof(rule[0]),
-                   L"D:P(A;;FA;;;SY)(A;;FA;;;%ls)", sid);
-  LocalFree(sid);
-  PSECURITY_DESCRIPTOR descriptor = NULL;
-  if (n <= 0 || (size_t)n >= sizeof(rule) / sizeof(rule[0]) ||
-      !ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          rule, SDDL_REVISION_1, &descriptor, NULL))
-    return NULL;
-  return descriptor;
 }
 
 void platform_private_file_init(struct platform_private_file *file) {
@@ -126,26 +95,18 @@ static bool pf_open(const char *path, DWORD creation, DWORD share,
   wchar_t wide[32768];
   if (!file || !pf_wide(path, wide))
     return false;
-  PSECURITY_DESCRIPTOR descriptor = NULL;
   SECURITY_ATTRIBUTES security = {.nLength = sizeof(security)};
   if (creation == CREATE_NEW) {
-    descriptor = pf_private_descriptor();
-    if (!descriptor) return false;
-    security.lpSecurityDescriptor = descriptor;
+    security.lpSecurityDescriptor = platform_private_acl_file_descriptor();
+    if (!security.lpSecurityDescriptor) return false;
   }
   HANDLE h = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE,
-                         share, descriptor ? &security : NULL,
+                         share, security.lpSecurityDescriptor ? &security : NULL,
                          creation,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT |
                              FILE_FLAG_OVERLAPPED,
                          NULL);
-  DWORD open_error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-  if (descriptor)
-    LocalFree(descriptor);
-  if (h == INVALID_HANDLE_VALUE) {
-    SetLastError(open_error);
-    return false;
-  }
+  if (h == INVALID_HANDLE_VALUE) return false;
   BY_HANDLE_FILE_INFORMATION info = {0};
   if (!GetFileInformationByHandle(h, &info) ||
       (info.dwFileAttributes &
@@ -376,6 +337,52 @@ bool platform_private_file_mark_executable(struct platform_private_file *f) {
           (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
 }
 
+/* Older Windows headers omit the Ex classes or the Flags union member. */
+#define PF_FILE_RENAME_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)22)
+#define PF_FILE_DISPOSITION_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)21)
+#define PF_RENAME_FLAG_REPLACE_IF_EXISTS 0x00000001u
+#define PF_RENAME_FLAG_POSIX_SEMANTICS 0x00000002u
+#define PF_DISPOSITION_FLAG_DELETE 0x00000001u
+#define PF_DISPOSITION_FLAG_POSIX_SEMANTICS 0x00000002u
+
+struct pf_rename_info_ex {
+  DWORD Flags;
+  HANDLE RootDirectory;
+  DWORD FileNameLength;
+  WCHAR FileName[1];
+};
+
+struct pf_disposition_info_ex {
+  DWORD Flags;
+};
+
+_Static_assert(offsetof(struct pf_rename_info_ex, Flags) ==
+               offsetof(FILE_RENAME_INFO, ReplaceIfExists));
+_Static_assert(offsetof(struct pf_rename_info_ex, RootDirectory) ==
+               offsetof(FILE_RENAME_INFO, RootDirectory));
+_Static_assert(offsetof(struct pf_rename_info_ex, FileNameLength) ==
+               offsetof(FILE_RENAME_INFO, FileNameLength));
+_Static_assert(offsetof(struct pf_rename_info_ex, FileName) ==
+               offsetof(FILE_RENAME_INFO, FileName));
+_Static_assert(sizeof(struct pf_rename_info_ex) == sizeof(FILE_RENAME_INFO));
+_Static_assert(alignof(struct pf_rename_info_ex) == alignof(FILE_RENAME_INFO));
+_Static_assert(sizeof(struct pf_disposition_info_ex) == sizeof(DWORD));
+
+static bool pf_file_info_unsupported(DWORD error) {
+  return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED;
+}
+
+static bool pf_replace_handle(HANDLE handle, struct pf_rename_info_ex *info,
+                              DWORD size) {
+  info->Flags = PF_RENAME_FLAG_REPLACE_IF_EXISTS | PF_RENAME_FLAG_POSIX_SEMANTICS;
+  if (SetFileInformationByHandle(handle, PF_FILE_RENAME_INFO_EX, info, size))
+    return true;
+  if (!pf_file_info_unsupported(GetLastError())) return false;
+  /* Legacy reads ReplaceIfExists from the first byte of Flags. */
+  info->Flags = TRUE;
+  return SetFileInformationByHandle(handle, FileRenameInfo, info, size) != 0;
+}
+
 bool platform_private_file_replace(struct platform_private_file *f,
                                    const char *staging_path,
                                    const char *destination_path) {
@@ -386,21 +393,22 @@ bool platform_private_file_replace(struct platform_private_file *f,
       !platform_private_file_flush(f))
     return false;
   size_t bytes = wcslen(destination) * sizeof(*destination);
-  if (bytes > UINT32_MAX - sizeof(FILE_RENAME_INFO))
+  if (bytes > UINT32_MAX - sizeof(struct pf_rename_info_ex))
     return false;
-  size_t allocation = sizeof(FILE_RENAME_INFO) + bytes;
-  FILE_RENAME_INFO *rename_info =
+  size_t allocation = sizeof(struct pf_rename_info_ex) + bytes;
+  struct pf_rename_info_ex *rename_info =
       zcl_calloc(1, allocation, "private_file_rename_info");
   if (!rename_info)
     return false;
-  rename_info->ReplaceIfExists = TRUE;
   rename_info->FileNameLength = (DWORD)bytes;
   memcpy(rename_info->FileName, destination, bytes);
-  bool ok = SetFileInformationByHandle(pf_handle(f), FileRenameInfo,
-                                       rename_info, (DWORD)allocation) != 0;
+  bool ok = pf_replace_handle(pf_handle(f), rename_info, (DWORD)allocation);
+  DWORD error = ok ? ERROR_SUCCESS : GetLastError();
   free(rename_info);
   if (ok)
     platform_private_file_close(f);
+  else
+    SetLastError(error);
   return ok;
 }
 static bool pf_publish_no_clobber(
@@ -431,14 +439,41 @@ static bool pf_publish_no_clobber(
   return ok || *already_exists;
 }
 
+static bool pf_retire_legacy(struct platform_private_file *f) {
+  wchar_t name[32768];
+  HANDLE handle = pf_handle(f);
+  DWORD n = GetFinalPathNameByHandleW(handle, name, 32768,
+                                     FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (!n) return false;
+  if (n >= 32768) {
+    SetLastError(ERROR_INSUFFICIENT_BUFFER);
+    return false;
+  }
+  FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+  if (!SetFileInformationByHandle(handle, FileDispositionInfo,
+                                  &disposition, sizeof(disposition)))
+    return false;
+  platform_private_file_close(f);
+  /* Legacy deletion can leave the name delete-pending until the last reader closes. */
+  if (GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES) {
+    SetLastError(ERROR_DELETE_PENDING);
+    return false;
+  }
+  DWORD error = GetLastError();
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
 bool platform_private_file_retire(struct platform_private_file *f,
                                   const char *path) {
   (void)path;
-  FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
-  if (!SetFileInformationByHandle(pf_handle(f), FileDispositionInfo,
-                                  &disposition, sizeof(disposition)))
-    return false;
-  /* Closing commits deletion of the staging name before the parent barrier. */
+  struct pf_disposition_info_ex posix = {
+      .Flags = PF_DISPOSITION_FLAG_DELETE | PF_DISPOSITION_FLAG_POSIX_SEMANTICS};
+  if (!SetFileInformationByHandle(pf_handle(f), PF_FILE_DISPOSITION_INFO_EX,
+                                  &posix, sizeof(posix))) {
+    if (!pf_file_info_unsupported(GetLastError())) return false;
+    return pf_retire_legacy(f);
+  }
+  /* Close the deleting handle before the parent barrier. */
   platform_private_file_close(f);
   return true;
 }

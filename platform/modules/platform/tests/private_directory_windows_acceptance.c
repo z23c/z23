@@ -1,11 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Headless acceptance for current-user private directory boundaries. */
 #include "platform/private_directory.h"
+#include "../src/private_acl_internal.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <aclapi.h>
 #include <stdio.h>
 #include <windows.h>
 
@@ -46,15 +46,29 @@ static bool acl_has_private_entries(PSECURITY_DESCRIPTOR descriptor,
     return ok && saw_user && saw_system;
 }
 
+static bool directory_descriptor_is_private(HANDLE directory, PSID user,
+                                            PSID system)
+{
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    alignas(SECURITY_DESCRIPTOR) BYTE descriptor[512];
+    DWORD descriptor_size;
+    BOOL present, defaulted;
+    return GetKernelObjectSecurity(directory, OWNER_SECURITY_INFORMATION |
+                                   DACL_SECURITY_INFORMATION, descriptor,
+                                   sizeof(descriptor), &descriptor_size) &&
+           GetSecurityDescriptorOwner(descriptor, &owner, &defaulted) &&
+           GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) &&
+           owner && EqualSid(owner, user) && present && dacl &&
+           acl_has_private_entries(descriptor, dacl, user, system);
+}
+
 static bool acl_is_explicitly_private(HANDLE directory)
 {
     HANDLE token = NULL;
     DWORD user_size = 0;
     TOKEN_USER *user = NULL;
-    PSID owner = NULL;
-    PACL dacl = NULL;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
-    BYTE system_buffer[SECURITY_MAX_SID_SIZE];
+    alignas(SID) BYTE system_buffer[SECURITY_MAX_SID_SIZE];
     DWORD system_size = sizeof(system_buffer);
     bool ok = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) &&
               !GetTokenInformation(token, TokenUser, NULL, 0, &user_size) &&
@@ -64,18 +78,52 @@ static bool acl_is_explicitly_private(HANDLE directory)
          GetTokenInformation(token, TokenUser, user, user_size, &user_size) &&
          CreateWellKnownSid(WinLocalSystemSid, NULL, system_buffer,
                             &system_size) &&
-         GetSecurityInfo(directory, SE_FILE_OBJECT,
-                         OWNER_SECURITY_INFORMATION |
-                             DACL_SECURITY_INFORMATION,
-                         &owner, NULL, &dacl, NULL,
-                         &descriptor) == ERROR_SUCCESS &&
-         owner && EqualSid(owner, user->User.Sid) && dacl;
-    ok = ok && acl_has_private_entries(descriptor, dacl, user->User.Sid,
-                                       system_buffer);
-    if (descriptor) LocalFree(descriptor);
+         directory_descriptor_is_private(directory, user->User.Sid, system_buffer);
     if (user) HeapFree(GetProcessHeap(), 0, user);
     if (token) CloseHandle(token);
     return ok;
+}
+
+static bool path_sid_allowed(WELL_KNOWN_SID_TYPE type, PSID user, bool expected)
+{
+    alignas(SID) BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(sid);
+    return CreateWellKnownSid(type, NULL, sid, &size) &&
+           platform_private_acl_path_sid_trusted(sid, user, true) == expected &&
+           platform_private_acl_path_sid_trusted(sid, user, false) == expected;
+}
+
+static bool check_path_trust_set(void)
+{
+    PSID user = platform_private_acl_process_user_sid();
+    if (!user || !platform_private_acl_path_sid_trusted(user, user, false) ||
+        !path_sid_allowed(WinLocalSystemSid, user, true) ||
+        !path_sid_allowed(WinBuiltinAdministratorsSid, user, true) ||
+        !path_sid_allowed(WinWorldSid, user, false))
+        return false;
+
+    SID_IDENTIFIER_AUTHORITY nt = {SECURITY_NT_AUTHORITY};
+    PSID installer = NULL;
+    if (!AllocateAndInitializeSid(&nt, 6, 80, 956008885u, 3418522649u,
+                                  1831038044u, 1853292631u, 2271478464u,
+                                  0, 0, &installer))
+        return false;
+    bool ok = platform_private_acl_path_sid_trusted(installer, user, true) &&
+              !platform_private_acl_path_sid_trusted(installer, user, false);
+    FreeSid(installer);
+    return ok;
+}
+
+static bool copy_acl_entries(PACL source, PACL destination)
+{
+    for (DWORD i = 0; i < source->AceCount; ++i) {
+        void *raw = NULL;
+        if (!GetAce(source, i, &raw) ||
+            !AddAce(destination, ACL_REVISION, MAXDWORD, raw,
+                    ((ACE_HEADER *)raw)->AceSize))
+            return false;
+    }
+    return true;
 }
 
 static bool add_everyone_ace(const wchar_t *path)
@@ -85,32 +133,33 @@ static bool add_everyone_ace(const wchar_t *path)
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    PACL old_dacl = NULL, new_dacl = NULL;
-    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL old_dacl = NULL;
+    alignas(ACL) BYTE dacl_storage[512];
+    PACL new_dacl = (PACL)dacl_storage;
+    SECURITY_DESCRIPTOR changed;
+    alignas(SECURITY_DESCRIPTOR) BYTE descriptor[512];
+    DWORD descriptor_size;
+    BOOL present, defaulted;
     BYTE everyone_buffer[SECURITY_MAX_SID_SIZE];
     DWORD everyone_size = sizeof(everyone_buffer);
     bool ok = directory != INVALID_HANDLE_VALUE &&
               CreateWellKnownSid(WinWorldSid, NULL, everyone_buffer,
                                  &everyone_size) &&
-              GetSecurityInfo(directory, SE_FILE_OBJECT,
-                              DACL_SECURITY_INFORMATION, NULL, NULL,
-                              &old_dacl, NULL,
-                              &descriptor) == ERROR_SUCCESS;
-    EXPLICIT_ACCESSW entry = {0};
-    entry.grfAccessPermissions = FILE_GENERIC_READ;
-    entry.grfAccessMode = GRANT_ACCESS;
-    entry.grfInheritance = NO_INHERITANCE;
-    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    entry.Trustee.ptstrName = (LPWSTR)(void *)everyone_buffer;
-    ok = ok && SetEntriesInAclW(1, &entry, old_dacl, &new_dacl) ==
-                   ERROR_SUCCESS &&
-         SetSecurityInfo(directory, SE_FILE_OBJECT,
-                         DACL_SECURITY_INFORMATION |
-                             PROTECTED_DACL_SECURITY_INFORMATION,
-                         NULL, NULL, new_dacl, NULL) == ERROR_SUCCESS;
-    if (new_dacl) LocalFree(new_dacl);
-    if (descriptor) LocalFree(descriptor);
+              GetKernelObjectSecurity(directory, DACL_SECURITY_INFORMATION,
+                                      descriptor, sizeof(descriptor),
+                                      &descriptor_size) &&
+              GetSecurityDescriptorDacl(descriptor, &present, &old_dacl,
+                                        &defaulted) &&
+              present && old_dacl;
+    ok = ok && InitializeAcl(new_dacl, sizeof(dacl_storage), ACL_REVISION) &&
+         copy_acl_entries(old_dacl, new_dacl) &&
+         AddAccessAllowedAce(new_dacl, ACL_REVISION, FILE_GENERIC_READ,
+                             everyone_buffer) &&
+         InitializeSecurityDescriptor(&changed, SECURITY_DESCRIPTOR_REVISION) &&
+         SetSecurityDescriptorDacl(&changed, TRUE, new_dacl, FALSE) &&
+         SetSecurityDescriptorControl(&changed, SE_DACL_PROTECTED, SE_DACL_PROTECTED) &&
+         SetKernelObjectSecurity(directory, DACL_SECURITY_INFORMATION |
+                                  PROTECTED_DACL_SECURITY_INFORMATION, &changed);
     if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
     return ok;
 }
@@ -150,8 +199,6 @@ static int check_explicit_private_acl(struct private_directory_fixture *fixture)
                              fixture->utf8, sizeof(fixture->utf8), NULL, NULL))
         return fail("private path UTF-8 conversion failed");
     if (!platform_private_directory_ensure(fixture->utf8)) {
-        RemoveDirectoryW(fixture->private_path);
-        RemoveDirectoryW(fixture->root);
         fputs("private_directory_acceptance: REFUSE: runtime cannot prove "
               "native SID/DACL semantics\n", stderr);
         return 77;
@@ -164,28 +211,28 @@ static int check_explicit_private_acl(struct private_directory_fixture *fixture)
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (private_handle == INVALID_HANDLE_VALUE ||
-        !acl_is_explicitly_private(private_handle))
-        return fail("private ACL is not explicit user+SYSTEM/protected");
+    if (private_handle == INVALID_HANDLE_VALUE)
+        return fail("open private directory for ACL inspection");
+    bool ok = acl_is_explicitly_private(private_handle);
     CloseHandle(private_handle);
-
-    return 0;
+    return ok ? 0 : fail("private ACL is not explicit user+SYSTEM/protected");
 }
 
 static int check_retained_handle_rename(struct private_directory_fixture *fixture)
 {
     uintptr_t native = (uintptr_t)INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION before = {0}, after = {0};
-    if (!platform_private_directory_open_validated(fixture->utf8, &native) ||
-        !FlushFileBuffers((HANDLE)native) ||
-        !GetFileInformationByHandle((HANDLE)native, &before) ||
-        !MoveFileExW(fixture->private_path, fixture->moved_path, 0) ||
-        !GetFileInformationByHandle((HANDLE)native, &after) ||
-        before.dwVolumeSerialNumber != after.dwVolumeSerialNumber ||
-        before.nFileIndexHigh != after.nFileIndexHigh ||
-        before.nFileIndexLow != after.nFileIndexLow)
-        return fail("validated handle did not remain bound across rename");
+    if (!platform_private_directory_open_validated(fixture->utf8, &native))
+        return fail("open validated directory for rename");
+    bool ok = FlushFileBuffers((HANDLE)native) &&
+              GetFileInformationByHandle((HANDLE)native, &before) &&
+              MoveFileExW(fixture->private_path, fixture->moved_path, 0) &&
+              GetFileInformationByHandle((HANDLE)native, &after) &&
+              before.dwVolumeSerialNumber == after.dwVolumeSerialNumber &&
+              before.nFileIndexHigh == after.nFileIndexHigh &&
+              before.nFileIndexLow == after.nFileIndexLow;
     platform_private_directory_close(native);
+    if (!ok) return fail("validated handle did not remain bound across rename");
     if (!MoveFileExW(fixture->moved_path, fixture->private_path, 0))
         return fail("fixture rename restore failed");
 
@@ -255,25 +302,33 @@ static int remove_fixture_paths(struct private_directory_fixture *fixture)
     RemoveDirectoryW(fixture->permissive);
     RemoveDirectoryW(fixture->compromised_path);
     RemoveDirectoryW(fixture->target);
-    RemoveDirectoryW(fixture->root);
-    return 0;
+    RemoveDirectoryW(fixture->link_path);
+    RemoveDirectoryW(fixture->moved_path);
+    RemoveDirectoryW(fixture->staged_path);
+    RemoveDirectoryW(fixture->collision_path);
+    return RemoveDirectoryW(fixture->root) ? 0 : fail("fixture leftovers");
 }
 
 int main(void)
 {
+    DWORD before, after;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &before))
+        return fail("initial handle count");
     struct private_directory_fixture fixture = {0};
     int result = create_fixture_paths(&fixture);
     if (result) return result;
     result = check_explicit_private_acl(&fixture);
-    if (result) return result;
-    result = check_retained_handle_rename(&fixture);
-    if (result) return result;
-    result = check_no_clobber_publication(&fixture);
-    if (result) return result;
-    result = check_unsafe_directory_refusals(&fixture);
-    if (result) return result;
-    result = remove_fixture_paths(&fixture);
-    if (result) return result;
+    if (!result && !check_path_trust_set()) result = fail("path ACL trust set changed");
+    if (!result) result = check_retained_handle_rename(&fixture);
+    if (!result) result = check_no_clobber_publication(&fixture);
+    if (!result) result = check_unsafe_directory_refusals(&fixture);
+    int cleanup = remove_fixture_paths(&fixture);
+    if (result || cleanup) return result ? result : cleanup;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &after))
+        return fail("final handle count");
+    long delta = (long)after - (long)before;
+    printf("private_directory_acceptance: handle delta = %ld, temp leftovers = 0\n", delta);
+    if (delta != 0) return fail("handle count changed");
     puts("private_directory_acceptance: PASS");
     return 0;
 }

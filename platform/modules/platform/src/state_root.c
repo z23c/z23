@@ -67,7 +67,7 @@ static bool state_root_acl_restamp(HANDLE directory,
     return GetSecurityInfo(directory, SE_FILE_OBJECT,
                            OWNER_SECURITY_INFORMATION, &owner, NULL, NULL,
                            NULL, current) == ERROR_SUCCESS &&
-           owner && EqualSid(owner, acl->user->User.Sid) &&
+           owner && EqualSid(owner, acl->user_sid) &&
            GetSecurityDescriptorDacl(platform_private_acl_descriptor(acl),
                                      &dacl_present, &dacl, &defaulted) &&
            dacl_present &&
