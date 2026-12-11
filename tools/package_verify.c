@@ -303,7 +303,7 @@ static void pv_usage(FILE *out)
         "   or: z23-package-verify --zbuild-tu-input=<abs>/unit.i\n"
         "           --zbuild-tu-flags=<abs>/flags.txt\n"
         "           --zbuild-tu-output=<abs>/unit.o\n"
-        "           [--zbuild-tu-compiler=/usr/bin/cc] --require-full-isolation\n"
+        "           [--zbuild-tu-compiler=PATH] --require-full-isolation\n"
         "   or: z23-package-verify --zbuild-test-input=<abs>/test.bin\n"
         "           --zbuild-test-output=<abs>/test.evidence.v1\n"
         "           --require-full-isolation\n"
@@ -3771,11 +3771,21 @@ static int pv_zbuild_compile_mode(int argc, char **argv)
  * confinement as the fixed --zbuild-input action: Landlock + seccomp +
  * rlimits + network=0 on Linux, Seatbelt on macOS, scrubbed environment. */
 
-/* Compiler drivers this mode may run: absolute system paths only, the
- * same surface the fixed zbuild action uses and the child's /usr grant
- * covers. Anything else is refused before a child exists. */
+/* Compiler drivers this mode may run: fixed paths under the child's
+ * system toolchain grants. */
+#if defined(__APPLE__)
+static const char pv_macos_clt_driver[] =
+    "/Library/Developer/CommandLineTools/usr/bin/clang";
+static const char pv_macos_clt_sdk[] =
+    "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+#endif
+
 static bool pv_zbuild_tu_compiler_ok(const char *cc)
 {
+#if defined(__APPLE__)
+    /* Only the real driver within the Seatbelt toolchain grants is allowed. */
+    return strcmp(cc, pv_macos_clt_driver) == 0;
+#else
     static const char *const allowed[] = {
         "/usr/bin/cc", "/usr/bin/gcc", "/usr/bin/clang",
     };
@@ -3783,6 +3793,7 @@ static bool pv_zbuild_tu_compiler_ok(const char *cc)
         if (strcmp(cc, allowed[i]) == 0)
             return true;
     return false;
+#endif
 }
 
 static bool pv_zbuild_tu_suffix(const char *path, const char *suffix)
@@ -4125,11 +4136,29 @@ static int pv_zbuild_tu_mode(int argc, char **argv)
     const char *const env[] = {
         "TMPDIR=.", "LANG=C", "TZ=UTC", "SOURCE_DATE_EPOCH=0", NULL,
     };
-    const char *cc_argv[8 + VCS_DIST_MAX_FLAGS];
+    /* Bind the Mach-O deployment minimum even in the scrubbed environment. */
+    char deployment_flag[64];
+    if (!platform_toolchain_commons_deployment_flag(deployment_flag,
+                                                     sizeof deployment_flag)) {
+        fprintf(stdout, "zbuild-tu-error=deployment-flag-unavailable\n");
+        return 5;
+    }
+#if defined(__APPLE__)
+    const char *compiler = compiler_arg ? compiler_arg : pv_macos_clt_driver;
+#else
+    const char *compiler = compiler_arg ? compiler_arg : VCS_BUILD_COMPILER_V1;
+#endif
+    const char *cc_argv[11 + VCS_DIST_MAX_FLAGS];
     size_t n = 0;
-    cc_argv[n++] = compiler_arg ? compiler_arg : VCS_BUILD_COMPILER_V1;
+    cc_argv[n++] = compiler;
     cc_argv[n++] = "-x";
     cc_argv[n++] = "cpp-output";
+#if defined(__APPLE__)
+    cc_argv[n++] = "-isysroot";
+    cc_argv[n++] = pv_macos_clt_sdk;
+#endif
+    if (deployment_flag[0])
+        cc_argv[n++] = deployment_flag;
     for (size_t i = 0; i < flag_count; i++)
         cc_argv[n++] = flag_rows[i];
     cc_argv[n++] = "-c";
@@ -4160,7 +4189,7 @@ static int pv_zbuild_tu_mode(int argc, char **argv)
             "compiler=%s flags=%llu flags_sha3=%s bytes=%lld "
             "object_sha3=%s\n";
     fprintf(stdout, format,
-            compiler_arg ? compiler_arg : VCS_BUILD_COMPILER_V1,
+            compiler,
             (unsigned long long)flag_count, flags_hex,
             (long long)output_st.st_size, object_hex);
     return 0;

@@ -80,7 +80,7 @@ void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
 
 static enum vcs_dist_wire_status mdw_validate_req(
     const struct mesh_distcc_session *s, struct vcs_dist_wire_mesh_req *mesh,
-    uint8_t canonical_flags_sha3[32])
+    uint8_t canonical_flags_sha3[32], char driver[ZCL_TOOLCHAIN_PATH_SIZE])
 {
     if (!vcs_dist_wire_mesh_req_decode(s->in_buf, s->in_len, mesh))
         return VCS_DIST_STATUS_MALFORMED;
@@ -90,7 +90,7 @@ static enum vcs_dist_wire_status mdw_validate_req(
         return VCS_DIST_STATUS_MALFORMED;
     const struct vcs_dist_wire_req *req = &mesh->req;
     uint8_t local_fp[32];
-    if (!mesh_distcc_local_toolchain_fp(local_fp))
+    if (!mesh_distcc_local_toolchain_fp_with_driver(local_fp, driver))
         return VCS_DIST_STATUS_CONFINEMENT_FAILED;
     if (memcmp(local_fp, req->toolchain_fp, 32) != 0)
         return VCS_DIST_STATUS_TOOLCHAIN_MISMATCH;
@@ -448,7 +448,7 @@ static bool mdw_try_acquire_host_slot(struct platform_host_admit_lease *lease)
 
 static bool mdw_run_spawn(const char *verifier, const char *unit_i,
                           const char *flags_f, const char *unit_o,
-                          const char *err_f, bool have_key,
+                          const char *err_f, const char *driver, bool have_key,
                           const uint8_t cache_key[32],
                           struct platform_host_admit_lease *lease,
                           uint8_t **wire_out, size_t *wire_len_out)
@@ -458,10 +458,18 @@ static bool mdw_run_spawn(const char *verifier, const char *unit_i,
     snprintf(arg_fl, sizeof(arg_fl), "--zbuild-tu-flags=%s", flags_f);
     snprintf(arg_out, sizeof(arg_out), "--zbuild-tu-output=%s", unit_o);
     snprintf(arg_err, sizeof(arg_err), "--zbuild-tu-stderr=%s", err_f);
-    const char *argv[7] = {
+    const char *argv[8] = {
         verifier, arg_in, arg_fl, arg_out, arg_err,
-        "--require-full-isolation", NULL
+        "--require-full-isolation", NULL, NULL
     };
+#if defined(__APPLE__)
+    /* Use the driver returned with the fingerprint validated for this request. */
+    char arg_cc[sizeof "--zbuild-tu-compiler=" + ZCL_TOOLCHAIN_PATH_SIZE];
+    snprintf(arg_cc, sizeof(arg_cc), "--zbuild-tu-compiler=%s", driver);
+    argv[6] = arg_cc;
+#else
+    (void)driver;
+#endif
 
     char *diag = zcl_calloc(1, 32768u, "mesh_distcc_diag");
     if (!diag) {
@@ -512,6 +520,7 @@ static void mdw_origin_cache_key(const uint8_t origin[32],
 static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
                              const uint8_t origin[32],
                              const uint8_t canonical_flags_sha3[32],
+                             const char *driver,
                              uint8_t **wire_out, size_t *wire_len_out)
 {
     if (req->preproc_len == 0)
@@ -573,7 +582,7 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
             wire_out, wire_len_out);
     }
 
-    bool ok = mdw_run_spawn(verifier, unit_i, flags_f, unit_o, err_f,
+    bool ok = mdw_run_spawn(verifier, unit_i, flags_f, unit_o, err_f, driver,
                             have_key, cache_key, &lease, wire_out,
                             wire_len_out);
     mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o, err_f);
@@ -594,8 +603,13 @@ static void *mdw_thread_main(void *arg)
     uint8_t *wire = NULL;
     size_t wire_len = 0;
     uint8_t canonical_flags_sha3[32];
+#if defined(__APPLE__)
+    char driver[ZCL_TOOLCHAIN_PATH_SIZE];
+#else
+    char *driver = NULL;
+#endif
     enum vcs_dist_wire_status status =
-        mdw_validate_req(s, &mesh, canonical_flags_sha3);
+        mdw_validate_req(s, &mesh, canonical_flags_sha3, driver);
     if (status == VCS_DIST_STATUS_OK && mesh.mode == VCS_DIST_REQ_ZLIB) {
         tu = zcl_malloc(mesh.req.preproc_len, "mesh_distcc_inflated_tu");
         if (!tu)
@@ -608,7 +622,7 @@ static void *mdw_thread_main(void *arg)
     if (status == VCS_DIST_STATUS_OK) {
         (void)mdw_run_confined(&mesh.req, mesh.mode == VCS_DIST_REQ_CACHE_PROBE,
                                mesh_distcc_server_session_origin(s),
-                               canonical_flags_sha3, &wire, &wire_len);
+                               canonical_flags_sha3, driver, &wire, &wire_len);
     } else {
         const char *msg = vcs_dist_wire_status_string(status);
         (void)mesh_distcc_encode_status_resp(status, -1, 0,
@@ -696,7 +710,7 @@ bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s)
     struct vcs_dist_wire_mesh_req mesh;
     uint8_t canonical_flags_sha3[32];
     enum vcs_dist_wire_status status =
-        mdw_validate_req(s, &mesh, canonical_flags_sha3);
+        mdw_validate_req(s, &mesh, canonical_flags_sha3, NULL);
     if (status == VCS_DIST_STATUS_OK)
         mdw_set_error_resp(s, VCS_DIST_STATUS_CONFINEMENT_FAILED, "unsupported host");
     else

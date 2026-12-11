@@ -19,6 +19,12 @@ static bool g_fp_cached = false;
 static uint8_t g_fp_cached_val[32];
 static char g_fp_driver[ZCL_TOOLCHAIN_PATH_SIZE];
 
+#if defined(__APPLE__)
+/* Keep in sync with the confined TU verifier's Darwin compiler allowlist. */
+static const char mdt_macos_clt_driver[] =
+    "/Library/Developer/CommandLineTools/usr/bin/clang";
+#endif
+
 #ifdef ZCL_TESTING
 static bool g_fp_override_set = false;
 static uint8_t g_fp_override[32];
@@ -91,6 +97,11 @@ static bool mdt_compute_local_fp(uint8_t out_fp[32],
     struct platform_toolchain_descriptor desc;
     if (!platform_toolchain_capture_descriptor(mdt_toolchain_query, NULL, &desc))
         return false;
+#if defined(__APPLE__)
+    /* Only advertise the real driver the TU verifier can execute directly. */
+    if (strcmp(desc.compiler_backend, mdt_macos_clt_driver) != 0)
+        return false;
+#endif
     struct vcs_dist_toolchain_id tid;
     memset(&tid, 0, sizeof(tid));
     const char *triple = desc.host_triple[0] ? desc.host_triple : desc.target;
@@ -111,10 +122,20 @@ static bool mdt_compute_local_fp(uint8_t out_fp[32],
                    strlen(desc.full_version) + 1u);
     sha3_256_write(&abi, (const uint8_t *)desc.platform_contract,
                    strlen(desc.platform_contract) + 1u);
+#if defined(__APPLE__)
+    /* Exclude objects produced with the old deployment or driver defaults. */
+    static const uint8_t deployment_policy[] = "distcc.macos.pinned-clt.v1";
+    sha3_256_write(&abi, deployment_policy, sizeof(deployment_policy));
+#endif
     sha3_256_finalize(&abi, tid.abi_digest);
     if (!vcs_dist_toolchain_fingerprint(&tid, out_fp))
         return false;
+#if defined(__APPLE__)
+    /* The Apple backend is the real Clang driver behind /usr/bin/cc. */
+    memcpy(driver, desc.compiler_backend, strlen(desc.compiler_backend) + 1u);
+#else
     memcpy(driver, desc.compiler_driver, strlen(desc.compiler_driver) + 1u);
+#endif
     return true;
 }
 
@@ -129,8 +150,13 @@ bool mesh_distcc_local_toolchain_fp_with_driver(
 #ifdef ZCL_TESTING
     if (g_fp_override_set) {
         memcpy(out_fp, g_fp_override, 32);
-        if (driver)
+        if (driver) {
+#if defined(__APPLE__)
+            memcpy(driver, mdt_macos_clt_driver, sizeof mdt_macos_clt_driver);
+#else
             driver[0] = '\0';
+#endif
+        }
         zcl_mutex_unlock(&g_fp_mu);
         return true;
     }

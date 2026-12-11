@@ -2250,6 +2250,9 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
     hstr(h, ccpath);
     hstr(h, digest);
 #if defined(__APPLE__)
+    /* Exclude cached objects from workers using the old deployment or driver
+     * defaults. */
+    hstr(h, "zcc.apple.pinned-distcc-clt.v1");
     if (!hash_apple_backend(h, pl, cache_root) ||
         !hash_apple_assembler(h, pl, cache_root))
         return false;

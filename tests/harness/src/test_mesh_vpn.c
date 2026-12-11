@@ -3742,14 +3742,17 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         ASSERT(db_mesh_pairing_delete(&endpoint_b, b_to_a.pairing_id));
         ASSERT(node_db_rollback(&endpoint_b));
         ASSERT(!mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
-        /* The commit itself shuts down B's idle socket and wipes its local
-         * ZTUN state. Pump only afterward to propagate the close to A. */
+        /* Check that the commit wipes B's ZTUN state and shuts down its
+         * socket without another relay tick. The kernel delivers TCP EOF
+         * to the peer asynchronously. */
         ASSERT(db_mesh_pairing_revoke(&endpoint_b, b_to_a.pairing_id, VPN_TEST_PAIRED_AT + 1));
-        ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, junk, sizeof(junk)), 0);
         ASSERT(mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
+        ASSERT(platform_socket_wait_readable(echo_conn, 1000) > 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, junk, sizeof(junk)), 0);
         rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
                        r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
                        f.res_status, &mp, PLATFORM_SOCKET_INVALID, &no_echo);
+        ASSERT(platform_socket_wait_readable(cli_bad, 1000) > 0);
         ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
         ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, junk, sizeof(junk)), 0);
         ASSERT(mesh_tunnel_relay_test_wiped());

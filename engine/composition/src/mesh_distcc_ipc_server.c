@@ -97,9 +97,15 @@ static bool mdc_fd_wait_ready(int fd, bool is_write, int64_t deadline_ms)
     if (rc == 0 || (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
         mesh_distcc_ipc_is_stopping())
         return false;
-    if (fds[0].revents & (POLLERR | POLLNVAL))
+    short events = fds[0].revents;
+    if (events & POLLNVAL)
         return false;
-    return (fds[0].revents & (is_write ? POLLOUT : (POLLIN | POLLHUP))) != 0;
+    /* Darwin can report POLLERR with unread bytes after the peer closes. */
+    if (!is_write && (events & POLLIN))
+        return true;
+    if (events & POLLERR)
+        return false;
+    return (events & (is_write ? POLLOUT : POLLHUP)) != 0;
 }
 
 static bool mdc_fd_io_exact(int fd, uint8_t *buf, size_t len, bool is_write,
@@ -328,13 +334,6 @@ static void *mdc_ipc_accept_loop(void *arg)
             int cfd = accept(g_ipc_listen_fd, NULL, NULL);
             if (cfd < 0)
                 continue;
-#if defined(SO_NOSIGPIPE)
-            int one = 1;
-            if (setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
-                (void)close(cfd);
-                continue;
-            }
-#endif
             (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
             int64_t dl = platform_time_monotonic_ms() +
                          (int64_t)mesh_distcc_ipc_total_budget_ms();
@@ -373,11 +372,20 @@ static bool mdc_ipc_bind_socket(const char *sock_path)
         mdc_ipc_close_handles();
         return false;
     }
+    g_ipc_listen_fd = fd;
+#if defined(SO_NOSIGPIPE)
+    /* Darwin inherits this on accept. A peer that has already closed can
+     * leave readable bytes but make setsockopt on its accepted fd fail. */
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+        mdc_ipc_close_handles();
+        return false;
+    }
+#endif
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     (void)unlink(sock_path);
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-    g_ipc_listen_fd = fd;
     snprintf(g_ipc_sock_path, sizeof(g_ipc_sock_path), "%s", sock_path);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         chmod(sock_path, 0600) != 0 || listen(fd, 128) != 0) {
