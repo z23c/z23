@@ -17,6 +17,7 @@
 #include "gamelink/gamelink.h"
 #include "platform/socket_compat.h"
 #include "net/netbase.h"
+#include "../../../engine/modules/gamelink/src/gamelink_internal.h"
 
 #include <string.h>
 
@@ -686,6 +687,156 @@ static int gl_case_onion_only_no_egress(void)
     return failures;
 }
 
+static int gl_case_v2_wire(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: canonical wire layout and transactional authentication") {
+        const uint8_t key[32] = {17};
+        const uint8_t wrong_key[32] = {19};
+        const uint8_t plain[] = {1, 2, 3};
+        struct gamelink_v2_header header = {
+            .session_id = UINT64_C(0x1122334455667788),
+            .seq = UINT64_C(0x0102030405060708),
+            .key_epoch = UINT64_C(0x8877665544332211),
+            .ack_count = 2,
+            .ack_ranges = {{8, 10}, {0, 3}},
+        };
+        const uint8_t prefix[] = {
+            'Z', 'G', 'L', 2, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+            1, 2, 3, 4, 5, 6, 7, 8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+            0x80, 2, 0, sizeof plain,
+        };
+        uint8_t wire[GAMELINK_V2_UDP_CEILING], copy[sizeof wire];
+        size_t wire_len = 0;
+        ASSERT(gamelink_wire_v2_seal(key, true, &header, plain, sizeof plain,
+                                     wire, sizeof wire, &wire_len));
+        ASSERT_EQ(wire_len, sizeof prefix + 32 + sizeof plain + SHAKE_WRAP_TAG_SIZE);
+        ASSERT(memcmp(wire, prefix, sizeof prefix) == 0);
+        struct gamelink_v2_header parsed;
+        size_t header_len = gamelink_wire_v2_parse_header(wire, wire_len, &parsed);
+        ASSERT_EQ(header_len, sizeof prefix + 32);
+        ASSERT_EQ(parsed.session_id, header.session_id);
+        ASSERT_EQ(parsed.seq, header.seq);
+        ASSERT_EQ(parsed.key_epoch, header.key_epoch);
+        ASSERT_EQ(parsed.ack_count, (uint8_t)2);
+        ASSERT_EQ(parsed.ack_ranges[0].first, (uint64_t)8);
+        ASSERT_EQ(parsed.ack_ranges[0].last, (uint64_t)10);
+        ASSERT_EQ(parsed.ack_ranges[1].first, (uint64_t)0);
+        ASSERT_EQ(parsed.ack_ranges[1].last, (uint64_t)3);
+
+        uint8_t output[8];
+        const uint8_t sentinel[sizeof output] = {7, 7, 7, 7, 7, 7, 7, 7};
+        memcpy(output, sentinel, sizeof output);
+        size_t output_len = 85;
+        const size_t flipped[] = {11, 19, 27, 28, 47, header_len, wire_len - 1};
+        for (size_t i = 0; i < sizeof flipped / sizeof flipped[0]; i++) {
+            memcpy(copy, wire, wire_len);
+            copy[flipped[i]] ^= 1;
+            ASSERT_EQ(gamelink_wire_v2_parse_header(copy, wire_len, &parsed), header_len);
+            ASSERT_EQ(gamelink_wire_v2_open(key, true, copy, wire_len, header_len,
+                                            output, sizeof output, &output_len),
+                      GAMELINK_WIRE_AUTH);
+            ASSERT_EQ(output_len, (size_t)85);
+            ASSERT(memcmp(output, sentinel, sizeof output) == 0);
+        }
+        ASSERT_EQ(gamelink_wire_v2_open(key, false, wire, wire_len, header_len,
+                                        output, sizeof output, &output_len),
+                  GAMELINK_WIRE_AUTH);
+        ASSERT_EQ(gamelink_wire_v2_open(wrong_key, true, wire, wire_len, header_len,
+                                        output, sizeof output, &output_len),
+                  GAMELINK_WIRE_AUTH);
+        ASSERT_EQ(output_len, (size_t)85);
+        ASSERT(memcmp(output, sentinel, sizeof output) == 0);
+        ASSERT_EQ(gamelink_wire_v2_open(key, true, wire, wire_len, header_len,
+                                        output, sizeof output, &output_len),
+                  GAMELINK_WIRE_OK);
+        ASSERT_EQ(output_len, sizeof plain);
+        ASSERT(memcmp(output, plain, sizeof plain) == 0);
+        ASSERT(memcmp(output + sizeof plain, sentinel + sizeof plain,
+                      sizeof output - sizeof plain) == 0);
+
+        /* Inconsistent presence, overbound count, length, reversed interval,
+         * overlapping intervals, adjacent intervals, and unordered intervals. */
+        const struct { size_t offset; uint8_t value; } invalid[] = {
+            {28, 0}, {29, 5}, {31, 4}, {39, 11}, {63, 8}, {63, 7},
+        };
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+            memcpy(copy, wire, wire_len);
+            copy[invalid[i].offset] = invalid[i].value;
+            ASSERT_EQ(gamelink_wire_v2_parse_header(copy, wire_len, &parsed), (size_t)0);
+        }
+        memcpy(copy, wire, wire_len);
+        memcpy(copy + 32, wire + 48, 16);
+        memcpy(copy + 48, wire + 32, 16);
+        ASSERT_EQ(gamelink_wire_v2_parse_header(copy, wire_len, &parsed), (size_t)0);
+        ASSERT_EQ(gamelink_wire_v2_parse_header(wire, wire_len - 1, &parsed), (size_t)0);
+        header.ack_ranges[1].last = 8;
+        ASSERT(!gamelink_wire_v2_seal(key, true, &header, plain, sizeof plain,
+                                      wire, sizeof wire, &wire_len));
+        header.ack_count = 0;
+        header.seq++;
+        ASSERT(gamelink_wire_v2_seal(key, true, &header, NULL, 0,
+                                     wire, sizeof wire, &wire_len));
+        ASSERT_EQ(wire[28], (uint8_t)0);
+        ASSERT_EQ(wire[29], (uint8_t)0);
+        header_len = gamelink_wire_v2_parse_header(wire, wire_len, &parsed);
+        ASSERT_EQ(header_len, (size_t)GAMELINK_V2_HEADER_BYTES);
+        ASSERT_EQ(parsed.ack_count, (uint8_t)0);
+        ASSERT_EQ(gamelink_wire_v2_open(key, true, wire, wire_len, header_len,
+                                        NULL, 0, &output_len), GAMELINK_WIRE_OK);
+        ASSERT_EQ(output_len, (size_t)0);
+        wire[28] = 0x80;
+        ASSERT_EQ(gamelink_wire_v2_parse_header(wire, wire_len, &parsed), (size_t)0);
+    } TEST_END;
+    return failures;
+}
+
+static int gl_case_v2_socket(void)
+{
+    int failures = 0;
+    struct gamelink a = {.socket = -1}, b = {.socket = -1};
+    TEST_CASE("gamelink v2: socket profile sends at the UDP ceiling") {
+        struct gamelink_config config = {
+            .profile = GAMELINK_PROFILE_SHAKE256_V2,
+        };
+        ASSERT_EQ(gamelink_open_config(&b, g_material, sizeof g_material, false,
+                                        "127.0.0.1:0", NULL, &g_clock, &config),
+                  GAMELINK_ARGUMENT);
+        ASSERT(!b.open);
+        config.key_epoch = 73;
+        ASSERT_EQ(gamelink_open_config(&b, g_material, sizeof g_material, false,
+                                        "127.0.0.1:0", NULL, &g_clock, &config),
+                  GAMELINK_OK);
+        char peer[32];
+        snprintf(peer, sizeof peer, "127.0.0.1:%u", (unsigned)b.local_port);
+        ASSERT_EQ(gamelink_open_config(&a, g_material, sizeof g_material, true,
+                                        "127.0.0.1:0", peer, &g_clock, &config),
+                  GAMELINK_OK);
+        uint8_t payload[GAMELINK_MAX_PAYLOAD] = {13};
+        size_t max = gamelink_max_payload(&a);
+        ASSERT_EQ(max, (size_t)(GAMELINK_V2_UDP_CEILING - GAMELINK_V2_HEADER_BYTES -
+                               SHAKE_WRAP_TAG_SIZE));
+        ASSERT_EQ(gamelink_send(&a, payload, max + 1, NULL), GAMELINK_TOO_LARGE);
+        ASSERT_EQ(gamelink_send(&a, payload, max, NULL), GAMELINK_OK);
+        gl_sink_reset();
+        ASSERT(gl_receive(&b, 1));
+        ASSERT_EQ(g_sink.len[0], max);
+        ASSERT_EQ(g_sink.first_byte[0], (uint8_t)13);
+        ASSERT_EQ(b.stats.recv_bytes, (uint64_t)GAMELINK_V2_UDP_CEILING);
+        ASSERT_EQ(b.peer_port, a.local_port);
+        ASSERT_EQ(gamelink_max_payload(&b), max - GAMELINK_V2_ACK_RANGE_BYTES);
+        gamelink_close(&b);
+        ASSERT_EQ(gamelink_open_config(&b, g_material, sizeof g_material, false,
+                                        "127.0.0.1:0", NULL, &g_clock, &config),
+                  GAMELINK_EPOCH_REUSED);
+        ASSERT(!b.open);
+        ASSERT_EQ(b.socket, (intptr_t)-1);
+    } TEST_END;
+    gamelink_close(&a);
+    gamelink_close(&b);
+    return failures;
+}
+
 int test_gamelink(void)
 {
     gl_fill_material(g_material, 0x11);
@@ -702,5 +853,7 @@ int test_gamelink(void)
     failures += gl_case_wrong_key();
     failures += gl_case_caps();
     failures += gl_case_onion_only_no_egress();
+    failures += gl_case_v2_wire();
+    failures += gl_case_v2_socket();
     return failures;
 }

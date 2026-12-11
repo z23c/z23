@@ -26,7 +26,7 @@ ZCL_SUB_GROUPS_crc32c := test_crc32c
 
 ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
 	$(addprefix core/modules/crypto/src/,chacha20poly1305.c hkdf_sha3.c hmac_sha3.c simd_dispatch.c) \
-	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c \
+	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c platform/modules/sha3/src/shake_wrap.c \
 	platform/modules/platform/src/clock.c \
 	platform/modules/base/src/cleanse.c platform/modules/base/src/safe_alloc.c \
 	platform/modules/support/src/log_throttle.c platform/modules/base/src/log_level.c

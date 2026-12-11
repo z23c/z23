@@ -6,6 +6,7 @@
 #include "test/test_core.h"
 
 #include "test/directlink_simnet.h"
+#include "../../../engine/modules/gamelink/src/gamelink_internal.h"
 
 #include <string.h>
 
@@ -232,6 +233,321 @@ static int glo_case_pong_budget(void)
     return failures;
 }
 
+struct glo_frame {
+    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    size_t len;
+};
+
+struct glo_v2_end {
+    struct glo_frame tx;
+    struct glo_frame rx;
+    uint8_t source[4];
+    uint8_t destination[4];
+    uint16_t source_port;
+    uint16_t destination_port;
+    bool fail_send;
+    size_t sends;
+    size_t receives;
+    struct gamelink_packet_event sent;
+    struct gamelink_packet_event received;
+};
+
+static int glo_v2_send(void *ctx, const uint8_t addr[4], uint16_t port,
+                        const void *data, size_t len)
+{
+    struct glo_v2_end *end = ctx;
+    if (len > sizeof end->tx.data)
+        return -1;
+    memcpy(end->tx.data, data, len);
+    end->tx.len = len;
+    memcpy(end->destination, addr, 4);
+    end->destination_port = port;
+    return end->fail_send ? -1 : (int)len;
+}
+
+static int glo_v2_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
+                        uint16_t *port)
+{
+    struct glo_v2_end *end = ctx;
+    size_t len = end->rx.len;
+    end->rx.len = 0;
+    if (!len || len > cap)
+        return 0;
+    memcpy(data, end->rx.data, len);
+    memcpy(addr, end->source, 4);
+    *port = end->source_port;
+    return (int)len;
+}
+
+static void glo_v2_sent(void *ctx, const struct gamelink_packet_event *event)
+{
+    struct glo_v2_end *end = ctx;
+    end->sent = *event;
+    end->sends++;
+}
+
+static void glo_v2_received(void *ctx, const struct gamelink_packet_event *event)
+{
+    struct glo_v2_end *end = ctx;
+    end->received = *event;
+    end->receives++;
+}
+
+static enum gamelink_status glo_v2_open(struct gamelink *link,
+                                         struct glo_v2_end *end, bool initiator,
+                                         const uint8_t material[32], uint64_t epoch,
+                                         uint16_t window, const clock_iface_t *clock)
+{
+    const uint8_t old_peer[4] = {127, 0, 0, 1};
+    const struct gamelink_ops ops = {glo_v2_send, glo_v2_recv, end};
+    const struct gamelink_config config = {
+        .profile = GAMELINK_PROFILE_SHAKE256_V2,
+        .key_epoch = epoch,
+        .replay_window = window,
+        .udp_ceiling = 300,
+        .on_sent = glo_v2_sent,
+        .on_received = glo_v2_received,
+        .user = end,
+    };
+    return gamelink_open_ops_config(link, material, sizeof k_material, initiator,
+                                    old_peer, 5000, &ops, clock, &config);
+}
+
+static int glo_case_v2_epoch_guard(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2 ops: each role can open only strictly increasing epochs") {
+        const uint8_t fresh_material[32] = {77};
+        const uint8_t cleared_key[32] = {0};
+        struct glo_v2_end ea = {0}, eb = {0};
+        struct gamelink a, b, duplicate;
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 0, 0, NULL),
+                  GAMELINK_ARGUMENT);
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 1, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 1, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&duplicate, &ea, true, k_material, 1, 0, NULL),
+                  GAMELINK_EPOCH_REUSED);
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_OK);
+        const struct glo_frame old = ea.tx;
+        eb.rx = old;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+        gamelink_close(&a);
+        gamelink_close(&b);
+
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 1, 0, NULL),
+                  GAMELINK_EPOCH_REUSED);
+        ASSERT(!a.open);
+        ASSERT(memcmp(a.tx_key, cleared_key, sizeof cleared_key) == 0);
+        ASSERT(memcmp(a.rx_key, cleared_key, sizeof cleared_key) == 0);
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 2, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 2, 0, NULL), GAMELINK_OK);
+        eb.rx = old;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        ASSERT(!b.recv_any);
+        ASSERT_EQ(b.stats.dropped_malformed, (uint64_t)1);
+        uint64_t packet = UINT64_MAX;
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, &packet), GAMELINK_OK);
+        ASSERT_EQ(packet, (uint64_t)0);
+        eb.rx = ea.tx;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+        gamelink_close(&a);
+        gamelink_close(&b);
+
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, fresh_material, 2, 0, NULL), GAMELINK_OK);
+        gamelink_close(&a);
+        /* Epoch 1 was never opened for this material, but would roll it back. */
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, fresh_material, 1, 0, NULL),
+                  GAMELINK_EPOCH_REUSED);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, fresh_material, 1, 0, NULL), GAMELINK_OK);
+        gamelink_close(&b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_v2_loss_replay_ack(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2 ops: gaps, 256-bit replay, and committed ACK ranges") {
+        struct glo_v2_end ea = {.source_port = 5000}, eb = {.source_port = 5000};
+        struct glo_ticks ticks = {.ns = 41};
+        const clock_iface_t clock = {.now_monotonic_ns = glo_ticks_now, .self = &ticks};
+        struct gamelink a, b;
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 9, 0, &clock), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 9, 0, &clock), GAMELINK_OK);
+        ASSERT_EQ(gamelink_max_payload(&b), (size_t)204);
+        struct glo_frame stale, edge, late, old_duplicate;
+        const uint8_t payload[] = {51, 52};
+        struct glo_sink sink = {0};
+        for (uint64_t i = 0; i <= 257; i++) {
+            uint64_t sent = UINT64_MAX;
+            ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, &sent), GAMELINK_OK);
+            ASSERT_EQ(sent, i);
+            if (i == 1)
+                stale = ea.tx;
+            if (i == 2)
+                old_duplicate = ea.tx;
+            if (i == 3)
+                edge = ea.tx;
+            if (i == 65)
+                late = ea.tx;
+            if (i == 0 || i == 2 || i == 194 || i == 257) {
+                eb.rx = ea.tx;
+                ASSERT_EQ(gamelink_poll(&b, glo_collect, &sink), (size_t)1);
+                ASSERT_EQ(eb.received.packet_number, i);
+                ASSERT_EQ(eb.received.ack_count, (uint8_t)0);
+                if (i == 194) {
+                    eb.rx = late; /* 129 packets behind the current frontier */
+                    ASSERT_EQ(gamelink_poll(&b, glo_collect, &sink), (size_t)1);
+                    ASSERT_EQ(eb.received.packet_number, (uint64_t)65);
+                }
+            }
+        }
+        ASSERT_EQ(ea.sends, (size_t)258);
+        ASSERT_EQ(ea.sent.packet_number, (uint64_t)257);
+        ASSERT_EQ(ea.sent.monotonic_ns, (int64_t)41);
+        ASSERT_EQ(ea.sent.wire_bytes, ea.tx.len);
+        ASSERT_EQ(eb.received.wire_bytes, ea.tx.len);
+        eb.rx = old_duplicate; /* age 255, still marked after several shifts */
+        ASSERT_EQ(gamelink_poll(&b, glo_collect, &sink), (size_t)0);
+        eb.rx = stale; /* age 256, never seen */
+        ASSERT_EQ(gamelink_poll(&b, glo_collect, &sink), (size_t)0);
+        eb.rx = edge;
+        ASSERT_EQ(gamelink_poll(&b, glo_collect, &sink), (size_t)1);
+        ASSERT_EQ(eb.received.packet_number, (uint64_t)3);
+        ASSERT_EQ(sink.count, (uint32_t)6);
+        ASSERT(memcmp(sink.last, payload, sizeof payload) == 0);
+        ASSERT_EQ(eb.receives, (size_t)6);
+        ASSERT_EQ(b.stats.dropped_old, (uint64_t)2);
+        ASSERT_EQ(gamelink_max_payload(&b), (size_t)140);
+        ASSERT_EQ(gamelink_send(&b, payload, sizeof payload, NULL), GAMELINK_OK);
+        ticks.ns = 58;
+        ea.rx = eb.tx;
+        ASSERT_EQ(gamelink_poll(&a, NULL, NULL), (size_t)1);
+        ASSERT_EQ(ea.received.monotonic_ns, (int64_t)58);
+        ASSERT_EQ(ea.received.ack_count, (uint8_t)4);
+        const struct gamelink_ack_range expected[] = {{257, 257}, {194, 194}, {65, 65}, {2, 3}};
+        for (size_t i = 0; i < sizeof expected / sizeof expected[0]; i++) {
+            ASSERT_EQ(ea.received.ack_ranges[i].first, expected[i].first);
+            ASSERT_EQ(ea.received.ack_ranges[i].last, expected[i].last);
+        }
+        ASSERT_EQ(ea.received.wire_bytes, (size_t)162);
+        gamelink_close(&a);
+        gamelink_close(&b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_v2_rebind(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2 ops: authenticate before rebinding, never roll back on reordering") {
+        struct glo_v2_end ea = {0}, eb = {.source = {127, 0, 0, 1}, .source_port = 5000};
+        struct gamelink a, b;
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 10, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 10, 3, NULL), GAMELINK_OK);
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_OK);
+        struct glo_frame stale = ea.tx;
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_OK);
+        struct glo_frame old = ea.tx;
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_OK);
+        eb.rx = ea.tx;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+
+        const uint8_t moved[4] = {127, 0, 0, 2};
+        memcpy(eb.source, moved, sizeof moved);
+        eb.source_port = 6000;
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_OK);
+        eb.rx = ea.tx;
+        eb.rx.data[eb.rx.len - 1] ^= 1;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        ASSERT_EQ(b.peer_port, (uint16_t)5000);
+        ASSERT_EQ(b.recv_highest, (uint64_t)2);
+        ASSERT_EQ(b.stats.dropped_auth, (uint64_t)1);
+        ASSERT_EQ(eb.receives, (size_t)1);
+        eb.rx = ea.tx;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+        ASSERT_EQ(b.peer_port, (uint16_t)6000);
+        ASSERT(memcmp(b.peer_addr, moved, sizeof moved) == 0);
+
+        eb.source[3] = 1;
+        eb.source_port = 5000;
+        eb.rx = stale; /* custom window of three excludes age three */
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        eb.rx = ea.tx; /* replay the fresh packet from the previous path */
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        eb.rx = old; /* unseen and still in-window */
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+        ASSERT_EQ(b.peer_port, (uint16_t)6000);
+        ASSERT_EQ(gamelink_send(&b, NULL, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(eb.destination_port, (uint16_t)6000);
+        ASSERT(memcmp(eb.destination, moved, sizeof moved) == 0);
+        gamelink_close(&a);
+        gamelink_close(&b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_v2_refusals(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2 ops: fail closed on downgrade, wrong epoch and unsent ACKs") {
+        struct glo_v2_end ea = {0}, eb = {0};
+        struct gamelink a, b, legacy;
+        ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 11, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 11, 0, NULL), GAMELINK_OK);
+        const struct gamelink_ops ops = {glo_v2_send, glo_v2_recv, &ea};
+        const uint8_t peer[4] = {127, 0, 0, 1};
+        ASSERT_EQ(gamelink_open_ops(&legacy, k_material, sizeof k_material, true,
+                                    peer, 5000, &ops, NULL), GAMELINK_OK);
+        uint8_t payload[80] = {1};
+        ASSERT_EQ(gamelink_send(&legacy, payload, sizeof payload, NULL), GAMELINK_OK);
+        eb.rx = ea.tx;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        ASSERT(!b.recv_any);
+
+        struct gamelink_v2_header header = {
+            .session_id = b.session_id, .seq = 1000, .key_epoch = 10,
+        };
+        ASSERT(gamelink_wire_v2_seal(a.tx_key, true, &header, NULL, 0,
+                                     eb.rx.data, sizeof eb.rx.data, &eb.rx.len));
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)0);
+        ASSERT(!b.recv_any);
+        ASSERT_EQ(eb.receives, (size_t)0);
+        ASSERT_EQ(b.stats.dropped_malformed, (uint64_t)2);
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, NULL), GAMELINK_OK);
+        eb.rx = ea.tx;
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+
+        ea.fail_send = true;
+        uint64_t packet = 500;
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, &packet), GAMELINK_SEND_FAILED);
+        ASSERT_EQ(packet, (uint64_t)500);
+        ASSERT_EQ(ea.sends, (size_t)1);
+        ASSERT_EQ(a.send_seq, (uint64_t)2);
+        ASSERT_EQ(a.sent_frontier, (uint64_t)1);
+        eb.rx = ea.tx; /* the seam saw the bytes before reporting failure */
+        ASSERT_EQ(gamelink_poll(&b, NULL, NULL), (size_t)1);
+        ASSERT_EQ(gamelink_send(&b, NULL, 0, NULL), GAMELINK_OK);
+        ea.rx = eb.tx; /* authenticated ACK for packet 1, beyond the successful frontier */
+        ASSERT_EQ(gamelink_poll(&a, NULL, NULL), (size_t)0);
+        ASSERT_EQ(a.stats.dropped_malformed, (uint64_t)1);
+        ASSERT(!a.recv_any);
+        ASSERT_EQ(ea.receives, (size_t)0);
+        ea.fail_send = false;
+        ASSERT_EQ(gamelink_send(&a, payload, sizeof payload, &packet), GAMELINK_OK);
+        ASSERT_EQ(packet, (uint64_t)2);
+        ea.rx = eb.tx;
+        ASSERT_EQ(gamelink_poll(&a, NULL, NULL), (size_t)1);
+        ASSERT_EQ(ea.received.ack_ranges[0].last, (uint64_t)1);
+        a.send_seq = UINT64_MAX;
+        ASSERT_EQ(gamelink_send(&a, NULL, 0, NULL), GAMELINK_NONCE_EXHAUSTED);
+        gamelink_close(&legacy);
+        gamelink_close(&a);
+        gamelink_close(&b);
+    } TEST_END;
+    return failures;
+}
+
 int test_gamelink_ops(void)
 {
     int failures = 0;
@@ -240,5 +556,9 @@ int test_gamelink_ops(void)
     failures += glo_case_pong_budget();
     failures += glo_case_exchange();
     failures += glo_case_wrong_key_and_peer();
+    failures += glo_case_v2_epoch_guard();
+    failures += glo_case_v2_loss_replay_ack();
+    failures += glo_case_v2_rebind();
+    failures += glo_case_v2_refusals();
     return failures;
 }

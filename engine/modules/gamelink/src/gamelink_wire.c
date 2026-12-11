@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * The gamelink datagram codec: one fixed 34-byte header, one ChaCha20-
+ * The v1 gamelink datagram codec: one fixed 34-byte header, one ChaCha20-
  * Poly1305 tag, and nothing else on the wire.
  *
  *   offset  0  magic[3]    "ZGL"
@@ -169,6 +169,162 @@ enum gamelink_open_result gamelink_wire_open(const uint8_t key[32],
                                        GAMELINK_HEADER_BYTES, nonce, key,
                                        payload_out);
     memset(nonce, 0, sizeof nonce);
+    if (!ok)
+        return GAMELINK_WIRE_AUTH;
+    *payload_len = plain;
+    return GAMELINK_WIRE_OK;
+}
+
+/* v2: magic/version, session id, packet number, key epoch, flags (bit 7
+ * means ACKs are present), ACK count, plaintext length, then count pairs
+ * of inclusive 64-bit endpoints. All integers are big-endian. */
+#define GAMELINK_V2_ACK_PRESENT 0x80u
+#define GAMELINK_V2_MAX_HEADER_BYTES \
+    (GAMELINK_V2_HEADER_BYTES + GAMELINK_V2_ACK_RANGE_BYTES * GAMELINK_V2_MAX_ACK_RANGES)
+
+static const uint8_t k_gamelink_v2_domain[] = "z23/gamelink/v2/shake256-wrap";
+#define GAMELINK_V2_AD_PREFIX_BYTES (sizeof k_gamelink_v2_domain)
+
+size_t gamelink_wire_v2_overhead(uint8_t ack_count)
+{
+    return GAMELINK_V2_HEADER_BYTES + ack_count * GAMELINK_V2_ACK_RANGE_BYTES +
+           SHAKE_WRAP_TAG_SIZE;
+}
+
+static bool gamelink_v2_flags_valid(uint8_t flags)
+{
+    return flags == 0 || flags == GAMELINK_FLAG_PING || flags == GAMELINK_FLAG_PONG;
+}
+
+static bool gamelink_v2_acks_valid(const struct gamelink_v2_header *header)
+{
+    if (header->ack_count > GAMELINK_V2_MAX_ACK_RANGES)
+        return false;
+    for (size_t i = 0; i < header->ack_count; i++) {
+        const struct gamelink_ack_range *range = &header->ack_ranges[i];
+        if (range->first > range->last || range->last == UINT64_MAX)
+            return false;
+        if (i > 0 && header->ack_ranges[i - 1].first <= range->last + 1)
+            return false;
+    }
+    return true;
+}
+
+size_t gamelink_wire_v2_parse_header(const uint8_t *in, size_t len,
+                                     struct gamelink_v2_header *out)
+{
+    if (!in || !out || len < gamelink_wire_v2_overhead(0) ||
+        len > GAMELINK_V2_UDP_CEILING)
+        return 0;
+    if (!gamelink_ct_equal(in, k_gamelink_magic, sizeof k_gamelink_magic) ||
+        in[3] != GAMELINK_PROFILE_SHAKE256_V2)
+        return 0;
+
+    uint8_t flags = in[28] & (uint8_t)~GAMELINK_V2_ACK_PRESENT;
+    uint8_t count = in[29];
+    bool ack_present = (in[28] & GAMELINK_V2_ACK_PRESENT) != 0;
+    size_t overhead = gamelink_wire_v2_overhead(count);
+    size_t plain = ((size_t)in[30] << 8) | in[31];
+    if (!gamelink_v2_flags_valid(flags) || count > GAMELINK_V2_MAX_ACK_RANGES ||
+        ack_present != (count != 0) || overhead + plain != len)
+        return 0;
+
+    struct gamelink_v2_header header = {
+        .session_id = get_u64(in + 4),
+        .seq = get_u64(in + 12),
+        .key_epoch = get_u64(in + 20),
+        .flags = flags,
+        .ack_count = count,
+    };
+    const uint8_t *range = in + GAMELINK_V2_HEADER_BYTES;
+    for (size_t i = 0; i < count; i++, range += GAMELINK_V2_ACK_RANGE_BYTES) {
+        header.ack_ranges[i].first = get_u64(range);
+        header.ack_ranges[i].last = get_u64(range + 8);
+    }
+    if (header.seq == UINT64_MAX || !gamelink_v2_acks_valid(&header))
+        return 0;
+    *out = header;
+    return overhead - SHAKE_WRAP_TAG_SIZE;
+}
+
+static void gamelink_v2_ad(uint8_t *ad, bool from_initiator,
+                           const uint8_t *header, size_t header_len)
+{
+    memcpy(ad, k_gamelink_v2_domain, sizeof k_gamelink_v2_domain - 1);
+    ad[GAMELINK_V2_AD_PREFIX_BYTES - 1] = from_initiator ? 0 : 1;
+    memcpy(ad + GAMELINK_V2_AD_PREFIX_BYTES, header, header_len);
+}
+
+static void gamelink_v2_put_header(uint8_t *wire,
+                                   const struct gamelink_v2_header *header,
+                                   size_t len)
+{
+    memcpy(wire, k_gamelink_magic, sizeof k_gamelink_magic);
+    wire[3] = GAMELINK_PROFILE_SHAKE256_V2;
+    put_u64(wire + 4, header->session_id);
+    put_u64(wire + 12, header->seq);
+    put_u64(wire + 20, header->key_epoch);
+    wire[28] = header->flags | (header->ack_count ? GAMELINK_V2_ACK_PRESENT : 0u);
+    wire[29] = header->ack_count;
+    wire[30] = (uint8_t)(len >> 8);
+    wire[31] = (uint8_t)len;
+    uint8_t *range = wire + GAMELINK_V2_HEADER_BYTES;
+    for (size_t i = 0; i < header->ack_count; i++, range += GAMELINK_V2_ACK_RANGE_BYTES) {
+        put_u64(range, header->ack_ranges[i].first);
+        put_u64(range + 8, header->ack_ranges[i].last);
+    }
+}
+
+bool gamelink_wire_v2_seal(const uint8_t key[32], bool from_initiator,
+                           const struct gamelink_v2_header *header,
+                           const uint8_t *payload, size_t len, uint8_t *out,
+                           size_t out_cap, size_t *out_len)
+{
+    if (!key || !header || !out || !out_len || (len && !payload) ||
+        !gamelink_v2_flags_valid(header->flags) ||
+        header->seq == UINT64_MAX || !gamelink_v2_acks_valid(header))
+        return false;
+    size_t overhead = gamelink_wire_v2_overhead(header->ack_count);
+    if (len > GAMELINK_V2_UDP_CEILING - overhead || overhead + len > out_cap)
+        return false;
+
+    size_t header_len = overhead - SHAKE_WRAP_TAG_SIZE;
+    uint8_t wire[GAMELINK_V2_MAX_HEADER_BYTES];
+    uint8_t ad[GAMELINK_V2_AD_PREFIX_BYTES + GAMELINK_V2_MAX_HEADER_BYTES];
+    gamelink_v2_put_header(wire, header, len);
+    gamelink_v2_ad(ad, from_initiator, wire, header_len);
+    struct shake_wrap_state state;
+    bool ok = shake_wrap_init(&state, key) &&
+              shake_wrap_seal(&state, ad, GAMELINK_V2_AD_PREFIX_BYTES + header_len,
+                              payload, len, out + header_len, len + SHAKE_WRAP_TAG_SIZE);
+    shake_wrap_destroy(&state);
+    if (!ok)
+        return false;
+    memcpy(out, wire, header_len);
+    *out_len = overhead + len;
+    return true;
+}
+
+enum gamelink_open_result gamelink_wire_v2_open(
+    const uint8_t key[32], bool from_initiator, const uint8_t *in, size_t in_len,
+    size_t header_len, uint8_t *payload_out, size_t payload_cap,
+    size_t *payload_len)
+{
+    if (!key || !in || !payload_len || header_len < GAMELINK_V2_HEADER_BYTES ||
+        header_len > GAMELINK_V2_MAX_HEADER_BYTES ||
+        in_len < header_len + SHAKE_WRAP_TAG_SIZE ||
+        in_len > GAMELINK_V2_UDP_CEILING)
+        return GAMELINK_WIRE_MALFORMED;
+    size_t plain = in_len - header_len - SHAKE_WRAP_TAG_SIZE;
+    if (plain > payload_cap || (plain && !payload_out))
+        return GAMELINK_WIRE_MALFORMED;
+    uint8_t ad[GAMELINK_V2_AD_PREFIX_BYTES + GAMELINK_V2_MAX_HEADER_BYTES];
+    gamelink_v2_ad(ad, from_initiator, in, header_len);
+    struct shake_wrap_state state;
+    bool ok = shake_wrap_init(&state, key) &&
+              shake_wrap_open(&state, ad, GAMELINK_V2_AD_PREFIX_BYTES + header_len,
+                              in + header_len, in_len - header_len, payload_out, plain);
+    shake_wrap_destroy(&state);
     if (!ok)
         return GAMELINK_WIRE_AUTH;
     *payload_len = plain;

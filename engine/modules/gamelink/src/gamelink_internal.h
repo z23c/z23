@@ -9,6 +9,7 @@
 #define ZCL_GAMELINK_INTERNAL_H
 
 #include "gamelink/gamelink.h"
+#include "sha3/shake_wrap.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -63,6 +64,36 @@ enum gamelink_open_result gamelink_wire_open(const uint8_t key[32],
                                              struct gamelink_header *header,
                                              uint8_t *payload_out,
                                              size_t *payload_len);
+
+#define GAMELINK_V2_HEADER_BYTES 32u
+#define GAMELINK_V2_ACK_RANGE_BYTES 16u
+#define GAMELINK_V2_MIN_UDP_CEILING \
+    (GAMELINK_V2_HEADER_BYTES + SHAKE_WRAP_TAG_SIZE + 8u + \
+     GAMELINK_V2_ACK_RANGE_BYTES * GAMELINK_V2_MAX_ACK_RANGES)
+
+struct gamelink_v2_header {
+    uint64_t session_id;
+    uint64_t seq;
+    uint64_t key_epoch;
+    uint8_t flags;
+    uint8_t ack_count;
+    struct gamelink_ack_range ack_ranges[GAMELINK_V2_MAX_ACK_RANGES];
+};
+
+size_t gamelink_wire_v2_overhead(uint8_t ack_count);
+/* Parse writes the header only on success and returns the header size, or 0. */
+size_t gamelink_wire_v2_parse_header(const uint8_t *in, size_t len,
+                                     struct gamelink_v2_header *out);
+bool gamelink_wire_v2_seal(const uint8_t key[32], bool from_initiator,
+                           const struct gamelink_v2_header *header,
+                           const uint8_t *payload, size_t len, uint8_t *out,
+                           size_t out_cap, size_t *out_len);
+/* Takes the validated header size from gamelink_wire_v2_parse_header.
+ * On refusal, both payload_out and payload_len are untouched. */
+enum gamelink_open_result gamelink_wire_v2_open(
+    const uint8_t key[32], bool from_initiator, const uint8_t *in, size_t in_len,
+    size_t header_len, uint8_t *payload_out, size_t payload_cap,
+    size_t *payload_len);
 
 /* Monotonic nanoseconds from the session's injected clock. */
 int64_t gamelink_now_ns(const struct gamelink *link);

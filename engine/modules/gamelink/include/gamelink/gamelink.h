@@ -14,8 +14,8 @@
  * that arrives late is worse than one that never arrives.
  *
  * The design is deliberately small enough to reason about:
- *   - every packet is sealed with ChaCha20-Poly1305 under a per-direction
- *     subkey derived from the session material by HKDF-SHA3-256;
+ *   - packets use ChaCha20-Poly1305 by default or SHAKE256-Wrap with the
+ *     opt-in v2 profile. HKDF-SHA3-256 derives the directional subkeys;
  *   - the AEAD nonce IS the 64-bit sequence number, so a nonce is never
  *     reused and the module REFUSES to send rather than wrap;
  *   - a bounded replay window drops old and duplicate sequence numbers
@@ -65,6 +65,51 @@
  * still be delivered. Anything older is `dropped_old`: on a link where 60
  * snapshots a second are in flight, a packet 64 behind is a second stale. */
 #define GAMELINK_REPLAY_WINDOW 64u
+#define GAMELINK_V2_REPLAY_WINDOW 256u
+#define GAMELINK_V2_MAX_ACK_RANGES 4u
+#define GAMELINK_V2_UDP_CEILING 1232u
+
+enum gamelink_profile {
+    GAMELINK_PROFILE_CHACHA20_POLY1305_V1 = 1,
+    GAMELINK_PROFILE_SHAKE256_V2 = 2,
+};
+
+/* Inclusive packet intervals, newest first. A gap separates each pair. */
+struct gamelink_ack_range {
+    uint64_t first;
+    uint64_t last;
+};
+
+struct gamelink_packet_event {
+    uint64_t packet_number;
+    size_t wire_bytes;     /* UDP payload, including the header and tag */
+    int64_t monotonic_ns;  /* local send attempt or authenticated receive */
+    uint8_t flags;        /* GAMELINK_FLAG_* */
+    uint8_t ack_count;
+    struct gamelink_ack_range ack_ranges[GAMELINK_V2_MAX_ACK_RANGES];
+};
+
+/* Synchronous observers run after the send or receive commits, including
+ * control packets. The event is borrowed for the call. Observers must not
+ * reenter or mutate the session. A receive event contains the peer's
+ * authenticated ACK ranges. A send event contains this packet's own ACKs. */
+typedef void (*gamelink_packet_fn)(void *user,
+                                   const struct gamelink_packet_event *event);
+
+struct gamelink_config {
+    enum gamelink_profile profile;
+    /* v2 requires an explicit nonzero epoch shared by both peers. Each role
+     * must strictly increase the epoch when reopening with the same material.
+     * The process-local guard prevents nonce reuse even after close.
+     * device_pairing owns durable monotonicity across processes and restarts.
+     * v1 ignores this field. */
+    uint64_t key_epoch;
+    uint16_t replay_window; /* v2: 1..256, zero uses 256 */
+    uint16_t udp_ceiling;   /* v2: 168..1232 bytes, zero uses 1232 */
+    gamelink_packet_fn on_sent;
+    gamelink_packet_fn on_received;
+    void *user;
+};
 
 /* Byte caps, enforced numerically rather than by convention. The bucket is
  * the pacing cap of the design note: a session may burst BURST bytes and
@@ -152,10 +197,13 @@ struct gamelink {
 
     /* Sequencing. send_seq is the next nonce; it never repeats. */
     uint64_t send_seq;
+    uint64_t sent_frontier;  /* one past the highest successful v2 send */
     uint64_t recv_highest;    /* highest sequence accepted so far */
     uint64_t recv_window;     /* bitmap of the 64 sequences at or below it */
     bool recv_any;            /* false until the first accepted datagram */
     uint64_t recv_first;      /* the first sequence accepted, for loss */
+    uint64_t recv_window_v2[GAMELINK_V2_REPLAY_WINDOW / 64u];
+    struct gamelink_config config;
 
     /* Pacing. */
     uint64_t rate_bytes_per_s;
@@ -190,7 +238,9 @@ enum gamelink_status {
     GAMELINK_RATE,          /* the byte cap says not yet */
     GAMELINK_NONCE_EXHAUSTED, /* sending would reuse a nonce; refuse instead */
     GAMELINK_SEND_FAILED,   /* the socket accepted nothing */
-    GAMELINK_POLICY_REFUSED /* blocked by active onion-only or direct policy */
+    GAMELINK_POLICY_REFUSED, /* blocked by active onion-only or direct policy */
+    GAMELINK_EPOCH_REUSED,   /* v2 epoch is at or below the role's high water mark */
+    GAMELINK_EPOCH_GUARD_UNAVAILABLE, /* v2 epoch could not be recorded safely */
 };
 
 const char *gamelink_status_label(enum gamelink_status status);
@@ -234,7 +284,26 @@ enum gamelink_status gamelink_open_ops(struct gamelink *link,
                                        const struct gamelink_ops *ops,
                                        const clock_iface_t *clock);
 
-/* Send one datagram. `len` <= GAMELINK_MAX_PAYLOAD. The sequence number used
+/* Explicit profile selection. A NULL config selects the v1 defaults.
+ * v2 accepts only v2 frames and learns a new peer endpoint from an
+ * authenticated packet that advances the receive frontier. A zero v2 epoch
+ * returns GAMELINK_ARGUMENT. The process keeps 256 material/role entries
+ * without eviction and refuses new entries at capacity. */
+enum gamelink_status gamelink_open_config(
+    struct gamelink *link, const uint8_t *material, size_t material_len,
+    bool initiator, const char *local_bind, const char *peer_addr,
+    const clock_iface_t *clock, const struct gamelink_config *config);
+enum gamelink_status gamelink_open_ops_config(
+    struct gamelink *link, const uint8_t *material, size_t material_len,
+    bool initiator, const uint8_t peer_addr[4], uint16_t peer_port,
+    const struct gamelink_ops *ops, const clock_iface_t *clock,
+    const struct gamelink_config *config);
+
+/* Current plaintext ceiling. For v2 it accounts for the ACK ranges that
+ * would be emitted now, so poll can change it. Returns zero when closed. */
+size_t gamelink_max_payload(const struct gamelink *link);
+
+/* Send one datagram up to gamelink_max_payload(link). The sequence number used
  * is returned through `out_seq` when it is not NULL. Refuses rather than
  * wrapping the nonce, and refuses when the byte cap is exhausted. */
 enum gamelink_status gamelink_send(struct gamelink *link,

@@ -38,6 +38,7 @@
 #include "platform/socket_compat.h"
 #include "net/netbase.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -45,8 +46,11 @@
  * session material derives under a different one, so no key derived here can
  * be used anywhere else and no key derived elsewhere opens a datagram. */
 #define GAMELINK_KDF_LABEL "z23/gamelink/v1/datagram"
+#define GAMELINK_V2_KDF_LABEL "z23/gamelink/v2/datagram"
 #define GAMELINK_KDF_INFO "keys+session-id"
 #define GAMELINK_OKM_BYTES 72u
+#define GAMELINK_V2_EPOCH_GUARD_INFO "epoch-guard-session-id"
+#define GAMELINK_V2_EPOCH_GUARD_CAPACITY 256u
 
 /* One drain of the socket reads at most this many datagrams. A caller's game
  * loop must come back for the rest rather than be held inside one poll by a
@@ -66,21 +70,23 @@ const char *gamelink_status_label(enum gamelink_status status)
     case GAMELINK_NONCE_EXHAUSTED: return "nonce_exhausted";
     case GAMELINK_SEND_FAILED: return "send_failed";
     case GAMELINK_POLICY_REFUSED: return "policy_refused";
+    case GAMELINK_EPOCH_REUSED: return "epoch_reused";
+    case GAMELINK_EPOCH_GUARD_UNAVAILABLE: return "epoch_guard_unavailable";
     }
     return "unknown";
 }
 
 /* ── key derivation ──────────────────────────────────────────────────── */
 
-bool gamelink_derive_keys(const uint8_t *material, size_t material_len,
-                          bool initiator, uint8_t tx_key[32],
-                          uint8_t rx_key[32], uint64_t *session_id)
+static bool gamelink_derive(const uint8_t *salt, size_t salt_len,
+                            const uint8_t *material, size_t material_len,
+                            bool initiator, uint8_t tx_key[32],
+                            uint8_t rx_key[32], uint64_t *session_id)
 {
     if (!material || material_len < 32 || !tx_key || !rx_key || !session_id)
         return false;
     uint8_t okm[GAMELINK_OKM_BYTES];
-    if (!hkdf_sha3_256((const uint8_t *)GAMELINK_KDF_LABEL,
-                       sizeof GAMELINK_KDF_LABEL - 1, material, material_len,
+    if (!hkdf_sha3_256(salt, salt_len, material, material_len,
                        (const uint8_t *)GAMELINK_KDF_INFO,
                        sizeof GAMELINK_KDF_INFO - 1, okm, sizeof okm))
         return false;
@@ -95,6 +101,15 @@ bool gamelink_derive_keys(const uint8_t *material, size_t material_len,
     *session_id = id;
     memory_cleanse(okm, sizeof okm);
     return true;
+}
+
+bool gamelink_derive_keys(const uint8_t *material, size_t material_len,
+                          bool initiator, uint8_t tx_key[32],
+                          uint8_t rx_key[32], uint64_t *session_id)
+{
+    return gamelink_derive((const uint8_t *)GAMELINK_KDF_LABEL,
+                           sizeof GAMELINK_KDF_LABEL - 1, material, material_len,
+                           initiator, tx_key, rx_key, session_id);
 }
 
 /* ── clock ───────────────────────────────────────────────────────────── */
@@ -246,9 +261,76 @@ static bool gamelink_bind_socket(struct gamelink *link, const char *local_bind)
 
 /* ── open / close ────────────────────────────────────────────────────── */
 
-static void gamelink_init_common(struct gamelink *link, bool initiator,
-                                 const clock_iface_t *clock)
+/* The wire session ID changes with the epoch. Use a separately derived,
+ * epoch-independent public ID to track the high water mark for each role.
+ * Keep entries after close and refuse new entries when full. device_pairing
+ * owns durable epoch monotonicity across process boundaries. */
+struct gamelink_epoch_entry {
+    uint8_t session_id[8];
+    uint64_t highest_used_epoch;
+    bool initiator;
+};
+
+static pthread_mutex_t gamelink_epoch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct gamelink_epoch_entry gamelink_epoch_entries[GAMELINK_V2_EPOCH_GUARD_CAPACITY];
+static size_t gamelink_epoch_count;
+
+static enum gamelink_status gamelink_reserve_epoch(
+    const uint8_t *material, size_t material_len, uint64_t epoch, bool initiator)
 {
+    struct gamelink_epoch_entry entry = {
+        .highest_used_epoch = epoch,
+        .initiator = initiator,
+    };
+    if (!hkdf_sha3_256((const uint8_t *)GAMELINK_V2_KDF_LABEL,
+                      sizeof GAMELINK_V2_KDF_LABEL - 1, material, material_len,
+                      (const uint8_t *)GAMELINK_V2_EPOCH_GUARD_INFO,
+                      sizeof GAMELINK_V2_EPOCH_GUARD_INFO - 1,
+                      entry.session_id, sizeof entry.session_id))
+        return GAMELINK_EPOCH_GUARD_UNAVAILABLE;
+    if (pthread_mutex_lock(&gamelink_epoch_mutex) != 0)
+        return GAMELINK_EPOCH_GUARD_UNAVAILABLE;
+
+    enum gamelink_status status = GAMELINK_EPOCH_GUARD_UNAVAILABLE;
+    size_t i;
+    for (i = 0; i < gamelink_epoch_count; i++) {
+        struct gamelink_epoch_entry *used = &gamelink_epoch_entries[i];
+        if (used->initiator != initiator ||
+            memcmp(used->session_id, entry.session_id, sizeof entry.session_id) != 0)
+            continue;
+        status = GAMELINK_EPOCH_REUSED;
+        if (epoch > used->highest_used_epoch) {
+            used->highest_used_epoch = epoch;
+            status = GAMELINK_OK;
+        }
+        break;
+    }
+    if (i == gamelink_epoch_count && i < GAMELINK_V2_EPOCH_GUARD_CAPACITY) {
+        gamelink_epoch_entries[gamelink_epoch_count++] = entry;
+        status = GAMELINK_OK;
+    }
+    if (pthread_mutex_unlock(&gamelink_epoch_mutex) != 0)
+        return GAMELINK_EPOCH_GUARD_UNAVAILABLE;
+    return status;
+}
+
+static bool gamelink_is_v2(const struct gamelink *link)
+{
+    return link->config.profile == GAMELINK_PROFILE_SHAKE256_V2;
+}
+
+static enum gamelink_status gamelink_finish_open(
+    struct gamelink *link, const uint8_t *material, size_t material_len,
+    bool initiator, const clock_iface_t *clock)
+{
+    if (gamelink_is_v2(link)) {
+        enum gamelink_status status = gamelink_reserve_epoch(
+            material, material_len, link->config.key_epoch, initiator);
+        if (status != GAMELINK_OK) {
+            gamelink_close(link);
+            return status;
+        }
+    }
     link->initiator = initiator;
     link->clock = clock;
     link->rate_bytes_per_s = GAMELINK_DEFAULT_RATE_BYTES_PER_S;
@@ -256,6 +338,63 @@ static void gamelink_init_common(struct gamelink *link, bool initiator,
     link->bucket_bytes = (int64_t)link->burst_bytes;
     link->bucket_last_ns = gamelink_now_ns(link);
     link->open = true;
+    return GAMELINK_OK;
+}
+
+static bool gamelink_configure(struct gamelink *link, const uint8_t *material,
+                               size_t material_len, bool initiator,
+                               const struct gamelink_config *config)
+{
+    link->config.profile = GAMELINK_PROFILE_CHACHA20_POLY1305_V1;
+    if (!config || config->profile == GAMELINK_PROFILE_CHACHA20_POLY1305_V1)
+        return gamelink_derive_keys(material, material_len, initiator, link->tx_key,
+                                    link->rx_key, &link->session_id);
+    if (config->profile != GAMELINK_PROFILE_SHAKE256_V2 ||
+        config->key_epoch == 0 ||
+        config->replay_window > GAMELINK_V2_REPLAY_WINDOW ||
+        config->udp_ceiling > GAMELINK_V2_UDP_CEILING ||
+        (config->udp_ceiling && config->udp_ceiling < GAMELINK_V2_MIN_UDP_CEILING))
+        return false;
+
+    uint8_t salt[sizeof GAMELINK_V2_KDF_LABEL - 1 + 8] = GAMELINK_V2_KDF_LABEL;
+    for (size_t i = 0; i < 8; i++)
+        salt[sizeof GAMELINK_V2_KDF_LABEL - 1 + i] =
+            (uint8_t)(config->key_epoch >> (56 - 8 * i));
+    if (!gamelink_derive(salt, sizeof salt, material, material_len, initiator,
+                         link->tx_key, link->rx_key, &link->session_id))
+        return false;
+    link->config = *config;
+    if (link->config.replay_window == 0)
+        link->config.replay_window = GAMELINK_V2_REPLAY_WINDOW;
+    if (link->config.udp_ceiling == 0)
+        link->config.udp_ceiling = GAMELINK_V2_UDP_CEILING;
+    return true;
+}
+
+enum gamelink_status gamelink_open_config(
+    struct gamelink *link, const uint8_t *material, size_t material_len,
+    bool initiator, const char *local_bind, const char *peer_addr,
+    const clock_iface_t *clock, const struct gamelink_config *config)
+{
+    if (!link || !material || !local_bind)
+        return GAMELINK_ARGUMENT;
+    memset(link, 0, sizeof *link);
+    link->socket = -1;
+    if (netbase_onlynet_onion())
+        return GAMELINK_POLICY_REFUSED;
+    if (!gamelink_configure(link, material, material_len, initiator, config))
+        return GAMELINK_ARGUMENT;
+    if (peer_addr &&
+        !gamelink_parse_endpoint(peer_addr, link->peer_addr, &link->peer_port)) {
+        gamelink_close(link);
+        return GAMELINK_ADDRESS;
+    }
+    if (!gamelink_bind_socket(link, local_bind)) {
+        memory_cleanse(link->tx_key, sizeof link->tx_key);
+        memory_cleanse(link->rx_key, sizeof link->rx_key);
+        return GAMELINK_SOCKET;
+    }
+    return gamelink_finish_open(link, material, material_len, initiator, clock);
 }
 
 enum gamelink_status gamelink_open(struct gamelink *link,
@@ -265,25 +404,29 @@ enum gamelink_status gamelink_open(struct gamelink *link,
                                    const char *peer_addr,
                                    const clock_iface_t *clock)
 {
-    if (!link || !material || !local_bind)
+    return gamelink_open_config(link, material, material_len, initiator,
+                                local_bind, peer_addr, clock, NULL);
+}
+
+enum gamelink_status gamelink_open_ops_config(
+    struct gamelink *link, const uint8_t *material, size_t material_len,
+    bool initiator, const uint8_t peer_addr[4], uint16_t peer_port,
+    const struct gamelink_ops *ops, const clock_iface_t *clock,
+    const struct gamelink_config *config)
+{
+    if (!link || !material || !ops || !ops->send || !ops->recv)
         return GAMELINK_ARGUMENT;
     memset(link, 0, sizeof *link);
     link->socket = -1;
     if (netbase_onlynet_onion())
         return GAMELINK_POLICY_REFUSED;
-    if (!gamelink_derive_keys(material, material_len, initiator, link->tx_key,
-                              link->rx_key, &link->session_id))
+    if (!gamelink_configure(link, material, material_len, initiator, config))
         return GAMELINK_ARGUMENT;
-    if (peer_addr &&
-        !gamelink_parse_endpoint(peer_addr, link->peer_addr, &link->peer_port))
-        return GAMELINK_ADDRESS;
-    if (!gamelink_bind_socket(link, local_bind)) {
-        memory_cleanse(link->tx_key, sizeof link->tx_key);
-        memory_cleanse(link->rx_key, sizeof link->rx_key);
-        return GAMELINK_SOCKET;
-    }
-    gamelink_init_common(link, initiator, clock);
-    return GAMELINK_OK;
+    if (peer_addr)
+        memcpy(link->peer_addr, peer_addr, 4);
+    link->peer_port = peer_addr ? peer_port : 0;
+    link->ops = *ops;
+    return gamelink_finish_open(link, material, material_len, initiator, clock);
 }
 
 enum gamelink_status gamelink_open_ops(struct gamelink *link,
@@ -294,21 +437,8 @@ enum gamelink_status gamelink_open_ops(struct gamelink *link,
                                        const struct gamelink_ops *ops,
                                        const clock_iface_t *clock)
 {
-    if (!link || !material || !ops || !ops->send || !ops->recv)
-        return GAMELINK_ARGUMENT;
-    memset(link, 0, sizeof *link);
-    link->socket = -1;
-    if (netbase_onlynet_onion())
-        return GAMELINK_POLICY_REFUSED;
-    if (!gamelink_derive_keys(material, material_len, initiator, link->tx_key,
-                              link->rx_key, &link->session_id))
-        return GAMELINK_ARGUMENT;
-    if (peer_addr)
-        memcpy(link->peer_addr, peer_addr, 4);
-    link->peer_port = peer_addr ? peer_port : 0;
-    link->ops = *ops;
-    gamelink_init_common(link, initiator, clock);
-    return GAMELINK_OK;
+    return gamelink_open_ops_config(link, material, material_len, initiator,
+                                    peer_addr, peer_port, ops, clock, NULL);
 }
 
 void gamelink_close(struct gamelink *link)
@@ -364,6 +494,126 @@ static bool gamelink_bucket_take(struct gamelink *link, size_t wire_bytes)
 
 /* ── send ────────────────────────────────────────────────────────────── */
 
+static bool gamelink_v2_seen(const struct gamelink *link, uint64_t behind)
+{
+    return (link->recv_window_v2[behind / 64] &
+            (UINT64_C(1) << (behind % 64))) != 0;
+}
+
+static uint8_t gamelink_v2_ack_ranges(
+    const struct gamelink *link,
+    struct gamelink_ack_range ranges[GAMELINK_V2_MAX_ACK_RANGES])
+{
+    if (!link->recv_any)
+        return 0;
+    uint8_t count = 0;
+    uint64_t behind = 0;
+    uint64_t window = link->config.replay_window;
+    while (behind < window && count < GAMELINK_V2_MAX_ACK_RANGES) {
+        if (!gamelink_v2_seen(link, behind)) {
+            behind++;
+            continue;
+        }
+        struct gamelink_ack_range *range = &ranges[count++];
+        range->last = link->recv_highest - behind;
+        do {
+            behind++;
+        } while (behind < window && gamelink_v2_seen(link, behind));
+        range->first = link->recv_highest - (behind - 1);
+    }
+    return count;
+}
+
+size_t gamelink_max_payload(const struct gamelink *link)
+{
+    if (!link || !link->open)
+        return 0;
+    if (!gamelink_is_v2(link))
+        return GAMELINK_MAX_PAYLOAD;
+    struct gamelink_ack_range ranges[GAMELINK_V2_MAX_ACK_RANGES];
+    uint8_t count = gamelink_v2_ack_ranges(link, ranges);
+    return link->config.udp_ceiling - gamelink_wire_v2_overhead(count);
+}
+
+static void gamelink_v2_observe(gamelink_packet_fn observer, void *user,
+                                const struct gamelink_v2_header *header,
+                                size_t wire_bytes, int64_t now)
+{
+    struct gamelink_packet_event event = {
+        .packet_number = header->seq,
+        .wire_bytes = wire_bytes,
+        .monotonic_ns = now,
+        .flags = header->flags,
+        .ack_count = header->ack_count,
+    };
+    memcpy(event.ack_ranges, header->ack_ranges,
+           event.ack_count * sizeof event.ack_ranges[0]);
+    observer(user, &event);
+}
+
+static enum gamelink_status gamelink_send_check(struct gamelink *link, size_t len,
+                                               size_t ceiling, size_t overhead,
+                                               bool charge)
+{
+    if (len > ceiling - overhead)
+        return GAMELINK_TOO_LARGE;
+    if (link->peer_port == 0)
+        return GAMELINK_ADDRESS;
+    /* Leave the last number unused so advancing the frontier cannot wrap. */
+    if (link->send_seq == UINT64_MAX)
+        return GAMELINK_NONCE_EXHAUSTED;
+    if (charge && !gamelink_bucket_take(link, overhead + len))
+        return GAMELINK_RATE;
+    return GAMELINK_OK;
+}
+
+static bool gamelink_seal_packet(const struct gamelink *link,
+                                 const struct gamelink_v2_header *header_v2,
+                                 const uint8_t *payload, size_t len,
+                                 uint8_t *datagram, size_t *datagram_len)
+{
+    if (gamelink_is_v2(link))
+        return gamelink_wire_v2_seal(link->tx_key, link->initiator, header_v2,
+                                     payload, len, datagram,
+                                     link->config.udp_ceiling, datagram_len);
+    struct gamelink_header header = {
+        .session_id = header_v2->session_id,
+        .seq = header_v2->seq,
+        .ack = link->recv_highest,
+        .ack_bits = (uint32_t)(link->recv_window >> 1),
+        .flags = header_v2->flags,
+    };
+    return gamelink_wire_seal(link->tx_key, &header, payload, len, datagram,
+                               datagram_len);
+}
+
+static enum gamelink_status gamelink_handoff(struct gamelink *link,
+                                              const struct gamelink_v2_header *packet,
+                                              const uint8_t *datagram,
+                                              size_t datagram_len, uint64_t *out_seq)
+{
+    bool v2 = gamelink_is_v2(link);
+    /* A seam can expose the bytes even if it reports a failed handoff. */
+    if (v2)
+        link->send_seq++;
+    gamelink_packet_fn observer = v2 ? link->config.on_sent : NULL;
+    int64_t sent_at = observer ? gamelink_now_ns(link) : 0;
+    int written = gamelink_xmit(link, datagram, datagram_len);
+    if (written < 0 || (size_t)written != datagram_len)
+        return GAMELINK_SEND_FAILED;
+    if (out_seq)
+        *out_seq = packet->seq;
+    if (v2)
+        link->sent_frontier = packet->seq + 1;
+    else
+        link->send_seq++;
+    link->stats.sent++;
+    link->stats.sent_bytes += datagram_len;
+    if (observer)
+        gamelink_v2_observe(observer, link->config.user, packet, datagram_len, sent_at);
+    return GAMELINK_OK;
+}
+
 static enum gamelink_status gamelink_send_impl(struct gamelink *link, uint8_t flags,
                                               const uint8_t *payload, size_t len,
                                               uint64_t *out_seq, bool charge)
@@ -376,38 +626,26 @@ static enum gamelink_status gamelink_send_impl(struct gamelink *link, uint8_t fl
     }
     if (!gamelink_is_live(link))
         return GAMELINK_CLOSED;
-    if (len > GAMELINK_MAX_PAYLOAD)
-        return GAMELINK_TOO_LARGE;
-    if (link->peer_port == 0)
-        return GAMELINK_ADDRESS;
-    /* The last sequence number is never spent: reaching it means the next
-     * send would reuse a nonce, and refusing is the only safe answer. */
-    if (link->send_seq == UINT64_MAX)
-        return GAMELINK_NONCE_EXHAUSTED;
-    size_t wire_bytes = (size_t)GAMELINK_HEADER_BYTES + len + GAMELINK_TAG_BYTES;
-    if (charge && !gamelink_bucket_take(link, wire_bytes))
-        return GAMELINK_RATE;
-    struct gamelink_header header = {
+    bool v2 = gamelink_is_v2(link);
+    struct gamelink_v2_header header_v2 = {
         .session_id = link->session_id,
         .seq = link->send_seq,
-        .ack = link->recv_highest,
-        .ack_bits = (uint32_t)(link->recv_window >> 1),
+        .key_epoch = link->config.key_epoch,
         .flags = flags,
     };
+    if (v2)
+        header_v2.ack_count = gamelink_v2_ack_ranges(link, header_v2.ack_ranges);
+    size_t overhead = v2 ? gamelink_wire_v2_overhead(header_v2.ack_count)
+                         : GAMELINK_HEADER_BYTES + GAMELINK_TAG_BYTES;
+    size_t ceiling = v2 ? link->config.udp_ceiling : GAMELINK_MAX_DATAGRAM;
+    enum gamelink_status status = gamelink_send_check(link, len, ceiling, overhead, charge);
+    if (status != GAMELINK_OK)
+        return status;
     uint8_t datagram[GAMELINK_MAX_DATAGRAM];
     size_t datagram_len = 0;
-    if (!gamelink_wire_seal(link->tx_key, &header, payload, len, datagram,
-                            &datagram_len))
+    if (!gamelink_seal_packet(link, &header_v2, payload, len, datagram, &datagram_len))
         return GAMELINK_SEND_FAILED;
-    int written = gamelink_xmit(link, datagram, datagram_len);
-    if (written < 0 || (size_t)written != datagram_len)
-        return GAMELINK_SEND_FAILED;
-    if (out_seq)
-        *out_seq = link->send_seq;
-    link->send_seq++;
-    link->stats.sent++;
-    link->stats.sent_bytes += datagram_len;
-    return GAMELINK_OK;
+    return gamelink_handoff(link, &header_v2, datagram, datagram_len, out_seq);
 }
 
 static enum gamelink_status gamelink_send_flagged(struct gamelink *link,
@@ -474,9 +712,41 @@ static bool gamelink_window_admits(const struct gamelink *link, uint64_t seq)
     if (seq > link->recv_highest)
         return true;
     uint64_t behind = link->recv_highest - seq;
+    if (gamelink_is_v2(link))
+        return behind < link->config.replay_window && !gamelink_v2_seen(link, behind);
     if (behind >= GAMELINK_REPLAY_WINDOW)
         return false;
     return (link->recv_window & ((uint64_t)1 << behind)) == 0;
+}
+
+static void gamelink_v2_window_accept(struct gamelink *link, uint64_t seq)
+{
+    uint64_t *window = link->recv_window_v2;
+    if (!link->recv_any) {
+        link->recv_any = true;
+        link->recv_first = seq;
+        link->recv_highest = seq;
+    } else if (seq > link->recv_highest) {
+        uint64_t advance = seq - link->recv_highest;
+        if (advance >= link->config.replay_window) {
+            memset(window, 0, sizeof link->recv_window_v2);
+        } else {
+            size_t words = (size_t)(advance / 64);
+            unsigned bits = (unsigned)(advance % 64);
+            for (size_t i = GAMELINK_V2_REPLAY_WINDOW / 64u; i-- > words;) {
+                size_t source = i - words;
+                window[i] = window[source] << bits;
+                if (bits && source > 0)
+                    window[i] |= window[source - 1] >> (64 - bits);
+            }
+            memset(window, 0, words * sizeof *window);
+        }
+        link->recv_highest = seq;
+    }
+    uint64_t behind = link->recv_highest - seq;
+    window[behind / 64] |= UINT64_C(1) << (behind % 64);
+    if (seq < link->recv_first)
+        link->recv_first = seq;
 }
 
 static void gamelink_window_accept(struct gamelink *link, uint64_t seq)
@@ -532,26 +802,78 @@ static void gamelink_note_pong(struct gamelink *link, const uint8_t *payload,
     link->stats.pongs_recv++;
 }
 
-/* One datagram, already read off the socket. Returns 1 when it reached the
- * callback, 0 otherwise; every 0 has raised exactly one counter. */
+static size_t gamelink_read_header(const struct gamelink *link,
+                                   const uint8_t *buffer, size_t len,
+                                   struct gamelink_v2_header *packet)
+{
+    if (gamelink_is_v2(link)) {
+        if (len > link->config.udp_ceiling)
+            return 0;
+        size_t header_len = gamelink_wire_v2_parse_header(buffer, len, packet);
+        if (header_len == 0 || packet->session_id != link->session_id ||
+            packet->key_epoch != link->config.key_epoch ||
+            (packet->ack_count && packet->ack_ranges[0].last >= link->sent_frontier))
+            return 0;
+        return header_len;
+    }
+    struct gamelink_header header;
+    if (!gamelink_wire_parse_header(buffer, len, &header) ||
+        header.session_id != link->session_id)
+        return 0;
+    packet->seq = header.seq;
+    packet->flags = header.flags;
+    return GAMELINK_HEADER_BYTES;
+}
+
+static void gamelink_commit_receive(struct gamelink *link,
+                                    const struct gamelink_v2_header *packet,
+                                    size_t len, const struct sockaddr_in *from)
+{
+    bool v2 = gamelink_is_v2(link);
+    bool advances = !link->recv_any || packet->seq > link->recv_highest;
+    if (v2)
+        gamelink_v2_window_accept(link, packet->seq);
+    else
+        gamelink_window_accept(link, packet->seq);
+    link->stats.recv++;
+    link->stats.recv_bytes += len;
+    /* A delayed packet from an old path may still deliver its payload.
+     * Only fresh v2 traffic may move the reply endpoint. */
+    bool learn = link->peer_port == 0;
+    if (v2)
+        learn = from->sin_port != 0 && (learn || advances);
+    if (learn) {
+        memcpy(link->peer_addr, &from->sin_addr.s_addr, 4);
+        link->peer_port = ntohs(from->sin_port);
+    }
+    if (v2 && link->config.on_received)
+        gamelink_v2_observe(link->config.on_received, link->config.user,
+                             packet, len, gamelink_now_ns(link));
+}
+
+/* Control packets are handled here and never become application deliveries. */
 static size_t gamelink_accept_one(struct gamelink *link, const uint8_t *buffer,
                                   size_t len, const struct sockaddr_in *from,
                                   gamelink_recv_fn cb, void *user)
 {
-    struct gamelink_header header;
-    if (!gamelink_wire_parse_header(buffer, len, &header) ||
-        header.session_id != link->session_id) {
+    struct gamelink_v2_header packet;
+    size_t header_len = gamelink_read_header(link, buffer, len, &packet);
+    if (header_len == 0) {
         link->stats.dropped_malformed++;
         return 0;
     }
-    if (!gamelink_window_admits(link, header.seq)) {
+    if (!gamelink_window_admits(link, packet.seq)) {
         link->stats.dropped_old++;
         return 0;
     }
     uint8_t payload[GAMELINK_MAX_PAYLOAD];
     size_t payload_len = 0;
-    enum gamelink_open_result opened = gamelink_wire_open(
-        link->rx_key, buffer, len, &header, payload, &payload_len);
+    struct gamelink_header header_v1;
+    enum gamelink_open_result opened = gamelink_is_v2(link)
+        ? gamelink_wire_v2_open(link->rx_key, !link->initiator, buffer, len,
+                               header_len, payload, sizeof payload, &payload_len)
+        : gamelink_wire_open(link->rx_key, buffer, len, &header_v1, payload,
+                             &payload_len);
     if (opened == GAMELINK_WIRE_AUTH) {
         link->stats.dropped_auth++;
         return 0;
@@ -560,25 +882,17 @@ static size_t gamelink_accept_one(struct gamelink *link, const uint8_t *buffer,
         link->stats.dropped_malformed++;
         return 0;
     }
-    gamelink_window_accept(link, header.seq);
-    link->stats.recv++;
-    link->stats.recv_bytes += len;
-    /* An endpoint that opened without a peer learns it from the first
-     * datagram that AUTHENTICATES — never from one that merely arrived. */
-    if (link->peer_port == 0) {
-        memcpy(link->peer_addr, &from->sin_addr.s_addr, 4);
-        link->peer_port = ntohs(from->sin_port);
-    }
-    if (header.flags & GAMELINK_FLAG_PING) {
+    gamelink_commit_receive(link, &packet, len, from);
+    if (packet.flags & GAMELINK_FLAG_PING) {
         gamelink_reply_pong(link, payload, payload_len);
         return 0;
     }
-    if (header.flags & GAMELINK_FLAG_PONG) {
+    if (packet.flags & GAMELINK_FLAG_PONG) {
         gamelink_note_pong(link, payload, payload_len);
         return 0;
     }
     if (cb)
-        cb(user, header.seq, payload, payload_len);
+        cb(user, packet.seq, payload, payload_len);
     return 1;
 }
 
@@ -601,8 +915,11 @@ size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user)
         uint8_t buffer[GAMELINK_MAX_DATAGRAM];
         struct sockaddr_in from;
         memset(&from, 0, sizeof from);
-        int amount =
-            gamelink_recv_one(link, buffer, sizeof buffer, &from);
+        /* A byte beyond the v2 ceiling distinguishes a truncated oversize
+         * datagram from an exact-size authenticated frame on recvfrom. */
+        size_t cap = gamelink_is_v2(link) ? (size_t)link->config.udp_ceiling + 1
+                                         : sizeof buffer;
+        int amount = gamelink_recv_one(link, buffer, cap, &from);
         if (amount <= 0)
             break;
         delivered +=
