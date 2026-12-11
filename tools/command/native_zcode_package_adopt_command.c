@@ -31,6 +31,7 @@
 #include "json/json.h"
 #include "platform/directory_compat.h"
 #include "platform/file_metadata.h"
+#include "platform/private_directory.h"
 #include "platform/time_compat.h"
 #include "sha3/sha3.h"
 #include "util/authority_receipt.h"
@@ -189,6 +190,15 @@ static bool zpa_pathf(char *out, size_t cap, const char *fmt, ...)
     return n > 0 && (size_t)n < cap;
 }
 
+static bool zpa_adopt_store_ensure(const char *path)
+{
+#if defined(_WIN32)
+    return platform_private_directory_ensure(path);
+#else
+    return platform_directory_ensure(path, 0700);
+#endif
+}
+
 bool zcl_package_adopt_record_save(const char *datadir,
                                    const struct zcl_package_adopt_record *rec)
 {
@@ -202,7 +212,7 @@ bool zcl_package_adopt_record_save(const char *datadir,
     if (!zpa_pathf(zcode, sizeof(zcode), "%s/zcode", datadir) ||
         !zpa_pathf(store, sizeof(store), "%s/adopted", zcode) ||
         !platform_directory_ensure(zcode, 0700) ||
-        !platform_directory_ensure(store, 0700)) {
+        !zpa_adopt_store_ensure(store)) {
         fprintf(stderr, "[zcode.package.adopt] Could not prepare %s/zcode/adopted to save your copy's record. Check folder permissions and available space, then try again.\n",
                 datadir);
         return false;

@@ -123,6 +123,14 @@
 #define ZC_SHOW_MAX_FILES 32u
 #define ZC_LIBRARY_MAX_ROWS 64u
 
+/* A Windows drive-qualified store path can occupy the entire datadir
+ * buffer. Reserve room for the longest derived object suffix. */
+#if defined(_WIN32)
+#define ZC_OBJECT_PATH_MAX (4400u + sizeof("/releases/") + 64u)
+#else
+#define ZC_OBJECT_PATH_MAX 4400u
+#endif
+
 /* ── small input helpers ──────────────────────────────────────────── */
 
 static const char *zc_input_str(const struct json_value *input,
@@ -907,7 +915,14 @@ static bool zc_policy_gate(bool has_day, int64_t requested_day,
         : vcs_rank_day_from_unix(platform_time_wall_unix());
     struct vcs_service_book *book = vcs_service_book_load(zcode_dir);
     struct vcs_reward_ledger *ledger = vcs_reward_ledger_load(zcode_dir);
-    if (!book || !ledger) {
+    bool needs_book = true;
+#if defined(_WIN32)
+    /* Owner-local commits already bypass the publication allowance. The
+     * Windows service book is unavailable, so these commits have no event
+     * to record. Non-owner publication still requires policy history. */
+    needs_book = !owner_local;
+#endif
+    if ((!book && needs_book) || !ledger) {
         vcs_service_book_free(book);
         vcs_reward_ledger_free(ledger);
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -921,7 +936,7 @@ static bool zc_policy_gate(bool has_day, int64_t requested_day,
     struct vcs_reward_contributor_totals ct;
     vcs_reward_contributor_totals(ledger, cand->release.publisher_pubkey,
                                   &ct);
-    struct vcs_service_key_totals kt;
+    struct vcs_service_key_totals kt = {0};
     (void)vcs_service_key_totals(book, cand->release.publisher_pubkey,
                                  policy_day, &kt);
     enum vcs_policy_tier policy_tier = vcs_policy_tier_for(
@@ -1621,7 +1636,7 @@ void zcl_native_handle_zcode_package_recipe(
     /* The envelope commits the recipe root: read the persisted release to
      * learn WHICH recipe this release names (identity from the signed
      * bytes, never from a side index). */
-    char path[4400];
+    char path[ZC_OBJECT_PATH_MAX];
     snprintf(path, sizeof(path), "%s/releases/%s", zcode_dir,
              e->release_id_hex);
     vcs_package_index_free(index);
@@ -1954,7 +1969,7 @@ void zcl_native_handle_zcode_package_verify(
 
     /* The envelope is the self-verification reference (publisher key) and
      * commits the recipe root every matching attestation must name. */
-    char path[4400];
+    char path[ZC_OBJECT_PATH_MAX];
     snprintf(path, sizeof(path), "%s/releases/%s", zcode_dir,
              e->release_id_hex);
     char name[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
@@ -2422,7 +2437,7 @@ static void zc_library_emit(struct zcl_command_reply *reply,
                 break;
             }
         }
-        if (name && name[0])
+        if (name)
             (void)snprintf(next, sizeof(next),
                            "z23 zcode package fetch --input='{\"name\":\"%s\"}'",
                            name);

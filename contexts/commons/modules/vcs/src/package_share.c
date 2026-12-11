@@ -5,6 +5,10 @@
 #include "codec/cursor.h"
 #include "util/file_io.h"
 #include "util/file_tree_ops.h"
+#if defined(_WIN32)
+#include "platform/directory_transaction.h"
+#include "platform/private_directory.h"
+#endif
 #include "vcs/source_bundle.h"
 #include "vcs/vcs.h"
 #include <stdio.h>
@@ -76,15 +80,17 @@ static bool share_materialize(struct vcs_package_share *s)
     struct vcs_source_bundle_metrics metrics;
     bool ok = platform_temp_directory_create("z23-receive-", s->scratch, sizeof(s->scratch));
     int n = ok ? snprintf(s->src, sizeof(s->src), "%s/source", s->scratch) : 0;
-    ok = ok && n > 0 && (size_t)n < sizeof(s->src) && zcl_mkdir_p(s->src, 0700).ok;
+    ok = ok && n > 0 && (size_t)n < sizeof(s->src);
 #ifdef _WIN32
     char store[VCS_PACKAGE_SHARE_PATH_MAX];
     n = ok ? snprintf(store, sizeof(store), "%s/store", s->scratch) : 0;
-    ok = ok && n > 0 && (size_t)n < sizeof(store) && zcl_mkdir_p(store, 0700).ok &&
+    ok = ok && n > 0 && (size_t)n < sizeof(store) &&
+         platform_private_directory_create(s->src) && platform_private_directory_create(store) &&
          vcs_source_bundle_import(s->source, s->source_len, s->tree, store, &metrics) == VCS_SOURCE_BUNDLE_OK &&
          vcs_tree_materialize_readonly_disposable(store, s->tree, s->src, VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0) == VCS_OK;
 #else
-    ok = ok && vcs_source_bundle_materialize_disposable(s->source, s->source_len, s->tree, s->src, &metrics) == VCS_SOURCE_BUNDLE_OK;
+    ok = ok && zcl_mkdir_p(s->src, 0700).ok &&
+         vcs_source_bundle_materialize_disposable(s->source, s->source_len, s->tree, s->src, &metrics) == VCS_SOURCE_BUNDLE_OK;
 #endif
     return ok;
 }
@@ -109,7 +115,13 @@ bool vcs_package_share_check_source(struct vcs_package_share *s, const char **re
 void vcs_package_share_cleanup(struct vcs_package_share *s)
 {
     if (!s) return;
-    if (s->scratch[0]) (void)zcl_tree_remove(s->scratch);
+    if (s->scratch[0]) {
+#if defined(_WIN32)
+        (void)platform_directory_transaction_remove_tree(s->scratch);
+#else
+        (void)zcl_tree_remove(s->scratch);
+#endif
+    }
     if (s->parsed) { vcs_package_manifest_free(&s->manifest); vcs_package_recipe_free(&s->recipe); }
     memset(s, 0, sizeof(*s));
 }

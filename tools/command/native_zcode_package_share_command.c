@@ -39,9 +39,16 @@
 #include "sha3/sha3.h"
 #include "platform/temp_directory.h"
 #include "platform/private_file.h"
+#if defined(_WIN32)
+#include "platform/directory_compat.h"
+#include "platform/directory_transaction.h"
+#include "platform/path_compat.h"
+#include "platform/private_directory.h"
+#endif
 #include "plugin/plugin_dist.h"
 #include "plugin/plugin_pack.h"
 #include "util/file_tree_ops.h"
+#include "util/path_util.h"
 #include "vcs/package_accept.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_prepare.h"
@@ -220,8 +227,13 @@ static const char k_zps_sign[] = "zcode.package.bundle.sign";
 
 static void zps_scratch_remove(char scratch[PLATFORM_TEMP_PATH_MAX])
 {
-    if (scratch[0])
+    if (scratch[0]) {
+#if defined(_WIN32)
+        (void)platform_directory_transaction_remove_tree(scratch);
+#else
         (void)zcl_tree_remove(scratch);
+#endif
+    }
     scratch[0] = '\0';
 }
 
@@ -229,8 +241,14 @@ static void zps_scratch_remove(char scratch[PLATFORM_TEMP_PATH_MAX])
  * offline selected-version plan read only canonical copy objects. */
 static bool zps_strict_source(const struct zps_share *s)
 {
+#if defined(_WIN32)
+    /* The native read-only comparison understands Windows snapshot modes. */
+    (void)s;
+    return true;
+#else
     return !zcl_package_copy_confirmed(s->input) ||
         (s->explicit_version && s->local_key && s->expected_key_value != NULL);
+#endif
 }
 
 /* Materialize one saved tree into fresh private scratch and prepare it.
@@ -274,27 +292,46 @@ static bool zps_pubkey_input(struct zps_share *s)
     return false;
 }
 
+static const char *zps_default_output(struct zps_share *s)
+{
+    size_t len = strlen(s->dir);
+#if defined(_WIN32)
+    while (len > 3 && platform_path_separator(s->dir[len - 1]))
+        len--;
+#else
+    while (len > 1 && s->dir[len - 1] == '/')
+        len--;
+#endif
+    int n = snprintf(s->output_buf, sizeof(s->output_buf), "%.*s%s",
+                     (int)len, s->dir, ZCL_PACKAGE_BUNDLE_SUFFIX);
+    return n > 0 && (size_t)n < sizeof(s->output_buf) ? s->output_buf : NULL;
+}
+
 /* The share file goes to output, or for sign to <dir>.z23share beside the
  * copy; an existing path is refused before anything is signed. */
 static bool zps_output(struct zps_share *s)
 {
-    struct stat st;
-    size_t len = strlen(s->dir);
-    while (len > 1 && s->dir[len - 1] == '/')
-        len--;
     s->output = zcl_package_copy_str(s->input, "output");
-    if (!s->output && s->local_key) {
-        int n = snprintf(s->output_buf, sizeof(s->output_buf), "%.*s%s",
-                         (int)len, s->dir, ZCL_PACKAGE_BUNDLE_SUFFIX);
-        s->output = n > 0 && (size_t)n < sizeof(s->output_buf)
-                        ? s->output_buf : NULL;
-    }
+    if (!s->output && s->local_key)
+        s->output = zps_default_output(s);
     if (s->local_key && !s->output) {
         zcl_package_copy_fail(s->reply, "BAD_OUTPUT", false,
                               "name the share file with output", s->dir);
         return false;
     }
-    if (s->output && stat(s->output, &st) == 0) {
+    bool exists = false;
+#if defined(_WIN32)
+    if (s->output && !zcl_native_source_bundle_output_probe(s->output, &exists)) {
+        zcl_package_copy_fail(s->reply, "OUTPUT_UNAVAILABLE", false,
+                              "Choose an output in a private directory with no junctions.", s->output);
+        return false;
+    }
+    exists = s->output && !exists;
+#else
+    struct stat st;
+    exists = s->output && stat(s->output, &st) == 0;
+#endif
+    if (exists) {
         zcl_package_copy_fail(s->reply, "OUTPUT_EXISTS", false,
                               "the share file is written to a new path; "
                               "name another output", s->output);
@@ -331,6 +368,24 @@ static bool zps_inputs(struct zps_share *s)
                                              value ? version : NULL) && zps_output(s);
 }
 
+#if defined(_WIN32)
+bool zcl_package_copy_owner_key_path(char *store, size_t store_cap,
+    char *path, size_t path_cap, struct zcl_command_reply *reply, const char *command)
+{
+    const char *home = getenv("HOME");
+    char canonical[ZPS_PATH_MAX];
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+    if (platform_path_is_absolute(home) &&
+        platform_directory_canonical_real(home, canonical, sizeof(canonical)) &&
+        zcl_path_join(store, store_cap, canonical, ".z23") &&
+        zcl_path_join(path, path_cap, store, ZPS_KEY_LEAF)) return true;
+    zcl_package_copy_fail(reply, "PUBLISHER_KEY_UNAVAILABLE", false,
+                          "HOME or USERPROFILE must name an absolute directory where .z23 can hold the owner's key.",
+                          command);
+    return false;
+}
+#endif
+
 /* The owner's publisher key: the release key file plugin publish
  * --release-key reads, under ~/.z23 and made 0600 on first use the way
  * plugin dev makes its key. Only its public key is read here. */
@@ -341,6 +396,15 @@ bool zcl_package_copy_owner_key(
 {
     char store[ZPS_PATH_MAX], made_hex[PLUGIN_HEX_PUBLIC_KEY + 1];
     struct plugin_dist_published why;
+#if defined(_WIN32)
+    if (!zcl_package_copy_owner_key_path(store, sizeof(store), key_path,
+                                         key_path_cap, reply, command)) return false;
+    if (!platform_private_directory_ensure(store)) {
+        zcl_package_copy_fail(reply, "PUBLISHER_KEY_REFUSED", false,
+                              "The publisher key directory must be owner-private.", store);
+        return false;
+    }
+#else
     const char *home = getenv("HOME");
     int n = home && home[0] == '/'
                 ? snprintf(store, sizeof(store), "%s/.z23", home) : -1;
@@ -354,6 +418,7 @@ bool zcl_package_copy_owner_key(
                               "~/.z23 can hold the owner's key", command);
         return false;
     }
+#endif
     enum plugin_status made = plugin_keygen(key_path, made_hex);
     *created = made == PLUGIN_OK;
     if ((made == PLUGIN_OK || made == PLUGIN_ERR_KEY_EXISTS) &&
@@ -361,8 +426,13 @@ bool zcl_package_copy_owner_key(
             PLUGIN_DIST_OK)
         return true;
     zcl_package_copy_fail(reply, "PUBLISHER_KEY_REFUSED", false,
+#if defined(_WIN32)
+                          "The owner's publisher key must be a private 32-byte key file with an owner-only ACL.",
+#else
                           "the owner's publisher key must be a private "
-                          "(0600) 32-byte key file", key_path);
+                          "(0600) 32-byte key file",
+#endif
+                          key_path);
     return false;
 }
 

@@ -12,6 +12,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	app_launch_record \
 	app_launch_process \
 	app_launch_registry \
+	app_share_copy \
 	appb_bundle \
 	app_receive \
 	fleet_bundle \
@@ -1121,6 +1122,109 @@ ZCL_WINDOWS_ACCEPTANCE_vcs_windows_LIBDEPS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE)
 ZCL_WINDOWS_ACCEPTANCE_vcs_windows_LIBS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE) -ladvapi32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+# Link the real save, signing, publication and verification leaves. LTO
+# keeps unrelated commands in those translation units out of this standalone binary.
+ZCL_WINDOWS_ACCEPTANCE_app_share_copy_SOURCES := \
+	platform/modules/platform/tests/app_share_copy_windows_acceptance.c \
+	contexts/commons/modules/plugin/src/plugin_dist.c \
+	contexts/commons/modules/plugin/src/plugin_key.c \
+	contexts/commons/modules/plugin/src/plugin_manifest.c \
+	contexts/commons/modules/vcs/src/app_bundle_pq.c \
+	contexts/commons/modules/vcs/src/app_offer.c \
+	contexts/commons/modules/vcs/src/package_accept.c \
+	contexts/commons/modules/vcs/src/package_capsule.c \
+	contexts/commons/modules/vcs/src/package_content.c \
+	contexts/commons/modules/vcs/src/package_deps.c \
+	contexts/commons/modules/vcs/src/package_directory.c \
+	contexts/commons/modules/vcs/src/package_file_io.c \
+	contexts/commons/modules/vcs/src/package_manifest.c \
+	contexts/commons/modules/vcs/src/package_policy.c \
+	contexts/commons/modules/vcs/src/package_prepare_schema.c \
+	contexts/commons/modules/vcs/src/package_prepare.c \
+	contexts/commons/modules/vcs/src/package_publish.c \
+	contexts/commons/modules/vcs/src/package_rank.c \
+	contexts/commons/modules/vcs/src/package_recipe.c \
+	contexts/commons/modules/vcs/src/package_release_pq.c \
+	contexts/commons/modules/vcs/src/package_release.c \
+	contexts/commons/modules/vcs/src/package_reward.c \
+	contexts/commons/modules/vcs/src/package_service_windows.c \
+	contexts/commons/modules/vcs/src/package_share.c \
+	contexts/commons/modules/vcs/src/package_store_catalog.c \
+	contexts/commons/modules/vcs/src/package_store_fs.c \
+	contexts/commons/modules/vcs/src/package_store_io.c \
+	contexts/commons/modules/vcs/src/package_store_possession.c \
+	contexts/commons/modules/vcs/src/package_store.c \
+	contexts/commons/modules/vcs/src/package_transport.c \
+	contexts/commons/modules/vcs/src/source_bundle.c \
+	contexts/commons/modules/vcs/src/vcs_materialize.c \
+	contexts/commons/packages/zutf8/src/zutf8.c \
+	contexts/commons/services/src/package_lifecycle_store.c \
+	contexts/commons/services/src/package_lifecycle.c \
+	contexts/wallet/modules/keys/src/key_io.c \
+	contexts/wallet/modules/keys/src/key.c \
+	contexts/wallet/modules/keys/src/pubkey.c \
+	core/chainparams/src/chainparams.c \
+	core/chainparams/src/chainparamsbase.c \
+	core/math/src/hash.c \
+	core/math/src/uint256.c \
+	core/modules/core/src/random.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC) \
+	$(ZCL_BOX_SIGNER_CRYPTO_SRCS) \
+	core/modules/crypto/src/random_secret.c \
+	core/modules/crypto/src/sha256.c \
+	core/modules/crypto/src/simd_dispatch.c \
+	engine/modules/kernel/src/command_registry_devagent_input.c \
+	engine/modules/kernel/src/command_registry_input_budget.c \
+	engine/modules/kernel/src/command_registry_input_types.c \
+	engine/modules/kernel/src/command_registry_input_validate.c \
+	engine/modules/kernel/src/command_registry_mcp_telemetry_input.c \
+	engine/modules/kernel/src/command_registry_path.c \
+	engine/modules/kernel/src/command_registry_reply.c \
+	engine/modules/kernel/src/command_registry.c \
+	platform/domain/encoding/src/base58.c \
+	platform/modules/base/src/frame.c \
+	platform/modules/base/src/result.c \
+	platform/modules/codec/src/cursor.c \
+	platform/modules/encoding/src/utilstrencodings.c \
+	platform/modules/json/src/json.c \
+	platform/modules/platform/src/directory_transaction_paths.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_DIRECTORY_TXN) \
+	platform/modules/platform/src/disk_space.c \
+	platform/modules/platform/src/private_destination.c \
+	platform/modules/platform/src/rng.c \
+	platform/modules/platform/src/temp_directory.c \
+	platform/modules/sha3/src/shake_wrap.c \
+	platform/modules/util/src/authority_receipt.c \
+	platform/modules/util/src/file_io.c \
+	platform/modules/util/src/file_tree_ops.c \
+	platform/modules/util/src/path_util.c \
+	platform/modules/util/src/util.c \
+	platform/modules/util/src/write_all.c \
+	tools/command/app_copy_build.c \
+	tools/command/native_app_compose.c \
+	tools/command/native_app_front_door.c \
+	tools/command/native_app_personalize_command.c \
+	tools/command/native_app_share_copy_command.c \
+	tools/command/native_zcode_command.c \
+	tools/command/native_zcode_package_adopt_command.c \
+	tools/command/native_zcode_package_bundle_command.c \
+	tools/command/native_zcode_package_fork_command.c \
+	tools/command/native_zcode_package_share_command.c \
+	tools/command/native_zcode_source_bundle_command.c \
+	$(filter-out platform/modules/platform/tests/vcs_windows_acceptance.c,$(ZCL_WINDOWS_ACCEPTANCE_vcs_windows_SOURCES))
+ZCL_WINDOWS_ACCEPTANCE_app_share_copy_FLAGS := \
+	-Itools -Icontexts/commons/packages/zutf8/include -I$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/include \
+	-DZCL_TESTING $(ZCL_SECP_STATIC_FLAG) -flto=1 -flto-partition=one -fwhole-program -fno-inline \
+	-ffunction-sections -fdata-sections
+ZCL_WINDOWS_ACCEPTANCE_app_share_copy_LIBDEPS := \
+	$(ZCL_WINDOWS_ACCEPTANCE_SQLITE) $(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/lib/$(ZCL_WINDOWS_SECP_ARCHIVE_NAME) \
+	$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/lib/libz.a $(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/include/zlib.h \
+	$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/include/zconf.h
+ZCL_WINDOWS_ACCEPTANCE_app_share_copy_LIBS := \
+	$(filter %.a,$(ZCL_WINDOWS_ACCEPTANCE_app_share_copy_LIBDEPS)) \
+	-Wl,--gc-sections -Wl,--exclude-all-symbols -ladvapi32 -lbcrypt \
+	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+
 ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_SOURCES := \
 	platform/modules/platform/tests/fleet_bundle_windows_acceptance.c \
 	platform/modules/platform/src/private_file.c \

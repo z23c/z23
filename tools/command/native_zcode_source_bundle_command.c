@@ -12,9 +12,12 @@
 #include "zutf8/zutf8.h"
 #include "platform/directory_compat.h"
 #include "platform/directory_transaction.h"
+#include "platform/file_metadata.h"
+#include "platform/path_compat.h"
 #include "platform/positioned_file.h"
 #include "platform/private_file.h"
 #include "platform/private_directory.h"
+#include "platform/rng.h"
 #include "util/safe_alloc.h"
 #include "util/write_all.h"
 #include "net/rom_fetch.h"
@@ -66,9 +69,9 @@ static bool zsb_paths_disjoint(const char *left, const char *right)
 #if defined(_WIN32)
     return _stricmp(left, right) != 0 &&
         !(left_len < right_len && _strnicmp(left, right, left_len) == 0 &&
-          (right[left_len] == '/' || right[left_len] == '\\')) &&
+          platform_path_separator(right[left_len])) &&
         !(right_len < left_len && _strnicmp(right, left, right_len) == 0 &&
-          (left[right_len] == '/' || left[right_len] == '\\'));
+          platform_path_separator(left[right_len]));
 #else
     return strcmp(left, right) != 0 &&
         !(left_len < right_len && strncmp(left, right, left_len) == 0 &&
@@ -126,23 +129,77 @@ static bool zsb_write_child_exclusive(
 }
 
 #if defined(_WIN32)
-static bool zsb_write_exclusive(const char *path, const uint8_t *bytes,
-                                size_t len)
+static bool zsb_output_parent(const char *path,
+    struct platform_directory_transaction *directory,
+    char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u])
 {
-    char resolved[ZSB_PATH_MAX], parent[ZSB_PATH_MAX];
-    if (!path || !bytes || !platform_private_path_resolve(
+    char resolved[ZSB_PATH_MAX], parent[ZSB_PATH_MAX], raw[ZSB_PATH_MAX];
+    if (!platform_path_is_absolute(path) || !platform_private_path_resolve(
             path, resolved, sizeof(resolved), parent, sizeof(parent)))
         return false;
-    const char *slash = strrchr(resolved, '\\');
-    if (!slash) slash = strrchr(resolved, '/');
-    const char *leaf = slash ? slash + 1 : NULL;
+    const char *base = strrchr(path, '/');
+    const char *back = strrchr(path, '\\');
+    if (!base || (back && back > base)) base = back;
+    if (!base) return false;
+    size_t n = (size_t)(base - path);
+    if (n == 2 && path[1] == ':') ++n;
+    size_t leaf_len = strlen(base + 1);
+    if (n >= sizeof(raw) || leaf_len > PLATFORM_DIRECTORY_CHILD_LEAF_MAX)
+        return false;
+    memcpy(raw, path, n);
+    raw[n] = '\0';
+    memcpy(leaf, base + 1, leaf_len + 1);
+    /* The original parent spelling must also pass the no-reparse walk. */
+    return platform_directory_canonical_real(raw, parent, sizeof(parent)) &&
+           platform_directory_transaction_open(directory, parent);
+}
+
+bool zcl_native_source_bundle_output_probe(const char *path, bool *available)
+{
+    struct platform_directory_transaction directory;
+    char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
+    platform_directory_transaction_init(&directory);
+    bool valid = zsb_output_parent(path, &directory, leaf);
+    enum platform_file_shape shape = valid ? platform_file_shape_read(path) :
+                                            PLATFORM_FILE_SHAPE_UNREADABLE;
+    platform_directory_transaction_close(&directory);
+    *available = shape == PLATFORM_FILE_SHAPE_MISSING;
+    return shape != PLATFORM_FILE_SHAPE_UNREADABLE;
+}
+
+static enum platform_directory_result zsb_publish_staged(
+    struct platform_directory_transaction *directory, const char *leaf,
+    const uint8_t *bytes, size_t len)
+{
+    uint8_t nonce[12];
+    char temporary[sizeof(".z23share-tmp-") + 2 * sizeof(nonce)] = ".z23share-tmp-";
+    if (!rng_host_fill(nonce, sizeof(nonce))) return PLATFORM_DIRECTORY_IO;
+    zcl_hex_encode(nonce, sizeof(nonce), temporary + sizeof(".z23share-tmp-") - 1);
+    struct platform_directory_child file;
+    platform_directory_child_init(&file);
+    if (!platform_directory_child_create(directory, temporary, &file))
+        return PLATFORM_DIRECTORY_IO;
+    enum platform_directory_result result = PLATFORM_DIRECTORY_IO;
+    if (platform_directory_child_write_exact(&file, bytes, len, 0) &&
+        platform_directory_child_flush(&file))
+        result = platform_directory_child_move_between(directory, &file, directory, leaf, true);
+    if (result != PLATFORM_DIRECTORY_OK && result != PLATFORM_DIRECTORY_OUTCOME_UNKNOWN)
+        (void)platform_directory_child_remove_retained(directory, &file);
+    platform_directory_child_close(&file);
+    return result;
+}
+
+static enum platform_directory_result zsb_write_windows(
+    const char *path, const uint8_t *bytes, size_t len)
+{
+    char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
     struct platform_directory_transaction directory;
     platform_directory_transaction_init(&directory);
-    bool ok = leaf && leaf[0] &&
-        platform_directory_transaction_open(&directory, parent) &&
-        zsb_write_child_exclusive(&directory, leaf, bytes, len);
+    enum platform_directory_result result = zsb_output_parent(path, &directory, leaf)
+        ? zsb_publish_staged(&directory, leaf, bytes, len)
+        : PLATFORM_DIRECTORY_REFUSED;
     platform_directory_transaction_close(&directory);
-    return ok;
+    return result;
 }
 #else
 static bool zsb_sync_close(int fd, bool ok)
@@ -152,22 +209,28 @@ static bool zsb_sync_close(int fd, bool ok)
     return ok;
 }
 
-static bool zsb_write_exclusive(const char *path, const uint8_t *bytes,
-                                size_t len)
+static enum platform_directory_result zsb_write_posix(
+    const char *path, const uint8_t *bytes, size_t len)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                   0400);
-    if (fd < 0) return false;
+    if (fd < 0)
+        return errno == EEXIST ? PLATFORM_DIRECTORY_EXISTS : PLATFORM_DIRECTORY_IO;
     bool ok = zsb_sync_close(fd, zcl_write_all(fd, bytes, len));
     if (!ok) (void)unlink(path);
-    return ok;
+    return ok ? PLATFORM_DIRECTORY_OK : PLATFORM_DIRECTORY_IO;
 }
 #endif
 
-bool zcl_native_source_bundle_write_exclusive(const char *path,
-                                              const uint8_t *bytes, size_t len)
+enum platform_directory_result zcl_native_source_bundle_write_exclusive(
+    const char *path, const uint8_t *bytes, size_t len)
 {
-    return zsb_write_exclusive(path, bytes, len);
+    if (!path || !bytes) return PLATFORM_DIRECTORY_INVALID;
+#if defined(_WIN32)
+    return zsb_write_windows(path, bytes, len);
+#else
+    return zsb_write_posix(path, bytes, len);
+#endif
 }
 
 static bool zsb_empty_dir(const char *path)
@@ -282,18 +345,27 @@ void zcl_native_handle_zcode_source_bundle_create(
     struct vcs_source_bundle_metrics metrics;
     enum vcs_source_bundle_result result = vcs_source_bundle_create(
         workspace, root, &wire, &wire_len, &metrics);
-    if (result != VCS_SOURCE_BUNDLE_OK ||
-        !zcl_native_source_bundle_write_exclusive(output, wire, wire_len)) {
-        free(wire);
-        zsb_fail(reply, result == VCS_SOURCE_BUNDLE_OK
-                            ? "SOURCE_BUNDLE_OUTPUT_REFUSED"
-                            : "SOURCE_BUNDLE_CREATE_REFUSED",
-                 "create", result == VCS_SOURCE_BUNDLE_OK
-                    ? "output must be a new no-follow file in an existing scratch directory"
-                    : vcs_source_bundle_result_string(result));
+    enum platform_directory_result written = result == VCS_SOURCE_BUNDLE_OK
+        ? zcl_native_source_bundle_write_exclusive(output, wire, wire_len)
+        : PLATFORM_DIRECTORY_REFUSED;
+    free(wire);
+    if (result != VCS_SOURCE_BUNDLE_OK) {
+        zsb_fail(reply, "SOURCE_BUNDLE_CREATE_REFUSED", "create",
+                 vcs_source_bundle_result_string(result));
         return;
     }
-    free(wire);
+    if (written == PLATFORM_DIRECTORY_OUTCOME_UNKNOWN) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_FAILED, "SOURCE_BUNDLE_OUTCOME_UNKNOWN", "create",
+            false, true, "The source bundle may already exist. Reconcile the output before retrying.",
+            output);
+        return;
+    }
+    if (written != PLATFORM_DIRECTORY_OK) {
+        zsb_fail(reply, "SOURCE_BUNDLE_OUTPUT_REFUSED", "create",
+                 "output must be a new no-follow file in an existing scratch directory");
+        return;
+    }
     zsb_render(&reply->data, root, &metrics);
     (void)json_push_kv_str(&reply->data, "output", output);
     (void)json_push_kv_int(&reply->data, "wire_bytes", (int64_t)wire_len);

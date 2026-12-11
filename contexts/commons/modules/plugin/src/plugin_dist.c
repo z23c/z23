@@ -6,6 +6,7 @@
 
 #include "plugin_internal.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "core/uint256.h"
@@ -146,12 +147,15 @@ static bool pd_join(char *out, size_t cap, const char *a, const char *b)
     return n > 0 && (size_t)n < cap;
 }
 
+#endif
+
 static void pd_detail(char *out, size_t cap, const char *fmt, const char *a)
 {
     (void)snprintf(out, cap, fmt, a ? a : "");
 }
 
 
+#if !defined(_WIN32)
 /* ---- publish ----------------------------------------------------------- */
 
 struct pd_member {
@@ -285,11 +289,14 @@ static enum plugin_dist_status pd_source(
     return PLUGIN_DIST_OK;
 }
 
+#endif
+
 /* The release signing key: a 32-byte secp256k1 secret, never kept. */
 static enum plugin_dist_status pd_release_key(
     const char *path, struct privkey *sk, struct pubkey *pk,
     struct plugin_dist_published *out)
 {
+    memory_cleanse(sk, sizeof(*sk));
     if (!path) {
         pd_detail(out->detail, sizeof(out->detail), "%s",
                   "--release-key is required: a hosting node serves only a signed release");
@@ -299,18 +306,18 @@ static enum plugin_dist_status pd_release_key(
     uint8_t seed[PLUGIN_KEY_FILE_BYTES];
     enum plugin_status ks = ecc_start_once() ? plugin_key_load(path, seed)
                                               : PLUGIN_ERR_IO;
+    if (ks == PLUGIN_OK)
+        memcpy(sk->vch, seed, sizeof(seed));
+    memory_cleanse(seed, sizeof(seed));
     if (ks != PLUGIN_OK) {
         pd_detail(out->detail, sizeof(out->detail), "release key refused: %s",
                   plugin_status_code(ks));
         return PLUGIN_DIST_ERR_RELEASE;
     }
-    memset(sk, 0, sizeof(*sk));
-    memcpy(sk->vch, seed, 32);
-    memset(seed, 0, sizeof(seed));
     sk->fValid = true;
     sk->fCompressed = true;
     if (!privkey_get_pubkey(sk, pk) || pk->size != VCS_PACKAGE_RELEASE_PUBKEY_BYTES) {
-        memset(sk, 0, sizeof(*sk));
+        memory_cleanse(sk, sizeof(*sk));
         pd_detail(out->detail, sizeof(out->detail), "%s",
                   "the release key is not a valid secp256k1 secret");
         return PLUGIN_DIST_ERR_RELEASE;
@@ -318,6 +325,7 @@ static enum plugin_dist_status pd_release_key(
     return PLUGIN_DIST_OK;
 }
 
+#if !defined(_WIN32)
 static bool pd_release_fill(struct vcs_package_release *r,
                             const struct plugin_dist_publish_request *rq,
                             const struct plugin_manifest *m, const uint8_t root[32],
@@ -541,6 +549,8 @@ static enum plugin_dist_status pd_prepare(
     return PLUGIN_DIST_OK;
 }
 
+#endif
+
 /* The release envelope's compact low-S signature (no recovery byte). */
 static bool pd_compact_sign(const struct privkey *sk,
                             const uint8_t digest[VCS_PACKAGE_RELEASE_ID_BYTES],
@@ -555,6 +565,7 @@ static bool pd_compact_sign(const struct privkey *sk,
     return true;
 }
 
+#if !defined(_WIN32)
 /* Sign the release id with the loaded key. */
 static bool pd_sign_with_key(const struct privkey *sk, const struct pubkey *pk,
                              const struct plugin_dist_publish_request *rq,
@@ -565,6 +576,8 @@ static bool pd_sign_with_key(const struct privkey *sk, const struct pubkey *pk,
            vcs_package_release_id(r, id) == VCS_PACKAGE_RELEASE_OK &&
            pd_compact_sign(sk, id, r->signature);
 }
+
+#endif
 
 static enum plugin_dist_status pd_release_key_sign(
     const char *key_path, const uint8_t *digest,
@@ -579,7 +592,7 @@ static enum plugin_dist_status pd_release_key_sign(
         return ds;
     memcpy(pubkey, pk.vch, VCS_PACKAGE_RELEASE_PUBKEY_BYTES);
     bool ok = !digest || pd_compact_sign(&sk, digest, signature);
-    memset(&sk, 0, sizeof(sk));
+    memory_cleanse(&sk, sizeof(sk));
     if (ok)
         return PLUGIN_DIST_OK;
     pd_detail(out->detail, sizeof(out->detail), "%s",
@@ -587,6 +600,7 @@ static enum plugin_dist_status pd_release_key_sign(
     return PLUGIN_DIST_ERR_RELEASE;
 }
 
+#if !defined(_WIN32)
 static enum plugin_dist_status pd_sign_release(
     const struct plugin_dist_prepared *prep,
     const struct plugin_dist_publish_request *rq, uint8_t **wire_out,
@@ -607,7 +621,7 @@ static enum plugin_dist_status pd_sign_release(
         return ds;
     struct vcs_package_release r;
     bool ok = pd_sign_with_key(&sk, &pk, rq, prep, &r);
-    memset(&sk, 0, sizeof(sk));
+    memory_cleanse(&sk, sizeof(sk));
     ok = ok && vcs_package_release_serialize(&r, wire_out, wire_len_out) ==
                    VCS_PACKAGE_RELEASE_OK;
     if (!ok) {
@@ -1025,20 +1039,11 @@ enum plugin_dist_status plugin_dist_release_key_sign(
     if (!out)
         return PLUGIN_DIST_ERR_ARGUMENT;
     memset(out, 0, sizeof(*out));
-#if defined(_WIN32)
-    (void)key_path;
-    (void)digest;
-    (void)pubkey;
-    (void)signature;
-    snprintf(out->detail, sizeof(out->detail), "needs POSIX file semantics");
-    return PLUGIN_DIST_ERR_ARGUMENT;
-#else
     if (!pubkey || (digest && !signature)) {
         snprintf(out->detail, sizeof(out->detail), "a public key buffer is required");
         return PLUGIN_DIST_ERR_ARGUMENT;
     }
     return pd_release_key_sign(key_path, digest, pubkey, signature, out);
-#endif
 }
 
 enum plugin_dist_status plugin_dist_receive(

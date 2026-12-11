@@ -170,7 +170,12 @@ static bool zpb_encode(const struct zcl_package_bundle_wires *wires,
                        size_t source_len, const uint8_t *secret,
                        struct zpb_file *out)
 {
-    size_t total = 0, seal_len = secret ? appb_share_seal_size : 0;
+    size_t total = 0, seal_len = 0;
+    uint32_t version = ZCL_PACKAGE_BUNDLE_VERSION;
+    if (secret) {
+        seal_len = appb_share_seal_size;
+        version = ZCL_PACKAGE_BUNDLE_PQ_VERSION;
+    }
     if (!zpb_size(wires, source_len, seal_len, &total))
         return false;
     struct zcl_codec_writer w;
@@ -179,7 +184,6 @@ static bool zpb_encode(const struct zcl_package_bundle_wires *wires,
     if (!out->bytes)
         return false;
     size_t prefix = total - seal_len;
-    uint32_t version = secret ? ZCL_PACKAGE_BUNDLE_PQ_VERSION : ZCL_PACKAGE_BUNDLE_VERSION;
     zcl_codec_writer_init(&w, out->bytes, prefix);
     out->len = total;
     return zcl_codec_write_bytes(&w, ZCL_PACKAGE_BUNDLE_MAGIC,
@@ -231,13 +235,18 @@ static bool zpb_write(const char *output, const char *copy_dir,
                               "the release is kept, but its saved tree "
                               "could not be packed into one share file",
                               copy_dir);
-    else if (!zcl_native_source_bundle_write_exclusive(output, file.bytes,
-                                                       file.len)) {
-        zcl_package_copy_fail(reply, "SHARE_FILE_WRITE", true,
-                              "the release is kept, but the share file could "
-                              "not be created; name a new path as output",
-                              output);
-        ok = false;
+    else {
+        enum platform_directory_result written =
+            zcl_native_source_bundle_write_exclusive(output, file.bytes, file.len);
+        if (written == PLATFORM_DIRECTORY_OUTCOME_UNKNOWN)
+            zcl_package_copy_fail(reply, "SHARE_FILE_OUTCOME_UNKNOWN", true,
+                "The share file may already exist. Reconcile the output before retrying.",
+                output);
+        else if (written != PLATFORM_DIRECTORY_OK)
+            zcl_package_copy_fail(reply, "SHARE_FILE_WRITE", true,
+                "the release is kept, but the share file could "
+                "not be created; name a new path as output", output);
+        ok = written == PLATFORM_DIRECTORY_OK;
     }
     free(source);
     free(file.bytes);

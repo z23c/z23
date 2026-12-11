@@ -65,6 +65,10 @@
 #include "base/safe_alloc.h"
 #include "json/json.h"
 #include "platform/file_metadata.h"
+#include "platform/path_compat.h"
+#if defined(_WIN32)
+#include "platform/directory_compat.h"
+#endif
 #include "services/package_lifecycle.h"
 #include "services/package_resident.h"
 #include "util/authority_receipt.h"
@@ -183,19 +187,39 @@ static bool zsh_state(struct zsh *z)
 
 static bool zsh_output_shape(struct zsh *z, bool *available)
 {
+#if defined(_WIN32)
+    if (zcl_native_source_bundle_output_probe(z->output, available)) return true;
+    zcl_package_copy_fail(z->reply, "OUTPUT_UNAVAILABLE", false,
+                          "Choose an output in a private directory with no junctions.", z->output);
+#else
     enum platform_file_shape shape = platform_file_shape_read(z->output);
     *available = shape == PLATFORM_FILE_SHAPE_MISSING;
     if (shape != PLATFORM_FILE_SHAPE_UNREADABLE) return true;
     zcl_package_copy_fail(z->reply, "OUTPUT_UNAVAILABLE", false,
                           "Cannot inspect the share destination. Check that you can access its folder, then try again.", z->output);
+#endif
     return false;
 }
+
+static const char *zsh_basename(const char *path)
+{
+    const char *base = strrchr(path, '/');
+#if defined(_WIN32)
+    const char *back = strrchr(path, '\\');
+    if (!base || (back && back > base)) base = back;
+#endif
+    return base ? base + 1 : path;
+}
+
 static bool zsh_implicit_output(struct zsh *z)
 {
     char cwd[APP_COPY_BUILD_PATH], leaf[96];
-    const char *base = strrchr(z->dir, '/');
-    base = base ? base + 1 : z->dir;
-    if (!getcwd(cwd, sizeof(cwd)) || cwd[0] != '/') return false;
+    const char *base = zsh_basename(z->dir);
+#if defined(_WIN32)
+    if (!platform_directory_canonical_real(".", cwd, sizeof(cwd))) return false;
+#else
+    if (!getcwd(cwd, sizeof(cwd)) || !platform_path_is_absolute(cwd)) return false;
+#endif
     for (unsigned i = 1; i <= 1000; ++i) {
         int n = i == 1 ? snprintf(leaf, sizeof(leaf), "%s%s", base, ZCL_PACKAGE_BUNDLE_SUFFIX) :
             snprintf(leaf, sizeof(leaf), "%s-%u%s", base, i, ZCL_PACKAGE_BUNDLE_SUFFIX);
@@ -216,7 +240,7 @@ static bool zsh_output(struct zsh *z)
         if (z->reply->status != ZCL_COMMAND_STATUS_PASSED) return false;
     } else {
         int n = snprintf(z->output, sizeof(z->output), "%s", given);
-        if (n > 0 && (size_t)n < sizeof(z->output) && z->output[0] == '/') {
+        if (n > 0 && (size_t)n < sizeof(z->output) && platform_path_is_absolute(z->output)) {
             bool available;
             if (!zsh_output_shape(z, &available)) return false;
             if (available) return true;
@@ -236,8 +260,25 @@ static bool zsh_output(struct zsh *z)
  * never makes a key. */
 static bool zsh_key_read(struct zsh *z)
 {
-    const char *home = getenv("HOME");
     struct plugin_dist_published why;
+#if defined(_WIN32)
+    if (!zcl_package_copy_owner_key_path(z->store, sizeof(z->store), z->key_path,
+                                        sizeof(z->key_path), z->reply, ZSH_COMMAND)) return false;
+    enum platform_directory_probe_result store = platform_directory_probe_real(z->store);
+    if (store == PLATFORM_DIRECTORY_PROBE_MISSING) return true;
+    if (store == PLATFORM_DIRECTORY_PROBE_OK) {
+        enum platform_file_shape key = platform_file_shape_read(z->key_path);
+        if (key == PLATFORM_FILE_SHAPE_MISSING) return true;
+        z->have_key = key == PLATFORM_FILE_SHAPE_REGULAR &&
+            plugin_dist_release_key_sign(z->key_path, NULL, z->pubkey, NULL, &why) == PLUGIN_DIST_OK;
+    }
+    if (!z->have_key)
+        zcl_package_copy_fail(z->reply, "PUBLISHER_KEY_REFUSED", false,
+                              "The owner's publisher key must be a private 32-byte key file with an owner-only ACL.",
+                              z->key_path);
+    return z->have_key;
+#else
+    const char *home = getenv("HOME");
     struct stat st;
     if (!home || home[0] != '/' ||
         !zcl_path_join(z->store, sizeof(z->store), home, ".z23") ||
@@ -252,6 +293,7 @@ static bool zsh_key_read(struct zsh *z)
                   plugin_dist_release_key_sign(z->key_path, NULL, z->pubkey,
                                                NULL, &why) == PLUGIN_DIST_OK;
     return true;
+#endif
 }
 
 static bool zsh_meta_path(const struct zsh *z, char *out, size_t cap)
@@ -427,9 +469,14 @@ static void zsh_plan_reply(struct zsh *z, const struct zcl_command_reply *in)
 /* Make the key bundle.sign would make on first use, then read it. */
 static bool zsh_key_make(struct zsh *z)
 {
-    char made[PLUGIN_HEX_PUBLIC_KEY + 1];
     if (z->have_key)
         return true;
+#if defined(_WIN32)
+    bool created = false;
+    z->have_key = zcl_package_copy_owner_key(z->key_path, sizeof(z->key_path),
+                                              z->pubkey, &created, z->reply, ZSH_COMMAND);
+#else
+    char made[PLUGIN_HEX_PUBLIC_KEY + 1];
     if (zcl_mkdir_p(z->store, 0700).ok)
         (void)plugin_keygen(z->key_path, made);
     if (!zsh_key_read(z))
@@ -438,6 +485,7 @@ static bool zsh_key_make(struct zsh *z)
         zcl_package_copy_fail(z->reply, "PUBLISHER_KEY_REFUSED", false,
                               "the owner's publisher key must be a private "
                               "(0600) 32-byte key file", z->key_path);
+#endif
     return z->have_key;
 }
 
@@ -561,14 +609,17 @@ static void zsh_recipe_ready(struct zsh *z)
  * open is told to build. */
 static void zsh_keep_build(struct zsh *z)
 {
+#if defined(_WIN32)
+    z->opens_now = false;
+    (void)snprintf(z->build_why, sizeof(z->build_why),
+                   "UNSUPPORTED: opening a built copy needs a POSIX host");
+#else
     struct app_copy_build_keys now;
     struct zcl_command_reply why;
-#if !defined(_WIN32)
     if (z->form == ZSH_BUILD_RECIPE) {
         zsh_recipe_ready(z);
         return;
     }
-#endif
     zcl_command_reply_init(&why, "zcl.app_share.inner.v1");
     bool keys = app_copy_build_keys(z->datadir, z->dir, &now, &why);
     z->opens_now = keys && now.hit;
@@ -579,8 +630,10 @@ static void zsh_keep_build(struct zsh *z)
         (void)snprintf(z->build_why, sizeof(z->build_why), "%s: %s",
                        why.error.code, why.error.message);
     zcl_command_reply_free(&why);
+#endif
 }
 
+#if !defined(_WIN32)
 /* The build keys before the rename, for zsh_keep_build. Only a clean copy
  * carries: with edits, the saved version is a new build. */
 static void zsh_take_build(struct zsh *z)
@@ -593,6 +646,7 @@ static void zsh_take_build(struct zsh *z)
                z->before.hit;
     zcl_command_reply_free(&why);
 }
+#endif
 
 #define ZSH_FRIEND_NEEDS \
     "Z23 (install instructions: https://z23.sh), a C compiler, make and any app-specific build dependencies"
@@ -602,13 +656,15 @@ static void zsh_take_build(struct zsh *z)
 static bool zsh_commit_next(const struct zsh *z, char *next, size_t cap)
 {
     char friend_cmd[APP_COPY_BUILD_PATH + 32];
-    char build[APP_COPY_BUILD_PATH + 64];
-    const char *base = strrchr(z->output, '/');
     if (!zcl_app_hint_neutral(friend_cmd, sizeof(friend_cmd), NULL, "open %s",
-                              base ? base + 1 : z->output)) return false;
+                              zsh_basename(z->output))) return false;
     int n = snprintf(next, cap, "send the file; your friend needs %s; your "
                      "friend runs: %s", ZSH_FRIEND_NEEDS, friend_cmd);
     if (n <= 0 || (size_t)n >= cap) return false;
+#if defined(_WIN32)
+    return true;
+#else
+    char build[APP_COPY_BUILD_PATH + 64];
     if (z->opens_now) return true;
     /* A none form copy has no build to run; the build_note names the
      * refusal, and no build is suggested. */
@@ -617,6 +673,7 @@ static bool zsh_commit_next(const struct zsh *z, char *next, size_t cap)
                       "build %s", z->name)) return false;
     int appended = snprintf(next + n, cap - (size_t)n, "; run %s before opening your copy again", build);
     return appended > 0 && (size_t)appended < cap - (size_t)n;
+#endif
 }
 
 /* One line saying what the friend is asked to confirm, to pass on another
@@ -803,8 +860,14 @@ static bool zsh_pq_prepare(struct zsh *z)
     z->pq_release = json_get_bool(mode);
     if (!z->pq_release) return true;
     int n = snprintf(z->pq_output, sizeof(z->pq_output), "%s.pq", z->output);
+#if defined(_WIN32)
+    bool available = false;
+    bool present = n <= 0 || (size_t)n >= sizeof(z->pq_output) ||
+        !zcl_native_source_bundle_output_probe(z->pq_output, &available) || !available;
+#else
     bool present = n <= 0 || (size_t)n >= sizeof(z->pq_output) ||
         platform_file_shape_read(z->pq_output) != PLATFORM_FILE_SHAPE_MISSING;
+#endif
     struct zcl_result r = package_lifecycle_pq_publisher(z->datadir, z->pq_publisher);
     if (present || !r.ok) {
         zcl_package_copy_fail(z->reply, "PQ_POLICY_UNAVAILABLE", false,
@@ -834,12 +897,34 @@ static bool zsh_pq_sign(struct zsh *z, const struct zcl_command_reply *inner)
         zcl_package_copy_fail(z->reply, "PQ_SIGNING_FAILED", true, r.message, z->output);
         return false;
     }
-    if (!zcl_native_source_bundle_write_exclusive(z->pq_output, wire, n)) {
+    enum platform_directory_result written =
+        zcl_native_source_bundle_write_exclusive(z->pq_output, wire, n);
+    if (written == PLATFORM_DIRECTORY_OUTCOME_UNKNOWN) {
+        zcl_package_copy_fail(z->reply, "PQ_SIDECAR_OUTCOME_UNKNOWN", true,
+            "The detached PQ claim may already exist. Reconcile the sidecar before retrying.",
+            z->pq_output);
+        return false;
+    }
+    if (written != PLATFORM_DIRECTORY_OK) {
         zcl_package_copy_fail(z->reply, "PQ_SIDECAR_WRITE_FAILED", true,
             "The legacy share is kept but the detached PQ claim could not be written.", z->output);
         return false;
     }
     return true;
+}
+
+static void zsh_commit_report(struct zsh *z, struct zcl_command_reply *inner)
+{
+    z->reply->error.mutated = true;
+    zsh_keep_build(z);
+#if defined(ZCL_TESTING)
+    if (z->after_sign) z->after_sign(z->test_context, inner);
+#endif
+    if (!zsh_commit_reply(z, inner)) zsh_commit_unreported(z, inner, "REPLY_FAILED");
+    else if (z->reply->status == ZCL_COMMAND_STATUS_PASSED) {
+        size_t n = json_write(&z->reply->data, NULL, 0);
+        if (!n || n > z->result_cap) zsh_commit_unreported(z, inner, "OBSERVATION_TOO_LARGE");
+    }
 }
 
 static void zsh_commit(struct zsh *z)
@@ -849,7 +934,9 @@ static void zsh_commit(struct zsh *z)
     if (!zcl_package_copy_plan_matches(z->input, z->plan_id, z->reply,
                                        ZSH_COMMAND))
         return;
+#if !defined(_WIN32)
     zsh_take_build(z);
+#endif
     if (!zsh_prepare_name(z))
         return;
     bool mutated = z->rename;
@@ -875,20 +962,10 @@ static void zsh_commit(struct zsh *z)
         zcl_command_reply_free(&inner);
         return;
     }
-    if (ok) {
-        z->reply->error.mutated = true;
-        zsh_keep_build(z);
-#if defined(ZCL_TESTING)
-        if (z->after_sign) z->after_sign(z->test_context, &inner);
-#endif
-        if (!zsh_commit_reply(z, &inner)) zsh_commit_unreported(z, &inner, "REPLY_FAILED");
-        else if (z->reply->status == ZCL_COMMAND_STATUS_PASSED) {
-            size_t n = json_write(&z->reply->data, NULL, 0);
-            if (!n || n > z->result_cap) zsh_commit_unreported(z, &inner, "OBSERVATION_TOO_LARGE");
-        }
-    } else {
+    if (ok)
+        zsh_commit_report(z, &inner);
+    else
         zcl_app_inner_fail(z->reply, &inner, mutated);
-    }
     zcl_command_reply_free(&inner);
 }
 

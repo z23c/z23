@@ -10,6 +10,7 @@
 #include "kernel/command_registry.h"
 #include "controllers/native_handler_body.h"
 #include "chain/chainparamsbase.h"
+#include "platform/directory_transaction.h"
 
 /* Every catalog-bound handler, declared from the command .def rows. */
 #include "native_command_handlers.h"
@@ -600,11 +601,14 @@ void zcl_native_zcode_local_publication_commit_classified(
 /* zcode.workspace.source.bundle file I/O (native_zcode_source_bundle_command.c),
  * shared with the .z23share leaves: a stable read of one non-empty regular
  * file of at most 64 MiB (caller frees; NULL on refusal), and an exclusive
- * no-follow create of a new file, flushed before it reports success. */
+ * no-follow create of a new file, flushed before it reports success.
+ * OUTCOME_UNKNOWN requires reconciliation of the destination. */
 uint8_t *zcl_native_source_bundle_read(const char *path, size_t *len_out);
-bool zcl_native_source_bundle_write_exclusive(const char *path,
-                                              const uint8_t *bytes,
-                                              size_t len);
+#if defined(_WIN32)
+bool zcl_native_source_bundle_output_probe(const char *path, bool *available);
+#endif
+enum platform_directory_result zcl_native_source_bundle_write_exclusive(
+    const char *path, const uint8_t *bytes, size_t len);
 /* Owner-signed public work cards (tools/command/native_work_command.c),
  * bound by engine/composition/commands/work.def. */
 /* The one-file lab (tools/command/native_lab_command.c and

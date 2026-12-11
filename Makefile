@@ -167,6 +167,7 @@ endif
 ZCL_BUILD_WINDOWS := $(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),1,)
 ZCL_BUILD_EXEEXT := $(if $(ZCL_BUILD_WINDOWS),.exe,)
 ZCL_HOST_WINDOWS := $(if $(filter MINGW% MSYS%,$(ZCL_HOST_OS)),1,)
+ZCL_SECP_STATIC_FLAG := -DSECP256K1_STATIC
 ifneq ($(ZCL_HOST_WINDOWS),)
 # A native Windows build uses the MSYS2 gcc, unchanged. A CROSS build cannot:
 # every mingw-w64 gcc packaged by Debian and Ubuntu is GCC 13, and GCC 13 does
@@ -181,7 +182,7 @@ ifneq ($(ZCL_HOST_WINDOWS),)
 CC = $(if $(ZCL_CROSS_TRIPLE),clang,gcc)
 CXX ?= $(if $(ZCL_CROSS_TRIPLE),clang++,g++)
 ZCL_PLATFORM_CPPFLAGS = $(ZCL_WINDOWS_API_FLOOR) -DWIN32_LEAN_AND_MEAN \
-	-D__USE_MINGW_ANSI_STDIO=1 -DSECP256K1_STATIC \
+	-D__USE_MINGW_ANSI_STDIO=1 $(ZCL_SECP_STATIC_FLAG) \
 	$(if $(ZCL_CROSS_TRIPLE),--target=$(ZCL_CROSS_TRIPLE),)
 # -flto=auto is a GCC spelling; clang rejects the argument outright.
 ZCL_LTO_FLAG = $(if $(ZCL_CROSS_TRIPLE),-flto=thin,-flto=auto)
@@ -322,7 +323,11 @@ endif
 # Its := library rows need these values before the include. Exact generated
 # paths qualify; an unknown path, mixed node goal, or default build does not.
 ZCL_WINDOWS_ACCEPTANCE_DIR := build/tests/windows
+ZCL_WINDOWS_SECP_ARCHIVE_NAME := libsecp256k1-windows.a
+ZCL_BOX_SIGNER_CRYPTO_SRCS := core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c
 ZCL_WINDOWS_ACCEPTANCE_SQLITE := $(ZCL_WINDOWS_ACCEPTANCE_DIR)/lib/libsqlite3.a
+ZCL_WINDOWS_ACCEPTANCE_TRIPLE := x86_64-w64-mingw32
+ZCL_WINDOWS_ACCEPTANCE_VENDOR := vendor/cross/$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE)
 SPAWN_SRCS = platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c
 SPAWN_WINDOWS_SRCS = platform/modules/util/src/spawn_windows.c \
     platform/modules/platform/src/process_lifecycle.c
@@ -370,7 +375,6 @@ endif
 endif
 
 # Isolated subsystem goals do not use the node source record or build epochs.
-ZCL_BOX_SIGNER_CRYPTO_SRCS := core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c
 ZCL_SUB_GOALS := $(filter t-sub t-sub-vmmr t-sub-list $(BIN_DIR)/test_sub_% $(BIN_DIR)/sub-vmmr-run $(BIN_DIR)/sub-vmmr-run.exe,$(MAKECMDGOALS))
 ZCL_SUB_ONLY := $(if $(ZCL_SUB_GOALS),$(if $(filter-out $(ZCL_SUB_GOALS),$(MAKECMDGOALS)),,1),)
 ifneq ($(ZCL_SUB_GOALS),)
@@ -540,7 +544,7 @@ endif
 # restart, the boundary recipe must also drop this session's cached capture:
 # the pre-boundary parse may already have memoized a record that cannot see
 # the inputs this boundary establishes.
-NODE_SECP_ARCHIVE = $(if $(filter Android,$(ZCL_HOST_OS)),$(ZCL_VENDOR_LIB)/libsecp256k1-android.a,$(if $(filter Darwin,$(ZCL_HOST_OS)),$(ZCL_VENDOR_LIB)/libsecp256k1-darwin.a,$(if $(ZCL_HOST_WINDOWS),$(ZCL_VENDOR_LIB)/libsecp256k1-windows.a,$(ZCL_VENDOR_LIB)/libsecp256k1.a)))
+NODE_SECP_ARCHIVE = $(if $(filter Android,$(ZCL_HOST_OS)),$(ZCL_VENDOR_LIB)/libsecp256k1-android.a,$(if $(filter Darwin,$(ZCL_HOST_OS)),$(ZCL_VENDOR_LIB)/libsecp256k1-darwin.a,$(if $(ZCL_HOST_WINDOWS),$(ZCL_VENDOR_LIB)/$(ZCL_WINDOWS_SECP_ARCHIVE_NAME),$(ZCL_VENDOR_LIB)/libsecp256k1.a)))
 ZCL_GC_SECTIONS_LDFLAG = -Wl,--gc-sections
 ifeq ($(ZCL_HOST_OS),Darwin)
 # Apple ld has no --gc-sections; -dead_strip is its equivalent.
@@ -3300,6 +3304,15 @@ ZCL_WINDOWS_CROSS_AR := $(shell \
 	command -v x86_64-w64-mingw32-ar 2>/dev/null)
 ZCL_WINDOWS_ACCEPTANCE_AR ?= $(if \
 	$(ZCL_WINDOWS_CROSS_AR),x86_64-w64-mingw32-ar,ar)
+
+# Native signed carriers use the product's pinned crypto and compression libs.
+$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/lib/$(ZCL_WINDOWS_SECP_ARCHIVE_NAME):
+	VENDOR_TARGET=$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE) VENDOR_CC=$(ZCL_WINDOWS_ACCEPTANCE_CC) \
+		VENDOR_AR=$(ZCL_WINDOWS_ACCEPTANCE_AR) tools/scripts/build_vendor.sh $(ZCL_WINDOWS_SECP_ARCHIVE_NAME)
+$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/lib/libz.a $(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/include/zlib.h \
+		$(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/include/zconf.h &:
+	VENDOR_TARGET=$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE) VENDOR_CC=$(ZCL_WINDOWS_ACCEPTANCE_CC) \
+		VENDOR_AR=$(ZCL_WINDOWS_ACCEPTANCE_AR) tools/scripts/build_vendor.sh libz.a
 
 # An acceptance program that reaches real sqlite3 needs a mingw archive, and
 # vendor/lib cannot supply one: that tree holds exactly one slot per archive

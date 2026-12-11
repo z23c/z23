@@ -13,6 +13,7 @@
 #include "base/hex.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
+#include "platform/path_compat.h"
 #include "platform/temp_directory.h"
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
@@ -40,10 +41,18 @@
 
 static bool acb_absolute_valid(const char *path)
 {
-    if (path[0] != '/' || strnlen(path, APP_COPY_BUILD_PATH) == APP_COPY_BUILD_PATH)
+    if (!platform_path_is_absolute(path) || strnlen(path, APP_COPY_BUILD_PATH) == APP_COPY_BUILD_PATH)
         return false;
-    for (const char *part = path + 1; *part;) {
-        size_t n = strcspn(part, "/");
+#if defined(_WIN32)
+    if (!platform_path_drive_absolute(path)) return false;
+    const char *part = path + 3;
+    const char *separators = "/\\";
+#else
+    const char *part = path + 1;
+    const char *separators = "/";
+#endif
+    for (; *part;) {
+        size_t n = strcspn(part, separators);
         if (!n || (n == 1 && part[0] == '.') ||
             (n == 2 && part[0] == '.' && part[1] == '.')) return false;
         part += n;
@@ -65,6 +74,9 @@ bool app_copy_build_dir(const char *datadir, const char *copy, char *out,
 {
     char raw[APP_COPY_BUILD_PATH];
     bool named = copy && !strchr(copy, '/');
+#if defined(_WIN32)
+    named = named && !strchr(copy, '\\');
+#endif
     if (!acb_copy_valid(copy, named)) {
         zcl_package_copy_fail(reply, "BAD_COPY", false, "copy must be an "
                               "absolute directory or a copy name under "

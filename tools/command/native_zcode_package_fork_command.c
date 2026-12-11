@@ -15,6 +15,9 @@
 
 #include "base/hex.h"
 #include "json/json.h"
+#if defined(_WIN32)
+#include "platform/file_metadata.h"
+#endif
 #include "sha3/sha3.h"
 #include "vcs/package_checkout.h"
 #include "vcs/package_store.h"
@@ -197,11 +200,16 @@ static bool zpc_history_present(const char *dir, struct zcl_command_reply *reply
                                 const char *command)
 {
     char log_path[ZPC_PATH_MAX];
-    struct stat st;
     int n = snprintf(log_path, sizeof(log_path), "%s/.zvcs/commits.log",
                      dir ? dir : "");
-    if (!dir || n <= 0 || (size_t)n >= sizeof(log_path) ||
-        stat(log_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    bool present = dir && n > 0 && (size_t)n < sizeof(log_path);
+#if defined(_WIN32)
+    present = present && platform_file_shape_read(log_path) == PLATFORM_FILE_SHAPE_REGULAR;
+#else
+    struct stat st;
+    present = present && stat(log_path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+    if (!present) {
         zcl_package_copy_fail(reply, "NOT_A_PACKAGE_COPY", false,
                               "dir has no version history; make a copy with "
                               "zcode package fork first",
@@ -573,15 +581,18 @@ void zcl_native_handle_zcode_package_version_save(
     sha3_256_init(&ch.ctx);
     zpc_hash_text(&ch.ctx, "zcl.zcode_package_version_save.plan.v1");
     sha3_256_write(&ch.ctx, copy.head_version, 32);
-    bool ok = zcl_package_copy_confirmed(request->input) ?
+    bool ok =
+#if !defined(_WIN32)
+        zcl_package_copy_confirmed(request->input) ?
         vcs_status(copy.repo, zpc_change_cb, &ch, NULL) == VCS_OK :
+#endif
         zpc_status_readonly(&copy, zpc_change_cb, &ch, NULL);
     sha3_256_finalize(&ch.ctx, plan_id);
-    if (!ok || ch.count == 0) {
-        zcl_package_copy_fail(reply, ok ? "VERSION_NO_CHANGES" : "STATUS_FAILED",
-                              false, ok ? "nothing changed since the saved "
-                                          "version" : "status scan failed",
-                              command);
+    if (!ok) {
+        zcl_package_copy_fail(reply, "STATUS_FAILED", false, "status scan failed", command);
+    } else if (ch.count == 0) {
+        zcl_package_copy_fail(reply, "VERSION_NO_CHANGES", false,
+                              "nothing changed since the saved version", command);
     } else if (!zcl_package_copy_confirmed(request->input)) {
         (void)json_push_kv_str(&reply->data, "stage", "plan");
         zcl_package_copy_push_root(&reply->data, "plan_id", plan_id);

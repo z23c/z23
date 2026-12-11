@@ -157,6 +157,10 @@ enum zcl_package_copy_lookup zcl_package_copy_find_release(
  * use; *created says whether this call made it. Only its public key is
  * read: signing stays inside plugin_dist_release_key_sign. Fails the reply
  * PUBLISHER_KEY_UNAVAILABLE (no absolute HOME) or PUBLISHER_KEY_REFUSED. */
+#if defined(_WIN32)
+bool zcl_package_copy_owner_key_path(char *store, size_t store_cap,
+    char *path, size_t path_cap, struct zcl_command_reply *reply, const char *command);
+#endif
 bool zcl_package_copy_owner_key(
     char *key_path, size_t key_path_cap,
     uint8_t pubkey[VCS_PACKAGE_RELEASE_PUBKEY_BYTES], bool *created,

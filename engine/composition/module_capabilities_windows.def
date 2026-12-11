@@ -197,7 +197,7 @@ ZCL_MODULE_CAPABILITY("tools/command/native_zcode_dev_tasks.c", CAP_NONE, "read-
 ZCL_MODULE_CAPABILITY("tools/command/native_zcode_project_command.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("tools/command/native_zcode_release_command.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/native_zcode_reproduction_command.c", CAP_NONE, "")
-ZCL_MODULE_CAPABILITY("tools/command/native_zcode_source_bundle_command.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("tools/command/native_zcode_source_bundle_command.c", CAP_FS_READ|CAP_FS_WRITE, "Validates and retains the destination directory and atomically publishes staged share files without overwriting existing files.")
 ZCL_MODULE_CAPABILITY("tools/command/native_zcode_work_run_command.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/native_zdesc_command.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("tools/command/native_zendp_command.c", CAP_FS_READ|CAP_NETWORK, "Native endpoint probing uses WinSock.")

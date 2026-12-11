@@ -61,6 +61,11 @@ enum platform_directory_result platform_directory_transaction_open_child(
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child);
 #if defined(_WIN32)
+/* Open an owner-private directory on a DOS drive without traversing reparse
+ * points. Relative paths are rooted at the current directory. */
+bool platform_directory_transaction_open_confined(
+    struct platform_directory_transaction *d, const char *path);
+
 /* Pin a canonical drive path across config reading and startup. Initialize pin
  * to zero and child with platform_directory_transaction_init. All directory
  * opens are non-inheritable. A successful first child lookup fixes the leaf

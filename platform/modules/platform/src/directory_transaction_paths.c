@@ -5,11 +5,123 @@
 #if defined(_WIN32)
 #include "platform/private_file.h"
 #include "platform/windows_path.h"
+#include "private_acl_internal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
+#include <winternl.h>
+
+#ifndef OBJ_DONT_REPARSE
+#define OBJ_DONT_REPARSE 0x00001000L
+#endif
+
+typedef NTSTATUS (NTAPI *directory_nt_open_fn)(
+    PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG, ULONG);
+
+static bool directory_dos_root(const wchar_t *path)
+{
+    wchar_t drive = path[0] | 0x20;
+    return drive >= L'a' && drive <= L'z' && path[1] == L':' &&
+           path[2] == L'\\';
+}
+
+static bool directory_confined_relative(const wchar_t *tail, wchar_t path[32768])
+{
+    while (wcsncmp(tail, L".\\", 2) == 0) tail += 2;
+    if (wcschr(tail, L':') || tail[0] == L'\\' ||
+        (wcscmp(tail, L".") && platform_windows_dot_component(tail)))
+        return false;
+    DWORD n = GetCurrentDirectoryW(32768, path);
+    if (!n || n >= 32768 || !directory_dos_root(path)) return false;
+    if (!*tail || !wcscmp(tail, L".")) return true;
+    if (n + 1u + wcslen(tail) >= 32768) return false;
+    if (path[n - 1] != L'\\') path[n++] = L'\\';
+    wcscpy(path + n, tail);
+    return true;
+}
+
+static bool directory_confined_path(const char *path, wchar_t full[32768])
+{
+    wchar_t raw[32768];
+    if (!path || !*path || !MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, raw, 32768))
+        return false;
+    for (wchar_t *p = raw; *p; ++p)
+        if (*p == L'/') *p = L'\\';
+    bool extended = wcsncmp(raw, L"\\\\?\\", 4) == 0;
+    const wchar_t *plain = raw + (extended ? 4 : 0);
+    if (!directory_dos_root(plain))
+        return !extended && directory_confined_relative(plain, full);
+    if (plain[3] == L'\\' || platform_windows_dot_component(plain + 3) ||
+        wcschr(plain + 3, L':'))
+        return false;
+    wcscpy(full, plain);
+    return true;
+}
+
+static HANDLE directory_open_confined_tail(HANDLE root, wchar_t *tail)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC symbol = ntdll ? GetProcAddress(ntdll, "NtOpenFile") : NULL;
+    directory_nt_open_fn open_file = NULL;
+    static_assert(sizeof(open_file) == sizeof(symbol),
+                  "Windows function pointer representations must match");
+    memcpy(&open_file, &symbol, sizeof(open_file));
+    if (!open_file) return INVALID_HANDLE_VALUE;
+    USHORT bytes = (USHORT)(wcslen(tail) * sizeof(*tail));
+    UNICODE_STRING name = {bytes, bytes, tail};
+    OBJECT_ATTRIBUTES attributes;
+    /* Resolve the original tail in one root-relative open. The object
+     * attributes forbid reparsing any intermediate component, and the
+     * file options let the private ACL check refuse a reparse at the leaf. */
+    InitializeObjectAttributes(&attributes, &name,
+        OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, root, NULL);
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    IO_STATUS_BLOCK status = {0};
+    NTSTATUS result = open_file(&directory,
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES |
+            READ_CONTROL | SYNCHRONIZE,
+        &attributes, &status, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+            FILE_SYNCHRONOUS_IO_NONALERT);
+    return result < 0 ? INVALID_HANDLE_VALUE : directory;
+}
+
+bool platform_directory_transaction_open_confined(
+    struct platform_directory_transaction *d, const char *path)
+{
+    wchar_t full[32768];
+    if (!d || d->native != UINTPTR_MAX || !directory_confined_path(path, full))
+        return false;
+    wchar_t root_path[] = L"\\\\?\\X:\\";
+    root_path[4] = full[0];
+    HANDLE directory = CreateFileW(root_path,
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (directory == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(directory, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(directory);
+        return false;
+    }
+    if (full[3]) {
+        HANDLE root = directory;
+        directory = directory_open_confined_tail(root, full + 3);
+        CloseHandle(root);
+    }
+    if (directory == INVALID_HANDLE_VALUE) return false;
+    if (!platform_private_acl_validate_handle(directory, true)) {
+        CloseHandle(directory);
+        return false;
+    }
+    d->native = (uintptr_t)directory;
+    return true;
+}
+
 bool platform_directory_transaction_parent(
     const char *path, struct platform_directory_transaction *parent,
     char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u]) {
