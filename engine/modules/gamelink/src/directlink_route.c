@@ -46,6 +46,8 @@ void directlink_route_config_default(struct directlink_route_config *cfg)
             .max_backoff_ms = 60000,
             .sleep_jump_ms = 30000,
             .direct_upgrade_probe_ms = 30000,
+            .confirmation_samples = 3,
+            .service_cost_floor_us = 100000,
         };
 }
 
@@ -60,6 +62,10 @@ void directlink_route_tracker_init(struct directlink_route_tracker *tr,
         initial.config = *cfg;
     else
         directlink_route_config_default(&initial.config);
+    if (!initial.config.confirmation_samples)
+        initial.config.confirmation_samples = 3;
+    if (!initial.config.service_cost_floor_us)
+        initial.config.service_cost_floor_us = 100000;
     if (peer_identity)
         memcpy(initial.peer_identity, peer_identity, sizeof initial.peer_identity);
     initial.initialized = peer_identity && initial.config.min_backoff_ms > 0 &&
@@ -79,10 +85,131 @@ static bool is_direct(enum directlink_transport t)
     return (unsigned)t <= DIRECTLINK_TRANSPORT_DIRECT_TCP;
 }
 
+static bool usable(const struct directlink_route_tracker *tr,
+                   enum directlink_transport t, uint64_t now);
+static bool healthy(const struct directlink_route_tracker *tr,
+                    enum directlink_transport t);
+static bool switch_advantage(const struct directlink_route_tracker *tr,
+                             enum directlink_transport candidate,
+                             enum directlink_transport incumbent);
+
+static void cancel_probe(struct directlink_route_candidate *candidate)
+{
+    candidate->probe_generation = 0;
+    if (candidate->validation == DIRECTLINK_ROUTE_VALIDATING)
+        candidate->validation = DIRECTLINK_ROUTE_UNVALIDATED;
+}
+
+static void invalidate(struct directlink_route_candidate *candidate)
+{
+    cancel_probe(candidate);
+    candidate->validation = DIRECTLINK_ROUTE_UNVALIDATED;
+    candidate->confidence = 0;
+    candidate->improving_samples = 0;
+}
+
+static uint64_t distance(uint64_t a, uint64_t b)
+{
+    return a >= b ? a - b : b - a;
+}
+
+static uint64_t ewma(uint64_t previous, uint64_t latest, unsigned divisor)
+{
+    /* Divide the unsigned difference first to avoid overflow at either end. */
+    uint64_t step = distance(previous, latest) / divisor;
+    return latest >= previous ? previous + step : previous - step;
+}
+
+static void record_metrics(struct directlink_route_candidate *candidate)
+{
+    const struct directlink_route_sample *sample = &candidate->sample;
+    if (sample->rtt_us == DIRECTLINK_ROUTE_RTT_UNKNOWN) {
+        candidate->confidence = 0;
+        return;
+    }
+    if (!candidate->confidence) {
+        candidate->srtt_us = sample->rtt_us;
+        candidate->jitter_us = 0;
+        candidate->smoothed_loss_x100 = sample->loss_pct_x100;
+    } else {
+        uint64_t deviation = distance(sample->rtt_us, candidate->srtt_us);
+        candidate->srtt_us = ewma(candidate->srtt_us, sample->rtt_us, 8);
+        candidate->jitter_us = ewma(candidate->jitter_us, deviation, 16);
+        candidate->smoothed_loss_x100 = (uint32_t)ewma(
+            candidate->smoothed_loss_x100, sample->loss_pct_x100, 8);
+    }
+    if (candidate->confidence < UINT8_MAX)
+        candidate->confidence++;
+}
+
+static void confirm_observation(struct directlink_route_tracker *tr,
+                                enum directlink_transport observed, uint64_t now, bool fresh)
+{
+    if (tr->current == DIRECTLINK_TRANSPORT_COUNT)
+        return;
+    for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_COUNT; i++) {
+        enum directlink_transport challenger = (enum directlink_transport)i;
+        if (challenger == tr->current || (observed != tr->current && observed != challenger))
+            continue;
+        struct directlink_route_candidate *candidate = &tr->candidates[i];
+        if (!usable(tr, challenger, now) || !usable(tr, tr->current, now) ||
+            !healthy(tr, challenger) || !healthy(tr, tr->current) ||
+            !switch_advantage(tr, challenger, tr->current)) {
+            candidate->improving_samples = 0;
+        } else if (fresh && observed == challenger &&
+                   candidate->improving_samples < tr->config.confirmation_samples) {
+            candidate->improving_samples++;
+        }
+    }
+}
+
 static void clear_failure(struct directlink_route_candidate *candidate)
 {
     candidate->consecutive_failures = 0;
     candidate->cooldown_until_ms = 0;
+}
+
+static bool fresh_observation(const struct directlink_route_candidate *candidate,
+                              const struct directlink_route_sample *sample)
+{
+    if (sample->rtt_observed_at_ms)
+        return sample->rtt_observed_at_ms > candidate->sample.rtt_observed_at_ms;
+    return sample->observed_at_ms > candidate->sample.observed_at_ms ||
+           candidate->validation != DIRECTLINK_ROUTE_VALIDATED;
+}
+
+static bool accepts_sample(const struct directlink_route_candidate *candidate,
+                           const struct directlink_route_sample *sample)
+{
+    if (sample->observed_at_ms < candidate->sample.observed_at_ms)
+        return false;
+    if (sample->generation)
+        return sample->generation == candidate->probe_generation &&
+               sample->observed_at_ms >= candidate->probe_started_at_ms;
+    if (!candidate->requires_validation)
+        return true;
+    if (sample->requires_validation)
+        return candidate->validation != DIRECTLINK_ROUTE_VALIDATED;
+    return !sample->available || !sample->reachable;
+}
+
+static void store_sample(struct directlink_route_candidate *candidate,
+                         const struct directlink_route_sample *sample,
+                         uint64_t stale_after_ms, bool session_snapshot)
+{
+    if (sample->observed_at_ms - candidate->sample.observed_at_ms > stale_after_ms) {
+        candidate->improving_samples = 0;
+        candidate->confidence = 0;
+    }
+    candidate->sample = *sample;
+    if (sample->loss_pct_x100 > 10000)
+        candidate->sample.reachable = false;
+    if (sample->requires_validation || sample->generation) {
+        candidate->session_snapshot = false;
+        candidate->requires_validation = true;
+    } else if (session_snapshot) {
+        candidate->session_snapshot = true;
+    }
 }
 
 static void record_sample(struct directlink_route_tracker *tr,
@@ -93,14 +220,31 @@ static void record_sample(struct directlink_route_tracker *tr,
     if (!tr || !tr->initialized || (unsigned)t >= DIRECTLINK_TRANSPORT_COUNT || !s)
         return;
     struct directlink_route_candidate *candidate = &tr->candidates[t];
-    if (s->observed_at_ms < candidate->sample.observed_at_ms)
+    if (!accepts_sample(candidate, s))
         return;
-    candidate->sample = *s;
-    if (s->loss_pct_x100 > 10000)
-        candidate->sample.reachable = false;
-    if (clear_backoff && s->available && candidate->sample.reachable &&
-        s->observed_at_ms >= candidate->cooldown_until_ms)
+    bool fresh = fresh_observation(candidate, s);
+    store_sample(candidate, s, tr->config.stale_after_ms, !clear_backoff);
+    if (s->requires_validation && !s->generation) {
+        if (candidate->validation == DIRECTLINK_ROUTE_VALIDATED)
+            invalidate(candidate);
+        return;
+    }
+    if (!s->available || !candidate->sample.reachable) {
+        if (s->generation) {
+            directlink_route_record_failure(tr, t, s->observed_at_ms);
+            return;
+        }
+        invalidate(candidate);
+        confirm_observation(tr, t, s->observed_at_ms, false);
+        return;
+    }
+    candidate->validation = DIRECTLINK_ROUTE_VALIDATED;
+    cancel_probe(candidate);
+    if (clear_backoff && s->observed_at_ms >= candidate->cooldown_until_ms)
         clear_failure(candidate);
+    if (fresh)
+        record_metrics(candidate);
+    confirm_observation(tr, t, s->observed_at_ms, fresh);
 }
 
 void directlink_route_record_sample(struct directlink_route_tracker *tr,
@@ -156,6 +300,8 @@ void directlink_route_record_failure(struct directlink_route_tracker *tr,
         return;
     candidate->sample.reachable = false;
     candidate->sample.observed_at_ms = now_ms;
+    invalidate(candidate);
+    confirm_observation(tr, t, now_ms, false);
     if (candidate->consecutive_failures < UINT32_MAX)
         candidate->consecutive_failures++;
     candidate->cooldown_until_ms = sat_add(
@@ -187,13 +333,19 @@ void directlink_route_on_network_change(struct directlink_route_tracker *tr,
     for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_COUNT; i++) {
         struct directlink_route_candidate *candidate = &tr->candidates[i];
         clear_failure(candidate);
+        cancel_probe(candidate);
+        candidate->improving_samples = 0;
+        candidate->confidence = 0;
         candidate->next_probe_at_ms = 0;
         candidate->probed_at_clock_limit = false;
         if (is_direct((enum directlink_transport)i)) {
+            invalidate(candidate);
             candidate->sample.reachable = false;
             candidate->sample.observed_at_ms = now_ms;
         }
     }
+    tr->route_generation = sat_add(tr->generation, 1);
+    tr->generation = tr->route_generation;
     tr->last_eval_ms = now_ms;
 }
 
@@ -202,7 +354,9 @@ static bool usable(const struct directlink_route_tracker *tr,
 {
     const struct directlink_route_candidate *candidate = &tr->candidates[t];
     const struct directlink_route_sample *s = &candidate->sample;
-    return s->available && s->reachable && now >= candidate->cooldown_until_ms &&
+    return (candidate->validation == DIRECTLINK_ROUTE_VALIDATED ||
+            candidate->session_snapshot) &&
+        s->available && s->reachable && now >= candidate->cooldown_until_ms &&
         now >= s->observed_at_ms && now - s->observed_at_ms <= tr->config.stale_after_ms;
 }
 
@@ -215,20 +369,45 @@ static bool healthy(const struct directlink_route_tracker *tr,
 static uint64_t score(const struct directlink_route_tracker *tr,
                       enum directlink_transport t)
 {
-    const struct directlink_route_sample *s = &tr->candidates[t].sample;
-    return sat_add(s->rtt_us, UINT64_C(100) * s->loss_pct_x100);
+    const struct directlink_route_candidate *candidate = &tr->candidates[t];
+    bool measured = candidate->confidence && !candidate->session_snapshot;
+    uint64_t srtt = measured ? candidate->srtt_us : candidate->sample.rtt_us;
+    uint64_t jitter = measured ? candidate->jitter_us : 0;
+    uint32_t loss = measured ? candidate->smoothed_loss_x100 : candidate->sample.loss_pct_x100;
+    if (srtt == DIRECTLINK_ROUTE_RTT_UNKNOWN)
+        return UINT64_MAX;
+    uint64_t floor = tr->config.service_cost_floor_us;
+    bool rtt_scaled = srtt >= floor / 2 + floor % 2;
+    uint64_t cost = rtt_scaled ? srtt : floor;
+    uint64_t divisor = rtt_scaled ? 5000 : 10000;
+    uint64_t whole = cost / divisor;
+    uint64_t penalty = loss && whole > UINT64_MAX / loss ? UINT64_MAX :
+        sat_add(whole * loss, (cost % divisor) * loss / divisor);
+    return sat_add(sat_add(srtt, sat_add(jitter, jitter)), penalty);
 }
 
 static bool compare_scores(const struct directlink_route_tracker *tr,
                            enum directlink_transport a,
                            enum directlink_transport b)
 {
-    if (is_direct(a) && is_direct(b))
-        return true;
-    return tr->config.compare_transport_rtt &&
+    return (tr->config.compare_transport_rtt || (is_direct(a) && is_direct(b))) &&
            tr->candidates[a].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN &&
-           tr->candidates[b].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN &&
-           tr->candidates[a].sample.rtt_us != tr->candidates[b].sample.rtt_us;
+           tr->candidates[b].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN;
+}
+
+static bool switch_advantage(const struct directlink_route_tracker *tr,
+                             enum directlink_transport candidate,
+                             enum directlink_transport incumbent)
+{
+    if (!compare_scores(tr, candidate, incumbent))
+        return candidate < incumbent;
+
+    uint64_t base = score(tr, incumbent);
+    uint64_t challenger = score(tr, candidate);
+    uint64_t relative = (base / 100) * 15 + ((base % 100) * 15 + 99) / 100;
+    uint64_t minimum = tr->config.switch_margin_us;
+    uint64_t margin = relative > minimum ? relative : minimum;
+    return challenger < base && base - challenger >= margin;
 }
 
 static bool preferred(const struct directlink_route_tracker *tr,
@@ -254,20 +433,21 @@ static bool should_hold(const struct directlink_route_tracker *tr,
     if (now - tr->selected_at_ms < tr->config.min_hold_ms)
         return true;
 
-    return compare_scores(tr, current, best) &&
-        (score(tr, best) >= score(tr, current) ||
-         score(tr, current) - score(tr, best) < tr->config.switch_margin_us);
+    return !switch_advantage(tr, best, current) ||
+           tr->candidates[best].improving_samples < tr->config.confirmation_samples;
 }
 
 static void schedule_probe(struct directlink_route_tracker *tr,
                            struct directlink_route_decision *decision, uint64_t now)
 {
-    /* Probe higher rungs while on fallback, or any configured candidate
-     * while disconnected. Earliest deadline wins, then transport order. */
-    if (is_direct(decision->selected))
-        return;
-    for (unsigned i = 0; i < (unsigned)decision->selected; i++) {
+    /* Keep fallback recovery and also validate discovered paths while an
+     * incumbent is active. Earliest deadline wins, then transport order. */
+    for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_COUNT; i++) {
         struct directlink_route_candidate *candidate = &tr->candidates[i];
+        bool fallback_probe = !is_direct(decision->selected) &&
+                              i < (unsigned)decision->selected;
+        if (!fallback_probe && !candidate->requires_validation)
+            continue;
         if (!candidate->sample.available || candidate->probed_at_clock_limit)
             continue;
         uint64_t due = candidate->next_probe_at_ms;
@@ -281,12 +461,17 @@ static void schedule_probe(struct directlink_route_tracker *tr,
     }
     if (decision->probe_transport == DIRECTLINK_TRANSPORT_COUNT)
         return;
-    if (decision->next_probe_at_ms > now)
+    if (decision->next_probe_at_ms > now || tr->generation == UINT64_MAX)
         return;
     decision->probe_due = true;
     decision->next_probe_at_ms = now;
     struct directlink_route_candidate *candidate =
         &tr->candidates[decision->probe_transport];
+    candidate->probe_generation = ++tr->generation;
+    candidate->probe_started_at_ms = now;
+    if (candidate->validation != DIRECTLINK_ROUTE_VALIDATED)
+        candidate->validation = DIRECTLINK_ROUTE_VALIDATING;
+    decision->probe_generation = candidate->probe_generation;
     candidate->next_probe_at_ms = sat_add(now, tr->config.direct_upgrade_probe_ms);
     candidate->probed_at_clock_limit = now == UINT64_MAX;
 }
@@ -347,12 +532,30 @@ struct directlink_route_decision directlink_route_select(
         directlink_route_on_network_change(tr, now_ms);
     tr->last_eval_ms = now_ms;
 
+    if (refusal != DIRECTLINK_ALLOW) {
+        for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_ONION; i++) {
+            struct directlink_route_candidate *candidate = &tr->candidates[i];
+            invalidate(candidate);
+            candidate->session_snapshot = false;
+            candidate->next_probe_at_ms = 0;
+        }
+    }
     choose_route(tr, &decision, now_ms);
     decision.switched = decision.selected != tr->current;
     if (decision.switched) {
         tr->current = decision.selected;
         tr->selected_at_ms = now_ms;
+        tr->route_generation = sat_add(tr->generation, 1);
+        tr->generation = tr->route_generation;
+        for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_COUNT; i++) {
+            struct directlink_route_candidate *candidate = &tr->candidates[i];
+            if (candidate->validation == DIRECTLINK_ROUTE_VALIDATING)
+                candidate->next_probe_at_ms = 0;
+            cancel_probe(candidate);
+            candidate->improving_samples = 0;
+        }
     }
+    decision.route_generation = tr->route_generation;
     if (refusal == DIRECTLINK_ALLOW)
         schedule_probe(tr, &decision, now_ms);
     return decision;

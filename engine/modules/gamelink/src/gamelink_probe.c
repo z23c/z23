@@ -136,11 +136,11 @@ bool gamelink_stats_to_route_sample(const struct gamelink_stats *stats,
     return true;
 }
 
-struct directlink_route_decision gamelink_probe_update_route(
+struct directlink_route_decision gamelink_probe_update_route_generation(
     struct directlink_route_tracker *tracker, const struct gamelink *link,
     enum directlink_transport transport, const struct gamelink_stats *baseline,
     const struct directlink_policy *policy, const struct directlink_peer *peer,
-    uint64_t now_ms)
+    uint64_t now_ms, uint64_t generation)
 {
     struct directlink_route_decision invalid = {
         .selected = DIRECTLINK_TRANSPORT_COUNT,
@@ -152,17 +152,27 @@ struct directlink_route_decision gamelink_probe_update_route(
     struct directlink_route_sample sample;
     if (!tracker || !link ||
         (unsigned)transport >= (unsigned)DIRECTLINK_TRANSPORT_COUNT ||
-        now_ms == UINT64_C(0))
+        now_ms == UINT64_C(0) || (generation && !baseline))
         return invalid;
     gamelink_stats(link, &stats);
     if (!gamelink_stats_to_route_sample(&stats, baseline, transport, now_ms,
                                         &sample))
         return invalid;
-    /* directlink_route_record_sample is the observation the selector reads. */
+    sample.generation = generation;
     directlink_route_record_sample(tracker, transport, &sample);
-    if (!sample.reachable)
+    if (!generation && !sample.reachable)
         directlink_route_record_failure(tracker, transport, now_ms);
     return directlink_route_select(tracker, policy, peer, now_ms);
+}
+
+struct directlink_route_decision gamelink_probe_update_route(
+    struct directlink_route_tracker *tracker, const struct gamelink *link,
+    enum directlink_transport transport, const struct gamelink_stats *baseline,
+    const struct directlink_policy *policy, const struct directlink_peer *peer,
+    uint64_t now_ms)
+{
+    return gamelink_probe_update_route_generation(tracker, link, transport, baseline,
+                                                   policy, peer, now_ms, 0);
 }
 
 size_t gamelink_probe_serve(struct gamelink *echo)

@@ -38,6 +38,9 @@ struct directlink_route_sample {
     uint64_t rtt_us;
     uint32_t loss_pct_x100;
     uint64_t observed_at_ms;
+    uint64_t rtt_observed_at_ms; /* set when a session refresh reuses a stored ping */
+    uint64_t generation; /* zero for a synchronous observation */
+    bool requires_validation; /* a discovery hint, not proof of reachability */
 };
 
 #define DIRECTLINK_ROUTE_RTT_UNKNOWN UINT64_MAX
@@ -51,10 +54,18 @@ struct directlink_route_config {
     uint64_t max_backoff_ms;
     uint64_t sleep_jump_ms;
     uint64_t direct_upgrade_probe_ms;
-    bool compare_transport_rtt;
+    bool compare_transport_rtt; /* enable RTT comparisons across route tiers */
+    uint8_t confirmation_samples; /* zero uses the default */
+    uint64_t service_cost_floor_us; /* zero uses the default */
 };
 
 void directlink_route_config_default(struct directlink_route_config *cfg);
+
+enum directlink_route_validation {
+    DIRECTLINK_ROUTE_UNVALIDATED,
+    DIRECTLINK_ROUTE_VALIDATING,
+    DIRECTLINK_ROUTE_VALIDATED,
+};
 
 struct directlink_route_candidate {
     struct directlink_route_sample sample;
@@ -62,6 +73,16 @@ struct directlink_route_candidate {
     uint64_t next_probe_at_ms;
     uint32_t consecutive_failures;
     bool probed_at_clock_limit;
+    enum directlink_route_validation validation;
+    uint64_t probe_generation;
+    uint64_t probe_started_at_ms;
+    uint64_t srtt_us;
+    uint64_t jitter_us;
+    uint32_t smoothed_loss_x100;
+    uint8_t confidence;
+    uint8_t improving_samples;
+    bool requires_validation;
+    bool session_snapshot;
 };
 
 struct directlink_route_tracker {
@@ -72,6 +93,8 @@ struct directlink_route_tracker {
     uint64_t selected_at_ms;
     enum directlink_transport current;
     bool initialized;
+    uint64_t generation;
+    uint64_t route_generation;
 };
 
 struct directlink_route_decision {
@@ -83,6 +106,8 @@ struct directlink_route_decision {
     bool probe_due;
     enum directlink_transport probe_transport; /* COUNT with no scheduled probe */
     uint64_t next_probe_at_ms; /* deadline of the returned probe, zero if absent */
+    uint64_t route_generation;
+    uint64_t probe_generation; /* echo on the result of the issued probe */
 };
 
 /* NULL cfg uses defaults. peer_identity is required. A zero sleep threshold
@@ -93,7 +118,8 @@ void directlink_route_tracker_init(struct directlink_route_tracker *tr,
 void directlink_route_record_sample(struct directlink_route_tracker *tr,
                                     enum directlink_transport t,
                                     const struct directlink_route_sample *s);
-/* Refresh availability and metrics without clearing open-failure history. */
+/* Refresh an established-session snapshot without clearing open-failure
+ * history. A stored ping counts once toward switch confirmation. */
 void directlink_route_refresh_sample(struct directlink_route_tracker *tr,
                                      enum directlink_transport t,
                                      const struct directlink_route_sample *s);
@@ -106,8 +132,11 @@ void directlink_route_on_channel_state(struct directlink_route_tracker *tr,
 void directlink_route_on_network_change(struct directlink_route_tracker *tr,
                                         uint64_t now_ms);
 
-/* A due probe is issued once per interval. Feed its result back as a sample
- * or failure. Non-onion decisions require the peer identity used at init. */
+/* A due probe is issued once per interval. Feed its single result back as a
+ * sample with the issued probe_generation (reachable=false for a failed probe).
+ * A synchronous reachable sample represents existing reachability evidence.
+ * Discovery hints require a successful generation-tagged probe.
+ * Non-onion decisions require the peer identity used at init. */
 struct directlink_route_decision directlink_route_select(
     struct directlink_route_tracker *tr, const struct directlink_policy *policy,
     const struct directlink_peer *peer, uint64_t now_ms);
@@ -145,5 +174,15 @@ struct directlink_route_decision gamelink_probe_update_route(
     const struct gamelink_stats *baseline,
     const struct directlink_policy *policy, const struct directlink_peer *peer,
     uint64_t now_ms);
+
+/* For asynchronous observations, use the generation and counter baseline
+ * captured when the probe was issued. A zero generation uses the synchronous
+ * bridge contract. */
+struct directlink_route_decision gamelink_probe_update_route_generation(
+    struct directlink_route_tracker *tracker, const struct gamelink *link,
+    enum directlink_transport transport,
+    const struct gamelink_stats *baseline,
+    const struct directlink_policy *policy, const struct directlink_peer *peer,
+    uint64_t now_ms, uint64_t generation);
 
 #endif /* ZCL_GAMELINK_DIRECTLINK_ROUTE_H */

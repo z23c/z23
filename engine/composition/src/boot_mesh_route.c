@@ -65,6 +65,7 @@ struct mesh_session_identity {
 struct mesh_session_route {
     struct directlink_route_tracker tracker;
     struct mesh_session_identity direct;
+    struct mesh_session_identity onion;
     uint64_t capture_order;
 };
 static struct mesh_session_route g_session_routes[MESH_SESSION_ROUTE_MAX];
@@ -522,9 +523,30 @@ static struct directlink_route_sample mesh_session_sample(
     if (session->established &&
         mesh_ping_last_observation(peer_noise, transport, now, &observation) &&
         observation.connection_serial == session->connection_serial &&
-        observation.connection_generation == session->connection_generation)
+        observation.connection_generation == session->connection_generation) {
         sample.rtt_us = observation.rtt_us;
+        sample.rtt_observed_at_ms = observation.observed_mono_ms;
+    }
     return sample;
+}
+
+static bool mesh_session_identity_matches(struct mesh_session_identity identity,
+                                          const struct noise_transport_snapshot *session)
+{
+    return identity.serial == session->connection_serial &&
+           identity.generation == session->connection_generation;
+}
+
+static void mesh_reset_session_confirmations(
+    const struct mesh_session_route *entry, struct directlink_route_tracker *tracker,
+    const struct noise_transport_snapshot *tcp, const struct noise_transport_snapshot *onion)
+{
+    if (!entry || (mesh_session_identity_matches(entry->direct, tcp) &&
+                   mesh_session_identity_matches(entry->onion, onion)))
+        return;
+    /* A confirmation compares the challenger with the incumbent session. */
+    tracker->candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].improving_samples = 0;
+    tracker->candidates[DIRECTLINK_TRANSPORT_ONION].improving_samples = 0;
 }
 
 static void mesh_refresh_session_samples(struct directlink_route_tracker *tracker,
@@ -536,8 +558,15 @@ static void mesh_refresh_session_samples(struct directlink_route_tracker *tracke
     if (!tcp->available && candidate->sample.available &&
         candidate->consecutive_failures == 0)
         directlink_route_record_failure(tracker, direct, tcp->observed_at_ms);
-    directlink_route_refresh_sample(tracker, direct, tcp);
-    directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_ONION, onion);
+
+    /* Compare fresh challenger evidence against the current capture. */
+    if (tracker->current == DIRECTLINK_TRANSPORT_ONION) {
+        directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_ONION, onion);
+        directlink_route_refresh_sample(tracker, direct, tcp);
+    } else {
+        directlink_route_refresh_sample(tracker, direct, tcp);
+        directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_ONION, onion);
+    }
 }
 
 static bool mesh_score_sessions(
@@ -577,6 +606,7 @@ static bool mesh_score_sessions(
         local_tracker = *tracker;
         tracker = &local_tracker;
     }
+    mesh_reset_session_confirmations(entry, tracker, tcp, onion);
     if (now < tracker->last_eval_ms)
         now = tracker->last_eval_ms;
     tcp_sample.observed_at_ms = now;
@@ -590,6 +620,10 @@ static bool mesh_score_sessions(
             entry->direct = (struct mesh_session_identity){
                 .serial = tcp->connection_serial,
                 .generation = tcp->connection_generation,
+            };
+            entry->onion = (struct mesh_session_identity){
+                .serial = onion->connection_serial,
+                .generation = onion->connection_generation,
             };
         }
         mesh_refresh_session_samples(tracker, &tcp_sample, &onion_sample);
@@ -714,8 +748,7 @@ void boot_mesh_record_session_open(const struct noise_transport_snapshot *sessio
     route_lock();
     struct mesh_session_route *entry =
         mesh_session_route_locked(session->remote_static, false);
-    if (entry && entry->direct.serial == session->connection_serial &&
-        entry->direct.generation == session->connection_generation &&
+    if (entry && mesh_session_identity_matches(entry->direct, session) &&
         entry->tracker.candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].sample.available) {
         const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
         if (failure) {

@@ -109,12 +109,13 @@ static int route_hysteresis(void)
         ASSERT_EQ(select_at(&tr, 10000).reason, DIRECTLINK_ROUTE_HYSTERESIS_HOLD);
         observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, 10001, 35001, 0, true);
         ASSERT_EQ(select_at(&tr, 10001).reason, DIRECTLINK_ROUTE_HYSTERESIS_HOLD);
-        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, 10002, 25000, 100, true);
-        ASSERT_EQ(select_at(&tr, 10002).selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
-        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, 10003, 1000, 501, true);
-        ASSERT_EQ(select_at(&tr, 10003).selected, DIRECTLINK_TRANSPORT_DIRECT_UDP);
-        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_UDP, 10004, 0, 0, false);
-        ASSERT_EQ(select_at(&tr, 10004).selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
+        for (uint64_t now = 10002; now < 10100; now++)
+            observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, now, 25000, 100, true);
+        ASSERT_EQ(select_at(&tr, 10100).selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
+        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, 10101, 1000, 501, true);
+        ASSERT_EQ(select_at(&tr, 10101).selected, DIRECTLINK_TRANSPORT_DIRECT_UDP);
+        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_UDP, 10102, 0, 0, false);
+        ASSERT_EQ(select_at(&tr, 10102).selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
     } TEST_END;
     return failures;
 }
@@ -135,12 +136,301 @@ static int route_transport_rtt(void)
         ASSERT_EQ(select_at(&tr, 1).selected, tcp);
         observe(&tr, tcp, 2, 100000, 0, true);
         ASSERT_EQ(select_at(&tr, 2).reason, DIRECTLINK_ROUTE_HYSTERESIS_HOLD);
+        for (uint64_t now = 3; now <= 5; now++)
+            observe(&tr, onion, now, 30000, 0, true);
         ASSERT_EQ(select_at(&tr, 10001).selected, onion);
-        observe(&tr, onion, 20000, DIRECTLINK_ROUTE_RTT_UNKNOWN, 0, true);
-        observe(&tr, tcp, 20000, 100000, 0, true);
+        observe(&tr, onion, 19999, DIRECTLINK_ROUTE_RTT_UNKNOWN, 0, true);
+        for (uint64_t now = 19999; now <= 20001; now++)
+            observe(&tr, tcp, now, 100000, 0, true);
         ASSERT_EQ(select_at(&tr, 20001).selected, tcp);
-        observe(&tr, onion, 30001, 0, 0, true);
+        for (uint64_t now = 29999; now <= 30001; now++)
+            observe(&tr, onion, now, 0, 0, true);
         ASSERT_EQ(select_at(&tr, 30001).selected, onion);
+    } TEST_END;
+    return failures;
+}
+
+static int route_ewma(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: bounded RTT, jitter and loss estimates rank paths") {
+        const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        observe(&tr, udp, 1, 80000, 0, true);
+        observe(&tr, udp, 2, 96000, 400, true);
+        ASSERT_EQ(tr.candidates[udp].srtt_us, UINT64_C(82000));
+        ASSERT_EQ(tr.candidates[udp].jitter_us, UINT64_C(1000));
+        ASSERT_EQ(tr.candidates[udp].smoothed_loss_x100, 50u);
+        observe(&tr, udp, 2, 96000, 400, true);
+        ASSERT_EQ(tr.candidates[udp].confidence, 2u);
+        for (uint64_t now = 3; now <= 300; now++)
+            observe(&tr, udp, now, 96000, 400, true);
+        ASSERT(tr.candidates[udp].srtt_us >= UINT64_C(95993));
+        ASSERT(tr.candidates[udp].jitter_us <= UINT64_C(22));
+        ASSERT(tr.candidates[udp].smoothed_loss_x100 >= 393u);
+        ASSERT_EQ(tr.candidates[udp].confidence, UINT8_MAX);
+        /* 4% loss at 96 ms costs about 7.7 ms. */
+        observe(&tr, tcp, 300, 103000, 0, true);
+        ASSERT_EQ(select_at(&tr, 300).selected, tcp);
+
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        observe(&tr, udp, 1, 1000, 400, true);
+        observe(&tr, tcp, 1, 2000, 0, true);
+        ASSERT_EQ(select_at(&tr, 1).selected, tcp);
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        observe(&tr, udp, 1, UINT64_MAX - 1, 10000, true);
+        observe(&tr, tcp, 1, UINT64_MAX - 2, 10000, true);
+        ASSERT_EQ(select_at(&tr, 1).selected, udp);
+    } TEST_END;
+    return failures;
+}
+
+static int route_confirm_challenger(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: fresh sequential wins and dwell gate healthy migration") {
+        const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        struct directlink_route_config cfg;
+        directlink_route_config_default(&cfg);
+        cfg.min_hold_ms = 10;
+        for (unsigned absolute_margin = 0; absolute_margin <= 1; absolute_margin++) {
+            cfg.switch_margin_us = absolute_margin ? 20000 : 1000;
+            struct directlink_route_tracker tr;
+            directlink_route_tracker_init(&tr, &cfg, paired.identity);
+            observe(&tr, udp, 1, 100000, 0, true);
+            ASSERT_EQ(select_at(&tr, 1).selected, udp);
+            for (uint64_t now = 2; now < 5; now++)
+                observe(&tr, tcp, now, absolute_margin ? 81000 : 86000, 0, true);
+            ASSERT_EQ(select_at(&tr, 11).selected, udp);
+            ASSERT_EQ(tr.candidates[tcp].improving_samples, 0u);
+
+            /* A hard outage discards the old estimates and restarts the streak. */
+            observe(&tr, tcp, 12, 0, 0, false);
+            observe(&tr, tcp, 13, 70000, 0, true);
+            observe(&tr, tcp, 13, 70000, 0, true);
+            ASSERT_EQ(select_at(&tr, 13).selected, udp);
+            ASSERT_EQ(select_at(&tr, 14).selected, udp);
+            observe(&tr, tcp, 14, 70000, 0, true);
+            ASSERT_EQ(select_at(&tr, 14).selected, udp);
+            observe(&tr, tcp, 15, 500000, 0, true);
+            ASSERT_EQ(tr.candidates[tcp].improving_samples, 0u);
+            ASSERT_EQ(select_at(&tr, 15).selected, udp);
+            observe(&tr, tcp, 16, 0, 0, false);
+            observe(&tr, tcp, 17, 70000, 0, true);
+            observe(&tr, tcp, 18, 70000, 0, true);
+            ASSERT_EQ(select_at(&tr, 18).selected, udp);
+            observe(&tr, tcp, 19, 70000, 0, true);
+            ASSERT_EQ(select_at(&tr, 19).selected, tcp);
+            directlink_route_record_failure(&tr, tcp, 20);
+            ASSERT_EQ(select_at(&tr, 20).selected, udp);
+        }
+
+        struct directlink_route_tracker tr;
+        cfg.confirmation_samples = 2;
+        directlink_route_tracker_init(&tr, &cfg, paired.identity);
+        observe(&tr, udp, 1, 100000, 0, true);
+        ASSERT_EQ(select_at(&tr, 1).selected, udp);
+        observe(&tr, tcp, 2, 70000, 0, true);
+        observe(&tr, tcp, 3, 70000, 0, true);
+        ASSERT_EQ(select_at(&tr, 10).selected, udp);
+        ASSERT_EQ(select_at(&tr, 11).selected, tcp);
+    } TEST_END;
+    return failures;
+}
+
+static int route_refresh_confirmation(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: session refreshes require a margin and fresh consecutive wins") {
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        const enum directlink_transport onion = DIRECTLINK_TRANSPORT_ONION;
+        struct directlink_route_config cfg;
+        directlink_route_config_default(&cfg);
+        cfg.compare_transport_rtt = true;
+        cfg.min_hold_ms = 0;
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, &cfg, paired.identity);
+        struct directlink_route_sample sample = {
+            .available = true, .reachable = true, .rtt_us = 200000, .observed_at_ms = 1,
+        };
+        directlink_route_refresh_sample(&tr, tcp, &sample);
+        ASSERT_EQ(select_at(&tr, 1).selected, tcp);
+
+        /* 20 ms clears the 15 ms floor but falls short of a 15% win. */
+        sample.rtt_us = 180000;
+        for (uint64_t now = 2; now <= 4; now++) {
+            sample.observed_at_ms = now;
+            directlink_route_refresh_sample(&tr, onion, &sample);
+            ASSERT_EQ(select_at(&tr, now).selected, tcp);
+        }
+        ASSERT_EQ(tr.candidates[onion].improving_samples, 0u);
+
+        sample.rtt_us = 170000;
+        sample.rtt_observed_at_ms = 5;
+        for (uint64_t now = 5; now <= 7; now++) {
+            sample.observed_at_ms = now;
+            directlink_route_refresh_sample(&tr, onion, &sample);
+            ASSERT_EQ(select_at(&tr, now).selected, tcp);
+        }
+        ASSERT_EQ(tr.candidates[onion].improving_samples, 1u);
+        sample.observed_at_ms = sample.rtt_observed_at_ms = 8;
+        directlink_route_refresh_sample(&tr, onion, &sample);
+        ASSERT_EQ(select_at(&tr, 8).selected, tcp);
+        sample.rtt_us = 180000;
+        sample.observed_at_ms = sample.rtt_observed_at_ms = 9;
+        directlink_route_refresh_sample(&tr, onion, &sample);
+        ASSERT_EQ(select_at(&tr, 9).selected, tcp);
+        ASSERT_EQ(tr.candidates[onion].improving_samples, 0u);
+        sample.rtt_us = 170000;
+        for (uint64_t now = 10; now <= 12; now++) {
+            sample.observed_at_ms = sample.rtt_observed_at_ms = now;
+            directlink_route_refresh_sample(&tr, onion, &sample);
+            ASSERT_EQ(select_at(&tr, now).selected, now < 12 ? tcp : onion);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int route_ladder_confirmation(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: incomparable paths recover by transport preference") {
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        const enum directlink_transport onion = DIRECTLINK_TRANSPORT_ONION;
+        const struct {
+            bool compare_rtt;
+            uint64_t onion_rtt;
+            uint64_t tcp_rtt;
+        } cases[] = {
+            {false, DIRECTLINK_ROUTE_RTT_UNKNOWN, 300000},
+            {false, 1000, 300000},
+            {true, DIRECTLINK_ROUTE_RTT_UNKNOWN, 300000},
+            {true, 1000, DIRECTLINK_ROUTE_RTT_UNKNOWN},
+        };
+        struct directlink_route_config cfg;
+        directlink_route_config_default(&cfg);
+        cfg.min_hold_ms = 10;
+        cfg.switch_margin_us = UINT64_MAX;
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            cfg.compare_transport_rtt = cases[i].compare_rtt;
+            struct directlink_route_tracker tr;
+            directlink_route_tracker_init(&tr, &cfg, paired.identity);
+            observe(&tr, onion, 1, cases[i].onion_rtt, 0, true);
+            ASSERT_EQ(select_at(&tr, 1).selected, onion);
+            observe(&tr, tcp, 2, cases[i].tcp_rtt, 0, true);
+            observe(&tr, tcp, 3, cases[i].tcp_rtt, 0, true);
+            ASSERT_EQ(select_at(&tr, 3).selected, onion);
+            ASSERT_EQ(select_at(&tr, 11).selected, onion);
+            observe(&tr, tcp, 12, cases[i].tcp_rtt, 0, true);
+            ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_VALIDATED);
+            ASSERT_EQ(select_at(&tr, 12).reason, DIRECTLINK_ROUTE_RECOVERED_DIRECT);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int route_probe_validation(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: migration requires fresh generation-bound validation") {
+        const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        const enum directlink_transport onion = DIRECTLINK_TRANSPORT_ONION;
+        struct directlink_route_config cfg;
+        directlink_route_config_default(&cfg);
+        cfg.min_hold_ms = 0;
+        cfg.direct_upgrade_probe_ms = 10;
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, &cfg, paired.identity);
+        observe(&tr, udp, 1, 100000, 0, true);
+        observe(&tr, onion, 1, 300000, 0, true);
+        uint64_t route_generation = select_at(&tr, 1).route_generation;
+        struct directlink_route_sample hint = {
+            .available = true, .reachable = true, .rtt_us = 1000,
+            .observed_at_ms = 2, .requires_validation = true,
+        };
+        directlink_route_record_sample(&tr, tcp, &hint);
+        ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_UNVALIDATED);
+        struct directlink_route_decision d = select_at(&tr, 2);
+        ASSERT_EQ(d.selected, udp);
+        ASSERT_EQ(d.route_generation, route_generation);
+        ASSERT(d.probe_due && d.probe_generation != 0);
+        ASSERT_EQ(d.probe_transport, tcp);
+        ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_VALIDATING);
+        uint64_t stale_generation = d.probe_generation;
+        observe(&tr, tcp, 3, 1000, 0, true);
+        d = select_at(&tr, 12);
+        ASSERT_EQ(d.selected, udp);
+        ASSERT(d.probe_due && d.probe_generation > stale_generation);
+        struct directlink_route_sample result = {
+            .available = true, .reachable = true, .rtt_us = 5000,
+            .observed_at_ms = 13, .generation = d.probe_generation,
+        };
+        const struct gamelink_stats baseline = {.pings_sent = 1, .pongs_recv = 1};
+        struct gamelink link = {
+            .rtt_us = 5000, .stats = baseline,
+        };
+        d = gamelink_probe_update_route_generation(&tr, &link, tcp, NULL, &allowed,
+                                                   &paired, 13, result.generation);
+        ASSERT_EQ(d.reason, DIRECTLINK_ROUTE_INVALID);
+        ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_VALIDATING);
+        ASSERT_EQ(tr.candidates[tcp].probe_generation, result.generation);
+
+        struct directlink_route_tracker no_pong = tr;
+        d = gamelink_probe_update_route_generation(&no_pong, &link, tcp, &baseline,
+                                                   &allowed, &paired, 13, result.generation);
+        ASSERT_EQ(d.selected, udp);
+        ASSERT_EQ(no_pong.candidates[tcp].validation, DIRECTLINK_ROUTE_UNVALIDATED);
+
+        link.stats.pings_sent++;
+        link.stats.pongs_recv++;
+        d = gamelink_probe_update_route_generation(&tr, &link, tcp, &baseline, &allowed,
+                                                   &paired, 13, result.generation);
+        ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_VALIDATED);
+        ASSERT_EQ(d.selected, udp);
+        struct directlink_route_sample stale = result;
+        stale.generation = stale_generation;
+        stale.observed_at_ms = 14;
+        stale.reachable = false;
+        directlink_route_record_sample(&tr, tcp, &stale);
+        ASSERT_EQ(tr.candidates[tcp].sample.observed_at_ms, UINT64_C(13));
+        ASSERT_EQ(tr.candidates[tcp].validation, DIRECTLINK_ROUTE_VALIDATED);
+        result.observed_at_ms = 14;
+        directlink_route_record_sample(&tr, tcp, &result);
+        ASSERT_EQ(select_at(&tr, 14).selected, udp);
+        ASSERT_EQ(tr.candidates[tcp].improving_samples, 1u);
+        d = select_at(&tr, 22);
+        ASSERT(d.probe_due && d.probe_generation > result.generation);
+        result.generation = d.probe_generation;
+        result.observed_at_ms = 23;
+        directlink_route_record_sample(&tr, tcp, &result);
+        ASSERT_EQ(select_at(&tr, 23).selected, udp);
+        d = select_at(&tr, 32);
+        ASSERT(d.probe_due && d.probe_generation > result.generation);
+        result.generation = d.probe_generation;
+        result.observed_at_ms = 33;
+        directlink_route_record_sample(&tr, tcp, &result);
+        d = select_at(&tr, 33);
+        ASSERT_EQ(d.selected, tcp);
+        ASSERT(d.switched && d.route_generation > route_generation);
+        result.observed_at_ms = 34;
+        result.reachable = false;
+        directlink_route_record_sample(&tr, tcp, &result);
+        ASSERT_EQ(select_at(&tr, 34).selected, tcp);
+
+        struct directlink_route_tracker outage = tr;
+        observe(&outage, tcp, 34, 0, 10000, false);
+        ASSERT_EQ(select_at(&outage, 34).selected, udp);
+
+        const struct directlink_policy off = {0};
+        d = directlink_route_select(&tr, &off, &paired, 34);
+        ASSERT_EQ(d.selected, onion);
+        ASSERT_EQ(d.policy_refusal, DIRECTLINK_REFUSE_SCOPE_OFF);
+        ASSERT(!d.probe_due && !d.probe_generation);
+        ASSERT_EQ(d.probe_transport, DIRECTLINK_TRANSPORT_COUNT);
     } TEST_END;
     return failures;
 }
@@ -159,7 +449,7 @@ static int route_backoff(void)
         directlink_route_tracker_init(&other, &cfg, other_id);
         enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
         observe(&tr, udp, 1, 1000, 0, true);
-        observe(&tr, DIRECTLINK_TRANSPORT_RELAY, 1, 500, 0, true);
+        observe(&tr, DIRECTLINK_TRANSPORT_RELAY, 1, 30000, 0, true);
         ASSERT_EQ(select_at(&tr, 1).selected, udp);
         for (uint64_t now = 2; now <= 3; now++) {
             directlink_route_record_failure(&tr, udp, now);
@@ -181,7 +471,11 @@ static int route_backoff(void)
         ASSERT_EQ(select_at(&tr, due + 1).next_probe_at_ms,
                   due + cfg.direct_upgrade_probe_ms);
         observe(&tr, udp, due + 1, 1000, 0, true);
-        ASSERT_EQ(select_at(&tr, due + 1).reason, DIRECTLINK_ROUTE_RECOVERED_DIRECT);
+        ASSERT_EQ(select_at(&tr, due + 1).selected, DIRECTLINK_TRANSPORT_RELAY);
+        observe(&tr, udp, due + 2, 1000, 0, true);
+        ASSERT_EQ(select_at(&tr, due + 2).selected, DIRECTLINK_TRANSPORT_RELAY);
+        observe(&tr, udp, due + 3, 1000, 0, true);
+        ASSERT_EQ(select_at(&tr, due + 3).reason, DIRECTLINK_ROUTE_RECOVERED_DIRECT);
         ASSERT_EQ(tr.candidates[udp].consecutive_failures, 0u);
 
         cfg.max_backoff_ms = UINT64_MAX;
@@ -247,8 +541,9 @@ static int route_network(void)
             ASSERT_EQ(d.probe_transport, udp);
             ASSERT_EQ(d.next_probe_at_ms, now);
             ASSERT_EQ(tr.candidates[udp].cooldown_until_ms, UINT64_C(0));
-            observe(&tr, udp, now, 1000, 0, true);
-            ASSERT_EQ(select_at(&tr, now).reason, DIRECTLINK_ROUTE_RECOVERED_DIRECT);
+            for (uint64_t step = 0; step < 3; step++)
+                observe(&tr, udp, now + step, 1000, 0, true);
+            ASSERT_EQ(select_at(&tr, now + 2).reason, DIRECTLINK_ROUTE_RECOVERED_DIRECT);
         }
     } TEST_END;
     return failures;
@@ -399,36 +694,60 @@ static void route_arm(struct gamelink *link, uint64_t rtt_us, uint64_t pings,
     link->stats.pongs_recv = pongs;
 }
 
-static bool route_probe_pair(struct gamelink *a, struct gamelink *b,
-                             uint32_t drop_nth, bool blackhole, size_t rounds,
-                             size_t *pongs)
+struct route_live {
+    struct route_ticks ticks;
+    clock_iface_t clock;
+    struct route_loop_q to_a;
+    struct route_loop_q to_b;
+    struct route_loop_end end_a;
+    struct route_loop_end end_b;
+};
+
+/* One open pair. The blackhole flag stays on the same ends, so a later probe
+ * round does not reopen the session or zero its counters. */
+static bool route_live_open(struct route_live *live, struct gamelink *a,
+                            struct gamelink *b)
 {
     static const uint8_t material[32] = {9, 8, 7, 6, 5, 4, 3, 2};
     static const uint8_t addr_a[4] = {127, 0, 0, 1};
     static const uint8_t addr_b[4] = {127, 0, 0, 2};
-    struct route_ticks ticks = {0};
-    struct route_loop_q to_a = {0};
-    struct route_loop_q to_b = {0};
-    struct route_loop_end end_a = {.rx = &to_a, .tx = &to_b, .clock = &ticks, .self_port = 1,
-                                   .drop_nth = drop_nth, .blackhole = blackhole};
-    struct route_loop_end end_b = {.rx = &to_b, .tx = &to_a, .clock = &ticks, .self_port = 2};
     struct gamelink_ops ops_a;
     struct gamelink_ops ops_b;
-    clock_iface_t clock;
-    if (!a || !b || !pongs)
+    if (!live || !a || !b)
         return false;
-    memcpy(end_a.self_addr, addr_a, sizeof end_a.self_addr);
-    memcpy(end_b.self_addr, addr_b, sizeof end_b.self_addr);
-    ops_a = (struct gamelink_ops){route_loop_send, route_loop_recv, &end_a};
-    ops_b = (struct gamelink_ops){route_loop_send, route_loop_recv, &end_b};
-    clock = (clock_iface_t){.now_monotonic_ns = route_ticks_ns,
-                            .now_wall_ms = route_ticks_wall, .self = &ticks};
+    memset(live, 0, sizeof *live);
+    live->end_a.rx = &live->to_a;
+    live->end_a.tx = &live->to_b;
+    live->end_a.clock = &live->ticks;
+    live->end_a.self_port = 1;
+    live->end_b.rx = &live->to_b;
+    live->end_b.tx = &live->to_a;
+    live->end_b.clock = &live->ticks;
+    live->end_b.self_port = 2;
+    memcpy(live->end_a.self_addr, addr_a, sizeof live->end_a.self_addr);
+    memcpy(live->end_b.self_addr, addr_b, sizeof live->end_b.self_addr);
+    live->clock = (clock_iface_t){.now_monotonic_ns = route_ticks_ns,
+                                  .now_wall_ms = route_ticks_wall,
+                                  .self = &live->ticks};
+    ops_a = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_a};
+    ops_b = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_b};
     if (gamelink_open_ops(a, material, sizeof material, true, addr_b, 2, &ops_a,
-                          &clock) != GAMELINK_OK)
+                          &live->clock) != GAMELINK_OK)
         return false;
     if (gamelink_open_ops(b, material, sizeof material, false, addr_a, 1, &ops_b,
-                          &clock) != GAMELINK_OK)
+                          &live->clock) != GAMELINK_OK)
         return false;
+    return true;
+}
+
+static bool route_probe_pair(struct route_live *live, struct gamelink *a, struct gamelink *b,
+                             uint32_t drop_nth, bool blackhole, size_t rounds,
+                             size_t *pongs)
+{
+    if (!pongs || !route_live_open(live, a, b))
+        return false;
+    live->end_a.drop_nth = drop_nth;
+    live->end_a.blackhole = blackhole;
     *pongs = gamelink_probe_run(a, b, rounds, 0);
     return true;
 }
@@ -550,6 +869,7 @@ static int route_bridge_live(void)
     int failures = 0;
     struct gamelink a = {.socket = -1};
     struct gamelink b = {.socket = -1};
+    struct route_live live = {0};
     TEST_CASE("directlink route: a 1 ms probe selects udp only when direct is allowed") {
         struct directlink_policy off;
         struct directlink_route_tracker held;
@@ -561,7 +881,7 @@ static int route_bridge_live(void)
         size_t pongs = 0;
         directlink_policy_default(&off);
         ASSERT_EQ(off.scope_setting[DIRECTLINK_SCOPE_INTRA_FLEET], DIRECTLINK_SETTING_OFF);
-        ASSERT(route_probe_pair(&a, &b, 0, false, 4, &pongs));
+        ASSERT(route_probe_pair(&live, &a, &b, 0, false, 4, &pongs));
         ASSERT_EQ(pongs, (size_t)4);
         gamelink_stats(&a, &stats);
         ASSERT_EQ(stats.pings_sent, UINT64_C(4));
@@ -608,6 +928,7 @@ static int route_bridge_failover(void)
     int failures = 0;
     struct gamelink a = {.socket = -1};
     struct gamelink b = {.socket = -1};
+    struct route_live live = {0};
     TEST_CASE("directlink route: loss and a zero-pong outage fail over immediately") {
         struct directlink_route_config cfg;
         struct directlink_route_tracker tr;
@@ -628,20 +949,26 @@ static int route_bridge_failover(void)
         d = gamelink_probe_update_route(&tr, &onion, DIRECTLINK_TRANSPORT_ONION,
                                         NULL, &allowed, &paired, 1);
         ASSERT_EQ(d.selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
-        ASSERT(route_probe_pair(&a, &b, 0, false, 4, &pongs));
+        ASSERT(route_probe_pair(&live, &a, &b, 0, false, 4, &pongs));
         ASSERT_EQ(pongs, (size_t)4);
         d = gamelink_probe_update_route(&tr, &a, udp, NULL, &allowed, &paired, 2);
+        ASSERT_EQ(d.selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
+        for (uint64_t now = 3; now <= 4; now++) {
+            gamelink_stats(&a, &stats);
+            ASSERT_EQ(gamelink_probe_run(&a, &b, 1, 0), (size_t)1);
+            d = gamelink_probe_update_route(&tr, &a, udp, &stats, &allowed, &paired, now);
+        }
         ASSERT_EQ(d.selected, udp);
         ASSERT_EQ(d.reason, DIRECTLINK_ROUTE_SELECTED_DIRECT_UDP);
         gamelink_close(&a);
         gamelink_close(&b);
 
-        ASSERT(route_probe_pair(&a, &b, 0, true, 4, &pongs));
+        ASSERT(route_probe_pair(&live, &a, &b, 0, true, 4, &pongs));
         ASSERT_EQ(pongs, (size_t)0);
         gamelink_stats(&a, &stats);
         ASSERT_EQ(stats.pings_sent, UINT64_C(4));
         ASSERT_EQ(stats.pongs_recv, UINT64_C(0));
-        d = gamelink_probe_update_route(&tr, &a, udp, NULL, &allowed, &paired, 3);
+        d = gamelink_probe_update_route(&tr, &a, udp, NULL, &allowed, &paired, 5);
         ASSERT_EQ(tr.candidates[udp].consecutive_failures, 1u);
         ASSERT(!tr.candidates[udp].sample.reachable);
         ASSERT_EQ(tr.candidates[udp].sample.loss_pct_x100, 10000u);
@@ -650,13 +977,13 @@ static int route_bridge_failover(void)
         gamelink_close(&a);
         gamelink_close(&b);
 
-        ASSERT(route_probe_pair(&a, &b, 4, false, 4, &pongs));
+        ASSERT(route_probe_pair(&live, &a, &b, 4, false, 4, &pongs));
         ASSERT_EQ(pongs, (size_t)3);
         gamelink_stats(&a, &stats);
         ASSERT_EQ(stats.rtt_us, UINT64_C(2000));
         ASSERT(route_sample_loss(&stats, 2500u, true, 2000));
         d = gamelink_probe_update_route(&tr, &a, DIRECTLINK_TRANSPORT_DIRECT_TCP,
-                                        NULL, &allowed, &paired, 4);
+                                        NULL, &allowed, &paired, 6);
         ASSERT_EQ(tr.candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].consecutive_failures, 0u);
         ASSERT_EQ(tr.candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].sample.loss_pct_x100, 2500u);
         ASSERT_EQ(d.selected, DIRECTLINK_TRANSPORT_ONION);
@@ -665,52 +992,6 @@ static int route_bridge_failover(void)
     gamelink_close(&a);
     gamelink_close(&b);
     return failures;
-}
-
-struct route_live {
-    struct route_ticks ticks;
-    clock_iface_t clock;
-    struct route_loop_q to_a;
-    struct route_loop_q to_b;
-    struct route_loop_end end_a;
-    struct route_loop_end end_b;
-};
-
-/* One open pair. The blackhole flag stays on the same ends, so a later probe
- * round does not reopen the session or zero its counters. */
-static bool route_live_open(struct route_live *live, struct gamelink *a,
-                            struct gamelink *b)
-{
-    static const uint8_t material[32] = {9, 8, 7, 6, 5, 4, 3, 2};
-    static const uint8_t addr_a[4] = {127, 0, 0, 1};
-    static const uint8_t addr_b[4] = {127, 0, 0, 2};
-    struct gamelink_ops ops_a;
-    struct gamelink_ops ops_b;
-    if (!live || !a || !b)
-        return false;
-    memset(live, 0, sizeof *live);
-    live->end_a.rx = &live->to_a;
-    live->end_a.tx = &live->to_b;
-    live->end_a.clock = &live->ticks;
-    live->end_a.self_port = 1;
-    live->end_b.rx = &live->to_b;
-    live->end_b.tx = &live->to_a;
-    live->end_b.clock = &live->ticks;
-    live->end_b.self_port = 2;
-    memcpy(live->end_a.self_addr, addr_a, sizeof live->end_a.self_addr);
-    memcpy(live->end_b.self_addr, addr_b, sizeof live->end_b.self_addr);
-    live->clock = (clock_iface_t){.now_monotonic_ns = route_ticks_ns,
-                                  .now_wall_ms = route_ticks_wall,
-                                  .self = &live->ticks};
-    ops_a = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_a};
-    ops_b = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_b};
-    if (gamelink_open_ops(a, material, sizeof material, true, addr_b, 2, &ops_a,
-                          &live->clock) != GAMELINK_OK)
-        return false;
-    if (gamelink_open_ops(b, material, sizeof material, false, addr_a, 1, &ops_b,
-                          &live->clock) != GAMELINK_OK)
-        return false;
-    return true;
 }
 
 static int route_bridge_dark(void)
@@ -743,6 +1024,12 @@ static int route_bridge_dark(void)
         pongs = gamelink_probe_run(&a, &b, 4, 0);
         ASSERT_EQ(pongs, (size_t)4);
         d = gamelink_probe_update_route(&tr, &a, udp, NULL, &allowed, &paired, 2);
+        ASSERT_EQ(d.selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
+        for (uint64_t now = 3; now <= 4; now++) {
+            gamelink_stats(&a, &baseline);
+            ASSERT_EQ(gamelink_probe_run(&a, &b, 1, 0), (size_t)1);
+            d = gamelink_probe_update_route(&tr, &a, udp, &baseline, &allowed, &paired, now);
+        }
         ASSERT_EQ(d.selected, udp);
         ASSERT_EQ(d.reason, DIRECTLINK_ROUTE_SELECTED_DIRECT_UDP);
         ASSERT(tr.candidates[udp].sample.reachable);
@@ -760,15 +1047,15 @@ static int route_bridge_dark(void)
         ASSERT_EQ(stats.pings_sent, baseline.pings_sent + UINT64_C(4));
         ASSERT_EQ(stats.rtt_us, UINT64_C(2000));
         /* Cumulative pongs still look live. Only the window sees the outage. */
-        ASSERT(gamelink_stats_to_route_sample(&stats, NULL, udp, 3, &blind));
+        ASSERT(gamelink_stats_to_route_sample(&stats, NULL, udp, 5, &blind));
         ASSERT(blind.reachable);
-        d = gamelink_probe_update_route(&tr, &a, udp, &baseline, &allowed, &paired, 3);
+        d = gamelink_probe_update_route(&tr, &a, udp, &baseline, &allowed, &paired, 5);
         ASSERT(tr.candidates[udp].sample.available);
         ASSERT(!tr.candidates[udp].sample.reachable);
         ASSERT_EQ(tr.candidates[udp].sample.rtt_us, UINT64_C(0));
         ASSERT_EQ(tr.candidates[udp].sample.loss_pct_x100, 10000u);
         ASSERT_EQ(tr.candidates[udp].consecutive_failures, 1u);
-        ASSERT(tr.candidates[udp].cooldown_until_ms > UINT64_C(3));
+        ASSERT(tr.candidates[udp].cooldown_until_ms > UINT64_C(5));
         ASSERT(tr.candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].sample.reachable);
         ASSERT_EQ(d.selected, DIRECTLINK_TRANSPORT_DIRECT_TCP);
         ASSERT_EQ(d.reason, DIRECTLINK_ROUTE_SELECTED_DIRECT_TCP);
@@ -787,6 +1074,11 @@ int test_directlink_route(void)
     failures += route_ladder();
     failures += route_hysteresis();
     failures += route_transport_rtt();
+    failures += route_ewma();
+    failures += route_confirm_challenger();
+    failures += route_refresh_confirmation();
+    failures += route_ladder_confirmation();
+    failures += route_probe_validation();
     failures += route_backoff();
     failures += route_channel();
     failures += route_network();

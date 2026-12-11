@@ -11,6 +11,7 @@
 #include "test/test_core.h"
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "config/boot_internal.h"
 #include "config/boot_mesh_drop.h"
@@ -36,6 +37,7 @@
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "net/netbase.h"
+#include "net/v2_identity.h"
 #include "services/mesh_dns_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "platform/time_compat.h"
@@ -1222,9 +1224,11 @@ static int run_scored_session_recovery_test(struct net_manager *nm,
         boot_mesh_session_test_time(2000);
         ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
         ASSERT(!direct);
-        boot_mesh_session_test_time(11009);
-        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
-        ASSERT(!direct);
+        for (uint64_t now = 11007; now <= 11009; now++) {
+            boot_mesh_session_test_time(now);
+            ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+            ASSERT(!direct);
+        }
         boot_mesh_session_test_time(11010);
         ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
         ASSERT(direct);
@@ -1240,7 +1244,7 @@ static int run_scored_session_recovery_test(struct net_manager *nm,
 static int run_scored_session_rtt_test(struct net_manager *nm, const uint8_t target[32])
 {
     int failures = 0;
-    TEST_CASE("mesh session selection: fresh bound RTT changes the next transport") {
+    TEST_CASE("mesh session selection: consecutive fresh bound RTTs change the next transport") {
         struct noise_transport_snapshot tcp, onion, selected;
         bool direct = false;
         ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
@@ -1257,25 +1261,125 @@ static int run_scored_session_rtt_test(struct net_manager *nm, const uint8_t tar
                                            &selected, &direct, false), BOOT_MESH_SESSION_OK);
         ASSERT(direct);
         mesh_ping_test_observe(&tcp, MESH_PING_TRANSPORT_DIRECT_TCP, 21011000, 100000);
+        mesh_ping_test_observe(&onion, MESH_PING_TRANSPORT_ONION, 21011000, 20000);
         boot_mesh_session_test_time(21011);
+        uint64_t serial_before, generation_before, rtt_before;
+        boot_mesh_session_test_direct(target, &serial_before, &generation_before, &rtt_before);
         const char *reason;
         ASSERT(boot_mesh_route_status(nm, target, 21011, &selected, &direct, &reason));
-        ASSERT(!direct);
-        ASSERT_EQ(selected.connection_serial, onion.connection_serial);
+        ASSERT(direct);
+        ASSERT_EQ(selected.connection_serial, tcp.connection_serial);
         uint64_t serial, generation, rtt_us;
         boot_mesh_session_test_direct(target, &serial, &generation, &rtt_us);
+        ASSERT_EQ(serial, serial_before);
+        ASSERT_EQ(generation, generation_before);
+        ASSERT_EQ(rtt_us, rtt_before);
         ASSERT(rtt_us != 100000);
-        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
-                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
+
+        for (uint64_t now = 21011; now <= 21015; now++) {
+            if (now >= 21014)
+                mesh_ping_test_observe(&onion, MESH_PING_TRANSPORT_ONION, now * 1000, 20000);
+            boot_mesh_session_test_time(now);
+            ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                               &selected, &direct, false), BOOT_MESH_SESSION_OK);
+            ASSERT_EQ(direct, now < 21015);
+        }
+        ASSERT_EQ(selected.connection_serial, onion.connection_serial);
+        ASSERT(boot_mesh_route_status(nm, target, 21015, &selected, &direct, &reason));
         ASSERT(!direct);
         ASSERT_EQ(selected.connection_serial, onion.connection_serial);
 
         /* Once the metrics expire, transport precedence chooses TCP again. */
-        boot_mesh_session_test_time(81012);
-        ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
-                                           &selected, &direct, false), BOOT_MESH_SESSION_OK);
-        ASSERT(direct);
+        for (uint64_t now = 81016; now <= 81018; now++) {
+            boot_mesh_session_test_time(now);
+            ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
+                                               &selected, &direct, false), BOOT_MESH_SESSION_OK);
+            ASSERT_EQ(direct, now == 81018);
+        }
     } TEST_END;
+    return failures;
+}
+
+static int run_scored_session_reconnect_test(struct net_manager *nm,
+    struct p2p_node *tcp, struct p2p_node *onion, const uint8_t target[32],
+    struct noise_transport *replacement, bool challenger_direct)
+{
+    int failures = 0;
+    struct p2p_node *challenger = challenger_direct ? tcp : onion;
+    struct p2p_node *incumbent = challenger_direct ? onion : tcp;
+    struct noise_transport *original = challenger->transport;
+    enum mesh_ping_transport challenger_path = challenger_direct ?
+        MESH_PING_TRANSPORT_DIRECT_TCP : MESH_PING_TRANSPORT_ONION;
+    enum mesh_ping_transport incumbent_path = challenger_direct ?
+        MESH_PING_TRANSPORT_ONION : MESH_PING_TRANSPORT_DIRECT_TCP;
+
+    mesh_ping_test_reset();
+    boot_mesh_session_test_time(0);
+    TEST_CASE(challenger_direct ? "mesh session: direct reconnect restarts confirmations" :
+                                 "mesh session: onion reconnect restarts confirmations") {
+        struct noise_transport_snapshot before, after, baseline, selected;
+        bool direct;
+        ASSERT(p2p_node_noise_snapshot(challenger, &before));
+        ASSERT(p2p_node_noise_snapshot(incumbent, &baseline));
+        boot_mesh_session_test_time(1000);
+        atomic_store(&challenger->disconnect, true);
+        ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+        ASSERT_EQ(direct, !challenger_direct);
+        atomic_store(&challenger->disconnect, false);
+
+        mesh_ping_test_observe(&baseline, incumbent_path, 11000000, 100000);
+        for (uint64_t now = 11000; now < 11002; now++) {
+            mesh_ping_test_observe(&before, challenger_path, now * 1000, 20000);
+            boot_mesh_session_test_time(now);
+            ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+            ASSERT_EQ(direct, !challenger_direct);
+        }
+
+        /* Replace the established transport without a capture of the gap. */
+        challenger->transport = replacement;
+        ASSERT(p2p_node_noise_snapshot(challenger, &after));
+        ASSERT(before.connection_serial != after.connection_serial);
+        ASSERT(before.connection_generation != after.connection_generation);
+        for (uint64_t now = 11002; now <= 11004; now++) {
+            mesh_ping_test_observe(&after, challenger_path, now * 1000, 20000);
+            boot_mesh_session_test_time(now);
+            ASSERT(boot_mesh_select_preferred_session(nm, target, &selected, &direct));
+            ASSERT_EQ(direct, now == 11004 ? challenger_direct : !challenger_direct);
+        }
+        ASSERT_EQ(selected.connection_serial, after.connection_serial);
+        ASSERT_EQ(selected.connection_generation, after.connection_generation);
+    } TEST_END;
+    challenger->transport = original;
+    atomic_store(&challenger->disconnect, false);
+    boot_mesh_session_test_time(0);
+    mesh_ping_test_reset();
+    return failures;
+}
+
+static int run_scored_session_reconnect_tests(struct net_manager *nm,
+    struct p2p_node *tcp, struct p2p_node *onion, const uint8_t target[32],
+    const char *fixture_dir)
+{
+    int failures = 0;
+    struct noise_transport *replacement = NULL, *responder = NULL;
+    uint8_t responder_priv[32];
+    TEST_CASE("mesh session: establish a replacement Noise session for the paired peer") {
+        const uint8_t initiator_priv[32] = {0x44};
+        uint8_t responder_pub[32];
+        char responder_dir[320], error[160];
+        snprintf(responder_dir, sizeof(responder_dir), "%s/resp", fixture_dir);
+        ASSERT(v2_identity_load_or_create(responder_dir, responder_priv, responder_pub,
+                                          error, sizeof(error)));
+        ASSERT(memcmp(responder_pub, target, 32) == 0);
+        ASSERT(mesh_term_handshake(initiator_priv, responder_priv, &replacement, &responder));
+    } TEST_END;
+    memory_cleanse(responder_priv, sizeof(responder_priv));
+    if (!failures) {
+        failures += run_scored_session_reconnect_test(nm, tcp, onion, target, replacement, true);
+        failures += run_scored_session_reconnect_test(nm, tcp, onion, target, replacement, false);
+    }
+    noise_transport_free(replacement);
+    noise_transport_free(responder);
     return failures;
 }
 
@@ -1424,6 +1528,7 @@ static int run_vpn_direct_drop_tor_failover_tests(void)
         atomic_store(&a->disconnect, false);
         failures += run_scored_session_recovery_test(&nm, f.resp_noise_pub, b);
         failures += run_scored_session_rtt_test(&nm, f.resp_noise_pub);
+        failures += run_scored_session_reconnect_tests(&nm, a, b, f.resp_noise_pub, dir);
         failures += run_scored_session_stale_snapshot_test(&nm, a, b, f.resp_noise_pub);
 
         /* 2. Same direct-drop recovery on the "ip" overlay stream opener. */
