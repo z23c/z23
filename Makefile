@@ -3329,33 +3329,51 @@ ZCL_WINDOWS_ACCEPTANCE_BINS := $(addprefix \
 ZCL_WINDOWS_ACCEPTANCE_COUNT := $(words $(ZCL_WINDOWS_ACCEPTANCE_TESTS))
 
 ZCL_WINDOWS_ACCEPTANCE_CATALOG := platform/modules/platform/tests/windows_acceptance.mk
-ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR = $(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/$(if \
-	$(strip $(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),$(1),default)
-ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS = $(addprefix $(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(1))/,\
+# Preserve whitespace in quoted or escaped arguments. A lone joined -I already
+# in the common search path is redundant. Other options retain their order.
+ZCL_WINDOWS_ACCEPTANCE_NORMALIZE_FLAGS = $(if $(or $(findstring ",$(1)),\
+	$(findstring ',$(1)),$(findstring \,$(1))),$(1),$(strip $(1)))
+ZCL_WINDOWS_ACCEPTANCE_BASE_INCLUDES := $(if $(filter -I-,$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS)),,\
+	$(filter -I%,$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS)))
+ZCL_WINDOWS_ACCEPTANCE_EXTRA_FLAGS = $(if $(filter 1,$(words $(1))),\
+	$(filter-out $(subst %,\%,$(ZCL_WINDOWS_ACCEPTANCE_BASE_INCLUDES)),$(1)),$(1))
+$(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(eval ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS := $$(call ZCL_WINDOWS_ACCEPTANCE_EXTRA_FLAGS,\
+		$$(call ZCL_WINDOWS_ACCEPTANCE_NORMALIZE_FLAGS,$$(ZCL_WINDOWS_ACCEPTANCE_$(test)_FLAGS)))))
+
+# Use the first matching catalog row as the profile name, even for a row-only build.
+ZCL_WINDOWS_ACCEPTANCE_FLAGS_EQUAL = $(and $(findstring $(1),$(2)),$(findstring $(2),$(1)))
+ZCL_WINDOWS_ACCEPTANCE_PROFILE = $(if $(strip $(1)),profile-$(firstword $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(if $(call ZCL_WINDOWS_ACCEPTANCE_FLAGS_EQUAL,$(1),$(ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS)),$(test)))),default)
+$(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(eval ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE := $(call ZCL_WINDOWS_ACCEPTANCE_PROFILE,$(ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS))))
+ZCL_WINDOWS_ACCEPTANCE_PROFILES := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE)))
+ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR = $(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/$(1)
+ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS = $(addprefix $(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_PROFILE))/,\
 	$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES:.c=.o))
-ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(if $(strip $(ZCL_WINDOWS_ACCEPTANCE_$(test)_FLAGS)),,$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
+ZCL_WINDOWS_ACCEPTANCE_PROFILE_OBJS = $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
+	$(if $(filter $(1),$(ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE)),$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
 
 # Keep the depfile target in Make's path spelling for absolute MSYS2 paths.
 define ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE
-$(2): $(1)/%.o: %.c $(ZCL_WINDOWS_ACCEPTANCE_CATALOG) Makefile $(4)
+$(2): $(1)/%.o: %.c $(ZCL_WINDOWS_ACCEPTANCE_CATALOG) Makefile
 	@mkdir -p $$(@D)
 	$$(ZCL_CCACHE_BIN) $$(ZCL_WINDOWS_ACCEPTANCE_CC) $$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS) $(3) \
 		-MT$$@ -MMD -MP -MF $$(@:.o=.d) -c $$< -o $$@
 $(if $(filter $(1)/platform/modules/util/src/spawn_binary.o,$(2)),\
 	$(1)/platform/modules/util/src/spawn_binary.o: $$(SPAWN_BINARY_HEADERS))
 endef
-ifneq ($(ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS),)
-$(eval $(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,$(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/default,$(ZCL_WINDOWS_ACCEPTANCE_DEFAULT_OBJS)))
-endif
+$(foreach profile,$(ZCL_WINDOWS_ACCEPTANCE_PROFILES),\
+	$(eval $(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,$(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(profile)),\
+		$(call ZCL_WINDOWS_ACCEPTANCE_PROFILE_OBJS,$(profile)),\
+		$(ZCL_WINDOWS_ACCEPTANCE_$(patsubst profile-%,%,$(filter profile-%,$(profile)))_EXTRA_FLAGS))))
 
 # -municode also selects the MinGW startup code for the headless runner's wmain.
+# Shared objects accumulate normal prerequisites from every row that uses them.
 define ZCL_WINDOWS_ACCEPTANCE_RULE
-$(if $(strip $(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),$(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,\
-	$(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(1)),$(sort $(2)),$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS),\
-	$(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS))),\
-	$(if $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)),\
-		$(sort $(2)): $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS))))
+$(if $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)),\
+	$(sort $(2)): $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)))
 $(ZCL_WINDOWS_ACCEPTANCE_DIR)/$(1).exe: $(2) \
 	$(ZCL_WINDOWS_ACCEPTANCE_CATALOG) $(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)
 	@mkdir -p $$(@D)
