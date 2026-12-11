@@ -34,10 +34,18 @@
 #include <stdatomic.h>
 
 #if defined(_WIN32)
+#include "platform/logical_cpu.h"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifndef THREAD_MODE_BACKGROUND_BEGIN
+#define THREAD_MODE_BACKGROUND_BEGIN 0x00010000
+#endif
+#ifndef ERROR_THREAD_MODE_ALREADY_BACKGROUND
+#define ERROR_THREAD_MODE_ALREADY_BACKGROUND 400L
+#endif
 #else
 #include <sched.h>
 #include <sys/syscall.h>
@@ -67,6 +75,40 @@
  * Keep failures visible and publish one representative success per process. */
 static _Atomic bool g_background_success_logged = false;
 
+#if defined(_WIN32)
+#ifdef ZCL_TESTING
+static thread_local unsigned int thread_qos_faults;
+
+void zcl_thread_qos_test_set_faults(unsigned int faults)
+{
+    thread_qos_faults = faults;
+}
+#endif
+
+static BOOL windows_set_thread_priority(HANDLE thread, int priority)
+{
+#ifdef ZCL_TESTING
+    if ((priority == THREAD_MODE_BACKGROUND_BEGIN &&
+         (thread_qos_faults & ZCL_THREAD_QOS_TEST_DENY_BACKGROUND_MODE)) ||
+        (priority == THREAD_PRIORITY_BELOW_NORMAL &&
+         (thread_qos_faults & ZCL_THREAD_QOS_TEST_DENY_BELOW_NORMAL))) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+#endif
+    return SetThreadPriority(thread, priority);
+}
+
+static bool windows_prefer_background_qos(void)
+{
+#ifdef ZCL_TESTING
+    if (thread_qos_faults & ZCL_THREAD_QOS_TEST_DENY_ECO_QOS)
+        return false;
+#endif
+    return platform_logical_cpu_prefer_background_qos();
+}
+#endif
+
 bool zcl_thread_qos_background_attr(pthread_attr_t *attr)
 {
     if (!attr)
@@ -88,23 +130,25 @@ bool zcl_thread_qos_background_attr(pthread_attr_t *attr)
 bool zcl_thread_qos_background(void)
 {
 #if defined(_WIN32)
-    /* GetCurrentThread returns a process-local pseudo-handle for exactly the
-     * calling thread. It is neither stored nor closed. BELOW_NORMAL is an
-     * idempotent advisory priority suitable for repeated calls; Windows'
-     * THREAD_MODE_BACKGROUND_BEGIN deliberately rejects a second call. */
-    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)) {
+    HANDLE thread = GetCurrentThread();
+    /* Background mode lowers CPU, I/O and memory priorities together. */
+    bool bg_mode = windows_set_thread_priority(thread, THREAD_MODE_BACKGROUND_BEGIN) ||
+                   GetLastError() == ERROR_THREAD_MODE_ALREADY_BACKGROUND;
+    bool cpu_ok = bg_mode ||
+                  windows_set_thread_priority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+    if (!cpu_ok)
         LOG_WARN("thread_qos",
                  "background QoS denied error=%lu (continuing at inherited "
                  "CPU priority)", (unsigned long)GetLastError());
-        return false;
-    }
-    if (!atomic_exchange_explicit(&g_background_success_logged, true,
-                                  memory_order_relaxed))
+
+    bool eco_qos = windows_prefer_background_qos();
+    if (cpu_ok && !atomic_exchange_explicit(&g_background_success_logged, true,
+                                            memory_order_relaxed))
         LOG_INFO("thread_qos",
-                 "background QoS applied tid=%lu priority=below-normal "
+                 "background QoS applied tid=%lu bg_mode=%d eco_qos=%d "
                  "(later successes suppressed)",
-                 (unsigned long)GetCurrentThreadId());
-    return true;
+                 (unsigned long)GetCurrentThreadId(), bg_mode, eco_qos);
+    return cpu_ok;
 #elif defined(__APPLE__)
     int rc = pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
     if (rc != 0) {

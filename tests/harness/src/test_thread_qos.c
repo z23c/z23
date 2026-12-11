@@ -416,12 +416,33 @@ static int t_thread_qos_registered_root_contract(void)
         ASSERT_EQ(pthread_attr_destroy(&attr), 0);
 
 #if defined(_WIN32)
-        ASSERT(SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL));
-        ASSERT_EQ(GetThreadPriority(GetCurrentThread()),
-                  THREAD_PRIORITY_NORMAL);
-        ASSERT(zcl_thread_qos_background());
-        ASSERT_EQ(GetThreadPriority(GetCurrentThread()),
-                  THREAD_PRIORITY_BELOW_NORMAL);
+        HANDLE thread = GetCurrentThread();
+        ASSERT(SetThreadPriority(thread, THREAD_PRIORITY_NORMAL));
+        ASSERT_EQ(GetThreadPriority(thread), THREAD_PRIORITY_NORMAL);
+
+        bool applied = zcl_thread_qos_background();
+        int priority = GetThreadPriority(thread);
+        bool reapplied = zcl_thread_qos_background();
+        int repeated_priority = GetThreadPriority(thread);
+        bool ended = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END) ||
+                     GetLastError() == ERROR_THREAD_MODE_NOT_BACKGROUND;
+        bool normal = SetThreadPriority(thread, THREAD_PRIORITY_NORMAL) != 0;
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION)
+        /* Return execution-speed policy to system management. */
+        THREAD_POWER_THROTTLING_STATE power = {
+            .Version = THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        };
+        (void)SetThreadInformation(thread, ThreadPowerThrottling,
+                                   &power, sizeof(power));
+#endif
+
+        ASSERT(applied);
+        ASSERT(priority <= THREAD_PRIORITY_BELOW_NORMAL);
+        ASSERT(reapplied);
+        ASSERT_EQ(repeated_priority, priority);
+        ASSERT(ended);
+        ASSERT(normal);
+        ASSERT_EQ(GetThreadPriority(thread), THREAD_PRIORITY_NORMAL);
 #elif defined(__APPLE__)
         qos_class_t before = QOS_CLASS_UNSPECIFIED;
         qos_class_t after = QOS_CLASS_UNSPECIFIED;

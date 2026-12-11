@@ -23,17 +23,27 @@
  *     wrapper exists, so the syscall is hand-rolled). The thread only gets
  *     disk I/O when no other process wants the device.
  *
- * On Windows, the calling thread is assigned the idempotent advisory
- * THREAD_PRIORITY_BELOW_NORMAL priority; process priority is unchanged.
+ * On Windows, background mode lowers the calling thread's CPU, I/O and memory
+ * priorities. If background mode is denied, try THREAD_PRIORITY_BELOW_NORMAL.
+ * Execution-speed throttling is advisory and does not affect the result.
  *
- * Fail-soft: a denied OS call is logged via LOG_WARN and the thread keeps
- * running at its inherited priority — this is best-effort armor, not a
- * precondition. The return value reports whether BOTH knobs were applied;
- * callers are not required to check it. Idempotent — safe to call more
- * than once from the same thread. The first successful application per
- * process is logged; later successes are intentionally quiet so short-burst
- * worker pools cannot flood the node log. */
+ * The worker keeps running if a priority change fails. The return value is
+ * true when both Linux settings apply, when the macOS class applies, or when
+ * Windows accepts background mode or the CPU fallback. Callers may ignore
+ * the result. Repeated calls are safe. Only the first successful application
+ * per process is logged so short-burst worker pools cannot flood the log. */
 bool zcl_thread_qos_background(void);
+
+#if defined(_WIN32) && defined(ZCL_TESTING)
+enum {
+    ZCL_THREAD_QOS_TEST_DENY_BACKGROUND_MODE = 1u << 0,
+    ZCL_THREAD_QOS_TEST_DENY_BELOW_NORMAL = 1u << 1,
+    ZCL_THREAD_QOS_TEST_DENY_ECO_QOS = 1u << 2,
+};
+
+/* Inject the selected failures on the calling thread. Zero clears them. */
+void zcl_thread_qos_test_set_faults(unsigned int faults);
+#endif
 
 /* Mark an already-initialized pthread attribute for background work. Darwin
  * applies QOS_CLASS_BACKGROUND at creation time, before the new thread can run

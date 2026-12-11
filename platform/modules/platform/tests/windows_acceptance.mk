@@ -110,6 +110,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	stale_lock_capability \
 	state_root \
 	thread_join \
+	thread_qos_win \
 	tor_stub_stream \
 	ui_host_transport \
 	utxo_recovery_ldb_copy_refusal \
@@ -1482,6 +1483,14 @@ ZCL_WINDOWS_ACCEPTANCE_thread_join_SOURCES := \
 	platform/modules/platform/tests/thread_join_windows_acceptance.c
 ZCL_WINDOWS_ACCEPTANCE_thread_join_LIBS := \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_thread_qos_win_SOURCES := \
+	platform/modules/platform/tests/thread_qos_windows_acceptance.c \
+	platform/modules/util/src/thread_qos.c \
+	platform/modules/platform/src/logical_cpu.c \
+	platform/modules/platform/src/os_proc_mem.c \
+	platform/modules/base/src/log_level.c
+ZCL_WINDOWS_ACCEPTANCE_thread_qos_win_FLAGS := -DZCL_TESTING
+ZCL_WINDOWS_ACCEPTANCE_thread_qos_win_LIBS := -lntdll -lpsapi
 ZCL_WINDOWS_ACCEPTANCE_ui_host_transport_SOURCES := \
 	tests/harness/src/ui_host_transport_windows_acceptance.c \
 	contexts/explorer/views/src/ui_present_host_transport.c \

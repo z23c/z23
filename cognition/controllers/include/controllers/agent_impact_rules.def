@@ -2503,6 +2503,7 @@ AGENT_IMPACT_RULE("platform/modules/platform/src/rng.c", "make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/util/src/self_backtrace_stub.c", "self_backtrace make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/util/include/util/thread_qos.h", "thread_qos make_lint_gates")
 AGENT_IMPACT_RULE("platform/modules/util/src/thread_qos.c", "thread_qos make_lint_gates")
+AGENT_IMPACT_RULE("platform/modules/platform/tests/thread_qos_windows_acceptance.c", "thread_qos make_lint_gates")
 /* The timed-join seam is shared by shutdown owners across config, net,
  * services, and util. Route every directly affected lifecycle family so a
  * platform-only edit cannot green on its primitive test while a caller's

@@ -22,6 +22,19 @@ uint32_t platform_logical_cpu_count(void);
 bool platform_thread_set_high_qos(void);
 bool platform_process_set_high_qos(void);
 
+/* Request execution-speed throttling for the calling thread on Windows.
+ * Returns false if Windows declines the request or on other platforms. */
+bool platform_logical_cpu_prefer_background_qos(void);
+
+#if defined(_WIN32) && defined(ZCL_TESTING)
+typedef void (*platform_thread_power_request_observer)(unsigned int info_class,
+    uint32_t version, uint32_t control_mask, uint32_t state_mask, bool accepted);
+
+/* Observe SetThreadInformation requests on the calling thread. NULL clears it. */
+void platform_logical_cpu_test_observe_thread_power_request(
+    platform_thread_power_request_observer observer);
+#endif
+
 /* Restrict the calling thread to one Windows group-relative CPU. Returns
  * false with GetLastError() set on refusal, or false with errno == ENOTSUP
  * on other platforms, where group-relative CPU numbering is unavailable. */

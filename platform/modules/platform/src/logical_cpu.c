@@ -54,8 +54,19 @@ enum {
     WINDOWS_POWER_THROTTLING_EXECUTION_SPEED = 1,
 };
 
-static bool windows_set_high_qos(const char *name, HANDLE target,
-                                 unsigned int info_class)
+#ifdef ZCL_TESTING
+static thread_local platform_thread_power_request_observer thread_power_observer;
+
+void platform_logical_cpu_test_observe_thread_power_request(
+    platform_thread_power_request_observer observer)
+{
+    thread_power_observer = observer;
+}
+#endif
+
+static bool windows_set_power_throttling(const char *name, HANDLE target,
+                                         unsigned int info_class,
+                                         ULONG state_mask)
 {
     typedef BOOL (WINAPI *set_information_fn)(HANDLE, unsigned int, LPVOID, DWORD);
     HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
@@ -72,16 +83,25 @@ static bool windows_set_high_qos(const char *name, HANDLE target,
         ULONG ControlMask;
         ULONG StateMask;
     } state = {WINDOWS_POWER_THROTTLING_VERSION,
-               WINDOWS_POWER_THROTTLING_EXECUTION_SPEED, 0};
-    return set_information(target, info_class, &state, sizeof(state)) != 0;
+               WINDOWS_POWER_THROTTLING_EXECUTION_SPEED, state_mask};
+    bool accepted = set_information(target, info_class, &state, sizeof(state)) != 0;
+#ifdef ZCL_TESTING
+    if (thread_power_observer && strcmp(name, "SetThreadInformation") == 0) {
+        DWORD error = GetLastError();
+        thread_power_observer(info_class, state.Version, state.ControlMask,
+                              state.StateMask, accepted);
+        SetLastError(error);
+    }
+#endif
+    return accepted;
 }
 #endif
 
 bool platform_thread_set_high_qos(void)
 {
 #if defined(_WIN32)
-    return windows_set_high_qos("SetThreadInformation", GetCurrentThread(),
-                                WINDOWS_THREAD_POWER_THROTTLING);
+    return windows_set_power_throttling("SetThreadInformation", GetCurrentThread(),
+                                        WINDOWS_THREAD_POWER_THROTTLING, 0);
 #else
     return true;
 #endif
@@ -90,10 +110,21 @@ bool platform_thread_set_high_qos(void)
 bool platform_process_set_high_qos(void)
 {
 #if defined(_WIN32)
-    return windows_set_high_qos("SetProcessInformation", GetCurrentProcess(),
-                                WINDOWS_PROCESS_POWER_THROTTLING);
+    return windows_set_power_throttling("SetProcessInformation", GetCurrentProcess(),
+                                        WINDOWS_PROCESS_POWER_THROTTLING, 0);
 #else
     return true;
+#endif
+}
+
+bool platform_logical_cpu_prefer_background_qos(void)
+{
+#if defined(_WIN32)
+    return windows_set_power_throttling("SetThreadInformation", GetCurrentThread(),
+                                        WINDOWS_THREAD_POWER_THROTTLING,
+                                        WINDOWS_POWER_THROTTLING_EXECUTION_SPEED);
+#else
+    return false;
 #endif
 }
 
