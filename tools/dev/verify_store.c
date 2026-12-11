@@ -20,11 +20,43 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/file.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+static void vs_result_init(struct zcl_verify_store_result *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->verdict = ZCL_VERIFY_STORE_COLD;
+    out->reason = "store_unavailable";
+    out->lock_fd = -1;
+}
+
+void zcl_verify_store_result_release(struct zcl_verify_store_result *result)
+{
+    if (!result) return;
+    free(result->object);
+    free(result->depfile);
+    free(result->stderr_bytes);
+    if (result->lock_fd >= 0) (void)close(result->lock_fd);
+    vs_result_init(result);
+}
+
+#ifdef ZCL_TESTING
+static void (*vs_before_refresh_hook)(void *);
+static void *vs_before_refresh_context;
+
+void zcl_verify_store_test_before_refresh(void (*hook)(void *), void *context)
+{
+    vs_before_refresh_hook = hook;
+    vs_before_refresh_context = context;
+}
+#endif
+
+#if !defined(_WIN32)
 #define VS_MAX_OBSERVATIONS 64u
 #define VS_MAX_DIR_ENTRIES 96u
 #define VS_MAX_RECORD (128u * 1024u)
@@ -57,35 +89,6 @@ struct vs_request {
     const struct zcl_fixed_result_v2_roots *pins;
     uid_t publisher;
 };
-
-#ifdef ZCL_TESTING
-static void (*vs_before_refresh_hook)(void *);
-static void *vs_before_refresh_context;
-
-void zcl_verify_store_test_before_refresh(void (*hook)(void *), void *context)
-{
-    vs_before_refresh_hook = hook;
-    vs_before_refresh_context = context;
-}
-#endif
-
-static void vs_result_init(struct zcl_verify_store_result *out)
-{
-    memset(out, 0, sizeof(*out));
-    out->verdict = ZCL_VERIFY_STORE_COLD;
-    out->reason = "store_unavailable";
-    out->lock_fd = -1;
-}
-
-void zcl_verify_store_result_release(struct zcl_verify_store_result *result)
-{
-    if (!result) return;
-    free(result->object);
-    free(result->depfile);
-    free(result->stderr_bytes);
-    if (result->lock_fd >= 0) (void)close(result->lock_fd);
-    vs_result_init(result);
-}
 
 static void vs_set(struct zcl_verify_store_result *out,
                    enum zcl_verify_store_verdict verdict, const char *reason)
@@ -775,16 +778,26 @@ static const char *vs_site_pins(const struct vs_site *site,
     if (why) memset(out, 0, sizeof(*out));
     return why;
 }
+#endif
 
+/* A Windows account is not a POSIX uid. Without the root-pinned policy,
+ * separate owners and shared publication lock, no observation is eligible. */
 bool zcl_verify_store_pins_load(struct zcl_fixed_result_v2_roots *out,
                                 const char **why)
 {
+#if defined(_WIN32)
+    if (out) memset(out, 0, sizeof(*out));
+    if (why) *why = "store_platform_unsupported";
+    return false;
+#else
     const char *reason = out ? vs_site_pins(&vs_production_site, out)
                              : "store_pins_unqualified";
     if (why) *why = reason;
     return reason == NULL;
+#endif
 }
 
+#if !defined(_WIN32)
 /* The one same-uid rule; every lookup passes it before reading a store
  * file. A receiver running as the signer or the publisher could have
  * written what it is about to trust. Only a ZCL_TESTING entry point can
@@ -880,12 +893,19 @@ static void vs_lookup_shared(const struct vs_site *site,
                  &req, box, out);
     (void)close(base);
 }
+#endif
 
 void zcl_verify_store_lookup(const struct zcl_verify_attest_expected *expected,
                              const struct zcl_verify_attest_box_key *box,
                              struct zcl_verify_store_result *out)
 {
+#if defined(_WIN32)
+    (void)expected;
+    (void)box;
+    if (out) vs_result_init(out);
+#else
     vs_lookup_shared(&vs_production_site, NULL, false, expected, box, out);
+#endif
 }
 
 #ifdef ZCL_TESTING
@@ -897,10 +917,19 @@ void zcl_verify_store_lookup_fixture(
     const struct zcl_verify_attest_box_key *box,
     struct zcl_verify_store_result *out)
 {
+#if defined(_WIN32)
+    (void)root_path;
+    (void)signer_uid;
+    (void)publisher_uid;
+    (void)allow_same_uid;
+    (void)pins;
+    zcl_verify_store_lookup(expected, box, out);
+#else
     const struct vs_given given = {root_path, (uid_t)signer_uid,
                                    (uid_t)publisher_uid, pins};
     vs_lookup_shared(&vs_production_site, &given, allow_same_uid, expected,
                      box, out);
+#endif
 }
 
 void zcl_verify_store_lookup_site_fixture(
@@ -909,6 +938,11 @@ void zcl_verify_store_lookup_site_fixture(
     const struct zcl_verify_attest_box_key *box,
     struct zcl_verify_store_result *out)
 {
+#if defined(_WIN32)
+    (void)anchor;
+    (void)allow_same_uid;
+    zcl_verify_store_lookup(expected, box, out);
+#else
     if (!anchor || anchor[0] != '/') {
         if (out) {
             vs_result_init(out);
@@ -918,12 +952,22 @@ void zcl_verify_store_lookup_site_fixture(
     }
     const struct vs_site site = {anchor, geteuid()};
     vs_lookup_shared(&site, NULL, allow_same_uid, expected, box, out);
+#endif
 }
 
 const char *zcl_verify_store_pins_load_fixture(
     const char *dir_path, unsigned dir_owner, unsigned file_owner,
     struct zcl_fixed_result_v2_roots *out)
 {
+#if defined(_WIN32)
+    if (!out) return "store_pins_unqualified";
+    (void)dir_path;
+    (void)dir_owner;
+    (void)file_owner;
+    const char *why;
+    (void)zcl_verify_store_pins_load(out, &why);
+    return why;
+#else
     if (!out) return "store_pins_unqualified";
     memset(out, 0, sizeof(*out));
     int dir = dir_path ? open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
@@ -936,5 +980,6 @@ const char *zcl_verify_store_pins_load_fixture(
     if (dir >= 0) (void)close(dir);
     if (why) memset(out, 0, sizeof(*out));
     return why;
+#endif
 }
 #endif

@@ -24,11 +24,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/resource.h>
+#else
+#include "platform/environment_compat.h"
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+static void vr_init(struct zcl_verify_receiver *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->verdict = ZCL_VERIFY_RECEIVER_COLD;
+    r->reason = "receiver_unprepared";
+    r->lock_fd = -1;
+}
+
+static void vr_set(struct zcl_verify_receiver *r,
+                   enum zcl_verify_receiver_verdict verdict,
+                   const char *reason)
+{
+    r->verdict = verdict;
+    r->reason = reason;
+}
+
+static void vr_unlock(struct zcl_verify_receiver *r)
+{
+    if (r->lock_fd >= 0) (void)close(r->lock_fd);
+    r->lock_fd = -1;
+}
+
+/* The key first: with no installed verifier nothing else is read and no
+ * compiler is launched. */
+static const char *vr_trust_first(const struct zcl_verify_attest_box_key *box)
+{
+    struct zcl_verify_attest_trust_root root;
+    const char *why = NULL;
+    if (!zcl_verify_attest_trust_root_load(NULL, box, &root, &why))
+        return why ? why : ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY;
+#if !defined(__linux__)
+    return "receiver_platform_unsupported";
+#else
+    return NULL;
+#endif
+}
+
+#if !defined(_WIN32)
 #define VR_TARGET_LEN ZCL_FR_TARGET_LEN
 #define VR_SERVED_MAX 8u
 #define VR_EPOCHS_MAX 64u
@@ -66,28 +108,6 @@ static bool vr_digest_equal(const void *left, const void *right, size_t len)
     volatile unsigned diff = 0;
     for (size_t i = 0; i < len; i++) diff |= a[i] ^ b[i];
     return diff == 0;
-}
-
-static void vr_init(struct zcl_verify_receiver *r)
-{
-    memset(r, 0, sizeof(*r));
-    r->verdict = ZCL_VERIFY_RECEIVER_COLD;
-    r->reason = "receiver_unprepared";
-    r->lock_fd = -1;
-}
-
-static void vr_set(struct zcl_verify_receiver *r,
-                   enum zcl_verify_receiver_verdict verdict,
-                   const char *reason)
-{
-    r->verdict = verdict;
-    r->reason = reason;
-}
-
-static void vr_unlock(struct zcl_verify_receiver *r)
-{
-    if (r->lock_fd >= 0) (void)close(r->lock_fd);
-    r->lock_fd = -1;
 }
 
 static int64_t vr_cpu_us(int who)
@@ -423,26 +443,21 @@ static void vr_ctx_done(struct vr_ctx *c, struct zcl_verify_receiver *r)
     r->cpu_us = vr_cpu_us(RUSAGE_SELF) + vr_cpu_us(RUSAGE_CHILDREN) -
                 r->cpu_us;
 }
-
-/* The key first: with no installed verifier nothing else is read and no
- * compiler is launched. */
-static const char *vr_trust_first(const struct zcl_verify_attest_box_key *box)
-{
-    struct zcl_verify_attest_trust_root root;
-    const char *why = NULL;
-    if (!zcl_verify_attest_trust_root_load(NULL, box, &root, &why))
-        return why ? why : ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY;
-#if !defined(__linux__)
-    return "receiver_platform_unsupported";
-#else
-    return NULL;
 #endif
-}
 
+/* The pinned compiler profile and separate-account store require POSIX
+ * ownership and descriptor-relative walks. Never hand zcc a work path. */
 void zcl_verify_receiver_prepare(const char *generation, const char *work_dir,
                                  const struct zcl_verify_attest_box_key *box,
                                  struct zcl_verify_receiver *out)
 {
+#if defined(_WIN32)
+    (void)generation;
+    (void)work_dir;
+    if (!out) return;
+    vr_init(out);
+    vr_set(out, ZCL_VERIFY_RECEIVER_COLD, vr_trust_first(box));
+#else
     struct vr_ctx *c = vr_ctx_new(out, generation, box);
     const char *why = c ? vr_trust_first(box) : NULL;
     if (c && !why && !zcl_verify_store_pins_load(&c->pins, &why) && !why)
@@ -453,9 +468,11 @@ void zcl_verify_receiver_prepare(const char *generation, const char *work_dir,
     if (why) vr_set(out, ZCL_VERIFY_RECEIVER_COLD, why);
     else if (c) vr_prepare_common(c, work_dir);
     vr_ctx_done(c, out);
+#endif
 }
 
 #ifdef ZCL_TESTING
+#if !defined(_WIN32)
 /* The pins from anchor/etc/z23verify under the loader's custody checks,
  * with the anchor's owner (the test uid) standing in for root. */
 static const char *vr_fixture_pins(const struct zcl_verify_receiver_fixture *f,
@@ -468,6 +485,7 @@ static const char *vr_fixture_pins(const struct zcl_verify_receiver_fixture *f,
     return zcl_verify_store_pins_load_fixture(dir, (unsigned)geteuid(),
                                               (unsigned)geteuid(), out);
 }
+#endif
 
 void zcl_verify_receiver_prepare_fixture(
     const char *generation, const char *work_dir,
@@ -475,6 +493,10 @@ void zcl_verify_receiver_prepare_fixture(
     const struct zcl_verify_receiver_fixture *fixture,
     struct zcl_verify_receiver *out)
 {
+#if defined(_WIN32)
+    (void)fixture;
+    zcl_verify_receiver_prepare(generation, work_dir, box, out);
+#else
     struct vr_ctx *c = vr_ctx_new(out, generation, box);
     const char *why = c ? vr_trust_first(box) : NULL;
     if (c && !why) why = vr_fixture_pins(fixture, &c->pins);
@@ -487,6 +509,7 @@ void zcl_verify_receiver_prepare_fixture(
     if (why) vr_set(out, ZCL_VERIFY_RECEIVER_COLD, why);
     else if (c) vr_prepare_common(c, work_dir);
     vr_ctx_done(c, out);
+#endif
 }
 #endif
 
@@ -494,6 +517,10 @@ void zcl_verify_receiver_prepare_fixture(
 
 bool zcl_verify_receiver_env_apply(const struct zcl_verify_receiver *r)
 {
+#if defined(_WIN32)
+    bool cleared = zcl_verify_receiver_env_clear();
+    return cleared && (!r || r->verdict != ZCL_VERIFY_RECEIVER_ADMITTED);
+#else
     char log[PATH_MAX];
     if (!r || r->verdict != ZCL_VERIFY_RECEIVER_ADMITTED)
         return zcl_verify_receiver_env_clear();
@@ -505,14 +532,21 @@ bool zcl_verify_receiver_env_apply(const struct zcl_verify_receiver *r)
         return true;
     (void)zcl_verify_receiver_env_clear();
     return false;
+#endif
 }
 
 bool zcl_verify_receiver_env_clear(void)
 {
+#if defined(_WIN32)
+    bool ok = platform_environment_set(ZCL_VERIFY_RECEIVER_ENV, "", 1) == 0;
+    return platform_environment_set("ZCC_LOG", "", 1) == 0 && ok;
+#else
     bool ok = unsetenv(ZCL_VERIFY_RECEIVER_ENV) == 0;
     return unsetenv("ZCC_LOG") == 0 && ok;
+#endif
 }
 
+#if !defined(_WIN32)
 /* ── After the step ────────────────────────────────────────────────────── */
 
 struct vr_log {
@@ -735,9 +769,16 @@ static void vr_admitted_verdict(struct zcl_verify_receiver *r,
         r->launches_avoided = (unsigned)l->served_count;
     }
 }
+#endif
 
 void zcl_verify_receiver_finish(struct zcl_verify_receiver *r)
 {
+#if defined(_WIN32)
+    if (r && r->verdict == ZCL_VERIFY_RECEIVER_ADMITTED) {
+        vr_set(r, ZCL_VERIFY_RECEIVER_BLOCK, "receiver_platform_unsupported");
+        vr_unlock(r);
+    }
+#else
     if (!r) return;
     int64_t wall0 = platform_time_monotonic_us();
     int64_t cpu0 = vr_cpu_us(RUSAGE_SELF);
@@ -750,6 +791,7 @@ void zcl_verify_receiver_finish(struct zcl_verify_receiver *r)
     }
     r->wall_us += platform_time_monotonic_us() - wall0;
     r->cpu_us += vr_cpu_us(RUSAGE_SELF) - cpu0;
+#endif
 }
 
 /* ── Reporting and release ─────────────────────────────────────────────── */
@@ -800,7 +842,9 @@ void zcl_verify_receiver_release(struct zcl_verify_receiver *r)
     zcl_verify_receiver_paths_free(r->inputs, r->input_count);
     r->inputs = NULL;
     r->input_count = 0;
+#if !defined(_WIN32)
     if (r->work[0]) vr_work_clear(r->work);
+#endif
     r->work[0] = 0;
 }
 

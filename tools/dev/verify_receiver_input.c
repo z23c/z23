@@ -23,16 +23,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
 #define VR_PP_DEADLINE_US (30ll * 1000000ll)
 #define VR_INPUTS_MAX 4096u
 
+#if !defined(_WIN32)
 /* ── Bounded files ─────────────────────────────────────────────────────── */
 
 static bool vr_same_file(const struct stat *a, const struct stat *b)
@@ -178,6 +181,7 @@ const char *vr_read_root_owned(const char *absolute, size_t limit,
     (void)close(fd);
     return why;
 }
+#endif
 
 /* ── The pinned profile ────────────────────────────────────────────────── */
 
@@ -236,6 +240,7 @@ const char *vr_profile_load(const struct vr_bytes *bytes, const char *cwd,
     return vr_profile_expand(out, cwd);
 }
 
+#if !defined(_WIN32)
 /* ── The receiver's own -E ─────────────────────────────────────────────── */
 
 static char *const vr_env[] = {
@@ -359,6 +364,7 @@ const char *vr_preprocess(const char *compiler, const char *cwd,
     return why;
 }
 
+#endif
 /* ── Depfile prerequisites ─────────────────────────────────────────────── */
 
 static int vr_path_order(const void *a, const void *b)
@@ -489,11 +495,20 @@ const char *zcl_verify_receiver_source_content(int root_fd,
                                                size_t count,
                                                uint8_t out[32])
 {
+#if defined(_WIN32)
+    (void)root_fd;
+    (void)paths;
+    (void)count;
+    if (out) memset(out, 0, 32);
+    return "receiver_platform_unsupported";
+#else
     if (root_fd < 0 || !paths || count == 0) return "receiver_inputs_missing";
     return zcl_fr_source_content_at(root_fd, (const char *const *)paths, count,
                                     out);
+#endif
 }
 
+#if !defined(_WIN32)
 const char *vr_read_beneath(int root_fd, const char *rel, size_t limit,
                             struct vr_bytes *out)
 {
@@ -506,3 +521,4 @@ const char *vr_read_beneath(int root_fd, const char *rel, size_t limit,
     (void)close(fd);
     return why;
 }
+#endif

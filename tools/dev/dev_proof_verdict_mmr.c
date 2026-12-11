@@ -10,6 +10,8 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "platform/directory_compat.h"
+#include "platform/path_compat.h"
+#include "platform/private_file.h"
 #include "platform/process_lock.h"
 #include "platform/time_compat.h"
 #include "sha3/sha3.h"
@@ -47,7 +49,7 @@ static bool vm_fail(char *why, size_t cap, const char *reason)
 const char *zcl_dev_vmmr_dir(void)
 {
     const char *s = getenv("ZCL_DEV_PROOF_VERDICT_MMR");
-    return s && s[0] == '/' && strlen(s) < PATH_MAX - 64 ? s : NULL;
+    return platform_path_is_absolute(s) && strlen(s) < PATH_MAX - 64 ? s : NULL;
 }
 
 static bool vm_equal(const uint8_t *a, const uint8_t *b, size_t len)
@@ -57,12 +59,14 @@ static bool vm_equal(const uint8_t *a, const uint8_t *b, size_t len)
     return different == 0;
 }
 
+#if !defined(_WIN32)
 static bool vm_nonzero(const uint8_t *bytes, size_t len)
 {
     volatile uint8_t any = 0;
     for (size_t i = 0; i < len; i++) any |= bytes[i];
     return any != 0;
 }
+#endif
 
 static bool vm_path(const char *dir, const char *leaf, char *out, size_t cap)
 {
@@ -72,6 +76,72 @@ static bool vm_path(const char *dir, const char *leaf, char *out, size_t cap)
     return n >= 0 && (size_t)n < cap;
 }
 
+#if defined(_WIN32)
+/* Probe each directory through the platform's no-reparse handle check.
+ * A UNC server alone is not a filesystem directory; start at its share. */
+static bool vm_real_dir(const char *dir, bool allow_missing_leaf)
+{
+    char path[PATH_MAX];
+    if (!platform_path_is_absolute(dir) || strlen(dir) >= sizeof(path))
+        return false;
+    memcpy(path, dir, strlen(dir) + 1);
+    char *p = path + 3;
+    if (platform_path_unc_absolute(path)) {
+        p = path + 2;
+        p += strcspn(p, "/\\") + 1;
+    }
+    for (;;) {
+        p += strcspn(p, "/\\");
+        char saved = *p;
+        *p = '\0';
+        enum platform_directory_probe_result result =
+            platform_directory_probe_real(path);
+        *p = saved;
+        p += strspn(p, "/\\");
+        if (!*p)
+            return result == PLATFORM_DIRECTORY_PROBE_OK ||
+                   (allow_missing_leaf && result == PLATFORM_DIRECTORY_PROBE_MISSING);
+        if (result != PLATFORM_DIRECTORY_PROBE_OK) return false;
+    }
+}
+
+static bool vm_read_handle(struct platform_private_file *file, size_t limit,
+                           uint8_t **bytes, size_t *len)
+{
+    uint64_t size;
+    *bytes = NULL;
+    *len = 0;
+    bool ok = platform_private_file_size(file, &size) && size <= limit;
+    if (ok) {
+        *bytes = zcl_malloc((size_t)size + 1, "vmmr_file_read");
+        ok = *bytes && (!size || platform_private_file_read_at(
+                                    file, *bytes, (size_t)size, 0));
+    }
+    if (ok) *len = (size_t)size;
+    else {
+        free(*bytes);
+        *bytes = NULL;
+    }
+    return ok;
+}
+
+/* The observation handle rejects reparse points and holds a shared lock
+ * through the size check and read. A busy file is never an empty chain. */
+static bool vm_read_file(const char *path, size_t limit, uint8_t **bytes,
+                         size_t *len, bool *present)
+{
+    struct platform_private_file file;
+    *bytes = NULL;
+    *len = 0;
+    *present = !platform_private_path_absent(path);
+    if (!*present) return true;
+    platform_private_file_init(&file);
+    if (!platform_private_file_open_observation(path, &file)) return false;
+    bool ok = vm_read_handle(&file, limit, bytes, len);
+    platform_private_file_close(&file);
+    return ok;
+}
+#else
 static bool vm_read_exact(int fd, uint8_t *buf, size_t size)
 {
     size_t off = 0;
@@ -127,7 +197,6 @@ done:
     return ok;
 }
 
-#if !defined(_WIN32)
 static bool vm_read_file_at(int parent_fd, const char *name, size_t limit,
                             uint8_t **bytes, size_t *len, bool *present)
 {
@@ -212,28 +281,19 @@ static size_t vm_record_step(const uint8_t *p, size_t remain,
     return need;
 }
 
-static bool vm_load_key(const char *dir, const uint8_t expected_pubkey[32],
-                        struct zcl_dev_vmmr_chain *out, char *why,
-                        size_t why_len)
+static bool vm_parse_chain(uint8_t *bytes, size_t len,
+                           struct zcl_dev_vmmr_chain *out, char *why,
+                           size_t why_len)
 {
-    char path[PATH_MAX];
-    uint8_t *bytes = NULL, *roots = NULL, issuer[32];
-    size_t len = 0, off = 0, used;
-    bool present = false;
+    uint8_t *roots = NULL, issuer[32];
+    size_t off = 0, used;
     struct zcl_dev_vmmr_chain chain = {0};
-    if (!out) return vm_fail(why, why_len, "verdict_mmr_arguments");
     memset(out, 0, sizeof(*out));
-    if (!vm_path(dir, "chain.log", path, sizeof(path)))
-        return vm_fail(why, why_len, "verdict_mmr_path");
-    if (!vm_read_file(path, VM_FILE_MAX, &bytes, &len, &present))
-        return vm_fail(why, why_len, "verdict_mmr_unreadable");
-    if (!present || len == 0) {
+    if (len == 0) {
         free(bytes);
         return true;
     }
-    if (expected_pubkey)
-        memcpy(issuer, expected_pubkey, 32);
-    else if (!vm_issuer(issuer)) {
+    if (!vm_issuer(issuer)) {
         free(bytes);
         return vm_fail(why, why_len, "verdict_mmr_no_signer");
     }
@@ -297,7 +357,21 @@ static bool vm_load_key_at(int dir_fd, const uint8_t expected_pubkey[32],
 bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
                        char *why, size_t why_len)
 {
-    return vm_load_key(dir, NULL, out, why, why_len);
+    char path[PATH_MAX];
+    uint8_t *bytes;
+    size_t len;
+    bool present;
+    if (!out) return vm_fail(why, why_len, "verdict_mmr_arguments");
+    memset(out, 0, sizeof(*out));
+    if (!vm_path(dir, "chain.log", path, sizeof(path)))
+        return vm_fail(why, why_len, "verdict_mmr_path");
+#if defined(_WIN32)
+    if (!vm_real_dir(dir, true))
+        return vm_fail(why, why_len, "verdict_mmr_dir");
+#endif
+    if (!vm_read_file(path, VM_FILE_MAX, &bytes, &len, &present))
+        return vm_fail(why, why_len, "verdict_mmr_unreadable");
+    return vm_parse_chain(bytes, len, out, why, why_len);
 }
 
 struct vm_extend {
@@ -356,6 +430,27 @@ static uint8_t *vm_build_records(const struct zcl_dev_vmmr_chain *chain,
     return buf;
 }
 
+#if defined(_WIN32)
+static bool vm_load_locked(struct platform_private_file *file, size_t *end,
+                           struct zcl_dev_vmmr_chain *out, char *why,
+                           size_t why_len)
+{
+    uint8_t *bytes;
+    if (!vm_read_handle(file, VM_FILE_MAX, &bytes, end))
+        return vm_fail(why, why_len, "verdict_mmr_unreadable");
+    return vm_parse_chain(bytes, *end, out, why, why_len);
+}
+
+static bool vm_write_records(struct platform_private_file *file, size_t end,
+                             const uint8_t *records, size_t len)
+{
+    uint64_t current;
+    return platform_private_file_size(file, &current) && current == end &&
+           len <= VM_FILE_MAX - end &&
+           platform_private_file_write_at(file, records, len, end) &&
+           platform_private_file_flush(file);
+}
+#else
 static bool vm_write_records(const char *path, const uint8_t *records,
                              size_t len)
 {
@@ -378,6 +473,45 @@ static bool vm_write_records(const char *path, const uint8_t *records,
     if (close(fd) != 0) ok = false;
     return ok;
 }
+#endif
+
+static uint8_t *vm_prepare_records(struct zcl_dev_vmmr_chain *chain,
+                                   const uint8_t (*roots)[32], size_t count,
+                                   int64_t now_unix, size_t *len,
+                                   char *why, size_t why_len)
+{
+    uint8_t issuer[32], *records = NULL;
+    if (count > ZCL_DEV_VMMR_MAX_LEAVES - chain->leaf_count ||
+        !vm_issuer(issuer)) {
+        vm_fail(why, why_len, "verdict_mmr_full_or_no_signer");
+    } else {
+        records = vm_build_records(chain, &roots[0][0], count, now_unix,
+                                   issuer, len);
+        if (!records) vm_fail(why, why_len, "verdict_mmr_extend_refused");
+    }
+    zcl_dev_vmmr_release(chain);
+    return records;
+}
+
+static bool vm_begin_append(const char *dir, char path[PATH_MAX],
+                            struct platform_process_lock *lock,
+                            char *why, size_t why_len)
+{
+    char lock_path[PATH_MAX];
+    if (!vm_path(dir, "chain.log", path, PATH_MAX) ||
+        !vm_path(dir, "chain.lock", lock_path, sizeof(lock_path)))
+        return vm_fail(why, why_len, "verdict_mmr_arguments");
+#if defined(_WIN32)
+    if (!vm_real_dir(dir, true))
+        return vm_fail(why, why_len, "verdict_mmr_dir");
+#endif
+    if (!platform_directory_ensure(dir, 0700))
+        return vm_fail(why, why_len, "verdict_mmr_dir");
+    platform_process_lock_init(lock);
+    if (!platform_process_lock_acquire(lock, lock_path, true))
+        return vm_fail(why, why_len, "verdict_mmr_lock");
+    return true;
+}
 
 bool zcl_dev_vmmr_append(const char *dir, const uint8_t (*roots)[32],
                          size_t count, int64_t now_unix,
@@ -385,43 +519,54 @@ bool zcl_dev_vmmr_append(const char *dir, const uint8_t (*roots)[32],
                          char *why, size_t why_len)
 {
     struct zcl_dev_vmmr_chain chain;
-    char path[PATH_MAX], lock_path[PATH_MAX];
-    uint8_t issuer[32], *records;
+    char path[PATH_MAX];
+    uint8_t *records;
     size_t len = 0;
     struct platform_process_lock lock;
-    bool ok;
-    if (!roots || count == 0 || now_unix <= 0 ||
-        !vm_path(dir, "chain.log", path, sizeof(path)) ||
-        !vm_path(dir, "chain.lock", lock_path, sizeof(lock_path)))
+    bool ok = false;
+#if defined(_WIN32)
+    struct platform_private_file file;
+    size_t end;
+    platform_private_file_init(&file);
+#endif
+    if (!roots || count == 0 || now_unix <= 0)
         return vm_fail(why, why_len, "verdict_mmr_arguments");
-    if (!platform_directory_ensure(dir, 0700))
-        return vm_fail(why, why_len, "verdict_mmr_dir");
-    platform_process_lock_init(&lock);
-    if (!platform_process_lock_acquire(&lock, lock_path, true))
-        return vm_fail(why, why_len, "verdict_mmr_lock");
-    if (!zcl_dev_vmmr_load(dir, &chain, why, why_len)) {
-        platform_process_lock_release(&lock);
-        return false;
+    if (!vm_begin_append(dir, path, &lock, why, why_len)) return false;
+#if defined(_WIN32)
+    /* Keep the same exclusive handle through verification, signing and reload. */
+    if (!vm_real_dir(dir, false) ||
+        !platform_private_file_open_locked_create(path, &file) ||
+        !platform_private_file_validate_owner_private(&file)) {
+        vm_fail(why, why_len, "verdict_mmr_unreadable");
+        goto done;
     }
-    if (count > ZCL_DEV_VMMR_MAX_LEAVES - chain.leaf_count ||
-        !vm_issuer(issuer)) {
-        zcl_dev_vmmr_release(&chain);
-        platform_process_lock_release(&lock);
-        return vm_fail(why, why_len, "verdict_mmr_full_or_no_signer");
-    }
-    records = vm_build_records(&chain, &roots[0][0], count, now_unix, issuer,
-                               &len);
-    zcl_dev_vmmr_release(&chain);
-    if (!records) {
-        platform_process_lock_release(&lock);
-        return vm_fail(why, why_len, "verdict_mmr_extend_refused");
-    }
+    if (!vm_load_locked(&file, &end, &chain, why, why_len)) goto done;
+#else
+    if (!zcl_dev_vmmr_load(dir, &chain, why, why_len)) goto done;
+#endif
+    records = vm_prepare_records(&chain, roots, count, now_unix, &len,
+                                 why, why_len);
+    if (!records) goto done;
+#if defined(_WIN32)
+    ok = vm_write_records(&file, end, records, len);
+#else
     ok = vm_write_records(path, records, len);
+#endif
     free(records);
-    if (ok && out) ok = zcl_dev_vmmr_load(dir, out, why, why_len);
+    if (ok && out) {
+#if defined(_WIN32)
+        ok = vm_load_locked(&file, &end, out, why, why_len);
+#else
+        ok = zcl_dev_vmmr_load(dir, out, why, why_len);
+#endif
+    }
+    if (!ok) vm_fail(why, why_len, "verdict_mmr_write_or_reload_failed");
+done:
+#if defined(_WIN32)
+    platform_private_file_close(&file);
+#endif
     platform_process_lock_release(&lock);
-    if (!ok) return vm_fail(why, why_len, "verdict_mmr_write_or_reload_failed");
-    return true;
+    return ok;
 }
 
 size_t zcl_dev_vmmr_test_argv(const char *binary, const char *only,
