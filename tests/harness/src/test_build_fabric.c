@@ -2234,29 +2234,116 @@ static int test_bf_transition_renewal_race(bool start, const char *outcome)
     return failures;
 }
 
-static bool bf_signed_race_receipt(struct node_db *ndb, const char *action_id,
-    int exit_status, struct db_build_receipt *receipt)
+static void bf_attempt_worker(struct db_build_worker *worker, bool replacement,
+                              uint8_t pubkey[32], uint8_t secret[32])
 {
-    uint8_t seed[32], pubkey[32], secret[32], digest[32], signature[64];
-    memset(seed, 7, sizeof(seed));
+    uint8_t seed[32];
+    memset(seed, replacement ? 8 : 7, sizeof(seed));
     ed25519_keypair(pubkey, secret, seed);
-    struct db_build_worker worker;
-    struct db_build_action action;
-    bf_worker(&worker);
-    zcl_hex_encode(pubkey, sizeof(pubkey), worker.signer_pubkey);
-    if (!build_fabric_worker_approve(ndb, &worker, 124).ok ||
-        !db_build_action_find(ndb, action_id, &action)) return false;
+    bf_worker(worker);
+    zcl_hex_encode(pubkey, 32, worker->signer_pubkey);
+    if (replacement) bf_worker_id_from_pubkey(pubkey, worker->worker_id);
+}
+
+static bool bf_attempt_receipt(const struct db_build_action *action,
+                               const uint8_t pubkey[32], const uint8_t secret[32],
+                               int exit_status, int64_t now,
+                               struct db_build_receipt *receipt)
+{
+    uint8_t digest[32], signature[64];
     bf_receipt(receipt);
-    (void)snprintf(receipt->action_id, sizeof(receipt->action_id), "%s", action_id);
-    (void)snprintf(receipt->action_sha3, sizeof(receipt->action_sha3), "%s", action_id);
-    (void)snprintf(receipt->job_id, sizeof(receipt->job_id), "%s", action.job_id);
+    memcpy(receipt->worker_id, action->worker_id, sizeof(receipt->worker_id));
+    memcpy(receipt->lease_id, action->lease_id, sizeof(receipt->lease_id));
+    memcpy(receipt->action_id, action->action_id, sizeof(receipt->action_id));
+    memcpy(receipt->action_sha3, action->action_id, sizeof(receipt->action_sha3));
+    memcpy(receipt->job_id, action->job_id, sizeof(receipt->job_id));
+    memcpy(receipt->observation_sha3, id_a, sizeof(id_a));
     receipt->exit_status = exit_status;
-    receipt->created_at = 125;
+    receipt->created_at = now;
     if (!build_fabric_receipt_id(receipt, receipt->receipt_id).ok ||
         !zcl_hex_decode_lower(receipt->receipt_id, digest, sizeof(digest))) return false;
     ed25519_sign(signature, digest, sizeof(digest), secret, pubkey);
     zcl_hex_encode(signature, sizeof(signature), receipt->signature);
     return true;
+}
+
+static bool bf_signed_race_receipt(struct node_db *ndb, const char *action_id,
+    int exit_status, struct db_build_receipt *receipt)
+{
+    uint8_t pubkey[32], secret[32];
+    struct db_build_worker worker;
+    struct db_build_action action;
+    bf_attempt_worker(&worker, false, pubkey, secret);
+    return build_fabric_worker_approve(ndb, &worker, 124).ok &&
+           db_build_action_find(ndb, action_id, &action) &&
+           bf_attempt_receipt(&action, pubkey, secret, exit_status, 125, receipt);
+}
+
+static int test_bf_running_job_lease(bool cancelled)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320], action_id[65];
+    TEST("build_fabric: verifying lease in a running job respects cancellation") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "running-lease"));
+        ASSERT(bf_prepare_renewal_race(&ndb, action_id, true));
+        struct db_build_action action;
+        struct db_build_job job;
+        ASSERT(db_build_action_find(&ndb, action_id, &action));
+        strcpy(action.state, "VERIFYING");
+        ASSERT(db_build_action_save(&ndb, &action));
+        ASSERT(db_build_job_find(&ndb, action.job_id, &job));
+        ASSERT_STR_EQ(job.state, "RUNNING");
+        if (cancelled) {
+            job.cancel_requested = 1;
+            ASSERT(db_build_job_save(&ndb, &job));
+        }
+        ASSERT_EQ(build_fabric_heartbeat(&ndb, action_id, id_d, 125, 20).ok, !cancelled);
+        ASSERT(db_build_action_find(&ndb, action_id, &action));
+        ASSERT_STR_EQ(action.state, "VERIFYING");
+        ASSERT_EQ(action.lease_expires_at, cancelled ? 130 : 145);
+        size_t recovered = 99;
+        ASSERT(build_fabric_recover_expired(&ndb, 146, &recovered).ok);
+        ASSERT_EQ(recovered, cancelled ? 0 : 1);
+        ASSERT(db_build_action_find(&ndb, action_id, &action));
+        ASSERT_STR_EQ(action.state, cancelled ? "VERIFYING" : "QUEUED");
+        ASSERT_STR_EQ(action.lease_id, cancelled ? id_d : "");
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
+static int test_bf_running_job_receipt(int exit_status, const char *expected_state)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320], action_id[65];
+    TEST("build_fabric: exact cache settles a verifying action in a running job") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "running-job"));
+        ASSERT(bf_prepare_renewal_race(&ndb, action_id, true));
+        struct db_build_action action;
+        struct db_build_job job;
+        ASSERT(db_build_action_find(&ndb, action_id, &action));
+        ASSERT(db_build_job_find(&ndb, action.job_id, &job));
+        ASSERT_STR_EQ(job.state, "RUNNING");
+        strcpy(action.state, "VERIFYING");
+        action.claimed_at = 0;
+        action.lease_expires_at = 190;
+        ASSERT(db_build_action_save(&ndb, &action));
+        struct db_build_receipt receipt;
+        ASSERT(bf_signed_race_receipt(&ndb, action_id, exit_status, &receipt));
+        ASSERT(build_fabric_receipt_accept(&ndb, &receipt, 151).ok);
+        ASSERT(db_build_action_find(&ndb, action_id, &action));
+        ASSERT(db_build_job_find(&ndb, action.job_id, &job));
+        ASSERT_STR_EQ(action.state, expected_state);
+        ASSERT_STR_EQ(job.state, expected_state);
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
 }
 
 static int test_bf_receipt_renewal_race(int exit_status)
@@ -2303,6 +2390,147 @@ static int test_bf_receipt_renewal_race(int exit_status)
         PASS();
     } _test_next:;
     node_db_close(&other);
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
+static int test_bf_interrupted_attempt(bool partition)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320], action_id[65];
+    TEST(partition ? "build_fabric: reconnect preserves observations and fences old reports"
+                   : "build_fabric: replacement worker recovers a vanished running owner") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "interrupted"));
+        ASSERT(bf_prepare_renewal_race(&ndb, action_id, true));
+        struct db_build_action first, next, current;
+        ASSERT(db_build_action_find(&ndb, action_id, &first));
+        struct db_build_receipt old, result, rows[3];
+        struct db_build_worker worker;
+        uint8_t pubkey[32], secret[32];
+        bf_attempt_worker(&worker, !partition, pubkey, secret);
+        ASSERT(build_fabric_worker_approve(&ndb, &worker, 122).ok);
+        if (partition) {
+            ASSERT(build_fabric_begin_verify(&ndb, action_id, id_d, 123).ok);
+            ASSERT(bf_attempt_receipt(&first, pubkey, secret, 0, 124, &old));
+            strcpy(old.trust_state, "REMOTE_OBSERVED");
+            ASSERT(build_fabric_receipt_quarantine(&ndb, &old, 125).ok);
+            strcpy(old.trust_state, "LOCAL_ACCEPTED");
+        }
+        node_db_close(&ndb);
+        memset(&ndb, 0, sizeof(ndb));
+        ASSERT(node_db_open(&ndb, path));
+        size_t recovered;
+        ASSERT(build_fabric_recover_expired(&ndb, 129, &recovered).ok);
+        ASSERT_EQ(recovered, 0);
+        ASSERT(!build_fabric_finish_leased(&ndb, action_id, id_d, "FAILED", "late", 130).ok);
+        ASSERT(build_fabric_recover_expired(&ndb, 130, &recovered).ok);
+        ASSERT_EQ(recovered, 1);
+        ASSERT(build_fabric_recover_expired(&ndb, 131, &recovered).ok);
+        ASSERT_EQ(recovered, 0);
+        strcpy(first.state, "CLAIMED");
+        bool miss = false;
+        ASSERT(!db_build_action_claim_queued(&ndb, &first, &miss));
+        ASSERT(miss);
+        bool claimed;
+        ASSERT(build_fabric_claim(&ndb, worker.worker_id, id_d, 132, 10, &next, &claimed).ok);
+        ASSERT(claimed && next.attempt_count == 2);
+        struct db_build_job plan;
+        struct db_build_action request;
+        bf_job(&plan);
+        bf_action(&request);
+        ASSERT(bf_canonicalize(&plan, &request));
+        ASSERT(build_fabric_plan(&ndb, &plan, &request).ok);
+        ASSERT(!build_fabric_submit(&ndb, plan.job_id, 133).ok);
+        ASSERT_STR_EQ(next.action_id, action_id);
+        ASSERT_STR_EQ(next.worker_id, worker.worker_id);
+        ASSERT(strcmp(next.lease_id, first.lease_id) != 0);
+        ASSERT(!build_fabric_start(&ndb, action_id, id_d, 133).ok);
+        ASSERT(build_fabric_start(&ndb, action_id, next.lease_id, 133).ok);
+        ASSERT(build_fabric_begin_verify(&ndb, action_id, next.lease_id, 134).ok);
+        ASSERT(!build_fabric_heartbeat(&ndb, action_id, id_d, 135, 10).ok);
+        ASSERT(!build_fabric_finish_leased(&ndb, action_id, id_d, "FAILED", "late", 135).ok);
+        if (partition) ASSERT(!build_fabric_receipt_accept(&ndb, &old, 135).ok);
+        ASSERT(bf_attempt_receipt(&next, pubkey, secret, 0, 136, &result));
+        ASSERT(build_fabric_receipt_accept(&ndb, &result, 136).ok);
+        ASSERT(build_fabric_receipt_accept(&ndb, &result, 150).ok);
+        result.signature[0] = result.signature[0] == 'a' ? 'b' : 'a';
+        ASSERT(!build_fabric_receipt_accept(&ndb, &result, 151).ok);
+        ASSERT(db_build_action_find(&ndb, action_id, &current));
+        ASSERT_STR_EQ(current.state, "ACCEPTED");
+        ASSERT_EQ(current.finished_at, 136);
+        ASSERT_EQ(db_build_job_receipts_checked(&ndb, first.job_id, rows, 3), partition ? 2 : 1);
+        ASSERT_STR_EQ(rows[partition ? 1 : 0].receipt_id, result.receipt_id);
+        ASSERT_STR_EQ(rows[partition ? 1 : 0].trust_state, "LOCAL_ACCEPTED");
+        if (partition) {
+            ASSERT_STR_EQ(rows[0].receipt_id, old.receipt_id);
+            ASSERT_STR_EQ(rows[0].trust_state, "REMOTE_OBSERVED");
+            ASSERT_STR_EQ(rows[0].signature, old.signature);
+        }
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
+static int test_bf_superseded_settlement(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320];
+    TEST("build_fabric: a new candidate fences an outstanding signed result") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "superseded"));
+        struct db_build_job job;
+        struct db_build_action action, claimed;
+        struct db_build_worker worker;
+        bf_job(&job);
+        bf_action(&action);
+        bf_worker(&worker);
+        strcpy(action.task_root_sha3, id_a);
+        strcpy(action.candidate_root_sha3, id_b);
+        strcpy(action.proof_policy_root_sha3, id_c);
+        ASSERT(bf_canonicalize(&job, &action));
+        ASSERT(build_fabric_plan(&ndb, &job, &action).ok);
+        struct db_build_proof_event event;
+        bool created, owned;
+        ASSERT(build_fabric_proof_request(&ndb, action.action_id, dir, 0,
+                                           1, 109, &event, &created).ok && created);
+        ASSERT(build_fabric_submit(&ndb, job.job_id, 110).ok);
+        ASSERT(build_fabric_worker_approve(&ndb, &worker, 111).ok);
+        ASSERT(build_fabric_claim(&ndb, id_c, id_d, 120, 10, &claimed, &owned).ok && owned);
+        ASSERT(build_fabric_start(&ndb, claimed.action_id, id_d, 121).ok);
+        ASSERT(build_fabric_begin_verify(&ndb, claimed.action_id, id_d, 122).ok);
+        struct db_build_receipt receipt, stored;
+        ASSERT(bf_signed_race_receipt(&ndb, claimed.action_id, 0, &receipt));
+        struct db_build_job changed;
+        ASSERT(db_build_job_find(&ndb, claimed.job_id, &changed));
+        struct db_build_job original = changed;
+        memcpy(changed.source_cas_sha3, id_a, sizeof(id_a));
+        ASSERT(db_build_job_save(&ndb, &changed));
+        ASSERT(!build_fabric_receipt_accept(&ndb, &receipt, 125).ok);
+        ASSERT(!db_build_receipt_find(&ndb, receipt.receipt_id, &stored));
+        ASSERT(db_build_job_save(&ndb, &original));
+        strcpy(action.candidate_root_sha3, id_d);
+        strcpy(action.input_root_sha3, id_a);
+        ASSERT(bf_canonicalize(&job, &action));
+        ASSERT(build_fabric_plan(&ndb, &job, &action).ok);
+        ASSERT(build_fabric_proof_request(&ndb, action.action_id, dir, 0,
+                                           1, 126, &event, &created).ok && created);
+        ASSERT(db_build_proof_event_latest(&ndb, claimed.action_id, &event));
+        ASSERT_STR_EQ(event.state, "SUPERSEDED");
+        ASSERT(!build_fabric_receipt_accept(&ndb, &receipt, 127).ok);
+        ASSERT(!db_build_receipt_find(&ndb, receipt.receipt_id, &stored));
+        ASSERT(!build_fabric_heartbeat(&ndb, claimed.action_id, id_d, 128, 10).ok);
+        size_t recovered;
+        ASSERT(build_fabric_recover_expired(&ndb, 130, &recovered).ok);
+        ASSERT_EQ(recovered, 0);
+        ASSERT(build_fabric_submit(&ndb, job.job_id, 131).ok);
+        ASSERT(build_fabric_claim(&ndb, id_c, id_d, 132, 10, &claimed, &owned).ok && owned);
+        ASSERT_STR_EQ(claimed.action_id, action.action_id);
+        PASS();
+    } _test_next:;
     node_db_close(&ndb);
     if (dir[0]) test_rm_rf(dir);
     return failures;
@@ -2370,9 +2598,10 @@ static int test_bf_leases(void)
         ASSERT(build_fabric_claim(&ndb, worker.worker_id, id_b, 137, 10,
                                   &claimed_action, &claimed).ok);
         ASSERT(claimed && claimed_action.attempt_count == 2);
-        ASSERT(build_fabric_start(&ndb, action_id, id_b, 138).ok);
+        ASSERT(strcmp(claimed_action.lease_id, id_b) != 0);
+        ASSERT(build_fabric_start(&ndb, action_id, claimed_action.lease_id, 138).ok);
         ASSERT(build_fabric_cancel(&ndb, job_id, 139).ok);
-        ASSERT(!build_fabric_heartbeat(&ndb, action_id, id_b, 140, 10).ok);
+        ASSERT(!build_fabric_heartbeat(&ndb, action_id, claimed_action.lease_id, 140, 10).ok);
         ASSERT(db_build_action_find(&ndb, action_id, &claimed_action));
         ASSERT_STR_EQ(claimed_action.state, "CANCELLED");
         node_db_close(&ndb);
@@ -6286,6 +6515,70 @@ static int bf_candidate_query_deny(void *context, int operation,
            strcmp(first, "build_actions") == 0 ? SQLITE_DENY : SQLITE_OK;
 }
 
+static int bf_deny_commit(void *context, int operation, const char *first,
+                          const char *second, const char *database, const char *trigger)
+{
+    (void)context; (void)second; (void)database; (void)trigger;
+    return operation == SQLITE_TRANSACTION && first &&
+           strcmp(first, "COMMIT") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int test_bf_lease_db_failures(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    char dir[256] = {0}, path[320], action_id[65];
+    TEST("build_fabric: claim and recovery surface scan, write and job save errors") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "lease-errors"));
+        ASSERT(bf_prepare_renewal_race(&ndb, action_id, true));
+        struct db_build_worker worker;
+        bf_worker(&worker);
+        struct db_build_action action;
+        size_t recovered;
+        bool claimed;
+        const char *faults[] = {
+            "CREATE TEMP TRIGGER fail BEFORE UPDATE ON build_actions "
+            "BEGIN SELECT RAISE(ABORT,'action fault'); END",
+            "CREATE TEMP TRIGGER fail BEFORE UPDATE ON build_jobs "
+            "BEGIN SELECT RAISE(ABORT,'job fault'); END"
+        };
+        for (int phase = 0; phase < 2; phase++) {
+            for (int i = 0; i < 4; i++) {
+                if (i == 0 || i == 3) {
+                    ASSERT_EQ(sqlite3_set_authorizer(ndb.db,
+                        i == 0 ? bf_candidate_query_deny : bf_deny_commit, NULL), SQLITE_OK);
+                } else {
+                    ASSERT(node_db_exec(&ndb, faults[i - 1]));
+                }
+                if (phase == 0) {
+                    ASSERT(!build_fabric_recover_expired(&ndb, 131, &recovered).ok);
+                    ASSERT_EQ(recovered, 0);
+                } else {
+                    ASSERT(!build_fabric_claim(&ndb, worker.worker_id, id_d, 132,
+                                               10, &action, &claimed).ok);
+                    ASSERT(!claimed);
+                }
+                ASSERT_EQ(sqlite3_set_authorizer(ndb.db, NULL, NULL), SQLITE_OK);
+                ASSERT(node_db_exec(&ndb, "DROP TRIGGER IF EXISTS temp.fail"));
+                ASSERT(sqlite3_get_autocommit(ndb.db));
+                ASSERT(db_build_action_find(&ndb, action_id, &action));
+                ASSERT_STR_EQ(action.state, phase == 0 ? "RUNNING" : "QUEUED");
+                ASSERT_EQ(action.attempt_count, 1);
+            }
+            if (phase == 0) {
+                ASSERT(build_fabric_recover_expired(&ndb, 131, &recovered).ok);
+                ASSERT_EQ(recovered, 1);
+            }
+        }
+        ASSERT(build_fabric_claim(&ndb, worker.worker_id, id_d, 132,
+                                  10, &action, &claimed).ok && claimed);
+        PASS();
+    } _test_next:;
+    node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
 static int bf_candidate_query_interrupt(void *context)
 {
     (void)context;
@@ -6951,6 +7244,17 @@ static bool bf_review_atomic_project(void *opaque, const char *receipt_id)
     return !p->fail;
 }
 
+static int bf_deny_review_workspace(void *context, int operation,
+    const char *table, const char *column, const char *db, const char *trigger)
+{
+    (void)db; (void)trigger;
+    if (operation != SQLITE_READ || !table || !column ||
+        strcmp(table, "build_proof_events") != 0 || strcmp(column, "workspace") != 0)
+        return SQLITE_OK;
+    *(bool *)context = true;
+    return SQLITE_DENY;
+}
+
 static int test_bf_review_observation_atomic(void)
 {
     int failures = 0;
@@ -6975,6 +7279,22 @@ static int test_bf_review_observation_atomic(void)
         (void)snprintf(action.proof_policy_root_sha3, sizeof(action.proof_policy_root_sha3), "%s", id_d);
         ASSERT(bf_canonicalize(&job, &action));
         ASSERT(build_fabric_plan(&ndb, &job, &action).ok);
+        /* A denied candidate workspace lookup must fail the claim. */
+        ASSERT(build_fabric_submit(&ndb, job.job_id, 109).ok);
+        struct db_build_worker reviewer;
+        bf_worker(&reviewer);
+        (void)snprintf(reviewer.capabilities, sizeof(reviewer.capabilities), "%s", action.kind);
+        ASSERT(build_fabric_worker_approve(&ndb, &reviewer, 110).ok);
+        bool denied = false, claimed = true;
+        struct db_build_action next;
+        ASSERT_EQ(sqlite3_set_authorizer(ndb.db, bf_deny_review_workspace, &denied), SQLITE_OK);
+        struct zcl_result claim = build_fabric_claim(&ndb, reviewer.worker_id,
+            id_d, 120, 10, &next, &claimed);
+        ASSERT_EQ(sqlite3_set_authorizer(ndb.db, NULL, NULL), SQLITE_OK);
+        ASSERT(denied && !claim.ok && !claimed);
+        ASSERT_STR_EQ(claim.message, "review claim guard: missing candidate workspace");
+        ASSERT(db_build_action_find(&ndb, action.action_id, &next));
+        ASSERT_STR_EQ(next.state, "QUEUED");
         uint8_t requester_seed[32], requester_secret[32], requester_key[32];
         uint8_t worker_seed[32], worker_secret[32], worker_key[32];
         memset(requester_seed, 0x25, 32); memset(worker_seed, 0x36, 32);
@@ -7524,7 +7844,11 @@ static int bf_original_cases(bool wiring)
     failures += test_bf_service();
     failures += test_bf_reproduction_plan();
     failures += test_bf_leases();
+    failures += test_bf_superseded_settlement();
+    failures += test_bf_interrupted_attempt(false);
+    failures += test_bf_interrupted_attempt(true);
     failures += test_bf_recovery_renewal_race();
+    failures += test_bf_lease_db_failures();
     failures += test_bf_requester_tick_idle_and_recovery();
     failures += test_bf_runtime_ticks_skip_held_connection();
     failures += test_bf_heartbeat_renewal_race();
@@ -7533,6 +7857,10 @@ static int bf_original_cases(bool wiring)
     failures += test_bf_transition_renewal_race(false, "FAILED");
     failures += test_bf_transition_renewal_race(false, "LOCAL_FALLBACK");
     failures += test_bf_transition_renewal_race(false, "CANCELLED");
+    failures += test_bf_running_job_lease(false);
+    failures += test_bf_running_job_lease(true);
+    failures += test_bf_running_job_receipt(0, "ACCEPTED");
+    failures += test_bf_running_job_receipt(23, "FAILED");
     failures += test_bf_receipt_renewal_race(0);
     failures += test_bf_receipt_renewal_race(23);
     failures += test_bf_local_enrollment();

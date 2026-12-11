@@ -248,13 +248,14 @@ int db_build_task_candidate_next(struct node_db *ndb, const char *task,
 /* Lease writes are compare-and-swap operations. A queued action can be
  * claimed once; every later mutation compares the observed state, lease id,
  * worker, attempt, expiry and heartbeat. Expired reads are bounded and ordered
- * for crash recovery. */
+ * for crash recovery. Scans return -1 on error. On a failed claim or
+ * requeue, miss is true only for a completed update matching zero rows. */
 int db_build_actions_queued(struct node_db *ndb,
                             struct db_build_action *out, size_t max);
 int db_build_actions_expired(struct node_db *ndb, int64_t now,
                              struct db_build_action *out, size_t max);
 bool db_build_action_claim_queued(struct node_db *ndb,
-                                  const struct db_build_action *next);
+                                  const struct db_build_action *next, bool *miss);
 bool db_build_action_save_leased(struct node_db *ndb,
                                  const struct db_build_action *next,
                                  const struct db_build_action *expected);
@@ -262,7 +263,7 @@ bool db_build_action_save_leased(struct node_db *ndb,
  * A concurrent renewal or new attempt leaves the action untouched. */
 bool db_build_action_requeue_expired(struct node_db *ndb,
     const struct db_build_action *next,
-    const struct db_build_action *expected, int64_t now);
+    const struct db_build_action *expected, int64_t now, bool *miss);
 /* Renewal retains the same lease generation and compares its observed
  * expiry and heartbeat, so a delayed writer cannot replace a newer renewal. */
 bool db_build_action_renew_lease(struct node_db *ndb,

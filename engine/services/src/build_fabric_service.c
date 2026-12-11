@@ -7,6 +7,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
+#include "crypto/random_secret.h"
 #include "crypto/sha3.h"
 #include "util/log_macros.h"
 #include "vcs/build_action.h"
@@ -225,10 +226,17 @@ static bool bf_lease_ids_valid(struct node_db *ndb, const char *id,
            zcl_is_lower_hex(lease_id, BUILD_FABRIC_ID_HEX) && now >= 0;
 }
 
+static bool bf_lease_duration_valid(int64_t now, int64_t seconds)
+{
+    return seconds >= BUILD_FABRIC_LEASE_SECONDS_MIN &&
+           seconds <= BUILD_FABRIC_LEASE_SECONDS_MAX &&
+           now <= INT64_MAX - seconds;
+}
+
 /* A zero expiry means there is no live lease to act under. */
 static bool bf_lease_expired(const struct db_build_action *action, int64_t now)
 {
-    return action->lease_expires_at == 0 || now >= action->lease_expires_at;
+    return now < action->claimed_at || now >= action->lease_expires_at;
 }
 
 static bool bf_lease_held_state(const char *state)
@@ -447,7 +455,8 @@ struct zcl_result build_fabric_submit(struct node_db *ndb,
     }
     if (!node_db_begin(ndb)) { free(actions); return ZCL_ERR(
         -1, "cannot begin build submit transaction"); }
-    bool ok = true;
+    /* A concurrent submit may already have advanced to a live attempt. */
+    bool ok = db_build_job_find(ndb, job_id, &job) && bf_submit_state(&job).ok;
     for (int i = 0; i < count && ok; i++) {
         if (bf_terminal(actions[i].state)) {
             ok = false;
@@ -471,35 +480,117 @@ struct zcl_result build_fabric_submit(struct node_db *ndb,
 
 /* A queued action is claimable when this worker holds its capability and its
  * job is still queued, uncancelled, and bound to the same immutable identity. */
-static bool bf_claim_eligible(struct node_db *ndb,
-                              const struct db_build_worker *worker,
-                              const struct db_build_action *queued,
-                              struct db_build_job *job)
+static struct zcl_result bf_claim_eligible(
+    struct node_db *ndb, const struct db_build_worker *worker,
+    const struct db_build_action *queued, bool *eligible)
 {
-    return build_fabric_worker_capability_check(worker->capabilities,
-                                                queued->kind).ok &&
-           db_build_job_find(ndb, queued->job_id, job) &&
-           !job->cancel_requested && strcmp(job->state, "QUEUED") == 0 &&
-           bf_action_identity_current(job, queued) &&
-           build_fabric_review_worker_eligible(ndb, queued,
-                                               worker->signer_pubkey).ok;
+    *eligible = false;
+    if (queued->attempt_count < 0 || queued->attempt_count == INT64_MAX ||
+        !build_fabric_worker_capability_check(worker->capabilities,
+                                               queued->kind).ok)
+        return ZCL_OK;
+    struct db_build_job job;
+    if (!db_build_job_find(ndb, queued->job_id, &job))
+        return ZCL_ERR(-1, "cannot load queued build job");
+    if (job.cancel_requested || strcmp(job.state, "QUEUED") != 0 ||
+        !bf_action_identity_current(&job, queued))
+        return ZCL_OK;
+    struct zcl_result review = build_fabric_review_worker_eligible(
+        ndb, queued, worker->signer_pubkey);
+    if (!review.ok) {
+        /* The bridge shares code -1 across refusals and lookup errors.
+         * Skip only known worker refusals. Unknown failures must surface. */
+        if (strcmp(review.message, "candidate author cannot claim own review request") == 0 ||
+            strcmp(review.message, "review claim guard: invalid worker signer pubkey") == 0)
+            return ZCL_OK;
+        return review;
+    }
+    *eligible = true;
+    return ZCL_OK;
 }
 
-static bool bf_claim_persist(struct node_db *ndb,
-                             const struct db_build_action *next,
-                             struct db_build_job *job, int64_t now)
+/* Re-read after the conditional action write holds the transaction's write
+ * lock. Never overwrite a changed source with an earlier job snapshot. */
+static bool bf_current_job(struct node_db *ndb,
+                           const struct db_build_action *action,
+                           struct db_build_job *job)
 {
-    bool ok = db_build_action_claim_queued(ndb, next);
-    if (ok) {
-        (void)snprintf(job->state, sizeof(job->state), "CLAIMED");
-        job->updated_at = now;
-        ok = db_build_job_save(ndb, job) && node_db_commit(ndb);
+    return db_build_job_find(ndb, action->job_id, job) &&
+           !job->cancel_requested && bf_plan_identity(job, action).ok;
+}
+
+/* Only a completed conditional update that matched no rows can be skipped.
+ * A failed rollback also invalidates that otherwise harmless race. */
+static struct zcl_result bf_persist_assignment(
+    struct node_db *ndb, const struct db_build_action *next,
+    const struct db_build_action *expired, bool *applied)
+{
+    *applied = false;
+    if (!node_db_begin(ndb))
+        return ZCL_ERR(-1, "cannot begin build assignment transaction");
+    bool miss = false;
+    bool updated = expired
+        ? db_build_action_requeue_expired(ndb, next, expired, next->updated_at, &miss)
+        : db_build_action_claim_queued(ndb, next, &miss);
+    struct db_build_job job;
+    if (updated && bf_current_job(ndb, next, &job)) {
+        (void)snprintf(job.state, sizeof(job.state), "%s", next->state);
+        job.updated_at = next->updated_at;
+        if (db_build_job_save(ndb, &job) && node_db_commit(ndb)) {
+            *applied = true;
+            return ZCL_OK;
+        }
     }
-    if (!ok) {
-        if (!node_db_rollback(ndb))
-            LOG_ERROR("build_fabric", "claim and rollback both failed");
+    if (!node_db_rollback(ndb))
+        return ZCL_ERR(-1, "cannot roll back build assignment transaction");
+    if (miss) return ZCL_OK;
+    return ZCL_ERR(-1, "cannot persist build assignment atomically");
+}
+
+static struct zcl_result bf_claim_from_queue(
+    struct node_db *ndb, const struct db_build_worker *worker,
+    const char *lease_id, int64_t now, int64_t lease_seconds,
+    struct db_build_action *queued, struct db_build_action *out, bool *claimed)
+{
+    int count = db_build_actions_queued(ndb, queued,
+                                        BUILD_FABRIC_ACTION_LIMIT);
+    if (count < 0) {
+        return ZCL_ERR(-1, "cannot scan queued build actions");
     }
-    return ok;
+    for (int i = 0; i < count; i++) {
+        bool eligible;
+        struct zcl_result check = bf_claim_eligible(ndb, worker,
+                                                     &queued[i], &eligible);
+        if (!check.ok) return check;
+        if (!eligible) continue;
+        struct db_build_action next = queued[i];
+        (void)snprintf(next.state, sizeof(next.state), "CLAIMED");
+        (void)snprintf(next.worker_id, sizeof(next.worker_id), "%s", worker->worker_id);
+        /* A reconnect may repeat the original token. Receipts bind the
+         * lease, so issue a fresh receiver token for every retry. */
+        if (next.attempt_count == 0) {
+            memcpy(next.lease_id, lease_id, sizeof(next.lease_id));
+        } else {
+            uint8_t token[32];
+            if (!zcl_random_secret_bytes(token, sizeof(token), "zbuild_lease")) {
+                return ZCL_ERR(-1, "cannot issue replacement build lease");
+            }
+            zcl_hex_encode(token, sizeof(token), next.lease_id);
+        }
+        next.lease_expires_at = now + lease_seconds;
+        next.lease_heartbeat_at = now;
+        next.attempt_count++;
+        next.claimed_at = now;
+        next.started_at = 0;
+        next.finished_at = 0;
+        next.updated_at = now;
+        struct zcl_result result = bf_persist_assignment(ndb, &next, NULL, claimed);
+        if (!result.ok) return result;
+        if (!*claimed) continue;
+        *out = next;
+        return ZCL_OK;
+    }
+    return ZCL_OK;
 }
 
 struct zcl_result build_fabric_claim(
@@ -509,8 +600,7 @@ struct zcl_result build_fabric_claim(
 {
     if (claimed) *claimed = false;
     if (!bf_lease_ids_valid(ndb, worker_id, lease_id, now) ||
-        lease_seconds < BUILD_FABRIC_LEASE_SECONDS_MIN ||
-        lease_seconds > BUILD_FABRIC_LEASE_SECONDS_MAX || !out || !claimed)
+        !bf_lease_duration_valid(now, lease_seconds) || !out || !claimed)
         return ZCL_ERR(-1, "claim requires valid worker, lease, time, and bounds");
     struct db_build_worker worker;
     if (!db_build_worker_find(ndb, worker_id, &worker) ||
@@ -519,34 +609,10 @@ struct zcl_result build_fabric_claim(
     struct db_build_action *queued = bf_actions_scratch("build.claim.queued");
     if (!queued)
         return ZCL_ERR(-1, "cannot allocate build action scan buffer");
-    int count = db_build_actions_queued(ndb, queued,
-                                        BUILD_FABRIC_ACTION_LIMIT);
-    for (int i = 0; i < count; i++) {
-        struct db_build_job job;
-        if (!bf_claim_eligible(ndb, &worker, &queued[i], &job))
-            continue;
-        struct db_build_action next = queued[i];
-        (void)snprintf(next.state, sizeof(next.state), "CLAIMED");
-        (void)snprintf(next.worker_id, sizeof(next.worker_id), "%s", worker_id);
-        (void)snprintf(next.lease_id, sizeof(next.lease_id), "%s", lease_id);
-        next.lease_expires_at = now + lease_seconds;
-        next.lease_heartbeat_at = now;
-        next.attempt_count++;
-        next.claimed_at = now;
-        next.started_at = 0;
-        next.finished_at = 0;
-        next.updated_at = now;
-        if (!node_db_begin(ndb)) { free(queued); return ZCL_ERR(
-            -1, "cannot begin build claim transaction"); }
-        if (!bf_claim_persist(ndb, &next, &job, now))
-            continue; /* another owner won this candidate */
-        *out = next;
-        *claimed = true;
-        free(queued);
-        return ZCL_OK;
-    }
+    struct zcl_result result = bf_claim_from_queue(ndb, &worker, lease_id,
+        now, lease_seconds, queued, out, claimed);
     free(queued);
-    return ZCL_OK;
+    return result;
 }
 
 /* Every leased transition re-checks the same ownership facts before it writes:
@@ -590,7 +656,8 @@ static struct zcl_result bf_leased_transition(
     next.updated_at = now;
     if (!node_db_begin(ndb))
         return ZCL_ERR(-1, "cannot begin leased transition");
-    bool ok = db_build_action_save_leased(ndb, &next, &action);
+    bool ok = db_build_action_save_leased(ndb, &next, &action) &&
+              bf_current_job(ndb, &next, &job);
     if (ok) {
         (void)snprintf(job.state, sizeof(job.state), "%s", next_state);
         job.updated_at = now;
@@ -625,8 +692,7 @@ struct zcl_result build_fabric_heartbeat(
     int64_t now, int64_t lease_seconds)
 {
     if (!bf_lease_ids_valid(ndb, action_id, lease_id, now) ||
-        lease_seconds < BUILD_FABRIC_LEASE_SECONDS_MIN ||
-        lease_seconds > BUILD_FABRIC_LEASE_SECONDS_MAX)
+        !bf_lease_duration_valid(now, lease_seconds))
         return ZCL_ERR(-1, "heartbeat requires valid ids, time, and bounds");
     struct db_build_action action;
     struct db_build_job job;
@@ -659,10 +725,11 @@ struct zcl_result build_fabric_recover_expired(
     }
     int count = db_build_actions_expired(ndb, now, expired,
                                          BUILD_FABRIC_ACTION_LIMIT);
+    if (count < 0) {
+        free(expired);
+        return ZCL_ERR(-1, "cannot scan expired build actions");
+    }
     for (int i = 0; i < count; i++) {
-        struct db_build_job job;
-        if (!db_build_job_find(ndb, expired[i].job_id, &job))
-            continue;
         struct db_build_action next = expired[i];
         (void)snprintf(next.state, sizeof(next.state), "QUEUED");
         next.outcome[0] = '\0';
@@ -673,20 +740,14 @@ struct zcl_result build_fabric_recover_expired(
         (void)snprintf(next.last_error, sizeof(next.last_error),
                        "lease-expired-requeued");
         next.updated_at = now;
-        if (!node_db_begin(ndb)) { free(expired); return ZCL_ERR(
-            -1, "cannot begin expired-lease recovery"); }
-        bool ok = db_build_action_requeue_expired(ndb, &next, &expired[i], now);
-        if (ok) {
-            (void)snprintf(job.state, sizeof(job.state), "QUEUED");
-            job.updated_at = now;
-            ok = db_build_job_save(ndb, &job) && node_db_commit(ndb);
+        bool applied;
+        struct zcl_result result = bf_persist_assignment(ndb, &next, &expired[i],
+                                                          &applied);
+        if (!result.ok) {
+            free(expired);
+            return result;
         }
-        if (!ok) {
-            if (!node_db_rollback(ndb))
-                LOG_ERROR("build_fabric", "recovery rollback failed");
-            continue;
-        }
-        (*requeued)++;
+        if (applied) (*requeued)++;
     }
     free(expired);
     return ZCL_OK;
@@ -704,7 +765,7 @@ struct zcl_result build_fabric_finish_leased(
     if (!bf_load_action_job(ndb, action_id, &action, &job))
         return ZCL_ERR(-1, "leased finish action or job not found");
     if (!bf_lease_held_state(action.state) ||
-        strcmp(action.lease_id, lease_id) != 0)
+        !bf_leased_guard(&action, &job, lease_id, action.state, now).ok)
         return ZCL_ERR(-1, "leased finish owner or state is stale");
     const struct db_build_action expected = action;
     (void)snprintf(action.state, sizeof(action.state), "%s", outcome);
@@ -714,7 +775,8 @@ struct zcl_result build_fabric_finish_leased(
     action.updated_at = now;
     if (!node_db_begin(ndb))
         return ZCL_ERR(-1, "cannot begin leased terminal transition");
-    bool ok = db_build_action_save_leased(ndb, &action, &expected);
+    bool ok = db_build_action_save_leased(ndb, &action, &expected) &&
+              bf_current_job(ndb, &action, &job);
     if (ok) {
         (void)snprintf(job.state, sizeof(job.state), "%s", outcome);
         (void)snprintf(job.outcome, sizeof(job.outcome), "%s", outcome);
@@ -842,9 +904,14 @@ static bool bf_receipt_replayed(struct node_db *ndb,
                                 const struct db_build_receipt *receipt)
 {
     struct db_build_receipt prior;
-    return (strcmp(action->state, "ACCEPTED") == 0 ||
-            strcmp(action->state, "FAILED") == 0) &&
-           db_build_receipt_find(ndb, receipt->receipt_id, &prior);
+    char digest[65];
+    return strcmp(action->state, receipt->exit_status ? "FAILED" : "ACCEPTED") == 0 &&
+           strcmp(action->output_root_sha3, receipt->output_sha3) == 0 &&
+           db_build_receipt_find(ndb, receipt->receipt_id, &prior) &&
+           strcmp(prior.trust_state, "LOCAL_ACCEPTED") == 0 &&
+           strcmp(prior.signature, receipt->signature) == 0 &&
+           build_fabric_receipt_id(&prior, digest).ok &&
+           strcmp(digest, receipt->receipt_id) == 0;
 }
 
 static struct zcl_result bf_receipt_authentic(
@@ -893,18 +960,13 @@ static bool bf_actions_all_accepted(const struct db_build_action *actions,
 }
 
 static bool bf_receipt_finish_job(struct node_db *ndb,
-                                  const struct db_build_receipt *receipt,
+                                  struct db_build_job *job,
                                   const char *outcome, int64_t now)
 {
-    struct db_build_job job;
-    bool ok = db_build_job_find(ndb, receipt->job_id, &job);
-    if (ok) {
-        (void)snprintf(job.state, sizeof(job.state), "%s", outcome);
-        (void)snprintf(job.outcome, sizeof(job.outcome), "%s", outcome);
-        job.updated_at = now;
-        ok = db_build_job_save(ndb, &job);
-    }
-    return ok;
+    (void)snprintf(job->state, sizeof(job->state), "%s", outcome);
+    (void)snprintf(job->outcome, sizeof(job->outcome), "%s", outcome);
+    job->updated_at = now;
+    return db_build_job_save(ndb, job);
 }
 
 static bool bf_receipt_apply(struct node_db *ndb,
@@ -914,18 +976,19 @@ static bool bf_receipt_apply(struct node_db *ndb,
                              int64_t now)
 {
     const bool passed = receipt->exit_status == 0;
+    struct db_build_job job;
     bool ok = db_build_receipt_save(ndb, receipt) &&
-              db_build_action_save_leased(ndb, action, expected);
+              db_build_action_save_leased(ndb, action, expected) &&
+              bf_current_job(ndb, action, &job);
     struct db_build_action *actions = bf_actions_scratch("build.receipt.actions");
     int count = actions && ok ? db_build_job_actions(
         ndb, receipt->job_id, actions, BUILD_FABRIC_ACTION_LIMIT) : 0;
-    ok = ok && actions != NULL;
-    bool all_accepted = passed && count > 0 &&
-                        bf_actions_all_accepted(actions, count);
+    ok = ok && count > 0;
+    bool all_accepted = passed && ok && bf_actions_all_accepted(actions, count);
     if (ok && all_accepted)
-        ok = bf_receipt_finish_job(ndb, receipt, "ACCEPTED", now);
+        ok = bf_receipt_finish_job(ndb, &job, "ACCEPTED", now);
     else if (ok && !passed)
-        ok = bf_receipt_finish_job(ndb, receipt, "FAILED", now);
+        ok = bf_receipt_finish_job(ndb, &job, "FAILED", now);
     ok = ok && node_db_commit(ndb);
     free(actions);
     return ok;
@@ -962,6 +1025,7 @@ struct zcl_result build_fabric_receipt_accept(
     if (!db_build_action_find(ndb, receipt->action_id, &action) ||
         bf_receipt_mismatch(receipt, &action))
         return ZCL_ERR(-1, "receipt is not bound to the named action and job");
+    ZCL_CHECK(bf_receipt_authentic(receipt, &worker));
     if (bf_receipt_replayed(ndb, &action, receipt))
         return ZCL_OK;
     if (strcmp(action.state, "VERIFYING") != 0)
@@ -969,9 +1033,6 @@ struct zcl_result build_fabric_receipt_accept(
                        action.state);
     if (bf_lease_expired(&action, now))
         return ZCL_ERR(-1, "receipt action lease is expired");
-    struct zcl_result authentic = bf_receipt_authentic(receipt, &worker);
-    if (!authentic.ok)
-        return authentic;
     const struct db_build_action expected = action;
     bf_receipt_settle(&action, receipt, now);
     return bf_receipt_commit(ndb, receipt, &action, &expected, now);

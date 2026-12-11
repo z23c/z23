@@ -1884,7 +1884,14 @@ static int test_bf_worker_owner_boundary(const struct att_owner_case *which)
         struct db_build_action current;
         ASSERT(db_build_action_find(&ndb, race.expected.action_id, &current));
         ASSERT_STR_EQ(current.state, which->state);
-        ASSERT_STR_EQ(current.lease_id, which->lease);
+        if (which->extra_attempts) {
+            ASSERT_STR_EQ(current.lease_id, race.replacement.lease_id);
+            ASSERT(strlen(current.lease_id) == BUILD_FABRIC_ID_HEX);
+            ASSERT(strcmp(current.lease_id, which->lease) != 0);
+            ASSERT(strcmp(current.lease_id, race.expected.lease_id) != 0);
+        } else {
+            ASSERT_STR_EQ(current.lease_id, which->lease);
+        }
         ASSERT_EQ(current.attempt_count, race.expected.attempt_count + which->extra_attempts);
         ASSERT_EQ(att_build_work_entries(dir), 0);
         PASS();

@@ -5022,6 +5022,20 @@ static bool zpd_packet_prefix_ordered(const char *packet_text)
     return true;
 }
 
+/* Model the persisted QUEUED row left by expiry recovery. The scratch
+ * worker must reach the compiler using the lease returned by claim. */
+static bool zpd_recovered_attempt(void *record, void *context)
+{
+    struct db_build_action *action = record;
+    bool *seeded = context;
+    if (!*seeded && strcmp(action->state, "QUEUED") == 0 &&
+        !action->lease_id[0] && action->attempt_count == 0) {
+        action->attempt_count = 1;
+        *seeded = true;
+    }
+    return true;
+}
+
 static bool zpd_work_start_admission(struct zpd_work_start_state *ws, int *failures_out)
 {
     int failures = 0;
@@ -5350,9 +5364,16 @@ static bool zpd_work_start_admission(struct zpd_work_start_state *ws, int *failu
         /* The operator's default node is not candidate authority. Omission of
          * datadir must retain the closed scratch worker even when the native
          * bridge has a default node bound. */
+        struct ar_callbacks *callbacks = db_build_action_callbacks();
+        struct ar_callbacks saved = *callbacks;
+        bool seeded = false;
+        ASSERT(ar_register_before_save(callbacks, zpd_recovered_attempt));
+        ar_callbacks_set_ctx(callbacks, &seeded);
         zcl_native_bridge_bind_rpc(ws->absolute_root, 0);
         zcl_native_handle_zcode_work_run(&ws->request, &ws->reply);
         zcl_native_bridge_bind_rpc("", 0);
+        *callbacks = saved;
+        ASSERT(seeded);
         if (ws->reply.status != ZCL_COMMAND_STATUS_PASSED)
             printf("failed-candidate admission failed: %s: %s\n", ws->reply.error.code,
                    ws->reply.error.message);

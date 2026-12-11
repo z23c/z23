@@ -1301,40 +1301,96 @@ int db_build_task_candidate_next(struct node_db *ndb, const char *task,
     return out[0] ? 1 : 0;
 }
 
+/* SUPERSEDED is terminal in the proof event history. Check inside each
+ * conditional write too, since a new revision can arrive after the scan. */
+#define BUILD_ACTION_CURRENT \
+    "AND NOT EXISTS (SELECT 1 FROM build_proof_events e " \
+    "WHERE e.action_id=build_actions.action_id AND e.state='SUPERSEDED') "
+
+static int build_action_scan(sqlite3_stmt *st, bool bound,
+                             struct db_build_action *out, size_t max)
+{
+    int count = 0, step = SQLITE_ERROR;
+    while (bound && (step = AR_STEP_ROW_READONLY(st)) == SQLITE_ROW) {
+        if ((size_t)count >= max) break;
+        build_action_read(&out[count++], st);
+    }
+    if (sqlite3_finalize(st) != SQLITE_OK || step != SQLITE_DONE) {
+        LOG_ERROR("build_fabric", "incomplete build action scan");
+        return -1;
+    }
+    return count;
+}
+
 int db_build_actions_queued(struct node_db *ndb,
                             struct db_build_action *out, size_t max)
 {
     sqlite3_stmt *st = NULL;
-    if (!ndb || !ndb->open || !out || max == 0)
-        return 0;
-    AR_QUERY_LIST(ndb, st,
+    if (!ndb || !ndb->open || !out || max == 0 || max > INT_MAX)
+        return -1;
+    AR_PREPARE_RET(ndb, st,
         "SELECT " BUILD_ACTION_COLS " FROM build_actions "
         "WHERE state='QUEUED' AND lease_id='' "
-        "ORDER BY updated_at,job_id,sequence LIMIT ?", out, max,
-        AR_BIND_INT(st, 1, (int64_t)max),
-        build_action_read(&out[count], st));
+        BUILD_ACTION_CURRENT
+        "ORDER BY updated_at,job_id,sequence LIMIT ?", -1);
+    bool bound = AR_BIND_INT(st, 1, (int64_t)max) == SQLITE_OK;
+    return build_action_scan(st, bound, out, max);
 }
 
 int db_build_actions_expired(struct node_db *ndb, int64_t now,
                              struct db_build_action *out, size_t max)
 {
     sqlite3_stmt *st = NULL;
-    if (!ndb || !ndb->open || now < 0 || !out || max == 0)
-        return 0;
-    AR_QUERY_LIST(ndb, st,
+    if (!ndb || !ndb->open || now < 0 || !out || max == 0 || max > INT_MAX)
+        return -1;
+    AR_PREPARE_RET(ndb, st,
         "SELECT " BUILD_ACTION_COLS " FROM build_actions "
         "WHERE state IN ('CLAIMED','RUNNING','VERIFYING') "
         "AND lease_id<>'' AND lease_expires_at>0 AND lease_expires_at<=? "
-        "ORDER BY lease_expires_at,updated_at,action_id LIMIT ?", out, max,
-        AR_BIND_INT(st, 1, now); AR_BIND_INT(st, 2, (int64_t)max),
-        build_action_read(&out[count], st));
+        BUILD_ACTION_CURRENT
+        "ORDER BY lease_expires_at,updated_at,action_id LIMIT ?", -1);
+    bool bound = AR_BIND_INT(st, 1, now) == SQLITE_OK &&
+                 AR_BIND_INT(st, 2, (int64_t)max) == SQLITE_OK;
+    return build_action_scan(st, bound, out, max);
+}
+
+static bool build_action_bind_transition(sqlite3_stmt *st,
+                                          const struct db_build_action *next)
+{
+    return AR_BIND_TEXT(st, 1, next->state) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 2, next->outcome) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 3, next->output_root_sha3) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 4, next->worker_id) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 5, next->lease_id) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 6, next->last_error) == SQLITE_OK &&
+           AR_BIND_INT(st, 7, next->lease_expires_at) == SQLITE_OK &&
+           AR_BIND_INT(st, 8, next->lease_heartbeat_at) == SQLITE_OK &&
+           AR_BIND_INT(st, 9, next->attempt_count) == SQLITE_OK &&
+           AR_BIND_INT(st, 10, next->claimed_at) == SQLITE_OK &&
+           AR_BIND_INT(st, 11, next->started_at) == SQLITE_OK &&
+           AR_BIND_INT(st, 12, next->finished_at) == SQLITE_OK &&
+           AR_BIND_INT(st, 13, next->updated_at) == SQLITE_OK &&
+           AR_BIND_TEXT(st, 14, next->action_id) == SQLITE_OK;
+}
+
+/* A failed statement is never a lost race, even if changes() is zero. */
+static bool build_action_transition_done(struct node_db *ndb, sqlite3_stmt *st,
+                                         bool bound, bool *miss)
+{
+    bool done = bound && AR_STEP_DONE(st);
+    if (sqlite3_finalize(st) != SQLITE_OK || !done) return false;
+    int changed = sqlite3_changes(ndb->db);
+    if (miss) *miss = changed == 0;
+    return changed == 1;
 }
 
 bool db_build_action_claim_queued(struct node_db *ndb,
-                                  const struct db_build_action *next)
+                                  const struct db_build_action *next, bool *miss)
 {
+    if (miss) *miss = false;
     sqlite3_stmt *st = NULL;
-    if (!ndb || !ndb->open || !next)
+    if (!ndb || !ndb->open || !next || next->attempt_count <= 0 ||
+        strcmp(next->state, "CLAIMED") != 0 || !next->lease_id[0])
         LOG_FAIL("model", "db_build_action_claim_queued: bad args");
     AR_BEGIN_SAVE(build_action_callbacks_ready(), "build_action", next,
                   db_build_action_validate);
@@ -1343,26 +1399,14 @@ bool db_build_action_claim_queued(struct node_db *ndb,
         "worker_id=?,lease_id=?,last_error=?,lease_expires_at=?,"
         "lease_heartbeat_at=?,attempt_count=?,claimed_at=?,started_at=?,"
         "finished_at=?,updated_at=? WHERE action_id=? AND state='QUEUED' "
-        "AND lease_id='' AND EXISTS (SELECT 1 FROM build_jobs j "
+        "AND lease_id='' AND attempt_count=? "
+        BUILD_ACTION_CURRENT
+        "AND EXISTS (SELECT 1 FROM build_jobs j "
         "WHERE j.job_id=build_actions.job_id AND j.cancel_requested=0 "
         "AND j.state='QUEUED')");
-    AR_BIND_TEXT(st, 1, next->state);
-    AR_BIND_TEXT(st, 2, next->outcome);
-    AR_BIND_TEXT(st, 3, next->output_root_sha3);
-    AR_BIND_TEXT(st, 4, next->worker_id);
-    AR_BIND_TEXT(st, 5, next->lease_id);
-    AR_BIND_TEXT(st, 6, next->last_error);
-    AR_BIND_INT(st, 7, next->lease_expires_at);
-    AR_BIND_INT(st, 8, next->lease_heartbeat_at);
-    AR_BIND_INT(st, 9, next->attempt_count);
-    AR_BIND_INT(st, 10, next->claimed_at);
-    AR_BIND_INT(st, 11, next->started_at);
-    AR_BIND_INT(st, 12, next->finished_at);
-    AR_BIND_INT(st, 13, next->updated_at);
-    AR_BIND_TEXT(st, 14, next->action_id);
-    bool ok = false;
-    AR_FINALIZE_STEP_DONE(st, ok);
-    ok = ok && sqlite3_changes(ndb->db) == 1;
+    bool bound = build_action_bind_transition(st, next) &&
+                 AR_BIND_INT(st, 15, next->attempt_count - 1) == SQLITE_OK;
+    bool ok = build_action_transition_done(ndb, st, bound, miss);
     AR_FINISH_SAVE(build_action_callbacks_ready(), next, ok);
 }
 
@@ -1370,7 +1414,7 @@ static bool build_action_save_lease_snapshot(struct node_db *ndb,
                                  const struct db_build_action *next,
                                  const char *expected_state,
                                  const char *expected_lease_id,
-                                 const struct db_build_action *snapshot)
+                                 const struct db_build_action *snapshot, bool *miss)
 {
     sqlite3_stmt *st = NULL;
     if (!ndb || !ndb->open || !next || !expected_state ||
@@ -1385,32 +1429,20 @@ static bool build_action_save_lease_snapshot(struct node_db *ndb,
         "finished_at=?,updated_at=? WHERE action_id=? AND state=? "
         "AND lease_id=? AND attempt_count=? "
         "AND lease_expires_at=? AND lease_heartbeat_at=? AND worker_id=? "
+        BUILD_ACTION_CURRENT
         "AND EXISTS (SELECT 1 FROM build_jobs j "
         "WHERE j.job_id=build_actions.job_id AND j.cancel_requested=0 "
-        "AND j.state<>'CANCELLED')");
-    AR_BIND_TEXT(st, 1, next->state);
-    AR_BIND_TEXT(st, 2, next->outcome);
-    AR_BIND_TEXT(st, 3, next->output_root_sha3);
-    AR_BIND_TEXT(st, 4, next->worker_id);
-    AR_BIND_TEXT(st, 5, next->lease_id);
-    AR_BIND_TEXT(st, 6, next->last_error);
-    AR_BIND_INT(st, 7, next->lease_expires_at);
-    AR_BIND_INT(st, 8, next->lease_heartbeat_at);
-    AR_BIND_INT(st, 9, next->attempt_count);
-    AR_BIND_INT(st, 10, next->claimed_at);
-    AR_BIND_INT(st, 11, next->started_at);
-    AR_BIND_INT(st, 12, next->finished_at);
-    AR_BIND_INT(st, 13, next->updated_at);
-    AR_BIND_TEXT(st, 14, next->action_id);
-    AR_BIND_TEXT(st, 15, expected_state);
-    AR_BIND_TEXT(st, 16, expected_lease_id);
-    AR_BIND_INT(st, 17, snapshot->attempt_count);
-    AR_BIND_INT(st, 18, snapshot->lease_expires_at);
-    AR_BIND_INT(st, 19, snapshot->lease_heartbeat_at);
-    AR_BIND_TEXT(st, 20, snapshot->worker_id);
-    bool ok = false;
-    AR_FINALIZE_STEP_DONE(st, ok);
-    ok = ok && sqlite3_changes(ndb->db) == 1;
+        /* A running job can contain a verifying action throughout its lease. */
+        "AND (j.state=build_actions.state OR "
+        "(j.state='RUNNING' AND build_actions.state='VERIFYING')))");
+    bool bound = build_action_bind_transition(st, next) &&
+                 AR_BIND_TEXT(st, 15, expected_state) == SQLITE_OK &&
+                 AR_BIND_TEXT(st, 16, expected_lease_id) == SQLITE_OK &&
+                 AR_BIND_INT(st, 17, snapshot->attempt_count) == SQLITE_OK &&
+                 AR_BIND_INT(st, 18, snapshot->lease_expires_at) == SQLITE_OK &&
+                 AR_BIND_INT(st, 19, snapshot->lease_heartbeat_at) == SQLITE_OK &&
+                 AR_BIND_TEXT(st, 20, snapshot->worker_id) == SQLITE_OK;
+    bool ok = build_action_transition_done(ndb, st, bound, miss);
     AR_FINISH_SAVE(build_action_callbacks_ready(), next, ok);
 }
 
@@ -1424,21 +1456,23 @@ bool db_build_action_save_leased(struct node_db *ndb,
         next->attempt_count != expected->attempt_count)
         LOG_FAIL("model", "db_build_action_save_leased: invalid generation");
     return build_action_save_lease_snapshot(ndb, next, expected->state,
-                                            expected->lease_id, expected);
+                                            expected->lease_id, expected, NULL);
 }
 
 bool db_build_action_requeue_expired(struct node_db *ndb,
     const struct db_build_action *next,
-    const struct db_build_action *expected, int64_t now)
+    const struct db_build_action *expected, int64_t now, bool *miss)
 {
+    if (miss) *miss = false;
     if (!next || !expected || now < 0 || expected->lease_expires_at <= 0 ||
         expected->lease_expires_at > now || !expected->lease_id[0] ||
         strcmp(next->action_id, expected->action_id) != 0 ||
         strcmp(next->state, "QUEUED") != 0 || next->lease_id[0] ||
+        next->attempt_count != expected->attempt_count ||
         next->lease_expires_at != 0)
         LOG_FAIL("model", "db_build_action_requeue_expired: invalid recovery");
     return build_action_save_lease_snapshot(ndb, next, expected->state,
-                                            expected->lease_id, expected);
+                                            expected->lease_id, expected, miss);
 }
 
 bool db_build_action_renew_lease(struct node_db *ndb,
@@ -1453,5 +1487,5 @@ bool db_build_action_renew_lease(struct node_db *ndb,
         next->attempt_count != expected->attempt_count)
         LOG_FAIL("model", "db_build_action_renew_lease: invalid generation");
     return build_action_save_lease_snapshot(ndb, next, expected->state,
-                                            expected->lease_id, expected);
+                                            expected->lease_id, expected, NULL);
 }

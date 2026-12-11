@@ -411,7 +411,6 @@ enum subordinate_work_refusal build_fabric_worker_admission_step_for_test(
 
 static void bf_runtime_execute_claimed(struct node_db *ndb,
                                        const struct db_build_action *action,
-                                       const char *lease_id,
                                        supervisor_child_id id,
                                        uint64_t *completed)
 {
@@ -433,7 +432,7 @@ static void bf_runtime_execute_claimed(struct node_db *ndb,
     struct build_fabric_host_accounting accounting;
     memset(&receipt, 0, sizeof(receipt));
     struct zcl_result run = build_fabric_runtime_execute_step(
-        ndb, execution_workspace, g_worker_datadir, action, lease_id,
+        ndb, execution_workspace, g_worker_datadir, action, action->lease_id,
         g_local_secret, g_local_pubkey, atomic_load(&g_proof), &receipt,
         &accounting);
     if (run.ok)
@@ -668,7 +667,7 @@ static void *bf_worker_loop(void *arg)
                  (long long)(queue_us < 0 ? 0 : queue_us),
                  (long long)action.attempt_count);
         atomic_fetch_add(&g_worker_dispatches, 1);
-        bf_runtime_execute_claimed(ndb, &action, lease_id, id, &completed);
+        bf_runtime_execute_claimed(ndb, &action, id, &completed);
     }
     return NULL;
 }

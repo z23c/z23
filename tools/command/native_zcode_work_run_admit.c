@@ -362,7 +362,7 @@ static struct zcl_result run_execute_action(
         result = ZCL_ERR(-1, "queued action was not claimable by exact id");
     if (result.ok)
         result = build_fabric_worker_execute(
-            &ndb, workspace, datadir, action_id, lease_id,
+            &ndb, workspace, datadir, action_id, claimed_action.lease_id,
             secret, pubkey, receipt, feedback, NULL);
     node_db_close(&ndb);
     return result;
