@@ -14,9 +14,12 @@
 
 #include "test/test_core.h"
 
+#include "config/boot_mesh_buffer_budget.h"
+#include "gamelink/directlink_channel.h"
 #include "gamelink/gamelink.h"
 #include "platform/socket_compat.h"
 #include "net/netbase.h"
+#include "services/mesh_buffer_budget.h"
 #include "../../../engine/modules/gamelink/src/gamelink_internal.h"
 
 #include <string.h>
@@ -837,6 +840,192 @@ static int gl_case_v2_socket(void)
     return failures;
 }
 
+struct gl_budget_datagram {
+    uint8_t bytes[GAMELINK_MAX_DATAGRAM];
+    size_t len;
+};
+
+struct gl_budget_endpoint {
+    struct gl_budget_endpoint *peer;
+    struct directlink_addr addr;
+    struct gl_budget_datagram queue[8];
+    unsigned head, count;
+};
+
+static int gl_budget_send(void *ctx, const uint8_t addr[4], uint16_t port,
+    const void *bytes, size_t len)
+{
+    struct gl_budget_endpoint *to = ((struct gl_budget_endpoint *)ctx)->peer;
+    if (port != to->addr.port || memcmp(addr, to->addr.ip, 4) ||
+        to->count == 8 || len > sizeof to->queue[0].bytes)
+        return -1;
+    struct gl_budget_datagram *d = &to->queue[(to->head + to->count++) % 8u];
+    memcpy(d->bytes, bytes, len);
+    d->len = len;
+    return (int)len;
+}
+
+static int gl_budget_recv(void *ctx, void *bytes, size_t cap, uint8_t addr[4], uint16_t *port)
+{
+    struct gl_budget_endpoint *from = ctx;
+    const struct gl_budget_datagram *d = &from->queue[from->head];
+    if (!from->count || d->len > cap)
+        return 0;
+    memcpy(bytes, d->bytes, d->len);
+    memcpy(addr, from->peer->addr.ip, 4);
+    *port = from->peer->addr.port;
+    from->head = (from->head + 1u) % 8u;
+    from->count--;
+    return (int)d->len;
+}
+
+static enum directlink_channel_status gl_open_budgeted(struct directlink_channel *ch,
+    struct gl_budget_endpoint *end, const struct directlink_addr *peer,
+    bool initiator, uint64_t peer_id, uint64_t epoch)
+{
+    uint8_t secret[32] = {0xb7};
+    struct directlink_channel_config cfg = {
+        .recovery = {.enabled = true, .key_epoch = epoch},
+        .secrets = {.scope = DIRECTLINK_SCOPE_INTER_FLEET, .handshake = secret,
+                    .handshake_len = sizeof secret, .attempt = {0xbd}},
+        .initiator = initiator, .net = {gl_budget_send, gl_budget_recv, end},
+        .clock = &g_clock, .keepalive_ms = 1000,
+    };
+    boot_mesh_buffer_budget_bind_gamelink(&cfg.recovery, peer_id);
+    return directlink_channel_open_at(ch, &cfg, peer);
+}
+
+static void gl_budget_step(struct directlink_channel ch[2], unsigned count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        (void)directlink_channel_poll(&ch[0], NULL, NULL);
+        (void)directlink_channel_poll(&ch[1], NULL, NULL);
+        g_ticks.ns += INT64_C(10000000);
+    }
+}
+
+static int gl_case_budget_epoch(void)
+{
+    int failures = 0;
+    struct directlink_channel ch[2] = {0}, next = {0};
+    struct boot_mesh_buffer_budget_ref *old = NULL, *fresh = NULL;
+    struct mesh_buffer_lease other[4] = {0};
+    struct mesh_buffer_budget *budget = NULL;
+    TEST_CASE("gamelink: byte-exact contention, ACK recovery and node budget epochs") {
+        const uint64_t peer = 279;
+        const uint8_t msg[100] = {0x32};
+        g_ticks.ns = 0;
+        struct gl_budget_endpoint end[2] = {
+            {.addr = {.family = DIRECTLINK_V4, .ip = {45, 41, 83, 14}, .port = 5000}},
+            {.addr = {.family = DIRECTLINK_V4, .ip = {45, 41, 83, 15}, .port = 5000}},
+        };
+        end[0].peer = &end[1];
+        end[1].peer = &end[0];
+        ASSERT(boot_mesh_buffer_budget_stop());
+        ASSERT_EQ(gl_open_budgeted(&next, &end[0], &end[1].addr, true, peer, 1),
+                  DIRECTLINK_CHANNEL_BUDGET);
+        boot_mesh_buffer_budget_start();
+        old = boot_mesh_buffer_budget_acquire();
+        ASSERT(old);
+        budget = boot_mesh_buffer_budget_ptr(old);
+        const struct directlink_addr invalid = {0};
+        ASSERT_EQ(gl_open_budgeted(&next, &end[0], &invalid, true, peer, 1),
+                  DIRECTLINK_CHANNEL_ADDRESS);
+        struct mesh_buffer_budget_stats stats;
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.active_leases, 0u);
+
+        for (size_t i = 0; i < 2; i++)
+            ASSERT_EQ(gl_open_budgeted(&ch[i], &end[i], &end[1 - i].addr,
+                i == 0, peer + i, 1), DIRECTLINK_CHANNEL_OK);
+        gl_budget_step(ch, 45);
+        ASSERT_EQ(ch[0].state, DIRECTLINK_CHANNEL_OPEN);
+        ASSERT_EQ(ch[1].state, DIRECTLINK_CHANNEL_OPEN);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        const size_t interactive_base = stats.interactive_reserved_bytes;
+        ASSERT(interactive_base > 0);
+
+        /* Enqueue fits. The extra wire bytes hit the shared peer allowance. */
+        for (size_t i = 0; i < 4; i++) {
+            const size_t charge = MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX -
+                (i == 0 ? sizeof msg : 0);
+            size_t granted;
+            ASSERT(mesh_buffer_budget_reserve(budget, &other[i], peer,
+                MESH_BUFFER_CLASS_BULK, MESH_BUFFER_TIER_PAIRED, charge, charge, &granted).ok);
+            ASSERT_EQ(granted, charge);
+        }
+        ASSERT_EQ(directlink_channel_send(&ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        ASSERT_EQ(directlink_channel_send(&ch[0], msg, 1), DIRECTLINK_CHANNEL_QUEUE_FULL);
+        uint64_t sent = ch[0].link.stats.sent;
+        gl_budget_step(ch, 4);
+        ASSERT_EQ(ch[0].link.stats.sent, sent);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, MESH_BUFFER_BUDGET_PAIRED_PEER_MAX);
+        ASSERT_EQ(stats.interactive_reserved_bytes, interactive_base);
+        ASSERT(stats.refusals > 0);
+
+        /* Reliable control and its ACK can progress under bulk contention. */
+        ASSERT_EQ(directlink_channel_enqueue(&ch[0], msg, sizeof msg,
+            DIRECTLINK_RELIABLE_CONTROL, 0, false), DIRECTLINK_CHANNEL_OK);
+        gl_budget_step(ch, 12);
+        ASSERT_EQ(ch[1].stats.delivered, 1u);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.interactive_reserved_bytes, interactive_base);
+
+        for (size_t i = 0; i < 4; i++)
+            ASSERT(mesh_buffer_budget_release_all(budget, &other[i]).ok);
+        const uint64_t wire_before = ch[0].link.stats.sent_bytes;
+        gl_budget_step(ch, 1);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT(stats.bulk_reserved_bytes > sizeof msg);
+        ASSERT_EQ(stats.bulk_reserved_bytes, ch[0].link.stats.sent_bytes - wire_before);
+        gl_budget_step(ch, 12);
+        ASSERT_EQ(ch[1].stats.delivered, 2u);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+
+        ASSERT_EQ(directlink_channel_send(&ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
+        ASSERT(!boot_mesh_buffer_budget_stop());
+        ASSERT_EQ(directlink_channel_send(&ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_QUEUE_FULL);
+        ASSERT_EQ(gl_open_budgeted(&next, &end[0], &end[1].addr, true, peer, 2),
+                  DIRECTLINK_CHANNEL_BUDGET);
+        boot_mesh_buffer_budget_start();
+        fresh = boot_mesh_buffer_budget_acquire();
+        ASSERT(fresh && fresh != old);
+        struct mesh_buffer_budget *replacement = boot_mesh_buffer_budget_ptr(fresh);
+        ASSERT_EQ(gl_open_budgeted(&next, &end[0], &end[1].addr, true, peer, 2),
+                  DIRECTLINK_CHANNEL_OK);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, sizeof msg);
+        directlink_channel_close(&ch[0]);
+        directlink_channel_close(&ch[1]);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 0u);
+        ASSERT_EQ(stats.active_leases, 0u);
+
+        ASSERT(mesh_buffer_budget_stats(replacement, &stats).ok);
+        ASSERT(stats.interactive_reserved_bytes > 0);
+        g_ticks.ns += INT64_C(1000000) * (DIRECTLINK_CHANNEL_DEFAULT_CONFIRM_TIMEOUT_MS + 10);
+        (void)directlink_channel_poll(&next, NULL, NULL);
+        ASSERT_EQ(next.state, DIRECTLINK_CHANNEL_FALLBACK);
+        ASSERT(mesh_buffer_budget_stats(replacement, &stats).ok);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 0u);
+        ASSERT_EQ(stats.active_leases, 0u);
+    } TEST_END;
+    if (budget)
+        for (size_t i = 0; i < 4; i++)
+            (void)mesh_buffer_budget_release_all(budget, &other[i]);
+    directlink_channel_close(&ch[0]);
+    directlink_channel_close(&ch[1]);
+    directlink_channel_close(&next);
+    (void)boot_mesh_buffer_budget_stop();
+    boot_mesh_buffer_budget_release(&old);
+    boot_mesh_buffer_budget_release(&fresh);
+    return failures;
+}
+
 int test_gamelink(void)
 {
     gl_fill_material(g_material, 0x11);
@@ -855,5 +1044,6 @@ int test_gamelink(void)
     failures += gl_case_onion_only_no_egress();
     failures += gl_case_v2_wire();
     failures += gl_case_v2_socket();
+    failures += gl_case_budget_epoch();
     return failures;
 }

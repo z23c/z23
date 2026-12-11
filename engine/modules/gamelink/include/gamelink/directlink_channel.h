@@ -82,7 +82,8 @@ enum directlink_channel_status {
     DIRECTLINK_CHANNEL_SEND_FAILED, /* the datagram session refused the send */
     DIRECTLINK_CHANNEL_POLICY_REFUSED, /* blocked by onion-only or direct consent */
     DIRECTLINK_CHANNEL_QUEUE_FULL,
-    DIRECTLINK_CHANNEL_EXPIRED
+    DIRECTLINK_CHANNEL_EXPIRED,
+    DIRECTLINK_CHANNEL_BUDGET
 };
 
 const char *directlink_channel_status_label(enum directlink_channel_status status);
@@ -125,6 +126,8 @@ struct directlink_recovery_config {
     uint64_t key_epoch;
     enum gamelink_fec_mode max_fec;
     uint64_t pacing_cap_bytes_per_s; /* zero uses the gamelink default */
+    const struct gamelink_buffer_ops *budget_ops;
+    uint64_t budget_peer_id; /* trusted, stable peer identity supplied by owner */
 };
 
 struct directlink_recovery;
@@ -202,6 +205,7 @@ struct directlink_channel {
  * path, success or failure, they wipe `cfg->secrets.psk` and the handshake
  * buffer. Opening again with the wiped, all-zero secret is refused with
  * DIRECTLINK_CHANNEL_SECRET_USED. On any failure `ch` is left CLOSED.
+ * Close an active channel before opening another session in its storage.
  *
  * The channel stores its own address in the punch and datagram seams, so the
  * struct must not be moved or copied after open. */

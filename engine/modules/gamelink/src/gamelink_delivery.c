@@ -2,7 +2,9 @@
  * Purpose: deadline scheduling, delivery deduplication and erasure coding. */
 #include "gamelink/gamelink_recovery.h"
 #include "base/cleanse.h"
+#include "base/safe_alloc.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 uint8_t gamelink_gf256_mul(uint8_t a, uint8_t b)
@@ -229,8 +231,15 @@ struct gamelink_delivery_frame *gamelink_delivery_find(
     return NULL;
 }
 
-void gamelink_delivery_clear(struct gamelink_delivery_frame *frame)
+void gamelink_delivery_clear(struct gamelink_delivery_queue *queue,
+    struct gamelink_delivery_frame *frame)
 {
+    if (frame->payload) {
+        memory_cleanse(frame->payload, frame->len);
+        free(frame->payload);
+        gamelink_buffer_release(&queue->budget, frame->kind == DIRECTLINK_RELIABLE_CONTROL,
+            frame->len);
+    }
     memory_cleanse(frame, sizeof *frame);
 }
 
@@ -247,14 +256,23 @@ bool gamelink_delivery_push(struct gamelink_delivery_queue *queue,
     struct gamelink_delivery_frame *slot = gamelink_delivery_find(queue, 0);
     if (!slot)
         return false;
+    bool interactive = kind == DIRECTLINK_RELIABLE_CONTROL;
+    if (len) {
+        if (!gamelink_buffer_reserve(&queue->budget, interactive, len))
+            return false;
+        slot->payload = zcl_malloc(len, "gamelink delivery payload");
+        if (!slot->payload) {
+            gamelink_buffer_release(&queue->budget, interactive, len);
+            return false;
+        }
+        memcpy(slot->payload, payload, len);
+    }
     slot->id = ++queue->next_id;
     slot->kind = kind;
     slot->deadline_us = deadline_us;
     slot->high_priority = high_priority;
     slot->last_packet = UINT64_MAX;
     slot->len = len;
-    if (len)
-        memcpy(slot->payload, payload, len);
     return true;
 }
 
@@ -275,7 +293,7 @@ static bool earlier(const struct gamelink_delivery_frame *a,
 
 struct gamelink_delivery_frame *gamelink_delivery_next(
     struct gamelink_delivery_queue *queue, uint64_t now_us, size_t max_payload,
-    bool pto, bool have_anchor, uint64_t *expired)
+    bool pto, bool have_anchor, unsigned blocked_classes, uint64_t *expired)
 {
     struct gamelink_delivery_frame *best = NULL;
     for (size_t i = 0; i < GAMELINK_DELIVERY_SLOTS; i++) {
@@ -283,9 +301,10 @@ struct gamelink_delivery_frame *gamelink_delivery_next(
         if (!f->id)
             continue;
         if (gamelink_delivery_expired(f, now_us)) {
-            gamelink_delivery_clear(f);
+            gamelink_delivery_clear(queue, f);
             ++*expired;
         } else if ((!f->waiting || pto) && (!f->deadline_us || have_anchor) &&
+                   !(blocked_classes & gamelink_delivery_class(f->kind)) &&
                    f->len <= max_payload && (!best || earlier(f, best))) {
             best = f;
         }
