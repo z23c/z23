@@ -24,6 +24,7 @@
 
 #include "test/test_core.h"
 #include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "codeindex/codeindex.h"
 #include "config/command_catalog.h"
 #include "config/command_handler_index.h"
@@ -1140,6 +1141,69 @@ static int test_code_capsule_callee_refusal(void)
     test_rm_rf_recursive(CAP_BUDGET_FIX); return failures;
 }
 
+static bool cap_plan_fallback(const struct zcl_command_request *req,
+                              const char *label, unsigned nth, const char *expected)
+{
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.code_change_plan.v1");
+    zcl_alloc_fault_fail_nth(label, nth);
+    zcl_native_handle_code_change_plan(req, &reply);
+    bool fired = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    char data[ZCL_COMMAND_LIST_BUDGET];
+    bool ok = fired && reply.status == ZCL_COMMAND_STATUS_PASSED &&
+              json_write(&reply.data, data, sizeof(data)) < sizeof(data) &&
+              strcmp(data, expected) == 0;
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static int test_code_change_plan_batch(void)
+{
+    int failures = 0;
+    struct json_value input;
+    json_init(&input); json_set_object(&input);
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.code_change_plan.v1");
+    TEST("code_change_plan: mixed patch reads referrers once and matches scalar fallback") {
+        test_rm_rf_recursive(CAP_BUDGET_FIX);
+        ASSERT(cap_budget_mk_write(CAP_BUDGET_FIX, "tests/harness/src/test_dev_job.c",
+                                   "const char *s = \"fixtures/zplan_data.tsv\";\n"));
+        ASSERT(cap_budget_mk_write(CAP_BUDGET_FIX, "tests/harness/src/test_code_impact.c",
+                                   "const char *s = \"zplan_probe\";\n"));
+        ASSERT(cap_budget_mk_write(CAP_BUDGET_FIX, "tools/lint/lintc/empty.c", "int x;\n"));
+        ASSERT(json_push_kv_str(&input, "patch",
+            "+++ b/fixtures/zplan_data.tsv\n+++ b/tools/zplan_probe.c\n"
+            "+++ b/fixtures/zplan_data.tsv\n--- a/core/old.c\n+++ /dev/null\n"));
+        struct zcl_command_context ctx = {.source_root = CAP_BUDGET_FIX};
+        struct zcl_command_request req = {.input = &input, .context = &ctx,
+            .view = "normal", .invoked_name = "code.change-plan"};
+        /* Two eligible paths, three referrers. A second pass would hit four. */
+        zcl_alloc_fault_fail_nth("zcl_read_whole_file_text", 4);
+        zcl_native_handle_code_change_plan(&req, &reply);
+        bool once = zcl_alloc_fault_armed_label() != NULL;
+        zcl_alloc_fault_clear();
+        ASSERT(once && reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_size(json_get(&reply.data, "edit")), 3);
+        ASSERT(json_get_bool(json_get(&reply.data, "consensus_risk")));
+        const struct json_value *groups = json_get(&reply.data, "test_groups");
+        ASSERT(string_present(groups, "dev_job"));
+        ASSERT(string_present(groups, "code_impact"));
+        char data[ZCL_COMMAND_LIST_BUDGET];
+        ASSERT(json_write(&reply.data, data, sizeof(data)) < sizeof(data));
+        ASSERT(cap_plan_fallback(&req, "code_plan_routes", 1, data));
+        ASSERT(cap_plan_fallback(&req, "agent_impact_batch", 1, data));
+        ASSERT(cap_plan_fallback(&req, "zcl_read_whole_file_text", 3, data));
+        struct stat st;
+        ASSERT(stat(CAP_BUDGET_FIX "/.codeindex", &st) != 0 && errno == ENOENT);
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    test_rm_rf_recursive(CAP_BUDGET_FIX);
+    return failures;
+}
+
 static int test_code_plan_relations_root(void)
 {
     int failures = 0;
@@ -1339,6 +1403,7 @@ int test_code_capsule(void)
     failures += test_code_plan_relations_root();
     failures += test_code_change_plan_symbol();
     failures += test_code_change_plan_patch();
+    failures += test_code_change_plan_batch();
     failures += test_code_change_plan_deleted_paths();
     failures += test_code_change_plan_patch_without_index();
     failures += test_code_capsule_budget_shrink();

@@ -105,20 +105,30 @@ static bool plan_is_package_source(const char *path)
     return false;
 }
 
-static void plan_add_tests_for_path(const char *root, const char *path, char tests[][64],
-                                    size_t *count, bool *consensus_risk)
+/* Read each referrer once for the whole plan. On a partial batch, discard
+ * every accumulator and use the original per-path lookup in edit order. */
+static void plan_add_path_tests(struct zcl_command_reply *reply, const char *root,
+                                const struct plan_paths *edit, char tests[][64],
+                                size_t *count, bool *consensus_risk)
 {
-    struct agent_impact_acc impact = {0};
-    bool risk = false;
-    const char *route = zcl_native_code_route_at(root, path, &impact, &risk);
-    if (risk && consensus_risk) *consensus_risk = true;
-    for (size_t i = 0; i < impact.groups_len && *count < PLAN_TEST_CAP; i++) {
-        if (plan_has_test(tests, *count, impact.groups[i])) continue;
-        (void)snprintf(tests[(*count)++], 64, "%s", impact.groups[i]);
-    }
-    if (*count == 0 || !plan_has_test(tests, *count, route)) {
-        if (*count < PLAN_TEST_CAP)
-            (void)snprintf(tests[(*count)++], 64, "%s", route);
+    const char *paths[PLAN_PATH_CAP], *routes[PLAN_PATH_CAP];
+    bool risks[PLAN_PATH_CAP];
+    for (size_t i = 0; i < edit->len; i++)
+        paths[i] = edit->path[i];
+    struct agent_impact_acc *accs = edit->len > 1
+        ? zcl_reply_alloc(reply, edit->len * sizeof(*accs), "code_plan_routes") : NULL;
+    bool batched = accs && zcl_native_code_routes_many_at(
+        root, paths, edit->len, accs, routes, risks);
+    for (size_t i = 0; i < edit->len; i++) {
+        struct agent_impact_acc local;
+        struct agent_impact_acc *impact = batched ? &accs[i] : &local;
+        bool risk = batched ? risks[i] : false;
+        const char *route = batched ? routes[i]
+            : zcl_native_code_route_at(root, paths[i], impact, &risk);
+        if (risk) *consensus_risk = true;
+        for (size_t g = 0; g < impact->groups_len && *count < PLAN_TEST_CAP; g++)
+            plan_add_test(tests, count, impact->groups[g]);
+        plan_add_test(tests, count, route);
     }
 }
 
@@ -353,13 +363,12 @@ static void plan_add_symbol_paths(struct codeindex *index,
                       "direct caller", "exact_call_site");
 }
 
-static void plan_collect_test_groups(const char *root,
+static void plan_collect_test_groups(struct zcl_command_reply *reply, const char *root,
                                      const struct plan_paths *edit,
                                      char tests[][64], size_t *count,
                                      bool *consensus_risk)
 {
-    for (size_t i = 0; i < edit->len; i++)
-        plan_add_tests_for_path(root, edit->path[i], tests, count, consensus_risk);
+    plan_add_path_tests(reply, root, edit, tests, count, consensus_risk);
     if (plan_is_package_workspace(root)) {
         for (size_t i = 0; i < edit->len; i++) {
             if (!plan_is_package_source(edit->path[i])) continue;
@@ -423,7 +432,7 @@ void zcl_native_handle_code_change_plan(
     char tests[PLAN_TEST_CAP][64] = {{0}};
     size_t test_count = 0;
     bool consensus_risk = false;
-    plan_collect_test_groups(root, &edit, tests, &test_count,
+    plan_collect_test_groups(reply, root, &edit, tests, &test_count,
                              &consensus_risk);
 
     (void)json_push_kv_str(&reply->data, "input_kind", input_kind);
