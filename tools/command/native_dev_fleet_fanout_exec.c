@@ -90,6 +90,16 @@ static void fanout_invoke_job(const struct zcl_command_request *parent,
     struct zcl_command_request sub = *parent;
     const struct zcl_command_spec *spec =
         zcl_command_registry_find(zcl_command_catalog(), "dev.fleet.job", NULL);
+#if defined(ZCL_TESTING) && !defined(ZCL_DEV_BUILD)
+    /* Test binaries carry the release catalog with unbound dev handlers.
+     * Exercise the real job handler and registry validation with mock transport. */
+    struct zcl_command_spec bound;
+    if (spec) {
+        bound = *spec;
+        bound.handler = zcl_native_handle_dev_fleet_job;
+        spec = &bound;
+    }
+#endif
     sub.input = input;
     sub.spec = spec;
     sub.invoked_name = "dev.fleet.job";

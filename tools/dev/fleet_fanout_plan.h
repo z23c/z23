@@ -19,6 +19,8 @@ extern "C" {
 
 #define FLEET_FANOUT_MAX_MACHINES 32u
 #define FLEET_FANOUT_MAX_TASKS 256u
+#define FLEET_FANOUT_MAX_PATHS 16u
+#define FLEET_FANOUT_MAX_PATH_BYTES 1024u
 #define FLEET_FANOUT_DEFAULT_MIN_SPARE_PCT 20u
 #define FLEET_FANOUT_MAX_MIN_SPARE_PCT 90u
 #define FLEET_FANOUT_DEFAULT_TASK_WEIGHT_MS 1000u
@@ -38,12 +40,27 @@ struct fleet_fanout_machine {
     uint32_t max_concurrent_jobs;
     char os[32];          /* Lowercase platform token, empty if unknown. */
     char toolchain_fp[65]; /* Exact 64-hex fingerprint, empty if unknown. */
+    /* Queue once per host, transfer estimates per job. Zero preserves legacy estimates. */
+    uint32_t queue_delay_ms;
+    uint32_t missing_input_transfer_ms;
+    uint32_t result_transfer_ms;
     uint64_t disk_free_mb; /* MiB, zero if unknown. */
+};
+
+struct fleet_fanout_paths {
+    const char *items[FLEET_FANOUT_MAX_PATHS]; /* Borrowed normalized repo paths. */
+    size_t count;
 };
 
 struct fleet_fanout_task {
     char name[128];
     uint64_t weight_ms;
+    /* Batch-local resource bits supplied by the caller. Shared reads are safe. */
+    uint64_t read_mask;
+    uint64_t write_mask;
+    struct fleet_fanout_paths read_paths;
+    struct fleet_fanout_paths write_paths;
+    uint64_t critical_path_ms; /* Remaining chain duration, zero if unknown. */
     char required_arch[32];
     uint64_t min_ram_mb;
     bool requires_c23;
@@ -87,8 +104,11 @@ struct fleet_fanout_weight_entry {
     uint64_t weight_ms;
 };
 
+/* Reject duplicate task names and overlapping accesses involving a writer. */
+bool fleet_fanout_tasks_conflict(const struct fleet_fanout_task *tasks, size_t count);
+
 /* Build a deterministic fanout plan within machine eligibility, slot and RAM
- * limits. Prefer longest-first placement among tasks with the same number of
+ * limits. Prefer critical path then longest-first placement among tasks with the same number of
  * eligible machines.
  * Requires min_spare_pct in [0, 90]. Never performs I/O or heap allocation.
  * Returns false only on invalid arguments. */

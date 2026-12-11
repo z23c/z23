@@ -517,14 +517,20 @@ _test_next:;
 }
 
 static unsigned ff_mock_calls;
+static unsigned ff_pool_calls;
+static unsigned ff_mock_starts;
+static bool ff_mock_all_pass;
 static const char *ff_rpc_body;
 
 #define FF_PAIRING_ONE "0cdbe124cd899955d6d96e0db34b3a2de997f04d78e814f3796e978e6fcbaac5"
 #define FF_PAIRING_TWO "deae92c72158c81d34fc220c1dc118ef8f3da2c35ca4e02cb5eaf5fc3c35cf62"
-#define FF_ONLINE_COMPUTE_ROW(pairing) \
-    "{\"pairing_id\":\"" pairing "\",\"pairing_state\":\"active\"," \
+#define FF_ONLINE_COMPUTE_ROW(pairing) FF_ROUTED_ROW(pairing, "")
+#define FF_ROUTED_ROW(pairing, route) \
+    FF_ESTIMATED_ROW(pairing, route, "")
+#define FF_ESTIMATED_ROW(pairing, route, estimates) \
+    "{" route "\"pairing_id\":\"" pairing "\",\"pairing_state\":\"active\"," \
     "\"observation_state\":\"fresh\",\"live_reachability\":\"online\"," \
-    "\"compute\":{\"arch\":\"fixture-arch\",\"cpu_cores\":32," \
+    "\"compute\":{" estimates "\"arch\":\"fixture-arch\",\"cpu_cores\":32," \
     "\"spare_cores_centi\":2560,\"cpu_busy_pct\":20," \
     "\"ram_avail_mib\":32768,\"ram_commit_avail_mib\":32768,\"c23_ready\":true," \
     "\"os\":\"Win32\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\",\"disk_free_mib\":8192}}"
@@ -534,6 +540,7 @@ static char *ff_mock_rpc(const char *method, const char *params)
     (void)params;
     if (strcmp(method, "mesh_machines") != 0)
         return NULL;
+    ff_pool_calls++;
     return zcl_strdup(ff_rpc_body, "fanout mesh_machines fixture");
 }
 
@@ -549,6 +556,7 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
             op = argv[i] + 12;
     }
     if (op && strcmp(op, "start") == 0) {
+        if (ff_mock_calls == ff_mock_starts + 1) ff_mock_starts++;
         int n = snprintf(
             out, cap,
             "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\","
@@ -557,7 +565,7 @@ static int ff_mock_transport(const char *const argv[], char *out, size_t cap,
             ff_mock_calls);
         return n >= 0 && (size_t)n < cap ? 0 : -1;
     }
-    bool fail = ff_mock_calls == 4;
+    bool fail = !ff_mock_all_pass && ff_mock_calls == 4;
     const char *state = fail ? "failed" : "passed";
     int rc = fail ? 2 : 0;
     int n = snprintf(
@@ -721,6 +729,201 @@ static void ff_require_more_ram_for_second_task(struct fleet_fanout_task *tasks,
 {
     if (count == 2)
         tasks[1].min_ram_mb = 65536;
+}
+
+static void ff_run_live(struct ff_test_call *c, const char *body)
+{
+    ff_rpc_body = body;
+    ff_pool_calls = ff_mock_starts = ff_mock_calls = 0;
+    ff_mock_all_pass = true;
+    node_rpc_client_set_test_hook(ff_mock_rpc);
+    zcl_fleet_job_set_test_transport(ff_mock_transport);
+    zcl_native_handle_dev_fleet_fanout(&c->request, &c->reply);
+    zcl_fleet_job_set_test_transport(NULL);
+    node_rpc_client_set_test_hook(NULL);
+    ff_mock_all_pass = false;
+}
+
+static int case_batch_admission(void)
+{
+    int failures = 0;
+    TEST("fanout: start disjoint jobs together and refuse conflicts before transport") {
+        const char *rows[] = {
+            "{\"name\":\"lint\",\"read_mask\":4,\"write_mask\":2,\"critical_path_ms\":5000}",
+            "{\"name\":\"lint\",\"write_mask\":1}",
+            "{\"name\":\"lint\",\"read_mask\":1}",
+            "{\"name\":\"lint\",\"write_mask\":4}",
+            "{\"name\":\"build\"}",
+            "{\"name\":\"lint\",\"write_mask\":-1}"
+        };
+        for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            struct ff_test_call c;
+            char input[768];
+            int n = snprintf(input, sizeof(input),
+                "{\"kind\":\"build\",\"tasks\":[{\"name\":\"build\",\"write_mask\":1,"
+                "\"read_mask\":4},%s],\"dry_run\":false,\"arch\":\"fixture-arch\","
+                "\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", rows[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(input));
+            ASSERT(ff_test_begin(&c, input));
+            ff_run_live(&c, "{\"machines\":["
+                FF_ROUTED_ROW(FF_PAIRING_ONE, "\"host_alias\":\"worker-one\",") ","
+                FF_ROUTED_ROW(FF_PAIRING_TWO, "\"host_alias\":\"worker-two\",") "]}");
+            if (i == 0) {
+                ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+                ASSERT_EQ(ff_mock_starts, 2);
+                const struct json_value *a = json_get(&c.reply.data, "assignments");
+                ASSERT_STR_EQ(json_get_str(json_get(json_at(a, 0), "task")), "lint");
+            } else {
+                ASSERT_EQ(ff_pool_calls, 0);
+                ASSERT_EQ(ff_mock_calls, 0);
+                ASSERT_STR_EQ(c.reply.error.code, i == 5 ? "INVALID_TASKS" : "TASK_CONFLICT");
+            }
+            ff_test_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_path_admission(void)
+{
+    int failures = 0;
+    TEST("fanout: normalize file footprints before discovery and dispatch") {
+        const struct { const char *tasks, *error; } cases[] = {
+            {"{\"name\":\"build\",\"write_paths\":[\"./dir/a.c\"]},{\"name\":\"lint\",\"write_paths\":[\"dir/a.c\"]}",
+             "TASK_CONFLICT"},
+            {"{\"name\":\"build\",\"write_paths\":[\"dir/\"]},{\"name\":\"lint\",\"read_paths\":[\"dir/a.c\"]}",
+             "TASK_CONFLICT"},
+            {"{\"name\":\"build\",\"read_paths\":[\"dir/\"]},{\"name\":\"lint\",\"write_paths\":[\"dir/a.c\"]}",
+             "TASK_CONFLICT"},
+            {"{\"name\":\"build\",\"write_paths\":[\"dir/a.c\"]},{\"name\":\"lint\",\"write_paths\":[\"dir/\"]}",
+             "TASK_CONFLICT"},
+            {"{\"name\":\"build\",\"read_paths\":[\"dir/a.c\"]},{\"name\":\"lint\",\"write_paths\":[\"x\",\"./dir//./a.c/\"]}",
+             "TASK_CONFLICT"},
+            {"{\"name\":\"build\",\"write_paths\":[\"dir/\"]},{\"name\":\"lint\",\"read_paths\":[\"dir2/a.c\"]}",
+             NULL},
+            {"{\"name\":\"build\",\"read_paths\":[\"dir/a.c\"]},{\"name\":\"lint\",\"read_paths\":[\"dir/a.c\"]}",
+             NULL},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"write_paths\":[\"\"]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"read_paths\":[\"/abs\"]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"write_paths\":[\"../escape\"]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"read_paths\":[\"ok\",\"dir/../a\"]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"write_paths\":[\"./\"]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"read_paths\":[1]}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"write_paths\":\"dir\"}",
+             "INVALID_TASKS"},
+            {"{\"name\":\"build\"},{\"name\":\"lint\",\"read_paths\":[\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\",\"a\"]}",
+             "INVALID_TASKS"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct ff_test_call c;
+            char input[768];
+            int n = snprintf(input, sizeof(input),
+                "{\"kind\":\"build\",\"tasks\":[%s],\"dry_run\":false,\"arch\":\"fixture-arch\","
+                "\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", cases[i].tasks);
+            ASSERT(n > 0 && (size_t)n < sizeof(input));
+            ASSERT(ff_test_begin(&c, input));
+            ff_run_live(&c, "{\"machines\":["
+                FF_ROUTED_ROW(FF_PAIRING_ONE, "\"host_alias\":\"worker-one\",") ","
+                FF_ROUTED_ROW(FF_PAIRING_TWO, "\"host_alias\":\"worker-two\",") "]}");
+            if (cases[i].error) {
+                ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+                ASSERT_STR_EQ(c.reply.error.code, cases[i].error);
+                ASSERT_EQ(ff_pool_calls, 0);
+                ASSERT_EQ(ff_mock_calls, 0);
+            } else {
+                ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+                ASSERT_EQ(ff_mock_starts, 2);
+            }
+            ff_test_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_live_completion_time(void)
+{
+    int failures = 0;
+    TEST("fanout: live compute estimates change placement, absent estimates preserve tie break") {
+        /* Equal compute. Omitting any one of the three costs would leave worker one ahead. */
+        const char *pools[] = {
+            "{\"machines\":["
+            FF_ROUTED_ROW(FF_PAIRING_ONE, "\"host_alias\":\"worker-one\",") ","
+            FF_ROUTED_ROW(FF_PAIRING_TWO, "\"host_alias\":\"worker-two\",") "]}",
+            "{\"machines\":["
+            FF_ESTIMATED_ROW(FF_PAIRING_ONE, "\"host_alias\":\"worker-one\",",
+                "\"queue_delay_ms\":100,\"input_transfer_ms\":100,\"result_transfer_ms\":100,") ","
+            FF_ESTIMATED_ROW(FF_PAIRING_TWO, "\"host_alias\":\"worker-two\",",
+                "\"queue_delay_ms\":250,") "]}"
+        };
+        for (size_t i = 0; i < 2; i++) {
+            struct ff_test_call c;
+            ASSERT(ff_test_begin(&c,
+                "{\"kind\":\"build\",\"tasks\":\"build\",\"dry_run\":false,\"arch\":\"fixture-arch\","
+                "\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"));
+            ff_run_live(&c, pools[i]);
+            ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_EQ(ff_pool_calls, 1);
+            ASSERT_EQ(ff_mock_starts, 1);
+            const struct json_value *a = json_get(&c.reply.data, "assignments");
+            ASSERT_EQ(json_size(a), 1);
+            ASSERT_STR_EQ(json_get_str(json_get(json_at(a, 0), "machine")),
+                          i ? FF_PAIRING_TWO : FF_PAIRING_ONE);
+            ff_test_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_completion_time(void)
+{
+    int failures = 0;
+    TEST("fanout: queue once and transfers per job change the fastest host") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("local", "", 4, 100, 8192, true, false, true),
+            ff_make_machine("remote", "", 8, 100, 8192, true, false, false)
+        };
+        struct fleet_fanout_task tasks[] = {
+            ff_make_task("long", 1000, "", 0, true, false),
+            ff_make_task("urgent", 200, "", 0, true, false)
+        };
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 1, 20, &plan));
+        ASSERT_EQ(plan.assignments[0].machine_index, 1);
+        ASSERT_EQ(plan.predicted_makespan_ms, 500);
+        pool[1].queue_delay_ms = 200;
+        pool[1].missing_input_transfer_ms = 200;
+        pool[1].result_transfer_ms = 200;
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 1, 20, &plan));
+        ASSERT_EQ(plan.assignments[0].machine_index, 0);
+        ASSERT_EQ(plan.predicted_makespan_ms, 1000);
+        pool[0].queue_delay_ms = 300;
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 1, 20, &plan));
+        ASSERT_EQ(plan.assignments[0].machine_index, 1);
+        ASSERT_EQ(plan.predicted_makespan_ms, 1100);
+        tasks[1].critical_path_ms = 3000;
+        ASSERT(fleet_fanout_plan_build(pool + 1, 1, tasks, 2, 20, &plan));
+        ASSERT_EQ(plan.assignments[0].task_index, 1);
+        ASSERT_EQ(plan.assignments[0].predicted_finish_ms, 800);
+        ASSERT_EQ(plan.predicted_makespan_ms, 2200);
+        PASS();
+    }
+_test_next:;
+    return failures;
 }
 
 static int case_partial_live_plan(void)
@@ -1158,6 +1361,10 @@ int test_dev_fleet_fanout(void)
     failures += case_placement_requirements();
     failures += case_dry_run_command_handler();
     failures += case_live_command_handler();
+    failures += case_batch_admission();
+    failures += case_completion_time();
+    failures += case_live_completion_time();
+    failures += case_path_admission();
     failures += case_partial_live_plan();
     failures += case_mesh_pool_shapes();
     failures += case_json_placement_requirements();

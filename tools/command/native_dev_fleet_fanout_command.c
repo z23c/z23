@@ -190,7 +190,10 @@ static bool ff_task_keys_valid(const struct json_value *row)
     for (size_t i = 0; i < json_size(row); i++) {
         const char *key = row->keys[i];
         if (strcmp(key, "name") && strcmp(key, "required_os") &&
-            strcmp(key, "required_toolchain_fp") && strcmp(key, "min_disk_free_mb"))
+            strcmp(key, "required_toolchain_fp") && strcmp(key, "min_disk_free_mb") &&
+            strcmp(key, "read_mask") && strcmp(key, "write_mask") &&
+            strcmp(key, "read_paths") && strcmp(key, "write_paths") &&
+            strcmp(key, "critical_path_ms"))
             return false;
         if (json_get(row, key) != &row->children[i])
             return false;
@@ -198,7 +201,70 @@ static bool ff_task_keys_valid(const struct json_value *row)
     return true;
 }
 
-static const char *ff_parse_tasks(const struct ff_req_args *a,
+static bool ff_normalize_path(const char *src, char *out)
+{
+    if (*src == '/' || strchr(src, '\\'))
+        return false;
+    size_t used = 0;
+    while (*src) {
+        size_t len = strcspn(src, "/");
+        if (len == 2 && src[0] == '.' && src[1] == '.')
+            return false;
+        if (len && !(len == 1 && *src == '.')) {
+            if (!used && len >= 2 && src[1] == ':')
+                return false;
+            if (used) out[used++] = '/';
+            memcpy(out + used, src, len);
+            used += len;
+        }
+        src += len;
+        src += strspn(src, "/");
+    }
+    out[used] = '\0';
+    return used != 0;
+}
+
+static const char *ff_parse_paths(struct zcl_command_reply *reply,
+                                  const struct json_value *list,
+                                  struct fleet_fanout_paths *paths)
+{
+    if (!list) return NULL;
+    if (list->type != JSON_ARR || json_size(list) > FLEET_FANOUT_MAX_PATHS)
+        return "read_paths and write_paths must be arrays of at most 16 paths each";
+    for (size_t i = 0; i < json_size(list); i++) {
+        const struct json_value *item = json_at(list, i);
+        const char *src = item->type == JSON_STR ? json_get_str(item) : NULL;
+        if (!src || strlen(src) > FLEET_FANOUT_MAX_PATH_BYTES)
+            return "each task path must be a string of at most 1024 bytes";
+        char *path = zcl_reply_alloc(reply, strlen(src) + 1u, "fanout_path");
+        if (!path) return "unable to allocate fanout task path";
+        if (!ff_normalize_path(src, path))
+            return "task paths must be nonempty repo-relative paths without '..' or backslashes";
+        paths->items[paths->count++] = path;
+    }
+    return NULL;
+}
+
+static const char *ff_parse_task_fields(struct zcl_command_reply *reply,
+                                        const struct json_value *row,
+                                        struct fleet_fanout_task *task)
+{
+    const char *keys[] = {"read_mask", "write_mask", "critical_path_ms"};
+    uint64_t *fields[] = {&task->read_mask, &task->write_mask, &task->critical_path_ms};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const struct json_value *v = json_get(row, keys[i]);
+        if (!v) continue;
+        if (v->type != JSON_INT || json_get_int(v) < 0)
+            return "task masks and critical_path_ms must be nonnegative integers";
+        *fields[i] = (uint64_t)json_get_int(v);
+    }
+    const char *why = ff_task_requirements(row, task);
+    if (!why) why = ff_parse_paths(reply, json_get(row, "read_paths"), &task->read_paths);
+    if (!why) why = ff_parse_paths(reply, json_get(row, "write_paths"), &task->write_paths);
+    return why;
+}
+
+static const char *ff_parse_tasks(struct zcl_command_reply *reply, const struct ff_req_args *a,
                                   struct fleet_fanout_task *tasks, size_t *count_out)
 {
     const struct json_value *list = a->tasks;
@@ -216,10 +282,10 @@ static const char *ff_parse_tasks(const struct ff_req_args *a,
         if (!zcl_fleet_fanout_clean_token(name, sizeof(tasks[i].name) - 1u))
             return "each task object must have a valid name";
         if (!ff_task_keys_valid(row))
-            return "task objects must use unique fields: name, required_os, required_toolchain_fp, min_disk_free_mb";
+            return "task objects must use unique supported fields";
         tasks[i] = a->task_defaults;
         memcpy(tasks[i].name, name, strlen(name) + 1u);
-        const char *why = ff_task_requirements(row, &tasks[i]);
+        const char *why = ff_parse_task_fields(reply, row, &tasks[i]);
         if (why)
             return why;
     }
@@ -518,7 +584,7 @@ void zcl_native_handle_dev_fleet_fanout(
         return;
     }
     size_t task_count = 0, machine_count = 0;
-    const char *why = ff_parse_tasks(&args, tasks, &task_count);
+    const char *why = ff_parse_tasks(reply, &args, tasks, &task_count);
     if (why) {
         ff_fail(reply, "INVALID_TASKS", why);
         return;
@@ -527,6 +593,10 @@ void zcl_native_handle_dev_fleet_fanout(
     if (ff_test_configure_tasks)
         ff_test_configure_tasks(tasks, task_count);
 #endif
+    if (fleet_fanout_tasks_conflict(tasks, task_count)) {
+        ff_fail(reply, "TASK_CONFLICT", "duplicate task name or overlapping writer in fanout batch");
+        return;
+    }
     if (!ff_load_pool(request, args.dry_run, machines, routes, &machine_count, reply))
         return;
     if (strcmp(args.exec.kind, "test") == 0)

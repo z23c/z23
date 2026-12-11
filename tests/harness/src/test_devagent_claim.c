@@ -1147,8 +1147,16 @@ static int dvx_guard_expiry(void)
         ASSERT(dvx_ledger_matches(ledger, row));
         dvx_guard(&c, repo, "new", dvx_guard_b, false);
         ASSERT(dvx_run(&c) && dvx_ok(&c)); dvx_end(&c);
+        /* Lost takeover reply: retry the same owner, then reconnect the old one. */
+        dvx_guard(&c, repo, "new", dvx_guard_b, false);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "live"), 1);
+        dvx_end(&c);
         char *before = NULL, *after = NULL; size_t n = 0, m = 0;
         ASSERT(zcl_read_whole_file_text(ledger, 8192, &before, &n, "guard_new"));
+        dvx_guard(&c, repo, "old", dvx_guard_a, false);
+        ASSERT(dvx_run(&c) && !dvx_ok(&c)); dvx_end(&c);
+        ASSERT(dvx_ledger_matches(ledger, before));
         dvx_guard(&c, repo, NULL, dvx_guard_a, true);
         ASSERT(dvx_run(&c) && !dvx_ok(&c)); dvx_end(&c);
         ASSERT(zcl_read_whole_file_text(ledger, 8192, &after, &m, "guard_stale"));

@@ -16,6 +16,58 @@ static uint64_t fanout_task_weight_ms(const struct fleet_fanout_task *t)
     return t->weight_ms > FANOUT_MAX_TASK_MS ? FANOUT_MAX_TASK_MS : t->weight_ms;
 }
 
+static uint64_t fanout_transfer_ms(const struct fleet_fanout_machine *machine)
+{
+    return (uint64_t)machine->missing_input_transfer_ms +
+           machine->result_transfer_ms;
+}
+
+static bool fanout_paths_valid(const struct fleet_fanout_paths *paths)
+{
+    if (paths->count > FLEET_FANOUT_MAX_PATHS) return false;
+    for (size_t i = 0; i < paths->count; i++)
+        if (!paths->items[i] || !paths->items[i][0]) return false;
+    return true;
+}
+
+static bool fanout_paths_overlap(const struct fleet_fanout_paths *a,
+                                 const struct fleet_fanout_paths *b)
+{
+    for (size_t i = 0; i < a->count; i++) {
+        for (size_t j = 0; j < b->count; j++) {
+            const char *x = a->items[i], *y = b->items[j];
+            while (*x && *x == *y) {
+                x++;
+                y++;
+            }
+            if ((!*x && (!*y || *y == '/')) || (!*y && *x == '/'))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool fleet_fanout_tasks_conflict(const struct fleet_fanout_task *tasks, size_t count)
+{
+    uint64_t reads = 0, writes = 0;
+    for (size_t i = 0; i < count; i++) {
+        if ((tasks[i].write_mask & (reads | writes)) || (tasks[i].read_mask & writes))
+            return true;
+        if (!fanout_paths_valid(&tasks[i].write_paths) ||
+            !fanout_paths_valid(&tasks[i].read_paths))
+            return true;
+        for (size_t j = 0; j < i; j++)
+            if (strcmp(tasks[i].name, tasks[j].name) == 0 ||
+                fanout_paths_overlap(&tasks[i].write_paths, &tasks[j].write_paths) ||
+                fanout_paths_overlap(&tasks[i].write_paths, &tasks[j].read_paths) ||
+                fanout_paths_overlap(&tasks[i].read_paths, &tasks[j].write_paths))
+                return true;
+        reads |= tasks[i].read_mask;
+        writes |= tasks[i].write_mask;
+    }
+    return false;
+}
+
 static uint64_t fanout_machine_cap(const struct fleet_fanout_machine *m)
 {
     uint32_t cores = m->cpu_cores > FANOUT_MAX_CORES ? FANOUT_MAX_CORES : m->cpu_cores;
@@ -116,6 +168,8 @@ static bool fanout_task_before(const struct fleet_fanout_task *tasks,
 {
     if (eligible_counts[a] != eligible_counts[b])
         return eligible_counts[a] < eligible_counts[b];
+    if (tasks[a].critical_path_ms != tasks[b].critical_path_ms)
+        return tasks[a].critical_path_ms > tasks[b].critical_path_ms;
     uint64_t wa = fanout_task_weight_ms(&tasks[a]);
     uint64_t wb = fanout_task_weight_ms(&tasks[b]);
     if (wa != wb) return wa > wb;
@@ -173,6 +227,9 @@ static size_t fanout_pick_machine(const struct fleet_fanout_machine *machines,
             continue;
         uint64_t cap = fanout_machine_cap(&machines[m]);
         uint64_t eff = fanout_effective_ms(w, ref_cap, cap);
+        if (!plan->machine_task_count[m])
+            eff += machines[m].queue_delay_ms;
+        eff += fanout_transfer_ms(&machines[m]);
         uint64_t proj = plan->machine_load_ms[m] + eff;
         if (best == SIZE_MAX ||
             fanout_machine_better(proj, cap, &machines[m],
@@ -198,7 +255,7 @@ static void fanout_assign_local(struct fleet_fanout_plan *out,
     memset(out->machine_load_ms, 0, sizeof(out->machine_load_ms));
     memset(out->machine_task_count, 0, sizeof(out->machine_task_count));
     out->assignment_count = 0;
-    uint64_t acc = 0;
+    uint64_t acc = local->queue_delay_ms;
     uint64_t ram_left = local->ram_free_mb;
     for (size_t i = 0; i < count &&
          out->machine_task_count[local_idx] < local->max_concurrent_jobs; i++) {
@@ -206,7 +263,7 @@ static void fanout_assign_local(struct fleet_fanout_plan *out,
         if (fanout_task_compat_reason(local, &tasks[tidx], ram_left))
             continue;
         ram_left -= tasks[tidx].min_ram_mb;
-        acc += fanout_task_weight_ms(&tasks[tidx]);
+        acc += fanout_transfer_ms(local) + fanout_task_weight_ms(&tasks[tidx]);
         struct fleet_fanout_assignment *a = &out->assignments[out->assignment_count++];
         a->task_index = tidx;
         a->machine_index = local_idx;
@@ -325,6 +382,9 @@ static void fanout_rebuild_loads(const struct fleet_fanout_machine *machines,
         struct fleet_fanout_assignment *a = &plan->assignments[i];
         size_t m = a->machine_index;
         uint64_t weight = fanout_task_weight_ms(&tasks[a->task_index]);
+        if (!plan->machine_task_count[m])
+            plan->machine_load_ms[m] = machines[m].queue_delay_ms;
+        plan->machine_load_ms[m] += fanout_transfer_ms(&machines[m]);
         plan->machine_load_ms[m] += fanout_effective_ms(
             weight, ref_cap, fanout_machine_cap(&machines[m]));
         plan->machine_task_count[m]++;
@@ -379,14 +439,14 @@ static bool fanout_local_is_as_fast(const struct fleet_fanout_machine *local,
 {
     if (plan->assignment_count > local->max_concurrent_jobs)
         return false;
-    uint64_t local_ms = 0;
+    uint64_t local_ms = local->queue_delay_ms;
     uint64_t ram_left = local->ram_free_mb;
     for (size_t i = 0; i < plan->assignment_count; i++) {
         const struct fleet_fanout_task *task = &tasks[plan->assignments[i].task_index];
         if (fanout_task_compat_reason(local, task, ram_left))
             return false;
         ram_left -= task->min_ram_mb;
-        local_ms += fanout_task_weight_ms(task);
+        local_ms += fanout_transfer_ms(local) + fanout_task_weight_ms(task);
     }
     return makespan >= local_ms;
 }
@@ -398,7 +458,7 @@ bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,
                              struct fleet_fanout_plan *out)
 {
     if (!fanout_plan_args_valid(machines, machine_count, tasks, task_count,
-                                min_spare_pct, out))
+                                min_spare_pct, out) || fleet_fanout_tasks_conflict(tasks, task_count))
         return false;
     memset(out, 0, sizeof(*out));
     out->machine_count = machine_count;
@@ -412,6 +472,9 @@ bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,
         out->predicted_speedup_pct = 100u;
         return true;
     }
+    if (local_idx != SIZE_MAX)
+        out->local_only_ms += machines[local_idx].queue_delay_ms +
+                              task_count * fanout_transfer_ms(&machines[local_idx]);
     size_t order[FLEET_FANOUT_MAX_TASKS];
     fanout_sort_tasks(machines, machine_count, out->machine_eligible,
                       tasks, task_count, order);

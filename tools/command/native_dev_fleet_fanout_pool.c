@@ -274,6 +274,17 @@ static void ff_windows_live_remote_capacity(
     ff_windows_live_capacity(m, physical, commit);
 }
 
+static uint32_t ff_estimate_ms(const struct json_value *src, const char *key, bool *ok)
+{
+    const struct json_value *v = json_get(src, key);
+    if (!v) return 0;
+    if (v->type != JSON_INT || json_get_int(v) < 0 || json_get_int(v) > UINT32_MAX) {
+        *ok = false;
+        return 0;
+    }
+    return (uint32_t)json_get_int(v);
+}
+
 static void ff_parse_machine_compute(const struct json_value *row,
                                      struct fleet_fanout_machine *m,
                                      bool synthetic, bool *ok)
@@ -293,6 +304,11 @@ static void ff_parse_machine_compute(const struct json_value *row,
     m->spare_pct = ff_derive_spare_pct(src, m->cpu_cores, ok);
     m->max_concurrent_jobs = ff_machine_job_limit(row, comp, m->cpu_cores,
                                                   synthetic, ok);
+    m->queue_delay_ms = ff_estimate_ms(src, "queue_delay_ms", ok);
+    const char *input_key = json_get(src, "input_transfer_ms")
+        ? "input_transfer_ms" : "missing_input_transfer_ms";
+    m->missing_input_transfer_ms = ff_estimate_ms(src, input_key, ok);
+    m->result_transfer_ms = ff_estimate_ms(src, "result_transfer_ms", ok);
     m->ram_free_mb = ff_parse_ram_mb(src, row, ok);
     ff_parse_machine_caps(row, comp, m, synthetic, ok);
     if (!synthetic && strcmp(m->os, "windows") == 0)
