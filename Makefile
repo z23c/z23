@@ -13257,24 +13257,26 @@ NET_PERF_LAB_BIN = $(BIN_DIR)/net_perf_lab$(ZCL_HOST_EXEEXT)
 NET_PERF_LAB_SRCS = tools/net_perf_lab.c $(NET_PERF_LAB_LIB_SRCS) \
 	core/modules/crypto/src/chacha20poly1305.c core/modules/crypto/src/simd_dispatch.c \
 	core/modules/noise/src/session_transport.c engine/services/src/mesh_buffer_budget.c \
-	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
+	$(ZCODE_PACKAGE_SHA3_SRCS) platform/modules/base/src/log_level.c \
 	platform/modules/base/src/result.c platform/modules/base/src/safe_alloc.c \
-	platform/modules/platform/src/clock.c platform/modules/support/src/log_throttle.c
+	platform/modules/platform/src/clock.c platform/modules/platform/src/rng.c \
+	platform/modules/support/src/log_throttle.c
 NET_PERF_LAB_INCLUDES = -Icore/modules/crypto/include -Icore/modules/noise/include \
 	-Iengine/services/include -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	-Iplatform/modules/platform/include -Iplatform/modules/support/include
+	-Iplatform/modules/platform/include -Iplatform/modules/support/include -Iplatform/modules/sha3/include
 
 .PHONY: net_perf_lab
 net_perf_lab: $(NET_PERF_LAB_BIN)
-$(NET_PERF_LAB_BIN): $(NET_PERF_LAB_SRCS) tools/net_perf_lab.h \
+$(NET_PERF_LAB_BIN): $(NET_PERF_LAB_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS) tools/net_perf_lab.h \
 		core/modules/crypto/include/crypto/chacha20poly1305.h \
 		core/modules/noise/include/noise/session_transport.h \
+		platform/modules/platform/include/platform/rng.h \
 		engine/services/include/services/mesh_buffer_budget.h
 	@mkdir -p $(dir $@)
 	$(CC) $(REPRO_CFLAGS) -std=c23 -O3 $(ZCL_ARCH_CFLAGS) -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) $(NET_PERF_LAB_INCLUDES) \
 	    $(ZCL_WINDOWS_CLANG_LINKER) -o $@ $(NET_PERF_LAB_SRCS) \
-	    $(if $(ZCL_HOST_WINDOWS),-static -lwinpthread,-pthread)
+	    $(if $(ZCL_HOST_WINDOWS),-static -lwinpthread -lbcrypt,-pthread)
 
 # Block-body deserialization microbenchmark (tools/serial_bench.c). Drives the
 # SAME real chain bytes through the parser once per allocation variant —

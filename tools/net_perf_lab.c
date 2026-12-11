@@ -152,6 +152,30 @@ static void crypto_table(const struct net_lab_crypto_row rows[NET_LAB_CRYPTO_ROW
     }
 }
 
+static void aead_table(const struct net_lab_aead_row rows[NET_LAB_AEAD_ROWS])
+{
+    puts("\nAEAD suites | single-record APIs | x86 TSC reference cycles");
+    puts("Keccak SIMD shows the widest available backend. Keccak path shows the backend timed.");
+    puts("Overhead includes tags and datagram packet numbers. Large hash payloads span 4 KiB records.");
+    printf("%-26s %9s %7s %10s %10s %10s %10s %10s %-11s %-11s %6s %s\n",
+           "Suite", "Payload B", "Records", "Seal MiB/s", "Open MiB/s", "Seal cyc/B",
+           "Open cyc/B", "Overhead B", "Keccak SIMD", "Keccak path", "Rounds", "Margin");
+    for (size_t i = 0; i < NET_LAB_AEAD_ROWS; i++) {
+        const struct net_lab_aead_row *row = &rows[i];
+        char seal_cycles[32] = "n/a", open_cycles[32] = "n/a";
+        if (row->seal.cycles_per_byte > 0)
+            snprintf(seal_cycles, sizeof(seal_cycles), "%.3f", row->seal.cycles_per_byte);
+        if (row->open.cycles_per_byte > 0)
+            snprintf(open_cycles, sizeof(open_cycles), "%.3f", row->open.cycles_per_byte);
+        printf("%-26s %9u %7u %10.2f %10.2f %10s %10s %10u %-11s %-11s %6u %s\n",
+               row->suite, row->payload_bytes, row->records_per_payload, row->seal.mib_s,
+               row->open.mib_s, seal_cycles, open_cycles, row->wire_overhead_bytes,
+               row->keccak_backend ? row->keccak_backend : "n/a",
+               row->keccak_execution_backend ? row->keccak_execution_backend : "n/a",
+               row->rounds, row->security_margin);
+    }
+}
+
 static void scheduler_json(const struct net_lab_sched_config *config,
                            const struct net_lab_sched_row rows[NET_LAB_SCHEDULERS])
 {
@@ -253,6 +277,7 @@ static bool selected(const struct options *options, enum lab_suite suite)
 
 static void report_json(const struct options *options,
                         const struct net_lab_crypto_row *crypto,
+                        const struct net_lab_aead_row *aead,
                         const struct net_lab_sched_row *sched,
                         const struct net_lab_bdp_row bdp[NET_LAB_BDP_SCENARIOS][NET_LAB_WINDOW_POLICIES])
 {
@@ -266,6 +291,8 @@ static void report_json(const struct options *options,
             crypto_json(&crypto[i]);
         }
         putchar(']');
+        fputs(",\"suites\":", stdout);
+        net_lab_aead_json(stdout, aead);
     }
     if (selected(options, SUITE_SCHED))
         scheduler_json(&options->scheduler, sched);
@@ -276,13 +303,16 @@ static void report_json(const struct options *options,
 
 static void report_table(const struct options *options,
                          const struct net_lab_crypto_row *crypto,
+                         const struct net_lab_aead_row *aead,
                          const struct net_lab_sched_row *sched,
                          const struct net_lab_bdp_row bdp[NET_LAB_BDP_SCENARIOS][NET_LAB_WINDOW_POLICIES])
 {
     printf("Z23 Network Performance Laboratory | seed %" PRIu64 "%s\n",
            options->seed, options->quick ? " | quick" : "");
-    if (selected(options, SUITE_CRYPTO))
+    if (selected(options, SUITE_CRYPTO)) {
         crypto_table(crypto);
+        aead_table(aead);
+    }
     if (selected(options, SUITE_SCHED))
         scheduler_table(&options->scheduler, sched);
     if (selected(options, SUITE_BDP))
@@ -292,11 +322,17 @@ static void report_table(const struct options *options,
 static int run_lab(const struct options *options)
 {
     struct net_lab_crypto_row crypto[NET_LAB_CRYPTO_ROWS];
+    struct net_lab_aead_row aead[NET_LAB_AEAD_ROWS];
     struct net_lab_sched_row sched[NET_LAB_SCHEDULERS];
     struct net_lab_bdp_row bdp[NET_LAB_BDP_SCENARIOS][NET_LAB_WINDOW_POLICIES];
 
-    if (selected(options, SUITE_CRYPTO) && !net_lab_crypto(options->quick ? 64u : 1024u, true, crypto)) {
+    unsigned iterations = options->quick ? 64u : 1024u;
+    if (selected(options, SUITE_CRYPTO) && !net_lab_crypto(iterations, true, crypto)) {
         fputs("net_perf_lab: crypto allocation, record verification, or monotonic timing failed\n", stderr);
+        return 1;
+    }
+    if (selected(options, SUITE_CRYPTO) && !net_lab_aead(iterations, true, aead)) {
+        fputs("net_perf_lab: AEAD allocation, self-check, or monotonic timing failed\n", stderr);
         return 1;
     }
     if (selected(options, SUITE_SCHED) && !net_lab_schedule(options->seed, &options->scheduler, sched)) {
@@ -308,9 +344,9 @@ static int run_lab(const struct options *options)
         return 1;
     }
     if (options->json)
-        report_json(options, crypto, sched, bdp);
+        report_json(options, crypto, aead, sched, bdp);
     else
-        report_table(options, crypto, sched, bdp);
+        report_table(options, crypto, aead, sched, bdp);
     return 0;
 }
 

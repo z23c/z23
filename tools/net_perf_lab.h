@@ -6,12 +6,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 enum {
     NET_LAB_KIB = 1024,
     NET_LAB_MIB = 1024 * NET_LAB_KIB,
     NET_LAB_PPM = 1000000,
     NET_LAB_CRYPTO_ROWS = 5,
+    NET_LAB_AEAD_PAYLOADS = 4,
+    NET_LAB_AEAD_SUITES = 5,
+    NET_LAB_AEAD_ROWS = NET_LAB_AEAD_PAYLOADS * NET_LAB_AEAD_SUITES,
     NET_LAB_BDP_SCENARIOS = 4,
 };
 
@@ -38,6 +42,23 @@ struct net_lab_crypto_row {
     double ns_per_byte;
     double cycles_per_byte;
     bool cycles_available;
+};
+
+struct net_lab_aead_rate {
+    double mib_s;
+    double cycles_per_byte; /* Zero when no invariant TSC is available. */
+};
+
+struct net_lab_aead_row {
+    const char *suite;
+    const char *security_margin;
+    const char *keccak_backend; /* Widest available SIMD backend. */
+    const char *keccak_execution_backend; /* Backend used by the timed record API. */
+    unsigned rounds;
+    unsigned payload_bytes;
+    unsigned records_per_payload;
+    unsigned wire_overhead_bytes;
+    struct net_lab_aead_rate seal, open;
 };
 
 struct net_lab_sched_config {
@@ -87,6 +108,9 @@ extern const struct net_lab_bdp_scenario net_lab_bdp_scenarios[NET_LAB_BDP_SCENA
 
 bool net_lab_crypto(unsigned iterations, bool measure,
                     struct net_lab_crypto_row rows[NET_LAB_CRYPTO_ROWS]);
+bool net_lab_aead(unsigned iterations, bool measure,
+                  struct net_lab_aead_row rows[NET_LAB_AEAD_ROWS]);
+void net_lab_aead_json(FILE *stream, const struct net_lab_aead_row rows[NET_LAB_AEAD_ROWS]);
 struct net_lab_sched_config net_lab_sched_defaults(bool quick);
 bool net_lab_schedule(uint64_t seed, const struct net_lab_sched_config *config,
                       struct net_lab_sched_row rows[NET_LAB_SCHEDULERS]);

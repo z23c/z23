@@ -3,7 +3,9 @@
 #include "test/test_core.h"
 
 #include "net_perf_lab.h"
+#include "json/json.h"
 #include "platform/clock.h"
+#include "sha3/sha3.h"
 
 #include <string.h>
 
@@ -185,8 +187,110 @@ static int test_crypto_timing(void)
             bool accepted = net_lab_crypto(1, true, rows);
             clock_set_default(fixture.previous);
             ASSERT(!accepted);
+            struct net_lab_aead_row aead[NET_LAB_AEAD_ROWS];
+            fixture.start = samples[i][0];
+            fixture.end = samples[i][1];
+            clock_set_default(&clock);
+            accepted = net_lab_aead(1, true, aead);
+            clock_set_default(fixture.previous);
+            ASSERT(!accepted);
         }
     } TEST_END;
+    return failures;
+}
+
+static bool read_aead_json(struct json_value *doc, const struct net_lab_aead_row *rows)
+{
+    FILE *capture = tmpfile();
+    if (!capture)
+        return false;
+    net_lab_aead_json(capture, rows);
+    char text[8192];
+    bool ok = fseek(capture, 0, SEEK_SET) == 0;
+    if (ok) {
+        size_t n = fread(text, 1, sizeof(text), capture);
+        ok = feof(capture) && !ferror(capture) && json_read(doc, text, n);
+    }
+    fclose(capture);
+    return ok;
+}
+
+static bool json_string_is(const struct json_value *row, const char *key, const char *expected)
+{
+    const struct json_value *value = json_get(row, key);
+    if (!expected)
+        return value && value->type == JSON_NULL;
+    return value && value->type == JSON_STR && strcmp(json_get_str(value), expected) == 0;
+}
+
+static bool json_metric_is(const struct json_value *row, const char *key, double expected,
+                           enum json_type type)
+{
+    const struct json_value *value = json_get(row, key);
+    return value && value->type == type &&
+        (type == JSON_NULL || json_get_real(value) == expected);
+}
+
+static bool aead_json_row_matches(const struct json_value *json, const struct net_lab_aead_row *row)
+{
+    return json && json->type == JSON_OBJ
+        && json_string_is(json, "suite", row->suite)
+        && json_string_is(json, "security_margin", row->security_margin)
+        && json_string_is(json, "keccak_execution_backend", row->keccak_execution_backend)
+        && json_metric_is(json, "payload_bytes", row->payload_bytes, JSON_INT)
+        && json_metric_is(json, "rounds", row->rounds, JSON_INT)
+        && json_metric_is(json, "records_per_payload", row->records_per_payload, JSON_INT)
+        && json_metric_is(json, "wire_overhead_bytes", row->wire_overhead_bytes, JSON_INT)
+        && json_metric_is(json, "seal_mib_s", 0, JSON_REAL)
+        && json_metric_is(json, "open_mib_s", 0, JSON_REAL)
+        && json_metric_is(json, "cycles_per_byte_seal", 0, JSON_NULL)
+        && json_metric_is(json, "cycles_per_byte_open", 0, JSON_NULL);
+}
+
+static int test_aead_suites(void)
+{
+    int failures = 0;
+    struct json_value doc = {0};
+    TEST_CASE("AEAD suites round-trip and reject ciphertext and tag flips with known geometry") {
+        const unsigned payloads[] = {64, 1200, 16383, 65280};
+        const unsigned hash_records[] = {1, 1, 4, 16};
+        const struct {
+            const char *name, *margin;
+            unsigned rounds, overhead;
+        } suites[] = {
+            {"chacha20_poly1305", "baseline", 20, 16},
+            {"shake256_wrap", "full-round", 24, 64},
+            {"turboshake256_wrap", "reduced-round", 12, 64},
+            {"shake256_dgram_aead", "full-round", 24, 24},
+            {"turboshake256_dgram_aead", "reduced-round", 12, 24},
+        };
+        struct net_lab_aead_row rows[NET_LAB_AEAD_ROWS];
+        ASSERT(net_lab_aead(1, false, rows));
+        ASSERT(read_aead_json(&doc, rows));
+        ASSERT_EQ(doc.type, JSON_ARR);
+        ASSERT_EQ(json_size(&doc), NET_LAB_AEAD_ROWS);
+        for (unsigned s = 0; s < NET_LAB_AEAD_SUITES; s++) {
+            for (unsigned p = 0; p < NET_LAB_AEAD_PAYLOADS; p++) {
+                unsigned i = s * NET_LAB_AEAD_PAYLOADS + p;
+                const struct net_lab_aead_row *row = &rows[i];
+                unsigned records = s ? hash_records[p] : 1u;
+                ASSERT_EQ(strcmp(row->suite, suites[s].name), 0);
+                ASSERT_EQ(strcmp(row->security_margin, suites[s].margin), 0);
+                ASSERT_EQ(row->rounds, suites[s].rounds);
+                ASSERT_EQ(row->payload_bytes, payloads[p]);
+                ASSERT_EQ(row->records_per_payload, records);
+                ASSERT_EQ(row->wire_overhead_bytes, records * suites[s].overhead);
+                ASSERT(aead_json_row_matches(json_at(&doc, i), row));
+                ASSERT(json_string_is(json_at(&doc, i), "keccak_backend",
+                                      s ? keccak_simd_active_backend() : NULL));
+                const char *backend = s ? "scalar" : NULL;
+                if (s > 1 && strcmp(keccak_simd_active_backend(), "armsha3-x2") == 0)
+                    backend = "armsha3-x2";
+                ASSERT(json_string_is(json_at(&doc, i), "keccak_execution_backend", backend));
+            }
+        }
+    } TEST_END;
+    json_free(&doc);
     return failures;
 }
 
@@ -194,5 +298,5 @@ int test_net_perf_lab(void)
 {
     return test_scheduler_policies() + test_scheduler_before_signal() + test_scheduler_loss()
            + test_receiver_windows() + test_receiver_cleanup() + test_record_geometry()
-           + test_crypto_timing();
+           + test_crypto_timing() + test_aead_suites();
 }
