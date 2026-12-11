@@ -27,6 +27,7 @@
 #include "config/mesh_tun.h"
 #include "config/mesh_tunnel.h"
 #include "config/mesh_vpn.h"
+#include "../../../engine/composition/src/mesh_receive_ring.h"
 #include "config/runtime.h"
 #include "json/json.h"
 #include "rpc/server.h"
@@ -2458,6 +2459,8 @@ struct relay_loop_capture {
     enum mesh_stream_refusal client_close_reason;
     unsigned dest_closed;
     enum mesh_stream_refusal dest_close_reason;
+    uint64_t client_total, dest_total;
+    uint64_t client_sum, dest_sum;
 };
 
 static bool relay_test_on_deliver(const uint8_t origin_pubkey[32],
@@ -2479,6 +2482,11 @@ static void relay_test_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
     (void)peer_pubkey;
     (void)handle;
     struct relay_loop_capture *c = ctx;
+    uint64_t *total = is_client ? &c->client_total : &c->dest_total;
+    uint64_t *sum = is_client ? &c->client_sum : &c->dest_sum;
+    *total += len;
+    for (size_t i = 0; i < len; i++)
+        *sum += data[i];
     char *dst = is_client ? c->client_rx : c->dest_rx;
     size_t *dlen = is_client ? &c->client_rx_len : &c->dest_rx_len;
     if (*dlen + len < sizeof(c->client_rx)) {
@@ -2537,6 +2545,7 @@ static void relay_loop_release_node(struct p2p_node *n, struct send_segment *q)
 static int run_vpn_relay_splice_tests(void)
 {
     int failures = 0;
+    struct mesh_receive_ring blocked_b[4] = {0};
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_vpn", "relay");
     struct mesh_term_fixture f;
@@ -2687,6 +2696,30 @@ static int run_vpn_relay_splice_tests(void)
             VPN_TEST_PAIRED_AT, VPN_TEST_EXPIRES));
         memset(&cap, 0, sizeof(cap));
 
+        /* Exhaust only B's peer capacity. The splice must release its A
+         * reservation and refuse before any B OPEN can be advertised. */
+        for (size_t i = 0; i < 4u; i++)
+            ASSERT(mesh_receive_ring_reserve(&blocked_b[i], f.status_peer.noise_pub,
+                MESH_BUFFER_TIER_PAIRED, MESH_STREAM_EXTENDED_WINDOW,
+                MESH_STREAM_EXTENDED_WINDOW));
+        uint32_t h_budget = 0;
+        ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.status_peer.noise_pub,
+                                      &h_budget), MESH_STREAM_OK);
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.delivered_count, 0u);
+        ASSERT_EQ(cap.client_closed, 1u);
+        ASSERT_EQ(cap.client_close_reason, MESH_STREAM_REFUSED_UNAVAILABLE);
+        struct mesh_buffer_budget_stats budget_refused;
+        ASSERT(mesh_receive_budget_stats(&budget_refused));
+        ASSERT_EQ(budget_refused.active_leases, 4u);
+        ASSERT_EQ(budget_refused.bulk_reserved_bytes,
+                  (size_t)4u * MESH_STREAM_EXTENDED_WINDOW);
+        for (size_t i = 0; i < 4u; i++)
+            mesh_receive_ring_clear(&blocked_b[i]);
+        memset(&cap, 0, sizeof(cap));
+
         uint32_t h_a = 0;
         ASSERT_EQ(mesh_relay_open_via(f.resp_noise_pub, f.status_peer.noise_pub,
                                       &h_a),
@@ -2743,8 +2776,42 @@ static int run_vpn_relay_splice_tests(void)
         ASSERT(json_get(&res_j, "distcc_worker_admit_busy") != NULL);
         json_free(&res_j);
 
-        /* 4. Graceful teardown closes both halves and reclaims active slot. */
+        /* Sustained small writes exercise both independently backed receive
+         * legs, ring wrap, window growth and final short-write replenishment. */
+        uint8_t bulk[4096];
+        uint64_t bulk_sum = 0;
+        for (size_t i = 0; i < sizeof(bulk); i++) {
+            bulk[i] = (uint8_t)i;
+            bulk_sum += bulk[i];
+        }
+        uint64_t before_a = cap.client_total, before_b = cap.dest_total;
+        uint64_t before_sum_a = cap.client_sum, before_sum_b = cap.dest_sum;
+        struct mesh_buffer_budget_stats budget_live;
+        ASSERT(mesh_receive_budget_stats(&budget_live));
+        size_t initial_reserved = budget_live.bulk_reserved_bytes;
+        for (unsigned i = 0; i < 160u; i++) {
+            ASSERT(mesh_relay_send(h_a, bulk, sizeof(bulk)));
+            ASSERT(mesh_relay_send(cap.delivered_handle, bulk, sizeof(bulk)));
+            relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                           r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                           f.res_status, &mp);
+        }
+        ASSERT(mesh_relay_send(h_a, bulk, 7));
+        ASSERT(mesh_relay_send(cap.delivered_handle, bulk, 7));
+        relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp);
+        ASSERT_EQ(cap.client_total - before_a, UINT64_C(160) * sizeof(bulk) + 7u);
+        ASSERT_EQ(cap.dest_total - before_b, UINT64_C(160) * sizeof(bulk) + 7u);
+        ASSERT_EQ(cap.client_sum - before_sum_a, UINT64_C(160) * bulk_sum + 21u);
+        ASSERT_EQ(cap.dest_sum - before_sum_b, UINT64_C(160) * bulk_sum + 21u);
+        ASSERT(mesh_receive_budget_stats(&budget_live));
+        ASSERT(budget_live.active_leases > 0);
+        ASSERT(budget_live.bulk_reserved_bytes > initial_reserved);
+
+        /* 4. Simultaneous teardown closes both halves and reclaims the slot. */
         ASSERT(mesh_relay_close(h_a));
+        ASSERT(mesh_relay_close(cap.delivered_handle));
         relay_pump_all(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
                        r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
                        f.res_status, &mp);
@@ -2752,6 +2819,9 @@ static int run_vpn_relay_splice_tests(void)
         struct mesh_relay_stats st_end;
         mesh_relay_get_stats(&st_end);
         ASSERT_EQ(st_end.active_sessions, (uint32_t)0);
+        ASSERT(mesh_receive_budget_stats(&budget_live));
+        ASSERT_EQ(budget_live.active_leases, 0u);
+        ASSERT_EQ(budget_live.bulk_reserved_bytes, 0u);
 
         /* 5. ZRLD never re-relays: without on_deliver hook, B refuses
          * delivery and never opens a second splice. */
@@ -2797,6 +2867,8 @@ static int run_vpn_relay_splice_tests(void)
         PASS();
     } _test_next:;
 
+    for (size_t i = 0; i < 4u; i++)
+        mesh_receive_ring_clear(&blocked_b[i]);
     mesh_relay_test_reset();
     mesh_relay_test_bind(NULL);
     mesh_stream_test_reset();

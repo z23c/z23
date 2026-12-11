@@ -21,6 +21,8 @@ bool mesh_stream_feature_pairing(const struct mesh_stream *st,
     if (row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
         service->owner_key_pairing_capability)
         cap = service->owner_key_pairing_capability;
+    if (st->local_initiator && service->outbound_pairing_capability)
+        cap = service->outbound_pairing_capability;
     if (cap == 0)
         cap = MESH_PAIRING_CAP_STATUS_READ;
     return mesh_pairing_allows(row, cap, now) &&

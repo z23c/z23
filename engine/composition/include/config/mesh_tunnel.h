@@ -46,6 +46,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "config/mesh_stream.h"
 #include "platform/socket_compat.h"
 
 struct boot_svc_ctx;
@@ -57,10 +58,9 @@ struct rpc_table;
 /* The allow table's file name inside the datadir. */
 #define MESH_TUNNEL_ALLOW_FILE "mesh_tunnel_allow"
 
-/* One chunk is one DATA frame (32 KiB, well under MESH_STREAM_PAYLOAD_MAX).
- * The per-stream credit window is 4 chunks (128 KiB), doubling WAN BDP
- * pipelining and halving ZSTRM/Noise framing overhead while keeping
- * per-stream pending RAM bounded and well inside MESH_STREAM_INITIAL_WINDOW. */
+/* A socket read fits one DATA frame. Socket output gets a separate quantum. */
+#define MESH_TUNNEL_READ_CHUNK MESH_STREAM_PAYLOAD_MAX
+static_assert(MESH_TUNNEL_READ_CHUNK <= MESH_STREAM_PAYLOAD_MAX);
 #define MESH_TUNNEL_CHUNK (uint32_t)(32u * 1024u)
 #define MESH_TUNNEL_WINDOW (uint32_t)(128u * 1024u)
 #define MESH_TUNNEL_WINDOW_BATCH_MIN (32u * 1024u)

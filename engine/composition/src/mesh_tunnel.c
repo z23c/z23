@@ -398,33 +398,6 @@ void mesh_tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why)
                       (const uint8_t *)token, strlen(token));
 }
 
-static void tunnel_drain_socket(struct mesh_stream *st,
-                                struct mesh_tunnel_session *s)
-{
-    s->bulk_send_paused = mesh_stream_bulk_send_congested_locked(st);
-    if (s->bulk_send_paused)
-        return;
-    uint32_t take = st->send_credit < MESH_TUNNEL_CHUNK
-                        ? st->send_credit : MESH_TUNNEL_CHUNK;
-    uint8_t buf[MESH_TUNNEL_CHUNK];
-    int n = platform_socket_receive(s->sock, buf, take);
-    if (n <= 0) {
-        if (n == 0 || !mesh_tcp_socket_retry_later())
-            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-        return;
-    }
-    bool sent = mesh_stream_send(st, buf, (size_t)n);
-    memory_cleanse(buf, (size_t)n);
-    if (!sent) {
-        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
-        return;
-    }
-    s->bytes_to_peer += (uint64_t)n;
-    s->last_byte_unix = mesh_tunnel_now_unix();
-    if (st->send_credit == 0)
-        mesh_stream_arm_credit_wake(st, 1u);
-}
-
 /* A service-level refusal, with its token written into the reply the CLOSE
  * carries, so the far side reads the name of the thing that was protected
  * rather than a bare verdict. */
@@ -577,13 +550,13 @@ static void tunnel_dispatch_socket(struct mesh_stream *st,
     if (ready & POLLHUP) {
         s->read_hangup = true;
         if (st->send_credit)
-            tunnel_drain_socket(st, s);
+            mesh_tunnel_drain_socket(st, s);
         return;
     }
     if (ready & PLATFORM_SOCKET_POLL_WRITE)
         mesh_tunnel_write_ready(st, s);
     if (st->used && !st->ended && st->send_credit && (ready & PLATFORM_SOCKET_POLL_READ))
-        tunnel_drain_socket(st, s);
+        mesh_tunnel_drain_socket(st, s);
 }
 
 /* The closed set of names a stream end can carry. A service CLOSE whose

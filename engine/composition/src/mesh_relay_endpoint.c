@@ -9,10 +9,8 @@
 #include "config/mesh_relay.h"
 #include "mesh_relay_internal.h"
 
-#include "base/cleanse.h"
-#include "base/safe_alloc.h"
+#include "platform/time_compat.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 struct relay_service_entry {
@@ -34,9 +32,12 @@ struct relay_endpoint_slot {
     uint8_t magic_buf[MESH_RELAY_SERVICE_MAGIC_LEN];
     uint8_t magic_len;
     struct mesh_relay_hooks hooks;
-    uint8_t *tx_buf;
-    size_t tx_len;
-    uint32_t rx_grant;
+    struct mesh_receive_ring transmit;
+    struct mesh_receive_ring initial_receive;
+    struct mesh_receive_credit credit;
+    uint32_t receive_capacity;
+    uint32_t delivered_unconsumed;
+    int64_t credit_due_ms;
 };
 
 static struct relay_endpoint_slot g_endpoints[RELAY_ENDPOINTS_MAX];
@@ -121,9 +122,19 @@ static size_t relay_find_free_ep_locked(void)
     return RELAY_ENDPOINTS_MAX;
 }
 
+bool relay_ep_uses_pairing(size_t idx, uint32_t gen)
+{
+    relay_lock();
+    const struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+    bool paired = ep && ep->transmit.lease.tier == MESH_BUFFER_TIER_PAIRED;
+    relay_unlock();
+    return paired;
+}
+
 static void relay_ep_free_locked(struct relay_endpoint_slot *ep)
 {
-    free(ep->tx_buf);
+    mesh_receive_ring_clear(&ep->transmit);
+    mesh_receive_ring_clear(&ep->initial_receive);
     memset(ep, 0, sizeof(*ep));
 }
 
@@ -141,7 +152,7 @@ static enum mesh_stream_refusal relay_validate_deliver_open(
 {
     if (mesh_relay_decode_deliver(payload, len, origin_pub) != MESH_RELAY_OK ||
         mesh_relay_check_pair(st->peer_static, origin_pub) != MESH_RELAY_OK ||
-        st->recv_credit > MESH_RELAY_BUF_CAP)
+        st->recv_credit > MESH_STREAM_INITIAL_WINDOW)
         return MESH_STREAM_REFUSED_MALFORMED;
     uint8_t local_pub[32];
     if (!relay_local_pubkey(local_pub))
@@ -155,7 +166,9 @@ static enum mesh_stream_refusal relay_validate_deliver_open(
 }
 
 static size_t relay_ep_claim_slot_locked(const uint8_t peer_pub[32],
-                                         bool is_client, uint8_t *tx_buf,
+                                         const uint8_t relay_pub[32],
+                                         bool is_client, uint32_t initial_window,
+                                         enum mesh_buffer_tier tier,
                                          uint32_t *handle_out)
 {
     size_t idx = relay_find_free_ep_locked();
@@ -165,15 +178,56 @@ static size_t relay_ep_claim_slot_locked(const uint8_t peer_pub[32],
     if (handle == 0)
         return RELAY_ENDPOINTS_MAX;
     struct relay_endpoint_slot *ep = &g_endpoints[idx];
-    memset(ep, 0, sizeof(*ep));
+    if (!mesh_receive_ring_reserve(&ep->transmit, relay_pub, tier,
+                                   MESH_RELAY_BUF_CAP, MESH_RELAY_BUF_CAP) ||
+        !mesh_receive_ring_reserve(&ep->initial_receive, relay_pub, tier,
+                                   initial_window, initial_window)) {
+        relay_ep_free_locked(ep);
+        return RELAY_ENDPOINTS_MAX;
+    }
     ep->used = true;
     ep->live = true;
     ep->is_client = is_client;
     ep->handle = handle;
     memcpy(ep->peer_pub, peer_pub, 32);
-    ep->tx_buf = tx_buf;
+    memcpy(ep->relay_pub, relay_pub, 32);
+    ep->credit.target = initial_window;
+    ep->receive_capacity = initial_window;
     *handle_out = handle;
     return idx;
+}
+
+/* Move the initial reservation with the ring and call the service outside
+ * relay_lock, since it may enter its own component lock. */
+static bool relay_ep_adopt_receive(size_t idx, uint32_t handle,
+                                   const struct mesh_relay_hooks *hooks)
+{
+    if (!hooks->on_receive_capacity)
+        return true;
+    struct mesh_receive_ring initial = {0};
+    relay_lock();
+    struct relay_endpoint_slot *ep = &g_endpoints[idx];
+    uint32_t expected = ep->receive_capacity;
+    uint8_t relay_pub[32];
+    memcpy(relay_pub, ep->relay_pub, sizeof(relay_pub));
+    bool is_client = ep->is_client;
+    bool moved = ep->used && ep->handle == handle &&
+                 mesh_receive_ring_move(&ep->initial_receive, &initial);
+    relay_unlock();
+    if (!moved)
+        return false;
+    uint32_t adopted = hooks->on_receive_capacity(handle, relay_pub, &initial,
+                                                   is_client, hooks->ctx);
+    mesh_receive_ring_clear(&initial);
+    return adopted == expected;
+}
+
+static void relay_ep_cancel(size_t idx, uint32_t handle)
+{
+    relay_lock();
+    if (g_endpoints[idx].used && g_endpoints[idx].handle == handle)
+        relay_ep_free_locked(&g_endpoints[idx]);
+    relay_unlock();
 }
 
 enum mesh_stream_refusal relay_ep_accept_deliver(struct mesh_stream *st,
@@ -194,15 +248,12 @@ enum mesh_stream_refusal relay_ep_accept_deliver(struct mesh_stream *st,
     if (!legacy && !has_svcs)
         return MESH_STREAM_REFUSED_UNAVAILABLE;
 
-    uint8_t *tx_buf = zcl_malloc(MESH_RELAY_BUF_CAP, "mesh_relay_ep_tx");
-    if (!tx_buf)
-        return MESH_STREAM_REFUSED_UNAVAILABLE;
-
     uint32_t handle = 0;
     relay_lock();
-    size_t idx = relay_ep_claim_slot_locked(origin_pub, false, tx_buf, &handle);
+    size_t idx = relay_ep_claim_slot_locked(origin_pub, st->peer_static, false,
+                                            st->recv_credit,
+                                            MESH_BUFFER_TIER_PAIRED, &handle);
     if (idx < RELAY_ENDPOINTS_MAX) {
-        memcpy(g_endpoints[idx].relay_pub, st->peer_static, 32);
         if (legacy) {
             g_endpoints[idx].hooks = hooks;
             g_endpoints[idx].hooks_bound = true;
@@ -213,18 +264,20 @@ enum mesh_stream_refusal relay_ep_accept_deliver(struct mesh_stream *st,
             ? relay_make_tag(RELAY_ROLE_DELIVERED, idx, handle & 0xfffffu)
             : NULL;
     relay_unlock();
-    if (idx == RELAY_ENDPOINTS_MAX) {
-        free(tx_buf);
+    if (idx == RELAY_ENDPOINTS_MAX)
         return MESH_STREAM_REFUSED_CAP;
-    }
 
     if (legacy &&
         !hooks.on_deliver(origin_pub, st->peer_static, handle, hooks.ctx)) {
-        relay_lock();
-        if (g_endpoints[idx].used && g_endpoints[idx].handle == handle)
-            relay_ep_free_locked(&g_endpoints[idx]);
-        relay_unlock();
+        relay_ep_cancel(idx, handle);
         return MESH_STREAM_CLOSED_BY_SERVICE;
+    }
+    if (legacy && !relay_ep_adopt_receive(idx, handle, &hooks)) {
+        relay_ep_cancel(idx, handle);
+        if (hooks.on_close)
+            hooks.on_close(origin_pub, handle, MESH_STREAM_REFUSED_CAP,
+                           false, hooks.ctx);
+        return MESH_STREAM_REFUSED_CAP;
     }
     st->service_state = tag;
     return MESH_STREAM_OK;
@@ -274,7 +327,7 @@ static void relay_ep_demux_step_locked(size_t idx, uint32_t gen,
 
 static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
                                 uint32_t gen, const uint8_t *payload,
-                                size_t len, size_t *credit)
+                                size_t len)
 {
     struct relay_demux_bind_out b;
     relay_lock();
@@ -289,16 +342,16 @@ static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
         return true;
     if (b.hooks.on_deliver &&
         !b.hooks.on_deliver(b.peer_pub, b.relay_pub, b.handle, b.hooks.ctx)) {
-        relay_lock();
-        struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
-        if (ep && ep->handle == b.handle)
-            relay_ep_free_locked(ep);
-        relay_unlock();
+        relay_ep_cancel(idx, b.handle);
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return false;
     }
+    if (!relay_ep_adopt_receive(idx, b.handle, &b.hooks)) {
+        mesh_stream_close(st, MESH_STREAM_REFUSED_CAP, NULL, 0);
+        return false;
+    }
     if (b.hooks.defer_rx_credit)
-        *credit = b.take;
+        mesh_relay_endpoint_grant_rx(b.handle, sizeof(b.magic_copy));
     if (b.hooks.on_data) {
         b.hooks.on_data(b.peer_pub, b.handle, b.magic_copy,
                         sizeof(b.magic_copy), false, b.hooks.ctx);
@@ -309,10 +362,70 @@ static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
     return true;
 }
 
-static void relay_ep_flush_rx_grant(struct mesh_stream *st, uint32_t grant)
+static bool relay_ep_flush_rx_grant(struct mesh_stream *st, uint32_t grant)
 {
-    if (grant > 0 && !st->ended && !mesh_stream_grant(st, grant))
-        mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
+    if (mesh_stream_grant(st, grant))
+        return true;
+    mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
+    return false;
+}
+
+static void relay_ep_flush_credit(struct mesh_stream *st, size_t idx,
+                                   uint32_t gen, bool flush_remainder)
+{
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+    if (!ep || !ep->live || ep->close_requested) {
+        relay_unlock();
+        return;
+    }
+    struct mesh_receive_credit credit = ep->credit;
+    uint32_t capacity = ep->receive_capacity;
+    bool remainder_due = flush_remainder ||
+                         platform_time_monotonic_ms() >= ep->credit_due_ms;
+    struct mesh_relay_hooks hooks = ep->hooks;
+    bool grow = ep->hooks_bound && hooks.on_receive_capacity &&
+        mesh_receive_credit_wants_growth(&credit, st, capacity);
+    uint32_t handle = ep->handle;
+    bool is_client = ep->is_client;
+    relay_unlock();
+
+    if (grow) {
+        uint32_t backed = hooks.on_receive_capacity(handle, st->peer_static,
+                                                      NULL, is_client, hooks.ctx);
+        if (backed > capacity)
+            capacity = backed;
+    }
+    uint32_t pending = credit.pending;
+    if (!mesh_receive_credit_flush(&credit, st, capacity, remainder_due,
+                                   relay_ep_flush_rx_grant))
+        return;
+
+    /* A socket write can add consumption concurrently. Subtract only the
+     * credit that this turn queued. */
+    relay_lock();
+    ep->receive_capacity = capacity;
+    ep->credit.target = credit.target;
+    ep->credit.growth_at = credit.growth_at;
+    ep->credit.pending -= pending - credit.pending;
+    if (!ep->credit.pending)
+        ep->credit_due_ms = 0;
+    relay_unlock();
+}
+
+static void relay_ep_complete_delivery(struct mesh_stream *st, size_t idx,
+                                       uint32_t gen)
+{
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+    bool implicit = ep && (ep->hooks_bound || ep->is_client) &&
+                    !ep->hooks.defer_rx_credit;
+    if (implicit) {
+        mesh_receive_credit_consume(&ep->credit, ep->delivered_unconsumed);
+        ep->delivered_unconsumed = 0;
+    }
+    relay_unlock();
+    relay_ep_flush_credit(st, idx, gen, implicit);
 }
 
 void relay_ep_on_data(struct mesh_stream *st, size_t idx, uint32_t gen,
@@ -330,6 +443,7 @@ void relay_ep_on_data(struct mesh_stream *st, size_t idx, uint32_t gen,
     struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
     if (ep && ep->live) {
         found = true;
+        ep->delivered_unconsumed += (uint32_t)len;
         if (!ep->hooks_bound && !ep->is_client) {
             need_demux = true;
         } else {
@@ -345,17 +459,14 @@ void relay_ep_on_data(struct mesh_stream *st, size_t idx, uint32_t gen,
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return;
     }
-    size_t credit = len;
     if (need_demux) {
-        if (!relay_ep_demux_bind(st, idx, gen, payload, len, &credit))
+        if (!relay_ep_demux_bind(st, idx, gen, payload, len))
             return;
     } else if (hooks.on_data) {
-        if (hooks.defer_rx_credit)
-            credit = 0;
         hooks.on_data(peer_pub, handle, payload, len, is_client, hooks.ctx);
     }
-    if (credit > 0 && credit <= UINT32_MAX)
-        relay_ep_flush_rx_grant(st, (uint32_t)credit);
+    if (st->used && !st->ended)
+        relay_ep_complete_delivery(st, idx, gen);
 }
 
 static size_t relay_ep_prepare_tick_locked(struct relay_endpoint_slot *ep,
@@ -364,15 +475,15 @@ static size_t relay_ep_prepare_tick_locked(struct relay_endpoint_slot *ep,
                                            bool *close_now)
 {
     size_t send_n = 0;
-    if (ep->tx_len > 0 && send_credit > 0) {
-        send_n = ep->tx_len;
+    if (ep->transmit.length > 0 && send_credit > 0) {
+        send_n = mesh_receive_ring_span(&ep->transmit);
         if (send_n > send_credit)
             send_n = send_credit;
         if (send_n > MESH_RELAY_DATA_MAX)
             send_n = MESH_RELAY_DATA_MAX;
-        memcpy(chunk, ep->tx_buf, send_n);
+        memcpy(chunk, ep->transmit.data + ep->transmit.offset, send_n);
     }
-    if (ep->close_requested && ep->tx_len == send_n)
+    if (ep->close_requested && ep->transmit.length == send_n)
         *close_now = true;
     return send_n;
 }
@@ -421,12 +532,8 @@ static bool relay_ep_tick_one(struct mesh_stream *st, size_t idx, uint32_t gen,
             *sent_any_out = true;
             relay_lock();
             ep = relay_find_ep_by_tag_locked(idx, gen);
-            if (ep && ep->tx_len >= send_n) {
-                size_t rem = ep->tx_len - send_n;
-                if (rem > 0)
-                    memmove(ep->tx_buf, ep->tx_buf + send_n, rem);
-                ep->tx_len = rem;
-            }
+            if (ep)
+                mesh_receive_ring_consume(&ep->transmit, (uint32_t)send_n);
             relay_unlock();
         } else {
             close_now = false;
@@ -446,7 +553,7 @@ static void relay_ep_check_tx(size_t idx, uint32_t gen)
     uint32_t handle = 0;
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
-    if (ep && ep->live && ep->hooks_bound && ep->tx_len) {
+    if (ep && ep->live && ep->hooks_bound && ep->transmit.length) {
         check = ep->hooks.check_tx;
         ctx = ep->hooks.ctx;
         handle = ep->handle;
@@ -454,6 +561,17 @@ static void relay_ep_check_tx(size_t idx, uint32_t gen)
     relay_unlock();
     if (check && !check(handle, ctx))
         (void)mesh_relay_abort(handle);
+}
+
+static void relay_ep_rearm_tx(struct mesh_stream *st, size_t idx, uint32_t gen)
+{
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+    size_t rem_tx = ep && ep->live ? ep->transmit.length : 0;
+    if (rem_tx > 0 && st->send_credit > 0)
+        relay_mark_need_tick_locked();
+    relay_unlock();
+    mesh_stream_arm_credit_wake(st, (rem_tx > 0 && st->send_credit == 0) ? 1u : 0u);
 }
 
 void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
@@ -479,6 +597,8 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
     }
     if (on_tx_ready)
         on_tx_ready(tx_handle, tx_is_client, tx_ctx);
+    if (!st->used || st->ended)
+        return;
     if (close_now) {
         relay_lock();
         struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
@@ -489,21 +609,8 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
         return;
     }
 
-    relay_lock();
-    struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
-    size_t rem_tx = 0;
-    uint32_t grant = 0;
-    if (ep && ep->live) {
-        rem_tx = ep->tx_len;
-        grant = ep->rx_grant;
-        ep->rx_grant = 0;
-    }
-    if (rem_tx > 0 && st->send_credit > 0)
-        relay_mark_need_tick_locked();
-    relay_unlock();
-
-    relay_ep_flush_rx_grant(st, grant);
-    mesh_stream_arm_credit_wake(st, (rem_tx > 0 && st->send_credit == 0) ? 1u : 0u);
+    relay_ep_rearm_tx(st, idx, gen);
+    relay_ep_flush_credit(st, idx, gen, false);
 }
 
 void relay_ep_on_close(struct mesh_stream *st, size_t idx, uint32_t gen,
@@ -560,38 +667,37 @@ static enum mesh_stream_refusal relay_open_via_impl(
     uint8_t wire[MESH_RELAY_OPEN_LEN];
     if (mesh_relay_encode_open(target_pubkey, wire) != MESH_RELAY_OK)
         return MESH_STREAM_REFUSED_MALFORMED;
-    uint8_t *tx_buf = zcl_malloc(MESH_RELAY_BUF_CAP, "mesh_relay_cli_tx");
-    if (!tx_buf)
-        return MESH_STREAM_REFUSED_UNAVAILABLE;
-
+    struct mesh_relay_hooks hooks = {0};
+    enum mesh_buffer_tier tier = relay_peer_is_paired(relay_pubkey)
+        ? MESH_BUFFER_TIER_PAIRED : MESH_BUFFER_TIER_UNPAIRED;
     uint32_t handle = 0;
     relay_lock();
-    size_t idx =
-        relay_ep_claim_slot_locked(target_pubkey, true, tx_buf, &handle);
-    if (idx < RELAY_ENDPOINTS_MAX && bound_hooks) {
-        g_endpoints[idx].hooks = *bound_hooks;
-        g_endpoints[idx].hooks_bound = true;
-    }
-    void *tag = (idx < RELAY_ENDPOINTS_MAX)
-                    ? relay_make_tag(RELAY_ROLE_CLIENT, idx, handle & 0xfffffu)
-                    : NULL;
-    relay_unlock();
+    size_t idx = relay_ep_claim_slot_locked(target_pubkey, relay_pubkey, true,
+                                            MESH_RELAY_WINDOW, tier, &handle);
     if (idx == RELAY_ENDPOINTS_MAX) {
-        free(tx_buf);
+        relay_unlock();
+        return MESH_STREAM_REFUSED_CAP;
+    }
+    hooks = bound_hooks ? *bound_hooks : g_hooks;
+    g_endpoints[idx].hooks = hooks;
+    g_endpoints[idx].hooks_bound = bound_hooks || hooks.on_receive_capacity;
+    relay_unlock();
+    if (!relay_ep_adopt_receive(idx, handle, &hooks)) {
+        relay_ep_cancel(idx, handle);
         return MESH_STREAM_REFUSED_CAP;
     }
 
     /* Publish handle before opening so synchronous callbacks observe it. */
     *handle_out = handle;
+    void *tag = relay_make_tag(RELAY_ROLE_CLIENT, idx, handle & 0xfffffu);
     uint64_t sid = 0;
     enum mesh_stream_refusal rc =
         relay_open_stream(relay_pubkey, wire, tag, &sid);
     if (rc != MESH_STREAM_OK) {
         *handle_out = 0;
-        relay_lock();
-        if (g_endpoints[idx].used && g_endpoints[idx].handle == handle)
-            relay_ep_free_locked(&g_endpoints[idx]);
-        relay_unlock();
+        relay_ep_cancel(idx, handle);
+        if (hooks.on_receive_capacity && hooks.on_close)
+            hooks.on_close(target_pubkey, handle, rc, true, hooks.ctx);
         return rc;
     }
     return MESH_STREAM_OK;
@@ -638,16 +744,38 @@ bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len)
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
     if (ep && ep->live && !ep->close_requested &&
-        len <= MESH_RELAY_BUF_CAP - ep->tx_len) {
-        if (len > 0) {
-            memcpy(ep->tx_buf + ep->tx_len, data, len);
-            ep->tx_len += len;
-        }
+        mesh_receive_ring_append(&ep->transmit, data, len)) {
         relay_mark_need_tick_locked();
         ok = true;
     }
     relay_unlock();
     return ok;
+}
+
+void mesh_relay_endpoint_grant_rx(uint32_t handle, uint32_t bytes)
+{
+    if (!bytes)
+        return;
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
+    bool ok = ep && ep->live && ep->hooks_bound &&
+              ep->hooks.defer_rx_credit && bytes <= ep->delivered_unconsumed;
+    if (ok) {
+        ep->delivered_unconsumed -= bytes;
+        if (!ep->credit.pending)
+            ep->credit_due_ms = platform_time_monotonic_ms() +
+                                MESH_RECEIVE_CREDIT_DELAY_MS;
+        mesh_receive_credit_consume(&ep->credit, bytes);
+        if (ep->credit.pending == bytes ||
+            ep->credit.pending >= 32u * 1024u)
+            relay_mark_need_tick_locked();
+    }
+    relay_unlock();
+}
+
+void mesh_relay_grant(uint32_t handle, uint32_t bytes)
+{
+    mesh_relay_endpoint_grant_rx(handle, bytes);
 }
 
 size_t mesh_relay_tx_room(uint32_t handle)
@@ -657,25 +785,10 @@ size_t mesh_relay_tx_room(uint32_t handle)
     size_t room = 0;
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
-    if (ep && ep->live && !ep->close_requested &&
-        ep->tx_len < MESH_RELAY_BUF_CAP)
-        room = MESH_RELAY_BUF_CAP - ep->tx_len;
+    if (ep && ep->live && !ep->close_requested)
+        room = ep->transmit.capacity - ep->transmit.length;
     relay_unlock();
     return room;
-}
-
-void mesh_relay_grant(uint32_t handle, uint32_t credit)
-{
-    if (credit == 0)
-        return;
-    relay_lock();
-    struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
-    if (ep && ep->live && ep->hooks_bound && ep->hooks.defer_rx_credit &&
-        credit <= MESH_RELAY_WINDOW - ep->rx_grant) {
-        ep->rx_grant += credit;
-        relay_mark_need_tick_locked();
-    }
-    relay_unlock();
 }
 
 static bool relay_ep_request_close(uint32_t handle, bool abort)
@@ -689,9 +802,7 @@ static bool relay_ep_request_close(uint32_t handle, bool abort)
         ep->close_requested = true;
         if (abort && !ep->abort_requested) {
             ep->abort_requested = true;
-            memory_cleanse(ep->tx_buf, MESH_RELAY_BUF_CAP);
-            ep->tx_len = 0;
-            ep->rx_grant = 0;
+            mesh_receive_ring_clear(&ep->transmit);
         }
         relay_mark_need_tick_locked();
         ok = true;
@@ -708,6 +819,29 @@ bool mesh_relay_close(uint32_t handle)
 bool mesh_relay_abort(uint32_t handle)
 {
     return relay_ep_request_close(handle, true);
+}
+
+static bool relay_shutdown_endpoint_stream(struct mesh_stream *st, void *ctx)
+{
+    if (!st->ended && st->service_state == ctx) {
+        mesh_stream_close(st, MESH_STREAM_ENDED_SHUTDOWN, NULL, 0);
+        return false;
+    }
+    return true;
+}
+
+void mesh_relay_endpoint_shutdown(uint32_t handle)
+{
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
+    void *tag = ep ? relay_make_tag(ep->is_client ? RELAY_ROLE_CLIENT :
+                                    RELAY_ROLE_DELIVERED,
+                                    (size_t)(ep - g_endpoints),
+                                    handle & 0xfffffu) : NULL;
+    relay_unlock();
+    if (tag)
+        mesh_stream_visit(MESH_RELAY_SERVICE_NAME, relay_shutdown_endpoint_stream,
+                          tag);
 }
 
 void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks)

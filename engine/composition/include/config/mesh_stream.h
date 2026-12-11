@@ -238,7 +238,7 @@ struct mesh_stream_service {
     void *ctx;
     /* After a successful queued OPEN, under the stream lock; no store I/O. */
     void (*on_local_open)(struct mesh_stream *st);
-    /* Optional different local grant for the paired quota on outbound OPENs. */
+    /* Optional different local grant for outbound pairing and feature probes. */
     uint64_t outbound_pairing_capability;
     enum mesh_stream_priority priority;
     /* Bulk services may opt in once their receive capacity backs all credit. */

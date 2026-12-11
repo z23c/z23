@@ -1052,6 +1052,8 @@ ZCL_TEST_GROUP(mesh_terminal_client)
 ZCL_TEST_GROUP(mesh_terminal_hub)
 /* multiplexed streams: frames, credit, per-peer cap, named refusals */
 ZCL_TEST_GROUP(mesh_stream)
+/* relay receive budget, ring wrap, lease transfer and splice drain deadline */
+ZCL_TEST_GROUP(mesh_relay)
 /* mesh tunnels: the two admission gates, bytes both ways, back-pressure */
 ZCL_TEST_GROUP(mesh_tunnel)
 /* fleet-vs-fleet wire: the five game frames, order, identity, overflow */

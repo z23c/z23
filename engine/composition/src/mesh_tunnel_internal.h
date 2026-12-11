@@ -89,6 +89,8 @@ enum mesh_tunnel_refusal mesh_tunnel_admit_inbound(
 bool mesh_tunnel_recheck_inbound(const uint8_t peer_static[32],
                                  const char *peer_id, uint16_t port);
 void mesh_tunnel_note_stream_opened(void);
+void mesh_tunnel_drain_socket(struct mesh_stream *st,
+                              struct mesh_tunnel_session *s);
 
 /* 1-hop relay tunnel lifecycle and fallback open (mesh_tunnel_relay.c). */
 void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc);

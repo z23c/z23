@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_relay.c", CAP_FS_WRITE, "Authenticated 1-hop Mesh VPN NAT-traversal relay splice service: logs allocation failures to stderr via zcl_malloc and splices paired peer streams with bounded backpressure")
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_relay.c", CAP_NONE, "Splices authenticated relay streams with bounded backpressure through the shared buffer authority")

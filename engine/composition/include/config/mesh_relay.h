@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 struct boot_svc_ctx;
+struct mesh_receive_ring;
 
 #define MESH_RELAY_BUF_CAP MESH_RELAY_WINDOW
 #define MESH_RELAY_SERVICE_MAGIC_LEN 4u
@@ -33,8 +34,8 @@ struct mesh_relay_stats {
 /* Optional endpoint callbacks for local termination of relayed streams
  * (inbound "ZRLD" deliveries and outbound "ZRL1" client streams opened via
  * mesh_relay_open_via). Each endpoint stream receives a globally unique
- * non-zero `handle` (unlike per-peer mesh_stream ids). Callbacks run under
- * the mesh_stream lane lock; they may call mesh_relay_send() /
+ * non-zero `handle` (unlike per-peer mesh_stream ids). Stream callbacks run
+ * under the mesh_stream lane lock; they may call mesh_relay_send() /
  * mesh_relay_close() but must not call mesh_stream_open() or
  * mesh_stream_visit(). */
 typedef bool (*mesh_relay_on_deliver_fn)(const uint8_t origin_pubkey[32],
@@ -59,9 +60,16 @@ struct mesh_relay_hooks {
     /* Revalidate endpoint authority before a queued transmit burst. */
     mesh_relay_check_tx_fn check_tx;
     void *ctx;
-    /* Registered services can return credit explicitly as data is consumed. The relay
-     * credits the inbound demux magic itself, even though on_data sees it. */
+    /* Return credit explicitly for consumed data. The relay credits the
+     * inbound demux magic itself, even though on_data sees it. */
     bool defer_rx_credit;
+    /* Adopt a pre-reserved initial ring
+     * when nonnull, or try to grow the adopted ring when null. Return the
+     * backed capacity, or zero when the endpoint is unavailable. Initial
+     * outbound adoption runs before OPEN, outside the stream lane lock. */
+    uint32_t (*on_receive_capacity)(uint32_t handle, const uint8_t peer_static[32],
+                                    struct mesh_receive_ring *initial,
+                                    bool is_client, void *ctx);
 };
 
 /* Wire and tear down the "rel" mesh_stream service (gated by
@@ -112,13 +120,14 @@ enum mesh_stream_refusal mesh_relay_open_via(const uint8_t relay_pubkey[32],
  * both endpoint callbacks and external threads; drained on the stream pump. */
 bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len);
 
+/* Return credit for delivered bytes consumed by a deferred-credit endpoint.
+ * Safe from callbacks and socket workers. The stream pump sends the WINDOW. */
+void mesh_relay_endpoint_grant_rx(uint32_t handle, uint32_t bytes);
+void mesh_relay_grant(uint32_t handle, uint32_t bytes);
+
 /* Available TX buffer space (bytes) on a live relayed endpoint stream, or 0
  * when backpressured / closed. Safe outside g_relay_lock. */
 size_t mesh_relay_tx_room(uint32_t handle);
-
-/* Return credit for consumed bytes on a deferred-credit endpoint. Safe from
- * callbacks and socket workers. The stream pump sends the WINDOW frame. */
-void mesh_relay_grant(uint32_t handle, uint32_t credit);
 
 /* Request graceful close of a local endpoint or client relayed stream. */
 bool mesh_relay_close(uint32_t handle);

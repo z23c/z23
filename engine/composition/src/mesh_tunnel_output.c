@@ -2,7 +2,9 @@
  * purpose: Nonblocking TCP output and bounded draining after peer CLOSE. */
 
 #include "mesh_tunnel_internal.h"
+#include "mesh_stream_internal.h"
 #include "mesh_tcp_poll.h"
+#include "mesh_receive_ring.h"
 
 #include "base/cleanse.h"
 #include "base/safe_alloc.h"
@@ -18,7 +20,10 @@
 static _Atomic unsigned g_sessions;
 static struct mesh_tunnel_session *g_drains;
 static struct mesh_buffer_budget g_receive_budget;
-static bool g_receive_enabled;
+static size_t g_receive_users;
+static bool g_tunnel_budget_user;
+static zcl_mutex_t g_receive_lock;
+static zcl_once_t g_receive_once = ZCL_ONCE_INIT;
 static struct {
     uint8_t noise_static[32];
     size_t sessions;
@@ -26,112 +31,284 @@ static struct {
 
 static_assert(MESH_STREAM_EXTENDED_WINDOW == MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX);
 
-static void tunnel_budget_reclaim_locked(void)
+static void receive_lock_init(void) { zcl_mutex_init(&g_receive_lock); }
+static void receive_lock(void)
+{
+    (void)zcl_once_call(&g_receive_once, receive_lock_init);
+    zcl_mutex_lock(&g_receive_lock);
+}
+static void receive_reclaim_locked(void)
 {
     struct mesh_buffer_budget_stats stats = {0};
-    if (!g_receive_enabled &&
+    if (!g_receive_users && g_receive_budget.self &&
         zcl_result_is_ok(mesh_buffer_budget_stats(&g_receive_budget, &stats)) &&
-        stats.active_leases == 0)
+        !stats.active_leases)
         mesh_buffer_budget_destroy(&g_receive_budget);
 }
-
+bool mesh_receive_budget_start(const struct mesh_buffer_budget_config *config)
+{
+    receive_lock();
+    bool ok = g_receive_budget.self || zcl_result_is_ok(
+        mesh_buffer_budget_init(&g_receive_budget, config));
+    if (ok)
+        g_receive_users++;
+    zcl_mutex_unlock(&g_receive_lock);
+    return ok;
+}
+void mesh_receive_budget_stop(void)
+{
+    receive_lock();
+    if (g_receive_users)
+        g_receive_users--;
+    receive_reclaim_locked();
+    zcl_mutex_unlock(&g_receive_lock);
+}
+bool mesh_receive_budget_stats(struct mesh_buffer_budget_stats *out)
+{
+    if (!out)
+        return false;
+    receive_lock();
+    *out = (struct mesh_buffer_budget_stats){0};
+    bool ok = !g_receive_budget.self || zcl_result_is_ok(
+        mesh_buffer_budget_stats(&g_receive_budget, out));
+    zcl_mutex_unlock(&g_receive_lock);
+    return ok;
+}
 bool mesh_tunnel_budget_start_locked(const struct mesh_buffer_budget_config *config)
 {
-    if (g_receive_enabled)
-        return true;
-    g_receive_enabled = zcl_result_is_ok(mesh_buffer_budget_init(&g_receive_budget,
-                                                                 config));
-    return g_receive_enabled;
+    if (!g_tunnel_budget_user)
+        g_tunnel_budget_user = mesh_receive_budget_start(config);
+    return g_tunnel_budget_user;
 }
-
 void mesh_tunnel_budget_stop_locked(void)
 {
-    g_receive_enabled = false;
-    tunnel_budget_reclaim_locked();
+    if (g_tunnel_budget_user) {
+        g_tunnel_budget_user = false;
+        mesh_receive_budget_stop();
+    }
 }
 
-/* Slot IDs remain unique and stable until the last stream or drain releases
- * its lease. Match the entire authenticated public key before reusing an ID. */
-static uint64_t tunnel_budget_peer_id(const uint8_t peer_static[32])
+/* Full authenticated keys own IDs until the last lease releases them. */
+static uint64_t receive_peer_id(const uint8_t peer[32])
 {
     uint64_t free_id = 0;
     for (size_t i = 0; i < MESH_BUFFER_BUDGET_PEERS_MAX; i++) {
         if (!g_receive_peers[i].sessions) {
             if (!free_id)
                 free_id = i + 1u;
-        } else if (memcmp(g_receive_peers[i].noise_static, peer_static, 32) == 0) {
+        } else if (memcmp(g_receive_peers[i].noise_static, peer, 32) == 0) {
             return i + 1u;
         }
     }
     return free_id;
 }
 
+static void receive_replace_buffer(uint8_t *ring, uint8_t *old,
+    uint32_t capacity, uint32_t added, uint32_t *offset, uint32_t length)
+{
+    if (!old)
+        return;
+    uint32_t tail = capacity - *offset;
+    uint32_t span = length < tail ? length : tail;
+    uint32_t old_offset = *offset;
+    if (length > tail)
+        *offset += added;
+    memcpy(ring + *offset, old + old_offset, span);
+    memcpy(ring, old, length - span);
+    /* Growth must also wipe the old allocation, which can hold plaintext. */
+    memory_cleanse(old, capacity);
+    free(old);
+}
+
+static bool receive_reserve(struct mesh_buffer_lease *lease, uint8_t **data,
+    uint32_t *capacity, uint32_t *offset, uint32_t length,
+    const uint8_t peer[32], enum mesh_buffer_tier tier,
+    uint32_t minimum, uint32_t desired, const char *allocation_label)
+{
+    if (!peer || !minimum || desired > MESH_STREAM_EXTENDED_WINDOW - *capacity)
+        return false;
+    receive_lock();
+    uint64_t id = receive_peer_id(peer);
+    size_t granted = 0;
+    bool fresh = !lease->active;
+    bool ok = g_receive_users && id && zcl_result_is_ok(mesh_buffer_budget_reserve(
+        &g_receive_budget, lease, id, MESH_BUFFER_CLASS_BULK, tier,
+        minimum, desired, &granted));
+    uint8_t *ring = ok ? zcl_malloc(*capacity + granted, allocation_label) : NULL;
+    if (ok && !ring)
+        (void)mesh_buffer_budget_release(&g_receive_budget, lease, granted);
+    if (ring) {
+        receive_replace_buffer(ring, *data, *capacity, (uint32_t)granted,
+                               offset, length);
+        *data = ring;
+        *capacity += (uint32_t)granted;
+        if (fresh) {
+            memcpy(g_receive_peers[id - 1u].noise_static, peer, 32);
+            g_receive_peers[id - 1u].sessions++;
+        }
+    }
+    zcl_mutex_unlock(&g_receive_lock);
+    return ring != NULL;
+}
+static bool receive_release_locked(struct mesh_buffer_lease *lease)
+{
+    if (!lease->active)
+        return true;
+    uint64_t id = lease->peer_id;
+    if (!zcl_result_is_ok(mesh_buffer_budget_release_all(&g_receive_budget, lease)))
+        return false;
+    g_receive_peers[id - 1u].sessions--;
+    receive_reclaim_locked();
+    return true;
+}
+bool mesh_receive_ring_reserve(struct mesh_receive_ring *r, const uint8_t peer[32],
+    enum mesh_buffer_tier tier, uint32_t minimum, uint32_t desired)
+{
+    return r && receive_reserve(&r->lease, &r->data, &r->capacity, &r->offset,
+        r->length, peer, tier, minimum, desired, "mesh_receive_ring");
+}
+void mesh_receive_ring_clear(struct mesh_receive_ring *r)
+{
+    if (!r)
+        return;
+    receive_lock();
+    bool ok = receive_release_locked(&r->lease);
+    zcl_mutex_unlock(&g_receive_lock);
+    if (!ok) {
+        LOG_ERROR("net.mesh_tunnel", "receive lease could not be released");
+        return;
+    }
+    if (r->data) {
+        memory_cleanse(r->data, r->capacity);
+        free(r->data);
+    }
+    memset(r, 0, sizeof(*r));
+}
+bool mesh_receive_ring_move(struct mesh_receive_ring *from, struct mesh_receive_ring *to)
+{
+    if (!from || !to || from == to || to->data || to->lease.active ||
+        to->capacity || to->length || !from->lease.active)
+        return false;
+    receive_lock();
+    bool ok = zcl_result_is_ok(mesh_buffer_budget_transfer(&g_receive_budget,
+        &from->lease, &to->lease, from->lease.reserved_bytes));
+    if (ok) {
+        to->data = from->data;
+        to->capacity = from->capacity;
+        to->offset = from->offset;
+        to->length = from->length;
+        memset(from, 0, sizeof(*from));
+    }
+    zcl_mutex_unlock(&g_receive_lock);
+    return ok;
+}
+uint32_t mesh_receive_ring_span(const struct mesh_receive_ring *r)
+{
+    uint32_t tail = r->capacity - r->offset;
+    return r->length < tail ? r->length : tail;
+}
+bool mesh_receive_ring_append(struct mesh_receive_ring *r, const uint8_t *data, size_t n)
+{
+    if (!r || (!data && n) || n > r->capacity - r->length)
+        return false;
+    if (!n)
+        return true;
+    uint32_t tail = (r->offset + r->length) % r->capacity;
+    size_t span = r->capacity - tail;
+    if (span > n)
+        span = n;
+    memcpy(r->data + tail, data, span);
+    memcpy(r->data, data + span, n - span);
+    r->length += (uint32_t)n;
+    return true;
+}
+void mesh_receive_ring_consume(struct mesh_receive_ring *r, uint32_t n)
+{
+    if (!r || n > r->length || !n)
+        return;
+    uint32_t span = mesh_receive_ring_span(r);
+    if (span > n)
+        span = n;
+    memory_cleanse(r->data + r->offset, span);
+    memory_cleanse(r->data, n - span);
+    r->length -= n;
+    r->offset = (r->offset + n) % r->capacity;
+}
+void mesh_receive_credit_consume(struct mesh_receive_credit *c, uint32_t n)
+{
+    c->pending += n;
+    c->total_consumed += n;
+}
+bool mesh_receive_credit_wants_growth(struct mesh_receive_credit *c,
+    const struct mesh_stream *st, uint32_t capacity)
+{
+    bool want = capacity == c->target && capacity < MESH_STREAM_EXTENDED_WINDOW &&
+        (st->negotiated_features & MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M) &&
+        c->total_consumed - c->growth_at >= c->target / 2u;
+    if (want)
+        c->growth_at = c->total_consumed;
+    return want;
+}
+bool mesh_receive_ring_grow(struct mesh_receive_ring *r, const uint8_t peer[32])
+{
+    if (!r || !r->capacity || r->capacity >= MESH_STREAM_EXTENDED_WINDOW)
+        return false;
+    uint32_t desired = r->capacity;
+    if (desired > MESH_STREAM_EXTENDED_WINDOW - r->capacity)
+        desired = MESH_STREAM_EXTENDED_WINDOW - r->capacity;
+    uint32_t minimum = desired < MESH_TUNNEL_WINDOW_BATCH_MIN
+        ? desired : MESH_TUNNEL_WINDOW_BATCH_MIN;
+    return mesh_receive_ring_reserve(r, peer, MESH_BUFFER_TIER_PAIRED, minimum, desired);
+}
+bool mesh_receive_credit_flush(struct mesh_receive_credit *c, struct mesh_stream *st,
+    uint32_t capacity, bool flush_remainder,
+    bool (*grant)(struct mesh_stream *, uint32_t))
+{
+    if (capacity < c->target || c->pending > c->target)
+        return false;
+    uint32_t growth = capacity - c->target;
+    uint32_t threshold = c->target / 8u;
+    if (threshold < MESH_TUNNEL_WINDOW_BATCH_MIN)
+        threshold = MESH_TUNNEL_WINDOW_BATCH_MIN;
+    if (!growth && !flush_remainder && c->pending < threshold &&
+        st->recv_credit > c->target / 4u)
+        return true;
+    uint32_t credit = growth + c->pending;
+    if (credit && !grant(st, credit))
+        return false;
+    c->target = capacity;
+    c->pending = 0;
+    return true;
+}
 static uint32_t tunnel_ring_span(const struct mesh_tunnel_session *s)
 {
     uint32_t tail = s->receive_capacity - s->pending_off;
     return s->pending_len < tail ? s->pending_len : tail;
 }
-
-static bool tunnel_reserve_receive(struct mesh_tunnel_session *s,
-                                   uint64_t peer_id, enum mesh_buffer_tier tier,
-                                   uint32_t minimum, uint32_t desired)
-{
-    size_t granted = 0;
-    if (!g_receive_enabled ||
-        !zcl_result_is_ok(mesh_buffer_budget_reserve(
-            &g_receive_budget, &s->receive_lease, peer_id, MESH_BUFFER_CLASS_BULK,
-            tier, minimum, desired, &granted)))
-        return false;
-    uint32_t capacity = s->receive_capacity + (uint32_t)granted;
-    uint8_t *ring = zcl_malloc(capacity, "mesh_tunnel_receive_ring");
-    if (!ring) {
-        (void)mesh_buffer_budget_release(&g_receive_budget, &s->receive_lease, granted);
-        return false;
-    }
-    if (s->pending_len) {
-        uint32_t span = tunnel_ring_span(s);
-        memcpy(ring, s->pending + s->pending_off, span);
-        memcpy(ring + span, s->pending, s->pending_len - span);
-    }
-    if (s->pending) {
-        memory_cleanse(s->pending, s->receive_capacity);
-        free(s->pending);
-    }
-    s->pending = ring;
-    s->pending_off = 0;
-    s->receive_capacity = capacity;
-    return true;
-}
-
 bool mesh_tunnel_reserve_initial(struct mesh_tunnel_session *s,
-                                 const uint8_t peer_static[32],
-                                 enum mesh_buffer_tier tier)
+    const uint8_t peer[32], enum mesh_buffer_tier tier)
 {
-    mesh_tunnel_lock();
-    uint64_t id = tunnel_budget_peer_id(peer_static);
-    bool ok = id && tunnel_reserve_receive(s, id, tier, MESH_TUNNEL_WINDOW,
-                                          MESH_TUNNEL_WINDOW);
-    if (ok) {
-        memcpy(g_receive_peers[id - 1u].noise_static, peer_static, 32);
-        g_receive_peers[id - 1u].sessions++;
+    bool ok = receive_reserve(&s->receive_lease, &s->pending,
+        &s->receive_capacity, &s->pending_off, s->pending_len, peer, tier,
+        MESH_TUNNEL_WINDOW, MESH_TUNNEL_WINDOW, "mesh_tunnel_receive_ring");
+    if (ok)
         s->target_window = MESH_TUNNEL_WINDOW;
-    }
-    mesh_tunnel_unlock();
     return ok;
 }
-
 static void tunnel_grow_receive(struct mesh_tunnel_session *s)
 {
-    uint32_t desired = s->receive_capacity * 2u;
-    if (desired > MESH_STREAM_EXTENDED_WINDOW)
-        desired = MESH_STREAM_EXTENDED_WINDOW;
-    uint32_t increment = desired - s->receive_capacity;
+    uint8_t peer[32];
+    receive_lock();
+    memcpy(peer, g_receive_peers[s->receive_lease.peer_id - 1u].noise_static, 32);
+    zcl_mutex_unlock(&g_receive_lock);
+    uint32_t increment = s->receive_capacity;
+    if (increment > MESH_STREAM_EXTENDED_WINDOW - s->receive_capacity)
+        increment = MESH_STREAM_EXTENDED_WINDOW - s->receive_capacity;
     uint32_t minimum = increment < MESH_TUNNEL_WINDOW_BATCH_MIN
-                           ? increment : MESH_TUNNEL_WINDOW_BATCH_MIN;
-    mesh_tunnel_lock();
-    (void)tunnel_reserve_receive(s, s->receive_lease.peer_id,
-                                 MESH_BUFFER_TIER_PAIRED, minimum, increment);
-    mesh_tunnel_unlock();
+        ? increment : MESH_TUNNEL_WINDOW_BATCH_MIN;
+    (void)receive_reserve(&s->receive_lease, &s->pending, &s->receive_capacity,
+        &s->pending_off, s->pending_len, peer, MESH_BUFFER_TIER_PAIRED,
+        minimum, increment, "mesh_tunnel_receive_ring");
 }
 
 /* Detached sessions retain their reservation against the total tunnel limit. */
@@ -151,14 +328,15 @@ void mesh_tunnel_session_free(struct mesh_tunnel_session *s)
     if (s->pending) {
         struct mesh_buffer_lease *lease = s->drain_lease.active
             ? &s->drain_lease : &s->receive_lease;
-        uint64_t id = lease->peer_id;
-        if (zcl_result_is_ok(mesh_buffer_budget_release_all(&g_receive_budget, lease)))
-            g_receive_peers[id - 1u].sessions--;
-        else
+        receive_lock();
+        bool released = receive_release_locked(lease);
+        zcl_mutex_unlock(&g_receive_lock);
+        if (!released) {
             LOG_ERROR("net.mesh_tunnel", "receive lease could not be released");
+            return;
+        }
         memory_cleanse(s->pending, s->receive_capacity);
         free(s->pending);
-        tunnel_budget_reclaim_locked();
     }
     free(s);
     atomic_fetch_sub(&g_sessions, 1);
@@ -212,26 +390,19 @@ static int tunnel_flush_output(struct mesh_tunnel_session *s, uint32_t limit)
 void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
                               bool flush_remainder)
 {
-    /* Sustained socket progress supplies demand for each bounded growth step. */
-    if (s->receive_capacity == s->target_window &&
-        s->receive_capacity < MESH_STREAM_EXTENDED_WINDOW &&
-        (st->negotiated_features & MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M) &&
-        s->bytes_from_peer - s->growth_at_written >= s->target_window / 2u) {
-        s->growth_at_written = s->bytes_from_peer;
+    struct mesh_receive_credit credit = {
+        .target = s->target_window,
+        .pending = s->consumed_pending,
+        .total_consumed = s->bytes_from_peer,
+        .growth_at = s->growth_at_written,
+    };
+    if (mesh_receive_credit_wants_growth(&credit, st, s->receive_capacity))
         tunnel_grow_receive(s);
-    }
-    uint32_t growth = s->receive_capacity - s->target_window;
-    uint32_t threshold = s->target_window / 8u;
-    if (threshold < MESH_TUNNEL_WINDOW_BATCH_MIN)
-        threshold = MESH_TUNNEL_WINDOW_BATCH_MIN;
-    if (!growth && !flush_remainder && s->consumed_pending < threshold &&
-        st->recv_credit > s->target_window / 4u)
-        return;
-    uint32_t credit = growth + s->consumed_pending;
-    if (credit && mesh_stream_grant_retryable(st, credit)) {
-        s->target_window += growth;
-        s->consumed_pending = 0;
-    }
+    (void)mesh_receive_credit_flush(&credit, st, s->receive_capacity,
+                                    flush_remainder, mesh_stream_grant_retryable);
+    s->target_window = credit.target;
+    s->consumed_pending = credit.pending;
+    s->growth_at_written = credit.growth_at;
 }
 
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s)
@@ -308,9 +479,12 @@ bool mesh_tunnel_defer_close(struct mesh_tunnel_session *s)
         return false;
     if (!s->connecting && !tunnel_drain_output(s))
         return false;
-    if (!zcl_result_is_ok(mesh_buffer_budget_transfer(
-            &g_receive_budget, &s->receive_lease, &s->drain_lease,
-            s->receive_lease.reserved_bytes)))
+    receive_lock();
+    bool moved = zcl_result_is_ok(mesh_buffer_budget_transfer(
+        &g_receive_budget, &s->receive_lease, &s->drain_lease,
+        s->receive_lease.reserved_bytes));
+    zcl_mutex_unlock(&g_receive_lock);
+    if (!moved)
         return false;
     s->drain_deadline_ms = platform_time_monotonic_ms() + TUNNEL_DRAIN_MS;
     s->next_drain = g_drains;
@@ -389,22 +563,39 @@ void mesh_tunnel_cancel_drains(uint64_t listener_id, const char *peer,
     }
 }
 
-#ifdef ZCL_TESTING
-static bool tunnel_budget_stats_locked(struct mesh_buffer_budget_stats *out)
+/* Socket reads run under the stream lane lock, including readiness visitors. */
+static uint8_t g_tunnel_read_buffer[MESH_TUNNEL_READ_CHUNK];
+
+void mesh_tunnel_drain_socket(struct mesh_stream *st,
+                              struct mesh_tunnel_session *s)
 {
-    if (!g_receive_budget.self) {
-        *out = (struct mesh_buffer_budget_stats){0};
-        return true;
+    s->bulk_send_paused = mesh_stream_bulk_send_congested_locked(st);
+    if (s->bulk_send_paused)
+        return;
+    size_t take = st->send_credit < MESH_TUNNEL_READ_CHUNK
+                    ? st->send_credit : MESH_TUNNEL_READ_CHUNK;
+    int n = platform_socket_receive(s->sock, g_tunnel_read_buffer, take);
+    if (n <= 0) {
+        if (n == 0 || !mesh_tcp_socket_retry_later())
+            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        return;
     }
-    return zcl_result_is_ok(mesh_buffer_budget_stats(&g_receive_budget, out));
+    bool sent = mesh_stream_send(st, g_tunnel_read_buffer, (size_t)n);
+    memory_cleanse(g_tunnel_read_buffer, (size_t)n);
+    if (!sent) {
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        return;
+    }
+    s->bytes_to_peer += (uint64_t)n;
+    s->last_byte_unix = mesh_tunnel_now_unix();
+    if (st->send_credit == 0)
+        mesh_stream_arm_credit_wake(st, 1u);
 }
 
+#ifdef ZCL_TESTING
 bool mesh_tunnel_test_budget_stats(struct mesh_buffer_budget_stats *out)
 {
-    mesh_tunnel_lock();
-    bool ok = tunnel_budget_stats_locked(out);
-    mesh_tunnel_unlock();
-    return ok;
+    return mesh_receive_budget_stats(out);
 }
 
 bool mesh_tunnel_test_budget_limit(size_t bulk_limit)
@@ -415,11 +606,16 @@ bool mesh_tunnel_test_budget_limit(size_t bulk_limit)
     };
     struct mesh_buffer_budget_stats stats = {0};
     mesh_tunnel_lock();
-    bool ok = tunnel_budget_stats_locked(&stats) && stats.active_leases == 0;
+    receive_lock();
+    bool ok = !g_receive_budget.self || (zcl_result_is_ok(
+        mesh_buffer_budget_stats(&g_receive_budget, &stats)) && !stats.active_leases);
     if (ok) {
-        mesh_tunnel_budget_stop_locked();
-        ok = mesh_tunnel_budget_start_locked(&config);
+        mesh_buffer_budget_destroy(&g_receive_budget);
+        ok = zcl_result_is_ok(mesh_buffer_budget_init(&g_receive_budget, &config));
     }
+    zcl_mutex_unlock(&g_receive_lock);
+    if (ok)
+        ok = mesh_tunnel_budget_start_locked(&config);
     mesh_tunnel_unlock();
     return ok;
 }
