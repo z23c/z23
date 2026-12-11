@@ -22,16 +22,10 @@ OBJECT_TOOL="$SELF_DIR/compile-epoch-object.sh"
 SESSION_TOOL="$SELF_DIR/build-epoch-session.sh"
 IDENTITY_TOOL="$SELF_DIR/build-epoch-open-file-identity.sh"
 . "$ROOT/tools/scripts/source_identity_lib.sh"
-# Select real, verified compiler drivers for the probe pair. This selftest
-# compiles actual C and fingerprints an actual C++ toolchain, so both sides
-# must demonstrably work before anything runs. That is not cosmetic: this
-# host's plain `cc` is gcc-14 without cc1plus (it cannot preprocess C++, so
-# the C++ fingerprint probe died), while `gcc` resolves to gcc-13 (it rejects
-# a literal -std=c23, so the payload compile died), and BOTH failures stayed
-# invisible behind the integrity wrapper's warm cache until a fresh worktree
-# ran the probes cold. An explicit CC/CXX from the environment is honored but
-# verified, and a broken explicit driver refuses instead of silently falling
-# through. Candidates are probed in order; a candidate that works is used.
+# Verify that CC compiles C23 and CXX preprocesses C++ before either is used.
+# An explicit CC/CXX from the environment is honored but verified, and a broken
+# explicit driver refuses instead of silently falling through. Candidates are
+# probed in order; a candidate that works is used.
 c_driver_works()
 {
     printf 'int zcl_epoch_driver_probe(void) { return 0; }\n' \
@@ -78,18 +72,21 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/zcl-build-epoch-selftest.XXXXXX")"
 # Darwin exposes /var as a compatibility symlink to /private/var.  Exercise
 # the production no-symlink path contract through the physical temp path.
 WORK="$(cd "$WORK" && pwd -P)"
-CHILD_PIDS=()
-IDENTITY_PAIR_PIDS=()
+WORKER_PIDS=()
+RUN_PID= WATCHDOG_PID=
 cleanup()
 {
-    local status=$? pid phase_name=unknown
-    # Reap every child before retaining or removing its working directory.
-    for pid in "${CHILD_PIDS[@]}" "${IDENTITY_PAIR_PIDS[@]}"; do
-        kill "$pid" 2>/dev/null || true
-    done
-    for pid in "${CHILD_PIDS[@]}" "${IDENTITY_PAIR_PIDS[@]}"; do
-        wait "$pid" 2>/dev/null || true
-    done
+    local status=$? phase_name=unknown
+    trap '' HUP INT TERM
+    if [ -n "$RUN_PID" ]; then
+        kill -TERM -- "-$RUN_PID" 2>/dev/null || true
+        wait "$RUN_PID" 2>/dev/null || true
+    fi
+    if [ -n "$WATCHDOG_PID" ]; then
+        [ -e "$WORK/timed-out" ] || kill -TERM -- "-$WATCHDOG_PID" 2>/dev/null || true
+        wait "$WATCHDOG_PID" 2>/dev/null || true
+    fi
+    [ ! -e "$WORK/timed-out" ] || status=2
     if [ "$status" -eq 0 ]; then
         rm -rf "$WORK"
     else
@@ -99,7 +96,7 @@ cleanup()
         printf 'build-epoch-selftest: preserved failure work=%s phase=%s status=%s\n' \
             "$WORK" "$phase_name" "$status" >&2
     fi
-    return "$status"
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
@@ -117,13 +114,8 @@ artifact_stamp()
     stat -Lc '%d:%i:%s:%Y:%Z:%y:%z' "$1" 2>/dev/null ||
         stat -f '%d:%i:%z:%m:%c' "$1"
 }
-# This self-test runs inside lint and inside test groups, and a landing proof
-# requires both to leave the checkout's source inventory exactly as they found
-# it. The vendored archives (vendor/lib/*.a) and headers (vendor/include) are
-# part of that inventory, so the self-test records their paths and metadata
-# at start and fails at the end if any of them moved. Rebuilding them here
-# once made every proof on a host whose toolchain had changed fail with a
-# changed source mutation.
+# Snapshot vendor archive and header metadata because lint must leave the
+# source inventory unchanged, even when run with a different toolchain.
 vendor_input_paths()
 {
     if [ -d vendor/lib ]; then
@@ -133,11 +125,6 @@ vendor_input_paths()
         find vendor/include ! -type d -print0 || return 1
     fi
 }
-# Build once in this selftest's private workspace; never race a shared binary.
-# Compiler-unavailable hosts retain the portable implementation for both
-# snapshots. A runtime capture error is fatal, never a fallback trigger.
-VENDOR_METADATA_TOOL="$(ZCL_BIN_DIR="$WORK/vendor-bin" \
-    "$SELF_DIR/source-identity-batch-bootstrap.sh")"
 # The existing portable wrapper emits five colon-separated fields on BSD;
 # its GNU form adds formatted timestamps. Reuse that capability decision.
 vendor_metadata_mode()
@@ -149,7 +136,6 @@ vendor_metadata_mode()
         *) printf 'stat-link\n' ;;
     esac
 }
-VENDOR_METADATA_MODE="$(vendor_metadata_mode)" || fail 'cannot select vendor metadata mode'
 vendor_input_state()
 {
     local path stamp
@@ -165,7 +151,6 @@ vendor_input_state()
     fi
     LC_ALL=C sort "$WORK/vendor-metadata"
 }
-VENDOR_STATE_BEFORE="$(vendor_input_state)" || fail 'cannot capture initial vendor metadata'
 vendor_inputs_unchanged()
 {
     local after
@@ -182,13 +167,7 @@ SELFTEST_TIMEOUT="${ZCL_BUILD_EPOCH_SELFTEST_TIMEOUT:-600}"
 SELFTEST_STEP_TIMEOUT="${ZCL_BUILD_EPOCH_SELFTEST_STEP_TIMEOUT:-120}"
 [[ "$SELFTEST_STEP_TIMEOUT" =~ ^[1-9][0-9]*$ ]] ||
     fail "invalid ZCL_BUILD_EPOCH_SELFTEST_STEP_TIMEOUT=$SELFTEST_STEP_TIMEOUT (must be a positive integer)"
-# A prior watchdog death reported nothing but a bare rc=2: the lint driver's
-# captured-output block only fires when this script exits with output
-# already flushed, but "budget exceeded" alone does not say WHERE the time
-# went, so a rerun under the same load looked identical to a rerun under a
-# real regression. PHASE_FILE names the section this run is currently in;
-# every phase() call below updates it, and the watchdog message reads it
-# back so a hung run says what it was doing, not just how long it ran.
+# The watchdog reports the parent phase and the last phase of each worker.
 PHASE_FILE="$WORK/current-phase"
 printf 'startup\n' > "$PHASE_FILE"
 phase()
@@ -199,38 +178,131 @@ phase()
             >&"$EPOCH_SELFTEST_PROGRESS_FD" || true
     fi
 }
-load_average()
+watchdog()
 {
-    if [ -r /proc/loadavg ]; then
-        awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null && return 0
+    local parent_phase=unknown worker_phase job_phase job_dir load=unavailable one five fifteen rest
+    sleep "$SELFTEST_TIMEOUT"
+    : > "$WORK/timed-out"
+    # Read diagnostics without waiting on another foreground utility.
+    IFS= read -r parent_phase < "$PHASE_FILE" || parent_phase=unknown
+    if [ -r /proc/loadavg ] && read -r one five fifteen rest < /proc/loadavg; then
+        load="$one $five $fifteen"
     fi
-    uptime 2>/dev/null | sed -n 's/.*load average[s]*: *//p'
+    printf 'build-epoch-selftest: FAIL: %s exceeded outer wall-clock budget of %ss (phase=%s, load average=%s); failing closed instead of holding the lint gate\n' \
+        "tools/dev/build-epoch-selftest.sh" "$SELFTEST_TIMEOUT" "$parent_phase" "$load" >&2
+    for job_phase in "$WORK"/jobs/*/current-phase; do
+        [ -f "$job_phase" ] || continue
+        job_dir="${job_phase%/*}"
+        IFS= read -r worker_phase < "$job_phase" || worker_phase=unknown
+        printf 'build-epoch-selftest: worker=%s phase=%s\n' "${job_dir##*/}" "$worker_phase" >&2
+    done
+    kill -TERM -- "-$RUN_PID" 2>/dev/null || return 0
+    sleep 1
+    kill -KILL -- "-$RUN_PID" 2>/dev/null || true
 }
 
-# Outer wall-clock budget, enforced from inside this script: the lint driver
-# imposes no per-gate timeout, so a stuck rendezvous below used to hold the
-# whole lint run (and the shared lint lock every other lane waits on)
-# forever. On expiry the watchdog reports the reason and terminates the
-# script; the EXIT trap preserves the work directory and reaps children,
-# and the driver sees a FAIL. A hung gate turns red, never waits.
-# The sleep runs as its own child so cleanup's TERM to the watchdog can
-# take it down too; a bare foreground sleep outlived the watchdog as an
-# orphan and held the caller's build scope for the whole budget.
-( trap - EXIT HUP INT
-  trap 'kill "$watchdog_sleep" 2>/dev/null; exit 0' TERM
-  sleep "$SELFTEST_TIMEOUT" & watchdog_sleep=$!
-  wait "$watchdog_sleep" || exit 0
-  printf 'build-epoch-selftest: FAIL: %s exceeded outer wall-clock budget of %ss (phase=%s, load average=%s); failing closed instead of holding the lint gate\n' \
-      "tools/dev/build-epoch-selftest.sh" "$SELFTEST_TIMEOUT" \
-      "$(cat "$PHASE_FILE" 2>/dev/null || printf unknown)" \
-      "$(load_average || printf unavailable)" >&2
-  kill -TERM "$$" ) & CHILD_PIDS+=("$!")
+stop_workers()
+{
+    local pid ticks=0 alive sig=TERM
+    trap '' HUP INT TERM
+    [ ! -e "$WORK/timed-out" ] || sig=KILL
+    for pid in ${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}; do
+        kill -s "$sig" -- "-$pid" 2>/dev/null || true
+    done
+    if [ "$sig" = TERM ] && [ "${#WORKER_PIDS[@]}" -gt 0 ]; then
+        while [ "$ticks" -lt 20 ]; do
+            alive=0
+            for pid in "${WORKER_PIDS[@]}"; do
+                kill -0 -- "-$pid" 2>/dev/null && alive=1 && break
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 0.05; ticks=$((ticks + 1))
+        done
+        for pid in "${WORKER_PIDS[@]}"; do
+            kill -KILL -- "-$pid" 2>/dev/null || true
+        done
+    fi
+    for pid in ${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}; do
+        wait "$pid" 2>/dev/null || true
+    done
+}
 
+private_home()
+{
+    local name
+    export HOME="$1" XDG_CONFIG_HOME="$1/.config" XDG_CACHE_HOME="$1/.cache"
+    export XDG_DATA_HOME="$1/.local/share" XDG_STATE_HOME="$1/.local/state"
+    case "$OSTYPE" in cygwin*|msys*) export APPDATA="$1" LOCALAPPDATA="$1" ;; esac
+    while IFS= read -r name; do
+        case "$name" in CCACHE_*|SCCACHE_*) unset "$name" ;; esac
+    done < <(compgen -e)
+}
+
+cleanup_worker()
+{
+    local status=$? pid
+    trap '' HUP INT TERM
+    if [ "$status" -ne 0 ]; then
+        kill -TERM -- "-$WORKER_PID" 2>/dev/null || true
+    fi
+    for pid in ${CHILD_PIDS[@]+"${CHILD_PIDS[@]}"} ${IDENTITY_PAIR_PIDS[@]+"${IDENTITY_PAIR_PIDS[@]}"}; do
+        wait "$pid" 2>/dev/null || true
+    done
+}
+
+run_workers()
+{
+    local name job rc failed=0 interrupted=0 i=0
+    ( cd "$WORK"
+      for name; do
+          mkdir -p "jobs/$name/tmp" "jobs/$name/home"
+      done )
+    for name; do
+        job="$WORK/jobs/$name"
+        # Give each worker a process group and record it before handling signals.
+        trap 'interrupted=1' HUP INT TERM
+        set -m
+        (
+            trap - EXIT HUP INT TERM
+            CHILD_PIDS=() IDENTITY_PAIR_PIDS=()
+            trap 'exit 2' HUP INT TERM
+            set +m
+            # The exec'd shell sees the worker as its parent on Bash 3.2.
+            WORKER_PID="$(exec sh -c 'printf "%s\n" "$PPID"')"
+            trap cleanup_worker EXIT
+            WORK="$job" PHASE_FILE="$job/current-phase"
+            export TMPDIR="$job/tmp"
+            private_home "$job/home"
+            printf '%s\n' "$name" > "$PHASE_FILE"
+            "test_$name"
+        ) < /dev/null > "$job/stdout" 2> "$job/stderr" &
+        WORKER_PIDS+=("$!")
+        set +m
+        trap 'exit 2' HUP INT TERM
+        [ "$interrupted" -eq 0 ] || exit 2
+    done
+    for name; do
+        rc=0
+        wait "${WORKER_PIDS[i]}" || rc=$?
+        unset 'WORKER_PIDS[i]'
+        i=$((i + 1))
+        if [ "$rc" -ne 0 ]; then
+            failed=1
+            printf 'build-epoch-selftest: FAIL: worker %s exited with status %s\n' "$name" "$rc" >&2
+        fi
+    done
+    for name; do
+        job="$WORK/jobs/$name"
+        cat "$job/stdout" || failed=1
+        cat "$job/stderr" >&2 || failed=1
+    done
+    WORKER_PIDS=()
+    return "$failed"
+}
 sha_label()
 {
     printf '%s' "$1" | sha256sum | awk '{print $1}'
 }
-
 epoch_key()
 {
     "$KEY_TOOL" key "$1" "$2" "$3" "$4" "$5"
@@ -255,7 +327,30 @@ build_candidate()
     mv -f -- "$temporary" "$candidate"
     printf '%s\n' "$candidate"
 }
+fingerprint_compiler()
+{
+    COMPILER_ID="$("$KEY_TOOL" compiler-id "$CC_COMMAND" "$CXX_COMMAND" "$ROOT")" ||
+        fail 'compiler fingerprint failed'
+    zcl_is_sha256 "$COMPILER_ID" || fail 'invalid compiler fingerprint'
+}
 
+# Only the supervisor waits here. The suite's foreground commands share its
+# group, while each wave owns and reaps its worker groups.
+interrupted=0
+trap 'interrupted=1' HUP INT TERM
+set -m
+(
+trap stop_workers EXIT
+trap 'exit 2' HUP INT TERM
+set +m
+phase vendor-inputs-initial
+mkdir "$WORK/home"
+private_home "$WORK/home"
+VENDOR_METADATA_TOOL="$(ZCL_BIN_DIR="$WORK/vendor-bin" \
+    "$SELF_DIR/source-identity-batch-bootstrap.sh")"
+VENDOR_METADATA_MODE="$(vendor_metadata_mode)" || fail 'cannot select vendor metadata mode'
+VENDOR_STATE_BEFORE="$(vendor_input_state)" || fail 'cannot capture initial vendor metadata'
+phase compiler-driver-selection
 [ -x "$KEY_TOOL" ] || fail 'key tool is not executable'
 [ -x "$PUBLISH_TOOL" ] || fail 'publisher is not executable'
 [ -x "$OBJECT_TOOL" ] || fail 'object compiler is not executable'
@@ -266,7 +361,57 @@ CC_COMMAND="$(select_driver_pair c_driver_works "${CC:-}" \
     "$ROOT/build/bin/zcc cc" cc gcc clang)"
 CXX_COMMAND="$(select_driver_pair cxx_driver_works "${CXX:-}" \
     g++ c++ clang++)"
+HOST_SYSTEM="$(uname -s 2>/dev/null || printf unknown)"
+# Only immutable observations may share this pair. Every key invocation owns
+# private scratch; mutations and back-to-back determinism checks stay serial.
+compiler_id_at()
+{
+    local cwd="$1" cc="$2" cxx="$3" scope="$4"
+    shift 4
+    cd "$cwd" || return 1
+    exec env ${PAIR_CLEAR[@]+"${PAIR_CLEAR[@]}"} "$@" "$KEY_TOOL" compiler-id "$cc" "$cxx" "$scope"
+}
+PAIR_CLEAR=()
+compiler_id_pair()
+{
+    local failed=0 i
+    local -a left_env=() right_env=()
+    if [ "$#" -eq 10 ] || [ "$#" -eq 11 ]; then
+        [ -z "${9}" ] || left_env+=("${9}")
+        [ -z "${10}" ] || right_env+=("${10}")
+        [ -z "${11:-}" ] || right_env+=("${11}")
+    elif [ "$#" -ne 8 ]; then
+        fail 'invalid immutable compiler identity pair'
+    fi
+    [ -z "${IDENTITY_PAIR_PIDS[*]-}" ] || fail 'identity pair already active'
+    compiler_id_at "$1" "$2" "$3" "$4" ${left_env[@]+"${left_env[@]}"} \
+        > "$WORK/identity-pair-one.out" 2> "$WORK/identity-pair-one.err" &
+    IDENTITY_PAIR_PIDS+=("$!")
+    compiler_id_at "$5" "$6" "$7" "$8" ${right_env[@]+"${right_env[@]}"} \
+        > "$WORK/identity-pair-two.out" 2> "$WORK/identity-pair-two.err" &
+    IDENTITY_PAIR_PIDS+=("$!")
+    # Reap both children even when one fails; never leave work behind a refusal.
+    for i in "${!IDENTITY_PAIR_PIDS[@]}"; do
+        if ! wait "${IDENTITY_PAIR_PIDS[$i]}"; then
+            failed=1
+        fi
+        unset "IDENTITY_PAIR_PIDS[$i]"
+    done
+    IDENTITY_PAIR_PIDS=()
+    if [ "$failed" -ne 0 ]; then
+        cat "$WORK/identity-pair-one.err" "$WORK/identity-pair-two.err" >&2
+        fail 'immutable compiler identity pair failed'
+    fi
+    PAIR_ONE_ID="$(cat "$WORK/identity-pair-one.out")" || fail 'left identity output unavailable'
+    PAIR_TWO_ID="$(cat "$WORK/identity-pair-two.out")" || fail 'right identity output unavailable'
+    zcl_is_sha256 "$PAIR_ONE_ID" && zcl_is_sha256 "$PAIR_TWO_ID" ||
+        fail 'immutable compiler identity pair returned an invalid fingerprint'
+}
+phase compiler-id-and-env-sensitivity
+fingerprint_compiler
+REAL_COMPILER_ID="$COMPILER_ID"
 
+test_identity() {
 phase process-start-token
 bash -s -- "$SELF_DIR" <<'TOKEN_TEST' || fail 'process start-token function contract'
 set -euo pipefail
@@ -303,7 +448,12 @@ result="$(zcl_process_start_token 999999999 2>/dev/null)" || rc=$?
     ! shopt -qo pipefail
 )
 TOKEN_TEST
-
+# Darwin's descriptor check uses the executing Bash process's PID.
+phase open-file-identity
+export -f fail
+bash -s -- "$IDENTITY_TOOL" "$WORK" "$HOST_SYSTEM" <<'FD_TEST'
+set -euo pipefail
+IDENTITY_TOOL="$1" WORK="$2" HOST_SYSTEM="$3"
 source "$IDENTITY_TOOL"
 z23_build_epoch_identity_values_match 0x10 00042 16 42 ||
     fail 'equivalent device/inode values did not match'
@@ -322,7 +472,6 @@ IDENTITY_PATH="$WORK/open-file-identity"
 IDENTITY_OLD="$WORK/open-file-identity.old"
 printf '%s\n' original > "$IDENTITY_PATH"
 exec 9< "$IDENTITY_PATH"
-HOST_SYSTEM="$(uname -s 2>/dev/null || printf unknown)"
 z23_build_epoch_open_fd_matches_path "$IDENTITY_PATH" 9 "$HOST_SYSTEM" ||
     fail 'opened file did not match its path'
 mv -- "$IDENTITY_PATH" "$IDENTITY_OLD"
@@ -331,58 +480,9 @@ if z23_build_epoch_open_fd_matches_path "$IDENTITY_PATH" 9 "$HOST_SYSTEM"; then
     fail 'renamed and replaced path matched the old descriptor'
 fi
 exec 9<&-
-
-# Only immutable observations may share this pair. Every key invocation owns
-# private scratch; mutations and back-to-back determinism checks stay serial.
-compiler_id_at()
-{
-    local cwd="$1" cc="$2" cxx="$3" scope="$4"
-    shift 4
-    cd "$cwd" || return 1
-    exec env "${PAIR_CLEAR[@]}" "$@" "$KEY_TOOL" compiler-id "$cc" "$cxx" "$scope"
+FD_TEST
 }
-PAIR_CLEAR=()
-compiler_id_pair()
-{
-    local failed=0 i
-    local -a left_env=() right_env=()
-    if [ "$#" -eq 10 ] || [ "$#" -eq 11 ]; then
-        [ -z "${9}" ] || left_env+=("${9}")
-        [ -z "${10}" ] || right_env+=("${10}")
-        [ -z "${11:-}" ] || right_env+=("${11}")
-    elif [ "$#" -ne 8 ]; then
-        fail 'invalid immutable compiler identity pair'
-    fi
-    [ "${#IDENTITY_PAIR_PIDS[@]}" -eq 0 ] || fail 'identity pair already active'
-    compiler_id_at "$1" "$2" "$3" "$4" "${left_env[@]}" \
-        > "$WORK/identity-pair-one.out" 2> "$WORK/identity-pair-one.err" &
-    IDENTITY_PAIR_PIDS+=("$!")
-    compiler_id_at "$5" "$6" "$7" "$8" "${right_env[@]}" \
-        > "$WORK/identity-pair-two.out" 2> "$WORK/identity-pair-two.err" &
-    IDENTITY_PAIR_PIDS+=("$!")
-    # Reap both children even when one fails; never leave work behind a refusal.
-    for i in "${!IDENTITY_PAIR_PIDS[@]}"; do
-        if ! wait "${IDENTITY_PAIR_PIDS[$i]}"; then
-            failed=1
-        fi
-        unset "IDENTITY_PAIR_PIDS[$i]"
-    done
-    IDENTITY_PAIR_PIDS=()
-    if [ "$failed" -ne 0 ]; then
-        cat "$WORK/identity-pair-one.err" "$WORK/identity-pair-two.err" >&2
-        fail 'immutable compiler identity pair failed'
-    fi
-    PAIR_ONE_ID="$(cat "$WORK/identity-pair-one.out")" || fail 'left identity output unavailable'
-    PAIR_TWO_ID="$(cat "$WORK/identity-pair-two.out")" || fail 'right identity output unavailable'
-    zcl_is_sha256 "$PAIR_ONE_ID" && zcl_is_sha256 "$PAIR_TWO_ID" ||
-        fail 'immutable compiler identity pair returned an invalid fingerprint'
-}
-
-phase compiler-id-and-env-sensitivity
-COMPILER_ID="$($KEY_TOOL compiler-id "$CC_COMMAND" "$CXX_COMMAND" "$ROOT")" ||
-    fail 'compiler fingerprint failed'
-[[ "$COMPILER_ID" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid compiler fingerprint'
-
+test_portability() {
 # Compare absolute executable argv from genuinely different directories.
 # A relative wrapper locator is an intentional input, not probe noise; make
 # its locator absolute before this comparison without changing its bytes.
@@ -437,15 +537,10 @@ compiler_id_pair "$ROOT" "$CC_COMMAND" "$CXX_COMMAND" "$ROOT" \
     "$ROOT" "$CC_COMMAND" "$CXX_COMMAND" "$ROOT" "SDKROOT=$WORK/sdk-one" "SDKROOT=$WORK/sdk-two"
 [ "$PAIR_ONE_ID" != "$PAIR_TWO_ID" ] ||
     fail 'SDK selection disappeared during directory normalization'
-
-# v5 cross-tree scope (ZRC-0007 probe-before-build): the same tree addressed
-# through a second absolute spelling — a symlinked root, the way a
-# generation addresses the tree from another absolute path — keys
-# identically. The scope-local wrapper pair guarantees the root-relative
-# tool-address records are exercised even on hosts whose CC is a bare
-# system driver; the CC pair covers the production spelling. A missing
-# scope, or one that is not a directory, refuses instead of minting a
-# default-scoped digest.
+}
+test_scope() {
+# ZRC-0007: an aliased root must key the same, including scope-relative tools.
+# Invalid roots must refuse instead of minting a default-scoped digest.
 phase compiler-id-cross-tree-scope
 mkdir -p "$WORK/scope-link"
 ln -sfn -- "$ROOT" "$WORK/scope-link/tree"
@@ -478,8 +573,11 @@ fi
 if "$KEY_TOOL" compiler-id "$CC_COMMAND" "$CXX_COMMAND" "$WORK/no-such-root" >/dev/null 2>&1; then
     fail 'compiler-id with an unresolvable scope root was accepted'
 fi
-
+}
+test_headers() {
 phase compiler-id-and-env-sensitivity
+# Derive the comparison baseline under this worker's HOME.
+fingerprint_compiler
 mkdir -p "$WORK/env-include"
 printf '#define EPOCH_ENV_PROBE 1\n' > "$WORK/env-include/probe.h"
 ENV_COMPILER_ID="$(CPATH="$WORK/env-include" \
@@ -491,7 +589,6 @@ ENV_MUTATED_COMPILER_ID="$(CPATH="$WORK/env-include" \
     "$KEY_TOOL" compiler-id "$CC_COMMAND" "$CXX_COMMAND" "$ROOT")"
 [ "$ENV_MUTATED_COMPILER_ID" != "$ENV_COMPILER_ID" ] ||
     fail 'compiler include-root mutation was omitted from fingerprint'
-
 # -MMD excludes a header found through C_INCLUDE_PATH, so compiler-id is its
 # sole rebuild authority. Prove both an ordinary edit and edit/revert ABA with
 # the original bytes and mtime restored; ctime/inode inventory must still move.
@@ -521,7 +618,8 @@ CYCLIC_COMPILER_ID="$(CPATH="$WORK/cyclic-include" \
     fail 'compiler fingerprint rejected a safely detected include-root cycle'
 [[ "$CYCLIC_COMPILER_ID" =~ ^[0-9a-f]{64}$ ]] ||
     fail 'cyclic include-root produced an invalid compiler fingerprint'
-
+}
+test_links() {
 # Batch resolution must retain odd path bytes, duplicate targets, unresolved
 # links, and links outside the search root. Retargeting and target edits must
 # both invalidate the identity even though compiler argv/environment stay put.
@@ -540,12 +638,7 @@ rm "$WORK/link-include/first link.h"
 ln -s "$WORK/other-target.h" "$WORK/link-include/first link.h"
 LINK_RETARGET_ID="$(CPATH="$WORK/link-include" "$KEY_TOOL" compiler-id "$CC_COMMAND" "$CXX_COMMAND" "$ROOT")"
 [ "$LINK_EDIT_ID" != "$LINK_RETARGET_ID" ] || fail 'link retarget was omitted'
-
-# Same-path tool replacement must never hit an argv/environment-only memo.
-# Wrap BOTH sides' selected drivers, not one wrapper doubled as C and C++: a
-# single wrapper reused as the C++ driver only works when that one binary can
-# preprocess C++, which is exactly the host-to-host property driver selection
-# exists to avoid assuming.
+# Wrap each selected driver separately to test same-path replacement on both toolchains.
 ID_CC_WRAPPER="$WORK/identity-cc"
 ID_CXX_WRAPPER="$WORK/identity-cxx"
 printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$CC_COMMAND" > "$ID_CC_WRAPPER"
@@ -559,59 +652,19 @@ if "$KEY_TOOL" compiler-id 'cc; printf unsafe' "$CC_COMMAND" "$ROOT" \
         >/dev/null 2>&1; then
     fail 'shell-active CC string was accepted'
 fi
-
+}
+printf 'compiler-id-workers\n' > "$PHASE_FILE"
+run_workers identity portability scope headers links
 if [ "$COMPILER_ID_ONLY" -eq 1 ]; then
     printf 'build-epoch-selftest: PASS compiler_id_only=true cwd_portable=true scope_portable=true explicit_argv_bound=true sdk_bound=true search_roots_bound=true compiler_id=%s\n' "$COMPILER_ID"
     exit 0
 fi
-
-# Every acquire and verification recomputes the tool and search-root identity.
-# A process-local argv/environment memo cannot detect same-path mutations.
-
-# Compile-only search roots and indirect tool loaders are not inputs to
-# compiler-id's probes. Every joined and separate spelling must refuse before
-# an epoch can be minted; ordinary project flags remain admitted.
-phase forbidden-compile-flags
-FORBIDDEN_COMPILE_FLAGS=(
-    '-isystem /tmp/include' '-isystem/tmp/include'
-    '-idirafter /tmp/include' '-idirafter/tmp/include'
-    '--sysroot /tmp/sdk' '--sysroot=/tmp/sdk'
-    '-isysroot /tmp/sdk' '-isysroot/tmp/sdk'
-    '-iframework /tmp/frameworks' '-iframework/tmp/frameworks'
-    '-F /tmp/frameworks' '-F/tmp/frameworks'
-    '-nostdinc' '-nostdinc++'
-    '-iprefix /tmp/prefix' '-iwithprefix include'
-    '-iwithprefixbefore include' '-B /tmp/programs'
-    '-resource-dir=/tmp/resource' '--gcc-toolchain=/tmp/toolchain'
-    '-specs=/tmp/specs' '--specs /tmp/specs'
-    '-fplugin=/tmp/plugin.so' '-fpass-plugin=/tmp/pass.so'
-    '-load=/tmp/plugin.so' '-plugin /tmp/plugin.so'
-    '-wrapper=/tmp/wrapper' '-Xclang -load'
-    '-Xpreprocessor -isystem' '-Xassembler /tmp/args'
-    '-Wp,-isystem,/tmp/include' '-Wa,@/tmp/args' '@/tmp/flags'
-    '-include-pch /tmp/header.pch' '-fmodule-file=/tmp/module.pcm'
-    'normal=-isystem/tmp/include -O2'
-)
-for forbidden in "${FORBIDDEN_COMPILE_FLAGS[@]}"; do
-    if "$KEY_TOOL" key "$COMPILER_ID" selftest \
-            "-std=c23 $forbidden" no-link "$COMPILER_ID" \
-            >/dev/null 2>&1; then
-        fail "compile epoch accepted un-inventoried modifier: $forbidden"
-    fi
-done
-"$KEY_TOOL" key "$COMPILER_ID" selftest \
-    '-std=c23 -O2 -Iplatform/modules/base/include -include test/windows_compat.h' \
-    no-link "$COMPILER_ID" >/dev/null ||
-    fail 'compile epoch rejected ordinary tracked include flags'
-
-# The build-system fingerprint is real (the checkout's own Makefile + epoch
-# scripts); synthetic labels below prove it is bound into the key.
+# Fingerprint the checkout's real Makefile and epoch scripts.
 phase build-system-id
 BSYS_REAL="$("$KEY_TOOL" build-system-id)" || fail 'build-system-id failed'
 [[ "$BSYS_REAL" =~ ^[0-9a-f]{64}$ ]] || fail 'invalid build-system fingerprint'
 [ "$BSYS_REAL" = "$("$KEY_TOOL" build-system-id)" ] ||
     fail 'build-system fingerprint was not deterministic'
-
 # Source/mutation labels remain the session/publish authority states. They
 # deliberately play NO role in epoch selection anymore.
 phase key-derivation
@@ -620,7 +673,6 @@ SOURCE_B="$(sha_label source-B)"
 MUTATION_A1="$(sha_label mutation-A-session-1)"
 MUTATION_B="$(sha_label mutation-B-session)"
 MUTATION_A2="$(sha_label mutation-A-session-2)"
-
 # One stable epoch for every source state under one toolchain+flags+build
 # system; a second namespace exists only when the flags themselves differ.
 EPOCH_MAIN="$(epoch_key "$COMPILER_ID" "$PROFILE" "$COMPILE_FLAGS" "$LINK_FLAGS" "$BSYS_REAL")"
@@ -671,94 +723,9 @@ if "$KEY_TOOL" key "$SOURCE_A" 1 "$MUTATION_A1" "$COMPILER_ID" \
     fail 'retired source-keyed epoch derivation was accepted'
 fi
 
-# t-hotswap already paid for an exact source record before its recipe runs.
-# Its recursive Make must receive that record as an argv assignment: an
-# ambient value is not authority, and recapturing the whole tree duplicates
-# the dominant hot-loop cost. Exercise the real recipe with inert fixtures.
-phase t-hotswap-source-record-forwarding
-HOT_FIX="$WORK/t-hotswap-forward"
-HOT_MAKE="$HOT_FIX/fake-make"
-HOT_HARNESS="$HOT_FIX/test_parallel_fast"
-HOT_MODULE="$HOT_FIX/module.so"
-HOT_ARGS="$HOT_FIX/recursive.args"
-HOT_HARNESS_ARGS="$HOT_FIX/harness.args"
-HOT_LOG="$HOT_FIX/run.log"
-HOT_RECORD="$SOURCE_A 1 $MUTATION_A1"
-AMBIENT_RECORD="$(sha_label ambient-record) 1 $(sha_label ambient-mutation)"
-mkdir -p "$HOT_FIX"
-cat > "$HOT_MAKE" <<'HOT_MAKE_EOF'
-#!/bin/sh
-set -eu
-: "${Z23_HOT_ARGS:?}" "${Z23_HOT_MODULE:?}"
-printf '%s\n' "$@" > "$Z23_HOT_ARGS"
-: > "$Z23_HOT_MODULE"
-printf '%s\n' "$Z23_HOT_MODULE"
-HOT_MAKE_EOF
-cat > "$HOT_HARNESS" <<'HOT_HARNESS_EOF'
-#!/bin/sh
-set -eu
-: "${Z23_HOT_HARNESS_ARGS:?}"
-printf '%s\n' "$@" > "$Z23_HOT_HARNESS_ARGS"
-[ -n "${ZCL_HOTSWAP_TEST_MODULE:-}" ] &&
-    [ -f "$ZCL_HOTSWAP_TEST_MODULE" ]
-HOT_HARNESS_EOF
-chmod +x "$HOT_MAKE" "$HOT_HARNESS"
-
-# t-hotswap reads no vendor archive, but on a checkout with a missing archive
-# the Makefile's parse-time vendor bootstrap would run OpenSSL's real submake
-# under the fake MAKE below and corrupt the recursion probe. Emptying
-# VENDOR_MISSING_INPUTS for this one invocation skips that bootstrap, the same
-# way the view-header bootstrap is emptied, so the fixture never builds or
-# rewrites vendor/lib or vendor/include (see vendor_inputs_unchanged).
-# Select the Tor stub too: its separate bootstrap can otherwise repair vendors.
-# ZCL_TEST_STACK_SETUP is emptied too: the recipe's `ulimit -s unlimited`
-# cannot raise the stack hard limit that t-asan/t-tsan fix at 1 GiB
-# (ulimit -s 1048576), and the inert harness below needs no stack.
-run_hot_fixture()
-{
-    BUILD_SOURCE_RECORD="$AMBIENT_RECORD" \
-    Z23_HOT_ARGS="$HOT_ARGS" Z23_HOT_MODULE="$HOT_MODULE" \
-    Z23_HOT_HARNESS_ARGS="$HOT_HARNESS_ARGS" \
-    make --no-print-directory \
-        MAKE="$HOT_MAKE" BUILD_SOURCE_RECORD="$HOT_RECORD" \
-        ZCL_EPOCH_PROFILES= ZCL_DEPFILE_PROFILES= ZCL_TEST_STACK_SETUP=: \
-        VIEW_GEN_HEADERS_EARLY= VIEW_GEN_HEADERS= VENDOR_MISSING_INPUTS= ZCL_TOR=stub \
-        TEST_FAST_COMPILE_EPOCH="$EPOCH_MAIN" \
-        TEST_PARALLEL_FAST_CANDIDATE="$HOT_HARNESS" \
-        TEST_PARALLEL_FAST_ACTIVE="$HOT_HARNESS" \
-        HOTSWAP_TEST_SO_DIR="$HOT_FIX" \
-        t-hotswap ONLY=hotswap_policy_module \
-        HANDLER=zcode.package.policy.limits
-}
-
-run_hot_fixture > "$HOT_LOG" 2>&1 || {
-    sed 's/^/build-epoch-selftest: t-hotswap fixture: /' "$HOT_LOG" >&2
-    fail 'real t-hotswap recipe failed with inert module and harness fixtures'
-}
-grep -Fqx "BUILD_SOURCE_RECORD=$HOT_RECORD" "$HOT_ARGS" ||
-    fail 't-hotswap recursive Make did not receive the exact parent source record as argv'
-if grep -Fqx "BUILD_SOURCE_RECORD=$AMBIENT_RECORD" "$HOT_ARGS"; then
-    fail 't-hotswap substituted an ambient source record for the parent record'
-fi
-grep -Fqx -- '--only=hotswap_policy_module' "$HOT_HARNESS_ARGS" ||
-    fail 't-hotswap fixture did not execute the requested group'
-
-# Forwarding must not move work ahead of the existing harness prerequisite:
-# absence still refuses before recursive Make runs.
-rm -f "$HOT_HARNESS"
-: > "$HOT_ARGS"
-if run_hot_fixture > "$HOT_LOG" 2>&1; then
-    fail 't-hotswap accepted a missing test harness'
-fi
-grep -Fq 'no test harness for this compile epoch yet' "$HOT_LOG" ||
-    fail 't-hotswap missing-harness refusal lost its explanatory error'
-[ ! -s "$HOT_ARGS" ] ||
-    fail 't-hotswap invoked recursive Make before refusing a missing harness'
-
-STABLE="$WORK/bin/fixture"
+setup_verifier() {
 STATE="$WORK/source.state"
 VERIFY="$WORK/verify-record.sh"
-
 cat > "$VERIFY" <<'VERIFY_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -786,7 +753,7 @@ read -r actual_source actual_complete actual_mutation < "$STATE_FILE"
     [ "$4" = "$actual_mutation" ]
 VERIFY_EOF
 chmod +x "$VERIFY"
-
+}
 set_state()
 (
     # Concurrent verifiers must see one complete source record. Truncating
@@ -797,63 +764,6 @@ set_state()
     printf '%s %s %s\n' "$1" 1 "$2" > "$staged" || return 1
     mv -f -- "$staged" "$STATE" || return 1
 )
-
-phase fixture-state-publication
-set_state "$SOURCE_A" "$MUTATION_A1"
-STATE_WRITE_ENTERED="$WORK/state-write-entered"
-STATE_WRITE_RELEASE="$WORK/state-write-release"
-(
-    # Redirection happens before this child-local override runs. Holding the
-    # writer here exposes truncation deterministically, without a timing loop.
-    printf()
-    {
-        : > "$STATE_WRITE_ENTERED"
-        local started=$SECONDS
-        while [ ! -e "$STATE_WRITE_RELEASE" ]; do
-            [ $((SECONDS - started)) -lt "$SELFTEST_STEP_TIMEOUT" ] ||
-                return 1
-            sleep 0.01
-        done
-        builtin printf "$@"
-    }
-    set_state "$SOURCE_B" "$MUTATION_B"
-) &
-STATE_WRITER_PID=$!
-STATE_WRITER_INDEX=${#CHILD_PIDS[@]}
-CHILD_PIDS+=("$STATE_WRITER_PID")
-STATE_WRITE_START=$SECONDS
-while [ ! -e "$STATE_WRITE_ENTERED" ]; do
-    kill -0 "$STATE_WRITER_PID" 2>/dev/null ||
-        fail 'fixture state writer died before its write rendezvous'
-    [ $((SECONDS - STATE_WRITE_START)) -lt "$SELFTEST_STEP_TIMEOUT" ] ||
-        fail 'fixture state writer did not reach its write rendezvous'
-    sleep 0.01
-done
-STATE_READ_OK=0
-if read -r state_source state_complete state_mutation < "$STATE" &&
-   [ "$state_source" = "$SOURCE_A" ] && [ "$state_complete" = 1 ] &&
-   [ "$state_mutation" = "$MUTATION_A1" ]; then
-    STATE_READ_OK=1
-fi
-# Always release and reap before reporting the reader's verdict.
-: > "$STATE_WRITE_RELEASE"
-STATE_WRITE_RC=0
-wait "$STATE_WRITER_PID" || STATE_WRITE_RC=$?
-unset 'CHILD_PIDS[STATE_WRITER_INDEX]'
-rm -f "$STATE_WRITE_ENTERED" "$STATE_WRITE_RELEASE"
-[ "$STATE_WRITE_RC" -eq 0 ] || fail 'fixture state writer failed after release'
-[ "$STATE_READ_OK" -eq 1 ] ||
-    fail 'fixture state reader observed an incomplete record during publication'
-read -r state_source state_complete state_mutation < "$STATE" ||
-    fail 'fixture state publication left an unreadable record'
-[ "$state_source" = "$SOURCE_B" ] && [ "$state_complete" = 1 ] &&
-    [ "$state_mutation" = "$MUTATION_B" ] ||
-    fail 'fixture state publication did not replace the complete record'
-
-SESSION_CC_COMMAND="$CC_COMMAND"
-SESSION_CXX_COMMAND="$CXX_COMMAND"
-
-phase session-lifecycle
 # Every Make invocation re-acquires its session (the lease is an order-only
 # FORCE prerequisite), so the shared stable-epoch session stamp always names
 # the CURRENT source record before any compile or publish under it.
@@ -918,13 +828,7 @@ compile_graph_object()
     printf '%s\n' "$object"
 }
 
-# Retain one complete real-tool session integration before bounding repeated
-# state-machine checks. Payload compilation below continues using the real CC.
-phase real-session-smoke
-start_session "$SOURCE_A" "$MUTATION_A1" >/dev/null
-finish_session "$SOURCE_A" "$MUTATION_A1"
-REAL_COMPILER_ID="$COMPILER_ID"
-
+setup_shim() {
 phase bounded-session-fixtures
 SHIM_DIR="$WORK/degraded-probe"
 SHIM_ROOT="$SHIM_DIR/root"
@@ -1040,28 +944,11 @@ exit 0
 SHIM_EOF
 chmod +x "$SHIM_CC"
 export SHIMCC_ROOT="$SHIM_ROOT"
-
-# build-epoch-key.sh binds ld/ld.lld/mold through the caller's $PATH and
-# sweeps every ld*-named file on it into the fingerprint, so the host's real
-# linkers would otherwise enter this fixture's identity and the phase would
-# not be the host-independent guard its comment claims. Derive every
-# fingerprint below through a PATH holding the fixture's own programs plus a
-# mirror of the host utilities the epoch scripts run, with every
-# linker-shaped (ld*) name left out: the only linker reachable from here is
-# then the fixture's own, on any machine.
+# Mirror the host utilities on PATH with linker names excluded so the fixture
+# hashes only its own linker, independent of the host linker graph.
 SHIM_PATH_DIR="$SHIM_DIR/path"
 mkdir -p "$SHIM_PATH_DIR"
-# Mirror EXACTLY the utilities the epoch scripts run, each resolved by name
-# through the caller's $PATH. The earlier sweep -- `find` over every $PATH
-# entry, piped into xargs -- ran under `set -euo pipefail`: one unreadable or
-# vanished directory on $PATH made the pipeline exit non-zero and killed the
-# whole selftest with no message at all, and a sweep also admits whatever else
-# happens to sit on this host's $PATH. A bounded list cannot do either, and it
-# subsumes the `ld*` exclusion the sweep needed: the only linker reachable
-# from this PATH is the fixture's own, on any machine.
-#
-# A utility missing from the mirror would surface as an unexplained fixture
-# refusal several assertions later; name it here instead.
+# Mirror only required utilities and diagnose missing ones before probing.
 shim_tools=(
     bash sh env
     awk sed grep sort uniq tr cut head tail wc cat cmp comm diff od
@@ -1069,12 +956,7 @@ shim_tools=(
     mktemp mkdir rmdir rm mv cp ln chmod touch
     sha256sum date sleep flock uname
 )
-# Darwin's epoch scripts identify the live Make owner through ps(1) ancestry
-# and hash the process start record through shasum(1); Linux and MSYS read
-# procfs for both and never exec either tool. Mirror the pair only where the
-# scripts reach for them, or every Darwin acquire below fails closed with
-# "could not identify live Make owner process; ancestry=unavailable" -- the
-# unexplained fixture refusal the mirror list exists to prevent.
+# Darwin needs ps and shasum for ownership checks that use procfs elsewhere.
 if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
     shim_tools+=(ps shasum)
 fi
@@ -1087,11 +969,8 @@ for shim_tool in "${shim_tools[@]}"; do
         fail "fixture PATH mirror is missing $shim_tool"
 done
 SHIM_PATH="$SHIM_ROOT/programs:$SHIM_PATH_DIR"
-
-# Every shim derivation and session below uses the same hermetic include
-# environment. An inherited include path or SDKROOT is a second, valid root
-# authority: it makes the deliberately empty driver look healthy and moves
-# the session's recheck away from the fixture's expected fingerprint.
+}
+# Inherited search roots would mask the empty fixture and change session rechecks.
 shim_env()
 {
     env -u CPATH -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH \
@@ -1103,32 +982,9 @@ shim_compiler_id()
     shim_env "$@" "$KEY_TOOL" compiler-id "$SHIM_CC" "$SHIM_CC" "$ROOT"
 }
 
-phase cxx-only-search-root
-CXX_ONLY_ROOT="$SHIM_DIR/cxx-only"
-CXX_ONLY_HEADER="$CXX_ONLY_ROOT/cxx-header.h"
-CXX_ONLY_MTIME="$SHIM_DIR/cxx-header.mtime"
-mkdir -p "$CXX_ONLY_ROOT"
-printf '#define CXX_ONLY_HEADER 1\n' > "$CXX_ONLY_HEADER"
-touch -r "$CXX_ONLY_HEADER" "$CXX_ONLY_MTIME"
-CXX_ID_A="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'C++ root fingerprint failed'
-[ "$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" = "$CXX_ID_A" ] ||
-    fail 'unchanged C++ root changed compiler fingerprint'
-printf '#define CXX_ONLY_HEADER 2\n' > "$CXX_ONLY_HEADER"
-touch -r "$CXX_ONLY_MTIME" "$CXX_ONLY_HEADER"
-CXX_ID_B="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'changed C++ root fingerprint failed'
-[ "$CXX_ID_B" != "$CXX_ID_A" ] || fail 'C++-only header edit omitted from compiler fingerprint'
-printf '#define CXX_ONLY_HEADER 1\n' > "$CXX_ONLY_HEADER"
-touch -r "$CXX_ONLY_MTIME" "$CXX_ONLY_HEADER"
-CXX_ID_A2="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'restored C++ root fingerprint failed'
-[ "$CXX_ID_A2" != "$CXX_ID_A" ] && [ "$CXX_ID_A2" != "$CXX_ID_B" ] ||
-    fail 'C++-only header edit/revert ABA omitted from compiler fingerprint'
-CXX_PROBE_COUNT="$SHIM_DIR/cxx-probe-count"
-if shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT" SHIMCC_CXX_FAIL_SECOND="$CXX_PROBE_COUNT" >"$SHIM_DIR/cxx-fail.out" 2>"$SHIM_DIR/cxx-fail.err"; then
-    fail 'failed C++ root probe yielded a compiler fingerprint'
-fi
-[ ! -s "$SHIM_DIR/cxx-fail.out" ] && grep -F 'C++ root probe intentionally failed' "$SHIM_DIR/cxx-fail.err" >/dev/null ||
-    fail 'failed C++ root probe did not refuse without a digest'
-
+setup_bounded_session() {
+    setup_verifier
+    setup_shim
 # Sessions and publishers still execute their real helpers and derive a fresh
 # identity each time, over the bounded driver's actual fixture inputs. Only
 # their environment changes; every authority argument and refusal is retained.
@@ -1148,10 +1004,190 @@ PUBLISH_TOOL="$WORK/bounded-publish"
 export SESSION_CC_COMMAND="$SHIM_CC" SESSION_CXX_COMMAND="$SHIM_CC"
 COMPILER_ID="$(shim_compiler_id)" || fail 'session fixture fingerprint failed'
 EPOCH_MAIN="$(epoch_key "$COMPILER_ID" "$PROFILE" "$COMPILE_FLAGS" "$LINK_FLAGS" "$BSYS_REAL")"
-EPOCH_ALT="$(epoch_key "$COMPILER_ID" "$PROFILE" '-std=c23 -O3 -Wall' "$LINK_FLAGS" "$BSYS_REAL")"
 SESSION_MAIN="$WORK/sessions/epochs/$EPOCH_MAIN/.build-session"
 SESSION_EPOCH_ROOT="$WORK/sessions/epochs/$EPOCH_MAIN"
+}
 
+test_hotswap() {
+# Compile-only search roots and indirect tool loaders are not inputs to
+# compiler-id's probes. Every joined and separate spelling must refuse before
+# an epoch can be minted; ordinary project flags remain admitted.
+phase forbidden-compile-flags
+FORBIDDEN_COMPILE_FLAGS=(
+    '-isystem /tmp/include' '-isystem/tmp/include'
+    '-idirafter /tmp/include' '-idirafter/tmp/include'
+    '--sysroot /tmp/sdk' '--sysroot=/tmp/sdk'
+    '-isysroot /tmp/sdk' '-isysroot/tmp/sdk'
+    '-iframework /tmp/frameworks' '-iframework/tmp/frameworks'
+    '-F /tmp/frameworks' '-F/tmp/frameworks'
+    '-nostdinc' '-nostdinc++'
+    '-iprefix /tmp/prefix' '-iwithprefix include'
+    '-iwithprefixbefore include' '-B /tmp/programs'
+    '-resource-dir=/tmp/resource' '--gcc-toolchain=/tmp/toolchain'
+    '-specs=/tmp/specs' '--specs /tmp/specs'
+    '-fplugin=/tmp/plugin.so' '-fpass-plugin=/tmp/pass.so'
+    '-load=/tmp/plugin.so' '-plugin /tmp/plugin.so'
+    '-wrapper=/tmp/wrapper' '-Xclang -load'
+    '-Xpreprocessor -isystem' '-Xassembler /tmp/args'
+    '-Wp,-isystem,/tmp/include' '-Wa,@/tmp/args' '@/tmp/flags'
+    '-include-pch /tmp/header.pch' '-fmodule-file=/tmp/module.pcm'
+    'normal=-isystem/tmp/include -O2'
+)
+for forbidden in "${FORBIDDEN_COMPILE_FLAGS[@]}"; do
+    if "$KEY_TOOL" key "$COMPILER_ID" selftest \
+            "-std=c23 $forbidden" no-link "$COMPILER_ID" \
+            >/dev/null 2>&1; then
+        fail "compile epoch accepted un-inventoried modifier: $forbidden"
+    fi
+done
+"$KEY_TOOL" key "$COMPILER_ID" selftest \
+    '-std=c23 -O2 -Iplatform/modules/base/include -include test/windows_compat.h' \
+    no-link "$COMPILER_ID" >/dev/null ||
+    fail 'compile epoch rejected ordinary tracked include flags'
+# The exact source record must reach recursive Make as argv, without recapture.
+phase t-hotswap-source-record-forwarding
+HOT_FIX="$WORK/t-hotswap-forward"
+HOT_MAKE="$HOT_FIX/fake-make"
+HOT_HARNESS="$HOT_FIX/test_parallel_fast"
+HOT_MODULE="$HOT_FIX/module.so"
+HOT_ARGS="$HOT_FIX/recursive.args"
+HOT_HARNESS_ARGS="$HOT_FIX/harness.args"
+HOT_LOG="$HOT_FIX/run.log"
+HOT_RECORD="$SOURCE_A 1 $MUTATION_A1"
+AMBIENT_RECORD="$(sha_label ambient-record) 1 $(sha_label ambient-mutation)"
+mkdir -p "$HOT_FIX"
+cat > "$HOT_MAKE" <<'HOT_MAKE_EOF'
+#!/bin/sh
+set -eu
+: "${Z23_HOT_ARGS:?}" "${Z23_HOT_MODULE:?}"
+printf '%s\n' "$@" > "$Z23_HOT_ARGS"
+: > "$Z23_HOT_MODULE"
+printf '%s\n' "$Z23_HOT_MODULE"
+HOT_MAKE_EOF
+cat > "$HOT_HARNESS" <<'HOT_HARNESS_EOF'
+#!/bin/sh
+set -eu
+: "${Z23_HOT_HARNESS_ARGS:?}"
+printf '%s\n' "$@" > "$Z23_HOT_HARNESS_ARGS"
+[ -n "${ZCL_HOTSWAP_TEST_MODULE:-}" ] &&
+    [ -f "$ZCL_HOTSWAP_TEST_MODULE" ]
+HOT_HARNESS_EOF
+chmod +x "$HOT_MAKE" "$HOT_HARNESS"
+# t-hotswap reads no vendor archive, but on a checkout with a missing archive
+# the Makefile's parse-time vendor bootstrap would run OpenSSL's real submake
+# under the fake MAKE below and corrupt the recursion probe. Emptying
+# VENDOR_MISSING_INPUTS for this one invocation skips that bootstrap, the same
+# way the view-header bootstrap is emptied, so the fixture never builds or
+# rewrites vendor/lib or vendor/include (see vendor_inputs_unchanged).
+# Select the Tor stub too: its separate bootstrap can otherwise repair vendors.
+# ZCL_TEST_STACK_SETUP is emptied too: the recipe's `ulimit -s unlimited`
+# cannot raise the stack hard limit that t-asan/t-tsan fix at 1 GiB
+# (ulimit -s 1048576), and the inert harness below needs no stack.
+run_hot_fixture()
+{
+    BUILD_SOURCE_RECORD="$AMBIENT_RECORD" \
+    Z23_HOT_ARGS="$HOT_ARGS" Z23_HOT_MODULE="$HOT_MODULE" \
+    Z23_HOT_HARNESS_ARGS="$HOT_HARNESS_ARGS" \
+    make --no-print-directory \
+        MAKE="$HOT_MAKE" BUILD_SOURCE_RECORD="$HOT_RECORD" \
+        ZCL_EPOCH_PROFILES= ZCL_DEPFILE_PROFILES= ZCL_TEST_STACK_SETUP=: \
+        VIEW_GEN_HEADERS_EARLY= VIEW_GEN_HEADERS= VENDOR_MISSING_INPUTS= ZCL_TOR=stub \
+        TEST_FAST_COMPILE_EPOCH="$EPOCH_MAIN" \
+        TEST_PARALLEL_FAST_CANDIDATE="$HOT_HARNESS" \
+        TEST_PARALLEL_FAST_ACTIVE="$HOT_HARNESS" \
+        HOTSWAP_TEST_SO_DIR="$HOT_FIX" \
+        t-hotswap ONLY=hotswap_policy_module \
+        HANDLER=zcode.package.policy.limits
+}
+run_hot_fixture > "$HOT_LOG" 2>&1 || {
+    sed 's/^/build-epoch-selftest: t-hotswap fixture: /' "$HOT_LOG" >&2
+    fail 'real t-hotswap recipe failed with inert module and harness fixtures'
+}
+grep -Fqx "BUILD_SOURCE_RECORD=$HOT_RECORD" "$HOT_ARGS" ||
+    fail 't-hotswap recursive Make did not receive the exact parent source record as argv'
+if grep -Fqx "BUILD_SOURCE_RECORD=$AMBIENT_RECORD" "$HOT_ARGS"; then
+    fail 't-hotswap substituted an ambient source record for the parent record'
+fi
+grep -Fqx -- '--only=hotswap_policy_module' "$HOT_HARNESS_ARGS" ||
+    fail 't-hotswap fixture did not execute the requested group'
+# Forwarding must not move work ahead of the existing harness prerequisite:
+# absence still refuses before recursive Make runs.
+rm -f "$HOT_HARNESS"
+: > "$HOT_ARGS"
+if run_hot_fixture > "$HOT_LOG" 2>&1; then
+    fail 't-hotswap accepted a missing test harness'
+fi
+grep -Fq 'no test harness for this compile epoch yet' "$HOT_LOG" ||
+    fail 't-hotswap missing-harness refusal lost its explanatory error'
+[ ! -s "$HOT_ARGS" ] ||
+    fail 't-hotswap invoked recursive Make before refusing a missing harness'
+setup_verifier
+phase fixture-state-publication
+set_state "$SOURCE_A" "$MUTATION_A1"
+STATE_WRITE_ENTERED="$WORK/state-write-entered"
+STATE_WRITE_RELEASE="$WORK/state-write-release"
+(
+    # Redirection happens before this child-local override runs. Holding the
+    # writer here exposes truncation deterministically, without a timing loop.
+    printf()
+    {
+        : > "$STATE_WRITE_ENTERED"
+        local started=$SECONDS
+        while [ ! -e "$STATE_WRITE_RELEASE" ]; do
+            [ $((SECONDS - started)) -lt "$SELFTEST_STEP_TIMEOUT" ] ||
+                return 1
+            sleep 0.01
+        done
+        builtin printf "$@"
+    }
+    set_state "$SOURCE_B" "$MUTATION_B"
+) &
+STATE_WRITER_PID=$!
+CHILD_PIDS=("$STATE_WRITER_PID")
+STATE_WRITE_START=$SECONDS
+while [ ! -e "$STATE_WRITE_ENTERED" ]; do
+    kill -0 "$STATE_WRITER_PID" 2>/dev/null ||
+        fail 'fixture state writer died before its write rendezvous'
+    [ $((SECONDS - STATE_WRITE_START)) -lt "$SELFTEST_STEP_TIMEOUT" ] ||
+        fail 'fixture state writer did not reach its write rendezvous'
+    sleep 0.01
+done
+STATE_READ_OK=0
+if read -r state_source state_complete state_mutation < "$STATE" &&
+   [ "$state_source" = "$SOURCE_A" ] && [ "$state_complete" = 1 ] &&
+   [ "$state_mutation" = "$MUTATION_A1" ]; then
+    STATE_READ_OK=1
+fi
+# Always release and reap before reporting the reader's verdict.
+: > "$STATE_WRITE_RELEASE"
+STATE_WRITE_RC=0
+wait "$STATE_WRITER_PID" || STATE_WRITE_RC=$?
+CHILD_PIDS=()
+rm -f "$STATE_WRITE_ENTERED" "$STATE_WRITE_RELEASE"
+[ "$STATE_WRITE_RC" -eq 0 ] || fail 'fixture state writer failed after release'
+[ "$STATE_READ_OK" -eq 1 ] ||
+    fail 'fixture state reader observed an incomplete record during publication'
+read -r state_source state_complete state_mutation < "$STATE" ||
+    fail 'fixture state publication left an unreadable record'
+[ "$state_source" = "$SOURCE_B" ] && [ "$state_complete" = 1 ] &&
+    [ "$state_mutation" = "$MUTATION_B" ] ||
+    fail 'fixture state publication did not replace the complete record'
+SESSION_CC_COMMAND="$CC_COMMAND"
+SESSION_CXX_COMMAND="$CXX_COMMAND"
+fingerprint_compiler
+EPOCH_MAIN="$(epoch_key "$COMPILER_ID" "$PROFILE" "$COMPILE_FLAGS" "$LINK_FLAGS" "$BSYS_REAL")"
+
+phase session-lifecycle
+SESSION_MAIN="$WORK/sessions/epochs/$EPOCH_MAIN/.build-session"
+SESSION_EPOCH_ROOT="$WORK/sessions/epochs/$EPOCH_MAIN"
+# Retain one complete real-tool session integration before bounding repeated
+# state-machine checks. Payload compilation below continues using the real CC.
+phase real-session-smoke
+start_session "$SOURCE_A" "$MUTATION_A1" >/dev/null
+finish_session "$SOURCE_A" "$MUTATION_A1"
+}
+test_objects() {
+setup_bounded_session
 phase incremental-rebuild-namespace
 # The stable-epoch contract: sequential source states A -> B -> A all reuse
 # ONE object namespace, and each recompile atomically replaces the object.
@@ -1161,7 +1197,6 @@ GRAPH_B="$(compile_graph_object B "$SOURCE_B" "$MUTATION_B")"
 GRAPH_A2="$(compile_graph_object A "$SOURCE_A" "$MUTATION_A2")"
 [ "$GRAPH_A1" = "$GRAPH_B" ] && [ "$GRAPH_A1" = "$GRAPH_A2" ] ||
     fail 'stable epoch did not reuse one object namespace across source states'
-
 # ...but a per-TU compile is still source-bound: the session stamp must name
 # the exact source record the compile claims, or the object tool refuses.
 start_session "$SOURCE_A" "$MUTATION_A2" >/dev/null
@@ -1171,7 +1206,6 @@ if "$OBJECT_TOOL" dep "$SESSION_EPOCH_ROOT/mismatch/mismatch.o" \
         "$SESSION_MAIN" -- /bin/true >/dev/null 2>&1; then
     fail 'object compile accepted a session stamp from another source record'
 fi
-
 # Bash line reads discard embedded NUL bytes. A binary-tampered session must
 # refuse before that normalization can turn a malformed field into a match.
 printf '\0' >> "$SESSION_MAIN"
@@ -1235,18 +1269,8 @@ start_session "$SOURCE_A" "$MUTATION_A2" >/dev/null
 concurrent_compile &
 OBJECT_PID_1=$!
 CHILD_PIDS+=("$OBJECT_PID_1")
-# Wait for the wrapper to REACH its rendezvous, guarded by the child being
-# alive — not by a 5s iteration budget. The old fixed 500-iteration poll gave
-# a just-forked compiler wrapper 5 wall-clock seconds to get scheduled and
-# create a file; on a loaded or slow-disk box that budget expires while the
-# child is perfectly healthy and still starting, and the assertion below
-# then reports a code defect that does not exist. This loop ends when the
-# marker appears (success), when the child dies without it (a real defect,
-# and load-independent), or when the step deadline expires: a child that
-# neither writes nor dies within the bound is a genuine hang, and the
-# self-test fails naming its pid instead of hanging the lint gate. (The
-# runner-level progress watchdog in test_parallel.c additionally reports
-# such hangs AS hangs when this script runs under the test harness.)
+# End the wait on the marker, child death, or the step deadline. A fixed
+# iteration budget produced false failures when a healthy child started late.
 COMPILER_MARK_START=$SECONDS
 while [ ! -e "$COMPILER_BLOCK_MARKER" ]; do
     kill -0 "$OBJECT_PID_1" 2>/dev/null || break
@@ -1267,6 +1291,7 @@ set +e
 wait "$OBJECT_PID_1"
 OBJECT_RC_1=$?
 set -e
+CHILD_PIDS=()
 [ "$OBJECT_RC_1" -eq 0 ] && [ "$OBJECT_RC_2" -eq 0 ] ||
     fail 'same-epoch concurrent object compile failed'
 [ -s "$CONCURRENT_OBJECT" ] && [ -s "${CONCURRENT_OBJECT%.o}.d" ] ||
@@ -1280,7 +1305,6 @@ fi
 read -r -a cc_argv <<< "$CC_COMMAND"
 "${cc_argv[@]}" -o "$WORK/concurrent-bin" "$CONCURRENT_OBJECT"
 [ "$($WORK/concurrent-bin)" = A ] || fail 'concurrent object was corrupted'
-
 # Compiler failure must not leak a same-directory staging tree that a later
 # graph walk could mistake for a valid object input.
 FAILED_OBJECT="$SESSION_EPOCH_ROOT/failure/failure.o"
@@ -1294,7 +1318,6 @@ if [ -n "$(find "$(dirname "$FAILED_OBJECT")" -maxdepth 1 \
         -name '.failure.o.compile.*' -print -quit)" ]; then
     fail 'failing compiler leaked its staging directory'
 fi
-
 # Coverage cache hits require the separately retained .gcno. Delete it and
 # prove the helper repairs the cache instead of accepting an unusable object.
 COVERAGE_OBJECT="$SESSION_EPOCH_ROOT/coverage/coverage.o"
@@ -1312,7 +1335,9 @@ read -r COVERAGE_NOTE_REPAIRED < "${COVERAGE_OBJECT%.o}.gcno-path"
 [ -s "$COVERAGE_NOTE_REPAIRED" ] ||
     fail 'coverage cache did not repair its missing .gcno'
 finish_session "$SOURCE_A" "$MUTATION_A2"
-
+}
+test_gc() {
+setup_bounded_session
 phase gc-and-quarantine
 # Bounded GC removes dead epochs/candidates while preserving an epoch leased
 # by a live Make-like owner, even when it lies outside the retention count.
@@ -1370,7 +1395,6 @@ STATE_FILE="$STATE" "$SESSION_TOOL" acquire "$GC_ROOT/epochs/$EPOCH_MAIN/.build-
     "$LINK_FLAGS" "$SESSION_CC_COMMAND" "$SESSION_CXX_COMMAND" "$$" "$VERIFY" >/dev/null
 [ ! -e "$GC_ROOT/epochs/$GC_OLD" ] && [ -d "$GC_ROOT/epochs/$GC_NEW" ] ||
     fail 'epoch GC did not retain the newest eligible generation'
-
 if [ "$HOST_SYSTEM" = Linux ]; then
     LOCK_RACE_ROOT="$WORK/gc-lock-race"; mkdir -p "$LOCK_RACE_ROOT"
     exec 8> "$LOCK_RACE_ROOT/.epoch-gc.lock"; flock -x 8
@@ -1378,12 +1402,13 @@ if [ "$HOST_SYSTEM" = Linux ]; then
         "$LOCK_RACE_ROOT/epochs/$EPOCH_MAIN/.leases/current" "$LOCK_RACE_ROOT" - 1 "$SOURCE_A" 1 "$MUTATION_A2" \
         "$COMPILER_ID" "$EPOCH_MAIN" "$PROFILE" "$COMPILE_FLAGS" "$LINK_FLAGS" "$SESSION_CC_COMMAND" \
         "$SESSION_CXX_COMMAND" "$$" "$VERIFY" 8>&- > "$WORK/gc-lock-race.log" 2>&1 & LOCK_RACE_PID=$!
+    CHILD_PIDS+=("$LOCK_RACE_PID")
     for unused in {1..100}; do [ -e "/proc/$LOCK_RACE_PID/fd/9" ] && break; sleep 0.05; done
     RACE_OK=1; [ -e "/proc/$LOCK_RACE_PID/fd/9" ] && [ ! -e "$LOCK_RACE_ROOT/epochs/$EPOCH_MAIN" ] || RACE_OK=0
     flock -u 8; exec 8>&-; wait "$LOCK_RACE_PID" || RACE_OK=0
+    CHILD_PIDS=()
     [ "$RACE_OK" = 1 ] && [ -f "$LOCK_RACE_ROOT/epochs/$EPOCH_MAIN/.leases/current" ] || fail 'generation created outside GC lock'
 fi
-
 # A writer can die after invalidating an epoch but before aggregate verify.
 # The next acquire must discard every artifact and candidate from that epoch
 # before it publishes a fresh session and lease for the same stable key.
@@ -1411,6 +1436,7 @@ STATE_FILE="$STATE" "$SESSION_TOOL" recover \
 [ ! -e "$QUARANTINE_CANDIDATE_DIR/stale" ] &&
 [ ! -e "$QUARANTINE_EPOCH_DIR/.unverified" ] ||
     fail 'dead unverified epoch artifacts were reused'
+start_session "$SOURCE_A" "$MUTATION_A2" >/dev/null
 cmp -s "$QUARANTINE_SESSION" "$SESSION_MAIN" ||
     fail 'dead unverified epoch did not receive a fresh exact session'
 [ -s "$QUARANTINE_LEASE" ] ||
@@ -1437,7 +1463,9 @@ case "$(uname -s 2>/dev/null || printf unknown)" in
 esac
 [ -z "$(find "$QUARANTINE_ROOT/.failed-epochs" -mindepth 1 -print -quit)" ] ||
     fail 'dead unverified epoch quarantine was not removed after recovery'
-
+}
+test_recovery() {
+setup_bounded_session
 phase make-recovery-integration
 # Exercise the Make integration, not only the session helper.  The stale object
 # is newer than its source, so Make initially classifies it as current.  The
@@ -1492,7 +1520,6 @@ exec "$Z23_EPOCH_REAL_SESSION_TOOL" "${args[@]}" \
     "$Z23_EPOCH_FIXTURE_VERIFY_TOOL"
 SESSION_WRAPPER_EOF
 chmod +x "$MAKE_RECOVERY_SESSION_TOOL"
-
 mkdir -p "$MAKE_RECOVERY_EPOCH_DIR/.leases" \
     "$MAKE_RECOVERY/bin/test-fast/epochs/$EPOCH_MAIN"
 printf 'int main(void) { return 0; }\n' > "$MAKE_RECOVERY_SOURCE"
@@ -1511,7 +1538,6 @@ MAKE_RECOVERY_RSP_OBJECT="${MAKE_RECOVERY_RSP_OBJECT//\"/\\\"}"
 printf '"%s"\n' "$MAKE_RECOVERY_RSP_OBJECT" > "$MAKE_RECOVERY_RSP"
 printf '%s\n' '# fixture view inputs are already ready' \
     > "$MAKE_RECOVERY_VIEW_READY"
-
 cat > "$MAKE_RECOVERY_MK" <<MAKE_RECOVERY_EOF
 include $ROOT/Makefile
 
@@ -1584,7 +1610,6 @@ run_make_recovery()
             CC="$CC_COMMAND" CXX="$CXX_COMMAND" epoch-recovery-probe
     ) > "$log" 2>&1
 }
-
 if run_make_recovery "$MAKE_RECOVERY_RACE_LOG"; then
     fail 'post-parse unverified marker unexpectedly reached the linker'
 fi
@@ -1607,7 +1632,6 @@ grep -Fq 'stale object that must never reach the linker' \
 [ ! -e "$MAKE_RECOVERY_READY" ] &&
 [ ! -s "$MAKE_RECOVERY_ACTIONS" ] ||
     fail 'late-marker refusal performed compile or link work'
-
 run_make_recovery "$MAKE_RECOVERY_FIRST_LOG" || {
     sed 's/^/build-epoch-selftest: make recovery: /' \
         "$MAKE_RECOVERY_FIRST_LOG" >&2
@@ -1625,7 +1649,6 @@ grep -Fqx 'epoch-recovery-probe: restarts=1' "$MAKE_RECOVERY_FIRST_LOG" ||
     fail 'Make recovery did not admit the completed replacement generation'
 [ "$(wc -l < "$MAKE_RECOVERY_ACTIONS")" -eq 2 ] ||
     fail 'Make recovery did not compile and link exactly once'
-
 MAKE_RECOVERY_ARTIFACTS=(
     "$MAKE_RECOVERY_OBJECT" "$MAKE_RECOVERY_DEPFILE"
     "$MAKE_RECOVERY_RSP" "$MAKE_RECOVERY_BINARY" "$MAKE_RECOVERY_READY"
@@ -1634,7 +1657,6 @@ MAKE_RECOVERY_BEFORE=()
 for artifact in "${MAKE_RECOVERY_ARTIFACTS[@]}"; do
     MAKE_RECOVERY_BEFORE+=("$(artifact_stamp "$artifact")")
 done
-
 run_make_recovery "$MAKE_RECOVERY_WARM_LOG" || {
     sed 's/^/build-epoch-selftest: warm recovery: /' \
         "$MAKE_RECOVERY_WARM_LOG" >&2
@@ -1684,7 +1706,6 @@ expect_generation_symlink_refused()
     [ ! -e "$candidate_root/.current-epoch" ] ||
         fail "symlinked $surface epoch generation was published"
 }
-
 expect_generation_symlink_refused object
 expect_generation_symlink_refused candidate
 
@@ -1713,9 +1734,11 @@ expect_verify_root_symlink_refused()
     [ ! -e "$outside/epochs/$EPOCH_MAIN/.leases" ] ||
         fail 'symlinked verify object root received build state'
 }
-
 expect_verify_root_symlink_refused
-
+}
+test_publish() {
+setup_bounded_session
+STABLE="$WORK/bin/fixture"
 publish()
 {
     STATE_FILE="$STATE" "$PUBLISH_TOOL" "$1" "$STABLE" "$5" "$2" 1 "$3" "$4" \
@@ -1723,7 +1746,6 @@ publish()
         "$SESSION_CC_COMMAND" "$SESSION_CXX_COMMAND" "$VERIFY" \
         >/dev/null
 }
-
 # Publish across source states A -> B -> A inside the ONE stable epoch. Each
 # transition re-acquires the session and rebuilds the candidate, exactly as a
 # Make invocation refreshes its lease and relinks before publishing.
@@ -1739,7 +1761,6 @@ SESSION_MAIN="$(start_session "$SOURCE_A" "$MUTATION_A2")"
 CANDIDATE_A2="$(build_candidate "$EPOCH_MAIN" A)"
 publish "$CANDIDATE_A2" "$SOURCE_A" "$MUTATION_A2" "$EPOCH_MAIN" "$SESSION_MAIN"
 [ "$($STABLE)" = A ] || fail 'restored A candidate was not published'
-
 # Deterministically hold a stale A publisher inside the alias lock, advance
 # the source record to B (with B's session re-acquire and candidate relink,
 # as a real B Make invocation would do), and start B behind it.  A must fail
@@ -1759,7 +1780,6 @@ STATE_FILE="$STATE" BLOCK_SOURCE="$SOURCE_A" \
         "$VERIFY" > /dev/null 2> "$STALE_LOG" &
 STALE_PID=$!
 CHILD_PIDS+=("$STALE_PID")
-
 # Same liveness-guarded wait as the compiler rendezvous above, plus the
 # same step deadline: ends on the marker, on the child dying, or on a FAIL
 # naming the stuck pid — never on an unbounded wait.
@@ -1774,7 +1794,6 @@ if [ ! -e "$BLOCK_MARKER" ]; then
     sed 's/^/build-epoch-selftest: stale publisher: /' "$STALE_LOG" >&2
     fail 'stale publisher did not enter the locked verifier'
 fi
-
 (
     SESSION_B="$(start_session "$SOURCE_B" "$MUTATION_B")"
     CANDIDATE_B2="$(build_candidate "$EPOCH_MAIN" B)"
@@ -1801,13 +1820,13 @@ while :; do
     sleep 0.01
 done
 : > "$BLOCK_RELEASE"
-
 set +e
 wait "$STALE_PID"
 STALE_RC=$?
 wait "$CURRENT_PID"
 CURRENT_RC=$?
 set -e
+CHILD_PIDS=()
 # The scenario's verdict requires A to fail the SOURCE check after B goes
 # current. If A instead failed its rendezvous wait (timeout), the intended
 # race was never observed: fail loudly with A's log rather than mistaking a
@@ -1819,38 +1838,44 @@ fi
 [ "$STALE_RC" -ne 0 ] || fail 'stale A publisher succeeded after B became current'
 [ "$CURRENT_RC" -eq 0 ] || fail 'current B publisher failed behind stale A'
 [ "$($STABLE)" = B ] || fail 'stale A overwrote the current B alias'
+}
+test_shim() {
+setup_bounded_session
+phase cxx-only-search-root
+CXX_ONLY_ROOT="$SHIM_DIR/cxx-only"
+CXX_ONLY_HEADER="$CXX_ONLY_ROOT/cxx-header.h"
+CXX_ONLY_MTIME="$SHIM_DIR/cxx-header.mtime"
+mkdir -p "$CXX_ONLY_ROOT"
+printf '#define CXX_ONLY_HEADER 1\n' > "$CXX_ONLY_HEADER"
+touch -r "$CXX_ONLY_HEADER" "$CXX_ONLY_MTIME"
+CXX_ID_A="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'C++ root fingerprint failed'
+[ "$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" = "$CXX_ID_A" ] ||
+    fail 'unchanged C++ root changed compiler fingerprint'
+printf '#define CXX_ONLY_HEADER 2\n' > "$CXX_ONLY_HEADER"
+touch -r "$CXX_ONLY_MTIME" "$CXX_ONLY_HEADER"
+CXX_ID_B="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'changed C++ root fingerprint failed'
+[ "$CXX_ID_B" != "$CXX_ID_A" ] || fail 'C++-only header edit omitted from compiler fingerprint'
+printf '#define CXX_ONLY_HEADER 1\n' > "$CXX_ONLY_HEADER"
+touch -r "$CXX_ONLY_MTIME" "$CXX_ONLY_HEADER"
+CXX_ID_A2="$(shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT")" || fail 'restored C++ root fingerprint failed'
+[ "$CXX_ID_A2" != "$CXX_ID_A" ] && [ "$CXX_ID_A2" != "$CXX_ID_B" ] ||
+    fail 'C++-only header edit/revert ABA omitted from compiler fingerprint'
+CXX_PROBE_COUNT="$SHIM_DIR/cxx-probe-count"
+if shim_compiler_id SHIMCC_CXX_ROOT="$CXX_ONLY_ROOT" SHIMCC_CXX_FAIL_SECOND="$CXX_PROBE_COUNT" >"$SHIM_DIR/cxx-fail.out" 2>"$SHIM_DIR/cxx-fail.err"; then
+    fail 'failed C++ root probe yielded a compiler fingerprint'
+fi
+[ ! -s "$SHIM_DIR/cxx-fail.out" ] && grep -F 'C++ root probe intentionally failed' "$SHIM_DIR/cxx-fail.err" >/dev/null ||
+    fail 'failed C++ root probe did not refuse without a digest'
 
 phase compiler-id-degraded-probe-refused
-# The compiler fingerprint used to absorb EVERY child failure inside its own
-# probe pipeline, so one transient fork failure on a saturated host produced a
-# different -- but perfectly well-formed -- digest at exit 0, and the session
-# refused an unchanged toolchain with "compiler/toolchain changed during
-# build". These assertions pin the fix from both sides:
-#   A1 a failing probe REFUSES instead of hashing a short preimage;
-#   A2 a genuinely different driver still moves the digest and is still refused
-#      (the gate is not weakened);
-#   A3 a ONE-SHOT flake is re-derived once and tolerated (the noise is gone);
-#   A4 back-to-back derivations are byte-identical (catches the next `|| true`);
-#   A5 only a FAILED derivation may be forgiven: a first derivation that
-#      succeeds and reports a different toolchain is refused even when the
-#      re-derivation matches the key again.
-#   A6 a compile wrapper's config file is bound only when that wrapper is
-#      argv[0] of CC: rewriting ccache.conf must not move the identity of a
-#      compiler that never reads it, and must still move a ccache-wrapped one.
-# The fixture driver answers every compiler-id probe itself: no real compile,
-# no /usr inventory, everything it reports under $WORK, well under a second of
-# wall -- and, through the existing PATH mirror, no host linker reaches the
-# fingerprint either.
-# The bounded driver and environment were initialized for session fixtures.
-# A4: the whole contract in two lines -- a fingerprint that cannot observe all
-# of its inputs must never hash a short preimage, so two derivations of one
-# unchanged toolchain are byte-identical.
+# A failed probe once hashed a short preimage, causing spurious session changes.
+# Complete probes must reproduce, a transient failure may retry, and a genuine
+# change must refuse with diagnostics. Wrapper cache config is tested below.
 SHIM_ID="$(shim_compiler_id)" ||
     fail 'fixture driver did not produce a compiler fingerprint'
 zcl_is_sha256 "$SHIM_ID" || fail 'fixture compiler fingerprint is malformed'
 [ "$SHIM_ID" = "$(shim_compiler_id)" ] ||
     fail 'back-to-back compiler fingerprints of one unchanged driver disagreed'
-
 # Native Windows compiler diagnostics use CRLF; those roots must still be
 # inventoried, and edits to their headers must still change the fingerprint.
 SHIM_CRLF_ID="$(shim_compiler_id SHIMCC_CRLF=1)" ||
@@ -1861,7 +1886,6 @@ SHIM_CRLF_CHANGED_ID="$(shim_compiler_id SHIMCC_CRLF=1)" ||
 [ "$SHIM_CRLF_ID" != "$SHIM_CRLF_CHANGED_ID" ] ||
     fail 'CRLF include-search roots omitted header changes'
 rm -- "$SHIM_ROOT/include/crlf-probe.h"
-
 # A5: only `ld` and `ld.<name>` are linkers a driver can select. Tools that
 # merely start with "ld" (ldd, ldconfig, ldattach live in /usr/sbin and
 # /usr/bin) must not move the identity, or a minimal-PATH service and a
@@ -1888,7 +1912,6 @@ fi
 if (KEY_TOOL=/bin/true; shim_linker_changed); then
     fail 'malformed linker fingerprint was accepted as different'
 fi
-
 # A1: one failing probe must refuse, naming the probe -- never a digest.
 if shim_compiler_id SHIMCC_FLAKE_ALWAYS=1 \
         > "$SHIM_DIR/flake.out" 2> "$SHIM_DIR/flake.err"; then
@@ -1898,7 +1921,6 @@ fi
     fail 'refused compiler-id still printed a fingerprint'
 grep -Fq 'include-search' "$SHIM_DIR/flake.err" ||
     fail 'degraded compiler-id did not name the failing probe'
-
 # A driver that answers but reports no search roots is degraded too: its
 # header authority would be empty.
 if shim_compiler_id SHIMCC_NO_SEARCH=1 \
@@ -1907,13 +1929,11 @@ if shim_compiler_id SHIMCC_NO_SEARCH=1 \
 fi
 grep -Fq 'no include search roots' "$SHIM_DIR/stub.err" ||
     fail 'empty include-search refusal did not name the missing search roots'
-
 # A2 (first half): a REAL toolchain change still moves the identity.
 SHIM_ID_CHANGED="$(shim_compiler_id SHIMCC_VERSION_TAG=2)" ||
     fail 'changed fixture driver did not produce a compiler fingerprint'
 [ "$SHIM_ID_CHANGED" != "$SHIM_ID" ] ||
     fail 'a changed compiler version line disappeared from the fingerprint'
-
 SHIM_EPOCH="$(epoch_key "$SHIM_ID" "$PROFILE" "$COMPILE_FLAGS" "$LINK_FLAGS" "$BSYS_REAL")"
 shim_acquire()
 {
@@ -1930,7 +1950,6 @@ shim_acquire()
         "$LINK_FLAGS" "$SHIM_CC" "$SHIM_CC" "$$" "$VERIFY" \
         > "$log" 2>&1
 }
-
 # A2 (second half): the session still refuses that changed toolchain, and the
 # refusal now names all three digests plus the record that moved.
 SHIM_CHANGED_LOG="$SHIM_DIR/session-changed.log"
@@ -1948,7 +1967,6 @@ grep -Fq 'compiler-identity preimages kept in' "$SHIM_CHANGED_LOG" ||
 SHIM_PREIMAGES="$(find "$SHIM_TMP" -name '*.preimage' -type f 2>/dev/null | wc -l)"
 [ "$SHIM_PREIMAGES" -ge 1 ] ||
     fail 'refusal path wrote no compiler-identity preimage to diagnose with'
-
 # A3: a ONE-SHOT flake is re-derived and tolerated -- no refusal, no false
 # "toolchain changed" on a box that merely ran out of forks for a moment.
 SHIM_SENTINEL="$SHIM_DIR/flake-once"
@@ -1963,11 +1981,7 @@ fi
     fail 'the one-shot flake fixture never fired; A3 proved nothing'
 grep -Fq 'unavailable(rc=' "$SHIM_FLAKE_LOG" ||
     fail 'tolerated flake was not reported as a degraded derivation'
-
-# An identity that never reproduces is still refused -- and the refusal must
-# NAME the record that moved. (The diff that names it exits non-zero by
-# construction; if that ever trips errexit again, the session dies silently
-# with no refusal at all, which is strictly worse than the bug being fixed.)
+# A persistent change must refuse and name the differing record.
 SHIM_UNSTABLE_LOG="$SHIM_DIR/session-unstable.log"
 : > "$SHIM_DIR/version-counter"
 if shim_acquire "$SHIM_UNSTABLE_LOG" \
@@ -1978,15 +1992,7 @@ grep -Fq 'compiler/toolchain changed during build' "$SHIM_UNSTABLE_LOG" ||
     fail 'never-reproducing compiler identity was not refused explicitly'
 grep -Fq 'first differing compiler-identity record' "$SHIM_UNSTABLE_LOG" ||
     fail 'refusal did not name the compiler-identity record that moved'
-
-# A5: the retry exists for a derivation that FAILED, and for nothing else. A
-# first derivation that SUCCEEDS and reports a complete, well-formed identity
-# that is not the keyed one has observed a second toolchain inside one build;
-# a re-derivation that lands back on the key must not forgive it. Calibrate
-# how many --version probes one derivation runs, then hand the session a
-# driver that answers as toolchain 2 for exactly that many probes and as
-# toolchain 1 from then on: derivation one is complete and different,
-# derivation two matches the key.
+# A complete differing first probe is a toolchain change. Only failures may retry.
 SHIM_TALLY="$SHIM_DIR/version-tally"
 : > "$SHIM_TALLY"
 shim_compiler_id SHIMCC_VERSION_TALLY="$SHIM_TALLY" >/dev/null ||
@@ -2015,23 +2021,17 @@ grep -Fq "actual=$SHIM_ID_CHANGED" "$SHIM_ALTERNATING_LOG" ||
 if grep -Fq 'degraded probe, not a toolchain change' "$SHIM_ALTERNATING_LOG"; then
     fail 'a successful first derivation was logged as a degraded probe'
 fi
-
-# A6 (wrapper-config-scoped-to-wrapper): a compile wrapper's configuration
-# file belongs to the compiler identity only when that wrapper is argv[0] of
-# CC. Six landing proofs once died with "compiler/toolchain changed during
-# build" because build-epoch-key.sh hashed $HOME/.ccache/ccache.conf for
-# EVERY compiler while the host's hourly disk-GC timer rewrote it
-# (`ccache -M 20G` against another writer's 5G) mid-build -- and CC there was
-# `build/bin/zcc cc`, this repo's in-tree compile cache, which never consults
-# ccache. Both halves are asserted: an unrelated file must not move the
-# identity, and a file the wrapper really does read still must.
+}
+test_cache() {
+setup_shim
+# A6: ccache.conf belongs to the identity only when CC invokes ccache.
+# Host cache maintenance once changed bare-compiler IDs and broke landing proofs.
 SHIM_HOME="$SHIM_DIR/home"
 mkdir -p "$SHIM_HOME/.ccache"
 SHIM_CCACHE_CONF="$SHIM_HOME/.ccache/ccache.conf"
 SHIM_CCACHE_WRAPPER="$SHIM_DIR/bin/ccache"
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$SHIM_CC" > "$SHIM_CCACHE_WRAPPER"
 chmod +x "$SHIM_CCACHE_WRAPPER"
-
 # A private HOME, and none of the host's CCACHE_*/SCCACHE_* pointers: the two
 # derivations of each pair must differ in the config file's bytes and in
 # nothing else.
@@ -2041,7 +2041,6 @@ shim_home_compiler_id()
         PATH="$SHIM_PATH" HOME="$SHIM_HOME" \
         "$KEY_TOOL" compiler-id "$1" "$1" "$ROOT"
 }
-
 # (a) A driver that is not a wrapper must not observe the file at all.
 printf 'max_size = 20G\n' > "$SHIM_CCACHE_CONF"
 SHIM_ID_CONF_BIG="$(shim_home_compiler_id "$SHIM_CC")" ||
@@ -2051,7 +2050,6 @@ SHIM_ID_CONF_SMALL="$(shim_home_compiler_id "$SHIM_CC")" ||
     fail 'fixture driver did not produce a compiler fingerprint after the config rewrite'
 [ "$SHIM_ID_CONF_BIG" = "$SHIM_ID_CONF_SMALL" ] ||
     fail 'rewriting ccache.conf moved the identity of a compiler that never reads it'
-
 # (b) ... and the same rewrite must still move the identity of a driver
 # invoked THROUGH ccache, or (a) would be passing by simply having stopped
 # hashing the file anywhere.
@@ -2063,16 +2061,8 @@ SHIM_ID_WRAP_SMALL="$(shim_home_compiler_id "$SHIM_CCACHE_WRAPPER")" ||
     fail 'ccache-named fixture wrapper did not produce a fingerprint after the config rewrite'
 [ "$SHIM_ID_WRAP_BIG" != "$SHIM_ID_WRAP_SMALL" ] ||
     fail 'rewriting ccache.conf left the identity of a ccache-wrapped compiler unchanged'
-
-
-# A7 (cache-environment-scoped-to-wrapper): CCACHE_* and SCCACHE_* belong to
-# the compiler identity only when ccache or sccache is the compile command,
-# directly or as the compiler the in-tree zcc wrapper delegates to. The
-# resident watcher exports a checkout-local CCACHE_DIR for its own ff ladder,
-# and binding that variable for `build/bin/zcc cc` (zcc never reads it) gave
-# every watcher-spawned make a different identity from the same checkout's
-# shell builds, so HOT_FORK refused every save as a toolchain change. Anything
-# the rule cannot classify still binds both families: it may never under-bind.
+# A7: Cache environment affects only wrappers that can read it. The resident
+# watcher's own CCACHE_DIR must leave a delegated bare compiler ID stable.
 SHIM_SCOPE="$SHIM_DIR/scope"
 mkdir -p "$SHIM_SCOPE/build/bin" "$SHIM_DIR/wrap"
 SHIM_ZCC="$SHIM_SCOPE/build/bin/zcc"
@@ -2083,7 +2073,6 @@ for shim_wrapper in ccache sccache mystery; do
 done
 chmod +x "$SHIM_ZCC" "$SHIM_DIR/wrap/ccache" "$SHIM_DIR/wrap/sccache" \
     "$SHIM_DIR/wrap/mystery"
-
 # Both derivations clear the caller's cache environment and must agree or differ.
 cache_env_pair()
 {
@@ -2110,7 +2099,6 @@ fi
 if (cache_env_pair differ asymmetric "$SHIM_CC" SHIMCC_FLAKE_ALWAYS=1 SHIMCC_VERSION_TAG=2) 2>/dev/null; then
     fail 'failed cache fingerprint was accepted as different'
 fi
-
 # (a) ccache as the compile command binds every CCACHE_* value.
 cache_env_pair differ 'ccache cc, CCACHE_BASEDIR' "$SHIM_DIR/wrap/ccache cc" \
     CCACHE_BASEDIR=/a CCACHE_BASEDIR=/b
@@ -2138,9 +2126,20 @@ cache_env_pair agree 'zcc cc, SCCACHE_DIR' "$SHIM_ZCC $SHIM_CC" \
     SCCACHE_DIR=/a SCCACHE_DIR=/b
 cache_env_pair agree 'zcc cc, combined cache environment' "$SHIM_ZCC $SHIM_CC" \
     '' CCACHE_DIR=/a CCACHE_MAXSIZE=512M
+}
+printf 'epoch-workers\n' > "$PHASE_FILE"
+run_workers hotswap objects gc recovery publish shim cache
 
 phase vendor-inputs-unchanged
 vendor_inputs_unchanged
-
 printf 'build-epoch-selftest: PASS toolchain_keyed=true stable_namespace=true source_bound_publish=true concurrent_publish=true late_marker_refusal=true make_recovery=true warm_no_rewrite=true degraded_probe_refused=true flake_retried=true wrapper_config_scoped=true cache_env_scoped=true compiler_id=%s\n' \
     "$REAL_COMPILER_ID"
+) & RUN_PID=$!
+( trap - EXIT HUP INT TERM; set +m; watchdog ) & WATCHDOG_PID=$!
+set +m
+trap 'exit 2' HUP INT TERM
+[ "$interrupted" -eq 0 ] || exit 2
+rc=0
+wait "$RUN_PID" || rc=$?
+RUN_PID=
+exit "$rc"
