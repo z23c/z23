@@ -29,6 +29,8 @@ static int test_init_defaults(void)
         ASSERT(pb.up_bps      == 10LL * 1024 * 1024);
         ASSERT(pb.down_bps    == 20LL * 1024 * 1024);
         ASSERT(pb.burst_bytes == 1LL * 1024 * 1024);
+        ASSERT(pb.paired_peer_bps == 1073741824);
+        ASSERT(pb.paired_aggregate_bps == 2147483648);
         ASSERT(pb.num_peers   == 0);
         PASS();
     } _test_next:;
@@ -283,6 +285,30 @@ static int test_throttle_event_emission(void)
 
 /* ── Entry point ────────────────────────────────────────────── */
 
+static int test_paired_aggregate_is_independent_of_public_quota(void)
+{
+    int failures = 0;
+    TEST("peer_bw: paired sessions share a bounded full-duplex budget") {
+        fresh();
+        pb.burst_bytes = 1024;
+        pb.paired_peer_bps = 1;
+        pb.paired_aggregate_bps = 1;
+        struct peer_bw_credit first = {0}, second = {0};
+        int refill_ms;
+        ASSERT(peer_bandwidth_paired_probe(&pb, &first, &refill_ms) == 1024);
+        ASSERT(refill_ms == 0);
+        peer_bandwidth_paired_charge(&pb, &first, PEER_BW_UP, 512);
+        ASSERT(peer_bandwidth_paired_probe(&pb, &second, &refill_ms) == 512);
+        peer_bandwidth_paired_charge(&pb, &second, PEER_BW_DOWN, 512);
+        ASSERT(peer_bandwidth_paired_probe(&pb, &first, &refill_ms) == 0);
+        ASSERT(refill_ms >= 1 && refill_ms <= 1000);
+        ASSERT(peer_bandwidth_available(&pb, 42, PEER_BW_UP) == 1024);
+        ASSERT(peer_bandwidth_consume(&pb, 42, PEER_BW_UP, 1024));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_peer_bandwidth(void);
 
 int test_peer_bandwidth(void)
@@ -302,6 +328,7 @@ int test_peer_bandwidth(void)
     failures += test_tracked_peers_grows();
     failures += test_reset_state_clears_buckets();
     failures += test_throttle_event_emission();
+    failures += test_paired_aggregate_is_independent_of_public_quota();
 
     if (pb.initialized) peer_bandwidth_destroy(&pb);
     return failures;

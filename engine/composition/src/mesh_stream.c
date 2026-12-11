@@ -406,10 +406,13 @@ static bool stream_write_frame(struct msg_processor *mp, struct p2p_node *node,
 {
     if (!mp || !mp->params || !node)
         LOG_FAIL("net.mesh_stream", "send: composition incomplete");
-    if (header_len + payload_len > MESH_STREAM_FRAME_MAX)
-        LOG_FAIL("net.mesh_stream", "send: %zu bytes exceeds the frame bound",
-                 header_len + payload_len);
-    if (!p2p_node_begin_message(node, "zpkgswm", mp->params->pchMessageStart))
+    if (header_len > MESH_STREAM_FRAME_MAX ||
+        payload_len > MESH_STREAM_FRAME_MAX - header_len)
+        LOG_FAIL("net.mesh_stream", "send: header %zu and payload %zu exceed the frame bound",
+                 header_len, payload_len);
+    size_t frame_len = header_len + payload_len;
+    if (!p2p_node_begin_message_sized(node, "zpkgswm", mp->params->pchMessageStart,
+                                      frame_len))
         LOG_FAIL("net.mesh_stream", "begin_message failed for peer %lld",
                  (long long)node->id);
     p2p_node_write_message_data(node, header, header_len);
@@ -1339,6 +1342,13 @@ void mesh_stream_shutdown(void)
 }
 
 #if defined(ZCL_TESTING) || defined(ZCL_FUZZ_SEAMS)
+bool mesh_stream_test_write_frame(struct msg_processor *mp, struct p2p_node *node,
+                                   const uint8_t *header, size_t header_len,
+                                   const uint8_t *payload, size_t payload_len)
+{
+    return stream_write_frame(mp, node, header, header_len, payload, payload_len);
+}
+
 void mesh_stream_test_reset(void)
 {
     stream_lock();

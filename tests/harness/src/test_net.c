@@ -27,6 +27,10 @@
 #include "net/tip_watchdog.h"
 #include "net/download.h"
 #include "net/net_fault.h"
+#include "net/noise_transport.h"
+#include "../../../core/modules/net/src/connman_internal.h"
+#include "controllers/event_healthcheck_controller.h"
+#include "models/mesh_pairing.h"
 #include "net/peer_scoring.h"
 #include "util/blocker.h"
 #include "event/event.h"
@@ -7755,6 +7759,424 @@ static int test_connman_partial_send_wake(void)
     return !(sent > 0 && woke && drained);
 }
 
+static void transport_quota_start(int64_t up_bps, int64_t down_bps)
+{
+    peer_bandwidth_init(&g_peer_bw);
+    g_peer_bw.up_bps = up_bps;
+    g_peer_bw.down_bps = down_bps;
+    g_peer_bw.burst_bytes = 1024;
+    atomic_store(&g_peer_bw_active, true);
+}
+
+static void transport_quota_stop(void)
+{
+    atomic_store(&g_peer_bw_active, false);
+    peer_bandwidth_destroy(&g_peer_bw);
+}
+
+static int test_connman_inline_public_quota(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    bool connected = transport_fixture_connect(&fx);
+    transport_quota_start(1, 1);
+    if (connected) {
+        uint32_t id = (uint32_t)fx.peer->id;
+        (void)peer_bandwidth_consume(&g_peer_bw, id, PEER_BW_UP, 1);
+        g_peer_bw.peers[0].up_last_refill_us = INT64_MAX;
+        g_peer_bw.peers[0].up_tokens = 2;
+        g_peer_bw.stat_allowed_bytes_up = 0;
+        const uint8_t data[] = {1, 2, 3};
+        p2p_node_queue_raw(fx.peer, data, sizeof(data));
+    }
+    platform_socket_pollfd pfd = {.fd = fx.remote, .events = PLATFORM_SOCKET_POLL_READ};
+    bool ok = connected && fx.peer->send_offset == 2 &&
+              fx.peer->send_size == 3 && g_peer_bw.stat_allowed_bytes_up == 2 &&
+              transport_read_bytes(fx.remote, 2) &&
+              platform_socket_poll(&pfd, 1, 0) == 0;
+    transport_quota_stop();
+    transport_fixture_free(&fx);
+    printf("connman: inline public upload quota %s\n", transport_verdict(ok));
+    return !ok;
+}
+
+static bool transport_wait_received(struct p2p_node *node, int64_t deadline)
+{
+    while (platform_time_monotonic_us() < deadline) {
+        zcl_mutex_lock(&node->cs_recv);
+        bool received = node->recv_bytes > 0;
+        zcl_mutex_unlock(&node->cs_recv);
+        if (received)
+            return true;
+        platform_sleep_ms(1); /* real-clock: wait for the socket thread */
+    }
+    return false;
+}
+
+static int test_connman_quota_refill(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    if (!transport_fixture_connect(&fx)) {
+        transport_fixture_free(&fx);
+        return 1;
+    }
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    transport_quota_start(25, 25); /* One byte per 40 ms. */
+    const uint8_t outbound[2] = {1, 2};
+    struct msg_header hdr;
+    msg_header_init_full(&hdr, fx.cm.manager.message_start, "verack", 0);
+    int64_t drained = platform_time_monotonic_us();
+    uint32_t id = (uint32_t)fx.peer->id;
+    bool empty = peer_bandwidth_consume(&g_peer_bw, id, PEER_BW_UP, 1024) &&
+                 peer_bandwidth_consume(&g_peer_bw, id, PEER_BW_DOWN, 1024);
+    p2p_node_queue_raw(fx.peer, outbound, sizeof(outbound));
+    pthread_t thread;
+    bool started = platform_socket_send(fx.remote, &hdr, 1) == 1 &&
+                   pthread_create(&thread, NULL, transport_socket_worker, &fx) == 0;
+    bool received = started && transport_wait_received(fx.peer, drained + 75000);
+    platform_socket_pollfd pfd = {.fd = fx.remote, .events = PLATFORM_SOCKET_POLL_READ};
+    char byte;
+    int actual = started && platform_socket_poll(&pfd, 1, 35) == 1
+        ? platform_socket_receive(fx.remote, &byte, 1) : 0;
+    int64_t iterations = atomic_load(&fx.pollsets);
+    int64_t elapsed = platform_time_monotonic_us() - drained;
+    connman_signal_stop(&fx.cm);
+    if (started)
+        pthread_join(thread, NULL);
+    transport_quota_stop();
+    transport_fixture_free(&fx);
+    bool ok = empty && received && actual == 1 && byte == 1 &&
+              elapsed >= 38000 && iterations > 0 && iterations <= 8;
+    printf("connman: quota refill %s (%lld polls, %lld us)\n",
+           transport_verdict(ok), (long long)iterations, (long long)elapsed);
+    return !ok;
+}
+
+static bool transport_fill_receive_queue(struct transport_wake_fixture *fx,
+                                         struct msg_header *hdr)
+{
+    msg_header_init_full(hdr, fx->cm.manager.message_start, "testdrain", 0);
+    uint8_t hash[32];
+    hash256((const uint8_t *)"", 0, hash);
+    memcpy(&hdr->nChecksum, hash, sizeof(hdr->nChecksum));
+    fx->peer->version = PROTOCOL_VERSION;
+    for (size_t i = 0; i < MAX_RECV_MESSAGES; i++) {
+        if (!p2p_node_receive_bytes(fx->peer, (const char *)hdr, MSG_HEADER_SIZE,
+                                    fx->cm.manager.message_start))
+            return false;
+    }
+    return fx->peer->recv_msg_count == MAX_RECV_MESSAGES;
+}
+
+static int test_connman_full_receive_queue_wake(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    struct msg_header hdr;
+    bool full = transport_fixture_connect(&fx) && transport_fill_receive_queue(&fx, &hdr);
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    fx.cm.before_socket_wake_for_test = transport_before_socket_wake;
+    atomic_store(&fx.hold_poll, true);
+    pthread_t thread;
+    bool started = full && pthread_create(&thread, NULL, transport_socket_worker, &fx) == 0;
+    bool stale_poll = started && transport_wait_nonzero(&fx.pollsets) &&
+                      platform_socket_send(fx.remote, &hdr, MSG_HEADER_SIZE) == MSG_HEADER_SIZE;
+    struct msg_processor mp = {0};
+    bool drained = stale_poll && msg_process_messages(&mp, fx.peer) &&
+                   atomic_load(&fx.wake_calls) == 1;
+    int64_t released = platform_time_monotonic_us();
+    atomic_store(&fx.hold_poll, false);
+    bool received = drained && transport_wait_received(fx.peer, released + WAKE_TEST_LIMIT_US);
+    connman_signal_stop(&fx.cm);
+    if (started)
+        pthread_join(thread, NULL);
+    transport_fixture_free(&fx);
+    printf("connman: full receive queue drain wake %s\n", transport_verdict(received));
+    return !received;
+}
+
+static bool transport_pair_handshake(struct transport_wake_fixture *fx,
+                                     struct noise_transport_snapshot *snapshot)
+{
+    const uint8_t keys[2][32] = {{17}, {29}};
+    const uint8_t *magic = fx->cm.manager.message_start;
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    struct noise_transport *remote =
+        noise_transport_begin(true, keys[0], magic, &wire, &len);
+    fx->peer->transport = noise_transport_begin(false, keys[1], magic, NULL, NULL);
+    struct noise_transport *legs[] = {fx->peer->transport, remote, fx->peer->transport};
+    bool ok = remote && fx->peer->transport;
+    for (size_t i = 0; ok && i < sizeof(legs) / sizeof(legs[0]); i++) {
+        uint8_t *reply = NULL, *plain = NULL;
+        size_t reply_len = 0, plain_len = 0;
+        ok = noise_transport_feed(legs[i], wire, len, &reply, &reply_len,
+                                  &plain, &plain_len);
+        free(plain);
+        free(wire);
+        wire = reply;
+        len = reply_len;
+    }
+    free(wire);
+    noise_transport_free(remote);
+    return ok && noise_transport_snapshot(fx->peer->transport, snapshot);
+}
+
+static bool transport_noise_send_refuses(struct transport_wake_fixture *fx,
+                                          bool fail_segment_alloc, size_t baseline)
+{
+    static const uint8_t pending[8192 - MSG_HEADER_SIZE];
+    size_t queued = fail_segment_alloc ? 1 : sizeof(pending);
+    struct p2p_node *node = fx->peer;
+    p2p_node_queue_raw(node, pending, queued);
+    struct send_segment *head = node->send_head;
+    bool began = p2p_node_begin_message_sized(
+        node, "verack", fx->cm.manager.message_start, 0);
+    uint64_t failures_before = zcl_alloc_failure_count();
+    if (fail_segment_alloc)
+        zcl_alloc_fault_fail_next("send_segment");
+    bool refused = began && !p2p_node_end_message(node);
+    bool alloc_path = zcl_alloc_failure_count() ==
+                      failures_before + fail_segment_alloc;
+    zcl_alloc_fault_clear();
+    return head && refused && alloc_path && node->transport->send_frames == 1 &&
+           atomic_load(&node->disconnect_reason) == P2P_DISCONNECT_RESOURCE_LIMIT &&
+           node->send_head == head && node->send_tail == head && !head->next &&
+           node->send_size == queued && net_send_total_bytes() == baseline + queued;
+}
+
+static int test_net_noise_send_queue_refusal(bool fail_segment_alloc)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    struct noise_transport_snapshot session;
+    bool ready = transport_fixture_connect(&fx) &&
+                 transport_pair_handshake(&fx, &session);
+    setenv("ZCL_MAX_SENDBUFFER_PEER_BYTES", "4096", 1);
+    transport_quota_start(1, 1);
+    if (ready) {
+        (void)peer_bandwidth_consume(&g_peer_bw, (uint32_t)fx.peer->id, PEER_BW_UP, 1024);
+        g_peer_bw.peers[0].up_last_refill_us = INT64_MAX;
+    }
+    size_t baseline = net_send_total_bytes();
+    bool ok = ready && transport_noise_send_refuses(&fx, fail_segment_alloc, baseline);
+    transport_quota_stop();
+    transport_fixture_free(&fx);
+    unsetenv("ZCL_MAX_SENDBUFFER_PEER_BYTES");
+    ok = ok && net_send_total_bytes() == baseline;
+    printf("net: Noise send %s cleanup %s\n",
+           fail_segment_alloc ? "ownership transfer" : "ciphertext ceiling",
+           transport_verdict(ok));
+    return !ok;
+}
+
+static struct node_db *transport_pairing_db;
+
+static int64_t transport_pairing_expiry(const uint8_t remote_static[32])
+{
+    return db_mesh_pairing_committed_noise_expiry(
+        transport_pairing_db, remote_static, (int64_t)platform_time_wall_time_t());
+}
+
+static bool transport_pair_install(struct transport_wake_fixture *fx,
+                                    struct db_mesh_pairing *row)
+{
+    struct noise_transport_snapshot session;
+    if (!transport_pair_handshake(fx, &session))
+        return false;
+    row->network_genesis[0] = 1;
+    row->peer_master_pubkey[0] = 2;
+    memcpy(row->peer_noise_pubkey, session.remote_static, 32);
+    row->paired_at = (int64_t)platform_time_wall_time_t();
+    row->expires_at = row->paired_at + 3600;
+    row->capability_mask = MESH_PAIRING_CAP_STATUS_READ;
+    row->delegation_sequence = 1;
+    if (!db_mesh_pairing_insert(transport_pairing_db, row))
+        return false;
+    fx->cm.manager.pairing_state = db_mesh_pairing_bandwidth_state();
+    fx->cm.manager.pairing_expiry = transport_pairing_expiry;
+    (void)connman_run_message_cycle(&fx->cm);
+    return fx->peer->paired_bw_serial == session.connection_serial;
+}
+
+static short transport_poll_peer_write(struct transport_wake_fixture *fx)
+{
+    platform_socket_pollfd sockets[REACTOR_MAX_FDS + 1];
+    struct connman_reactor_node_fd peers[REACTOR_MAX_FDS];
+    size_t count, advertising, handshaked;
+    int timeout;
+    size_t total = connman_reactor_build_pollset(&fx->cm, 0, sockets, peers,
+                                                &count, &advertising,
+                                                &handshaked, &timeout);
+    short events = sockets[0].events;
+    if (platform_socket_poll(sockets, total, 0) > 0) {
+        zcl_mutex_lock(&fx->cm.manager.cs_nodes);
+        connman_reactor_dispatch_ready(&fx->cm, sockets, total, peers, count, 0);
+        zcl_mutex_unlock(&fx->cm.manager.cs_nodes);
+    }
+    return events & PLATFORM_SOCKET_POLL_WRITE;
+}
+
+static bool transport_pairing_public_and_rpc(struct transport_wake_fixture *public)
+{
+    static const uint8_t message[1025] = {0};
+    p2p_node_queue_raw(public->peer, message, sizeof(message));
+    bool public_progress = public->peer->send_bytes == 1024 &&
+                           !transport_poll_peer_write(public);
+    struct json_value result = {0};
+    bool rpc_responsive = rpc_healthcheck(NULL, false, &result) &&
+                          json_get(&result, "schema") &&
+                          json_get(&result, "serving");
+    json_free(&result);
+    return public_progress && rpc_responsive;
+}
+
+static bool transport_dispatch_stale_ready(struct transport_wake_fixture *fx)
+{
+    struct p2p_node *node = fx->peer;
+    platform_socket_pollfd ready = {
+        .fd = node->socket,
+        .revents = PLATFORM_SOCKET_POLL_READ | PLATFORM_SOCKET_POLL_WRITE,
+    };
+    struct connman_reactor_node_fd peer_fd = {.fd = node->socket};
+    uint64_t sent = node->send_bytes, received = node->recv_bytes;
+    zcl_mutex_lock(&fx->cm.manager.cs_nodes);
+    connman_reactor_dispatch_ready(&fx->cm, &ready, 1, &peer_fd, 1, 0);
+    zcl_mutex_unlock(&fx->cm.manager.cs_nodes);
+    return node->send_bytes == sent && node->recv_bytes == received;
+}
+
+struct transport_revoke_probe {
+    struct transport_wake_fixture *fx;
+    uint64_t prior_revision;
+    bool cutoff;
+};
+
+/* Exercise both send paths at commit with a lease that looks current, as if
+ * the message thread refreshed it during revocation. */
+static int transport_revoke_commit_probe(void *ctx)
+{
+    struct transport_revoke_probe *probe = ctx;
+    struct net_pairing_state *state = probe->fx->cm.manager.pairing_state;
+    uint64_t during = atomic_load(&state->revision);
+    struct p2p_node *node = probe->fx->peer;
+    node->paired_bw_revision = during;
+    const uint8_t data = 1;
+    uint64_t sent = node->send_bytes;
+    bool was_empty = node->send_head == NULL;
+    p2p_node_queue_raw(node, &data, sizeof(data));
+    probe->cutoff = during != probe->prior_revision &&
+                    was_empty && node->send_size == sizeof(data) &&
+                    node->send_bytes == sent &&
+                    transport_dispatch_stale_ready(probe->fx);
+    return 0;
+}
+
+static bool transport_pairing_revoke_cutoff(struct transport_wake_fixture *fx,
+                                            const struct db_mesh_pairing *row)
+{
+    uint8_t byte = 0;
+    uint32_t id = (uint32_t)fx->peer->id;
+    if (!peer_bandwidth_consume(&g_peer_bw, id, PEER_BW_DOWN, 1024) ||
+        platform_socket_send(fx->remote, &byte, sizeof(byte)) != sizeof(byte))
+        return false;
+    /* Keep both depleted public credits fixed during this fixture. */
+    for (size_t i = 0; i < g_peer_bw.num_peers; i++) {
+        struct peer_bw_bucket *bucket = &g_peer_bw.peers[i];
+        if (bucket->peer_id == id) {
+            bucket->up_last_refill_us = INT64_MAX;
+            bucket->down_last_refill_us = INT64_MAX;
+        }
+    }
+    struct transport_revoke_probe probe = {
+        .fx = fx, .prior_revision = fx->peer->paired_bw_revision,
+    };
+    sqlite3 *db = transport_pairing_db->db;
+    sqlite3_commit_hook(db, transport_revoke_commit_probe, &probe);
+    bool revoked = db_mesh_pairing_revoke(transport_pairing_db, row->pairing_id,
+                                           row->paired_at);
+    sqlite3_commit_hook(db, NULL, NULL);
+    return revoked && probe.cutoff && transport_dispatch_stale_ready(fx) &&
+           !transport_poll_peer_write(fx);
+}
+
+static bool transport_paired_inline_budget(struct transport_wake_fixture *fx)
+{
+    const struct peer_bw_credit burst = {.tokens = 1024, .last_refill_us = INT64_MAX};
+    g_peer_bw.paired_aggregate = fx->peer->paired_bw_credit = burst;
+    static const uint8_t data[1025] = {0};
+    p2p_node_queue_raw(fx->peer, data, sizeof(data));
+    bool bounded = fx->peer->send_bytes == 1024 && fx->peer->send_offset == 1024 &&
+                   fx->peer->paired_bw_credit.tokens == 0 &&
+                   g_peer_bw.paired_aggregate.tokens == 0 &&
+                   !transport_poll_peer_write(fx);
+    /* Permit the reactor to drain the last byte before testing an empty queue
+     * at the revocation boundary. */
+    g_peer_bw.paired_aggregate.tokens = fx->peer->paired_bw_credit.tokens = 1;
+    return bounded && transport_poll_peer_write(fx) &&
+           fx->peer->send_head == NULL && transport_read_bytes(fx->remote, sizeof(data));
+}
+
+static bool transport_pairing_budget(struct transport_wake_fixture *paired,
+                                     struct transport_wake_fixture *public,
+                                     const struct db_mesh_pairing *row)
+{
+    uint32_t id = (uint32_t)paired->peer->id;
+    if (!peer_bandwidth_consume(&g_peer_bw, id, PEER_BW_UP, 1024))
+        return false;
+    bool bounded = transport_paired_inline_budget(paired);
+    bool independent = transport_pairing_public_and_rpc(public);
+    /* Restore paired credits to distinguish revocation from saturation. */
+    g_peer_bw.paired_aggregate = (struct peer_bw_credit){0};
+    paired->peer->paired_bw_credit = (struct peer_bw_credit){0};
+    bool revoked = transport_pairing_revoke_cutoff(paired, row);
+    (void)p2p_node_request_disconnect(paired->peer, P2P_DISCONNECT_IO_ERROR,
+                                      P2P_DISCONNECT_SOURCE_SOCKET,
+                                      paired->peer->endpoint_generation);
+    public->peer->id = paired->peer->id;
+    bool reused = !transport_poll_peer_write(public);
+    return bounded && independent && revoked && reused;
+}
+
+static int test_connman_paired_session_bandwidth(void)
+{
+    struct transport_wake_fixture paired = {0}, public = {0};
+    if (!transport_fixture_init(&paired))
+        return 1;
+    if (!transport_fixture_init(&public)) {
+        transport_fixture_free(&paired);
+        return 1;
+    }
+    struct node_db ndb = {0};
+    struct db_mesh_pairing row = {0};
+    bool opened = node_db_open(&ndb, ":memory:");
+    transport_pairing_db = &ndb;
+    transport_quota_start(1, 1);
+    g_peer_bw.paired_peer_bps = 10;
+    g_peer_bw.paired_aggregate_bps = 10;
+    bool ok = opened && transport_fixture_connect(&paired) &&
+              transport_fixture_connect(&public);
+    if (ok) {
+        public.peer->id = paired.peer->id + 1;
+        ok = transport_pair_install(&paired, &row) &&
+             transport_pairing_budget(&paired, &public, &row);
+    }
+    transport_quota_stop();
+    transport_fixture_free(&public);
+    transport_fixture_free(&paired);
+    transport_pairing_db = NULL;
+    if (opened)
+        node_db_close(&ndb);
+    printf("connman: paired quota, public/RPC progress, revocation and ID reuse %s\n",
+           transport_verdict(ok));
+    return !ok;
+}
+
 int test_net(void)
 {
     int failures = 0;
@@ -7763,6 +8185,12 @@ int test_net(void)
     failures += test_connman_stop_overtakes_socket_wake();
     failures += test_connman_inbound_wake();
     failures += test_connman_partial_send_wake();
+    failures += test_connman_inline_public_quota();
+    failures += test_connman_quota_refill();
+    failures += test_connman_full_receive_queue_wake();
+    failures += test_net_noise_send_queue_refusal(false);
+    failures += test_net_noise_send_queue_refusal(true);
+    failures += test_connman_paired_session_bandwidth();
     failures += test_net_peer_liveness_ping_boundary_is_monotonic_60_s();
     failures += test_net_peer_disconnect_first_cause_and_endpoint_gene();
     failures += test_net_msg_header();

@@ -12,6 +12,7 @@
 #include "net/protocol.h"
 #include "net/fast_sync.h"
 #include "net/addrman.h"
+#include "net/peer_bandwidth.h"
 #include "bloom/bloom.h"
 #include "core/uint256.h"
 #include "event/event.h"
@@ -595,6 +596,15 @@ struct p2p_node {
      * node; freed in p2p_node_free. Opaque here — only core/modules/net/src/noise_transport.c
      * and the two seams (net.c write, connman.c recv) touch its fields. */
     struct noise_transport *transport;
+    /* Grant belongs to this exact authenticated Noise transport. Read the
+     * lease and transport serial under cs_recv or cs_send. Publish the lease
+     * and detach a live transport with both held, cs_recv first. The bandwidth
+     * mutex protects the credit. */
+    uint64_t paired_bw_serial;
+    uint64_t paired_bw_revision;
+    int64_t paired_bw_expires_at;
+    int64_t paired_bw_retry_us;
+    struct peer_bw_credit paired_bw_credit;
 };
 
 /* Raises the peer's best shown height to height. It never falls, and a negative height (no accepted header) changes
@@ -619,6 +629,14 @@ struct listen_socket {
     zcl_socket_t socket;
     bool whitelisted;
     uint16_t local_port;
+};
+
+/* Shared by the pairing store and socket reactor. The lock serializes
+ * paired I/O with the start and end of a revocation; it never covers SQL. */
+struct net_pairing_state {
+    zcl_mutex_t lock;
+    _Atomic uint64_t revision;
+    unsigned revocations;
 };
 
 struct net_manager {
@@ -734,6 +752,11 @@ struct net_manager {
      * any node and the wire is bit-for-bit v1. */
     uint8_t identity_priv[32], identity_pub[32];
     bool    noise_enabled;
+
+    /* Installed before connman starts. The message thread resolves leases;
+     * the reactor only observes the revision and expiry. */
+    struct net_pairing_state *pairing_state;
+    int64_t (*pairing_expiry)(const uint8_t remote_static[32]);
 };
 
 void net_manager_init(struct net_manager *nm);
@@ -743,6 +766,8 @@ void net_manager_init(struct net_manager *nm);
  * replies and the initiator's first message. */
 struct noise_transport;
 void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len);
+/* Consumes bytes even on failure. */
+void p2p_node_queue_owned_raw(struct p2p_node *node, uint8_t *bytes, size_t len);
 void net_manager_free(struct net_manager *nm);
 
 struct p2p_node *p2p_node_create(struct net_manager *nm, zcl_socket_t sock,
@@ -810,11 +835,16 @@ void p2p_node_push_inventory(struct p2p_node *node, const struct inv_item *inv);
 
 bool p2p_node_begin_message(struct p2p_node *node, const char *command,
                              const unsigned char msgstart[MESSAGE_START_SIZE]);
+bool p2p_node_begin_message_sized(
+    struct p2p_node *node, const char *command,
+    const unsigned char msgstart[MESSAGE_START_SIZE], size_t expected_payload_len);
 void p2p_node_write_message_data(struct p2p_node *node,
                                   const uint8_t *data, size_t len);
 bool p2p_node_end_message(struct p2p_node *node);
 
 void socket_send_data(struct p2p_node *node);
+/* Caller holds cs_send. Returns actual bytes written, up to budget. */
+size_t socket_send_data_budget(struct p2p_node *node, size_t budget);
 
 /* Returns NULL or a node with a +1 CALLER-owned ref. The caller MUST release
  * that ref under cs_nodes after it is done deref'ing the node (symmetric-ref

@@ -12,6 +12,7 @@
 #include "net/peer_lifecycle.h"
 #include "net/peer_scoring.h"
 #include "net_internal.h"
+#include "connman_internal.h"
 #include "primitives/block.h"
 #include "platform/time_compat.h"
 #include "platform/socket_compat.h"
@@ -343,19 +344,30 @@ int net_message_read_data(struct net_message *msg,
 
 /* --- send segment helpers --- */
 
-static struct send_segment *send_segment_create(const uint8_t *data, size_t size)
+/* Takes ownership even if the segment allocation fails. */
+static struct send_segment *send_segment_take(uint8_t *data, size_t size)
 {
     struct send_segment *seg = zcl_malloc(sizeof(*seg), "send_segment");
-    if (!seg) LOG_NULL("net", "malloc failed for send_segment");
-    seg->data = zcl_malloc(size, "send_segment_data");
-    if (!seg->data) { free(seg); LOG_NULL("net", "malloc failed for send_segment_data: size=%zu", size); }
-    memcpy(seg->data, data, size);
+    if (!seg) {
+        free(data);
+        LOG_NULL("net", "malloc failed for send_segment");
+    }
+    seg->data = data;
     seg->size = size;
     seg->next = NULL;
     /* Charge this segment against the process-wide send budget. Released
      * symmetrically in send_segment_free on every drain/disconnect path. */
     atomic_fetch_add(&g_send_total_bytes, size);
     return seg;
+}
+
+static struct send_segment *send_segment_create(const uint8_t *data, size_t size)
+{
+    uint8_t *copy = zcl_malloc(size, "send_segment_data");
+    if (!copy)
+        LOG_NULL("net", "malloc failed for send segment data: size=%zu", size);
+    memcpy(copy, data, size);
+    return send_segment_take(copy, size);
 }
 
 /* Exposed (declared in net.h) so the connman forced-disconnect cleanup
@@ -504,81 +516,6 @@ void p2p_node_free(struct p2p_node *node)
     free(node);
 }
 
-void p2p_node_add_ref(struct p2p_node *node)
-{
-    node->ref_count++;
-}
-
-void p2p_node_release(struct p2p_node *node)
-{
-    node->ref_count--;
-}
-
-int p2p_node_get_ref(struct p2p_node *node)
-{
-    return node->ref_count;
-}
-
-void p2p_node_close_socket(struct p2p_node *node)
-{
-    (void)p2p_node_request_disconnect(
-        node, P2P_DISCONNECT_LOCAL_SHUTDOWN,
-        P2P_DISCONNECT_SOURCE_SHUTDOWN,
-        node ? node->endpoint_generation : 0);
-    if (node->socket != ZCL_INVALID_SOCKET)
-        close_socket(&node->socket);
-}
-
-/* Indexed by enum p2p_disconnect_reason. P2P_DISCONNECT_NONE has no name and
- * falls through to "unknown", as does any value outside the table. */
-static const char *const g_p2p_disconnect_reason_names[P2P_DISCONNECT_REASON_COUNT] = {
-    [P2P_DISCONNECT_REMOTE_CLOSE] = "remote_close",
-    [P2P_DISCONNECT_IO_ERROR] = "io_error",
-    [P2P_DISCONNECT_TRANSPORT_ERROR] = "transport_error",
-    [P2P_DISCONNECT_MESSAGE_PARSE] = "message_parse",
-    [P2P_DISCONNECT_CONNECT_TIMEOUT] = "connect_timeout",
-    [P2P_DISCONNECT_HANDSHAKE_TIMEOUT] = "handshake_timeout",
-    [P2P_DISCONNECT_PONG_TIMEOUT] = "pong_timeout",
-    [P2P_DISCONNECT_HARD_SILENCE] = "hard_silence",
-    [P2P_DISCONNECT_PROTOCOL_VIOLATION] = "protocol_violation",
-    [P2P_DISCONNECT_RESOURCE_LIMIT] = "resource_limit",
-    [P2P_DISCONNECT_SYNC_STALL] = "sync_stall",
-    [P2P_DISCONNECT_POLICY_ROTATION] = "policy_rotation",
-    [P2P_DISCONNECT_FEELER_COMPLETE] = "feeler_complete",
-    [P2P_DISCONNECT_FEELER_TIMEOUT] = "feeler_timeout",
-    [P2P_DISCONNECT_SELF_CONNECTION] = "self_connection",
-    [P2P_DISCONNECT_NOISE_UPGRADE] = "noise_upgrade",
-    [P2P_DISCONNECT_EVICTED] = "evicted",
-    [P2P_DISCONNECT_APPLICATION] = "application",
-    [P2P_DISCONNECT_LOCAL_SHUTDOWN] = "local_shutdown",
-};
-
-const char *p2p_disconnect_reason_name(enum p2p_disconnect_reason reason)
-{
-    if ((int)reason <= P2P_DISCONNECT_NONE ||
-        (int)reason >= P2P_DISCONNECT_REASON_COUNT)
-        return "unknown";
-    const char *name = g_p2p_disconnect_reason_names[reason];
-    return name ? name : "unknown";
-}
-
-const char *p2p_disconnect_source_name(enum p2p_disconnect_source source)
-{
-    switch (source) {
-    case P2P_DISCONNECT_SOURCE_SOCKET: return "socket";
-    case P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER: return "message_handler";
-    case P2P_DISCONNECT_SOURCE_KEEPALIVE: return "keepalive";
-    case P2P_DISCONNECT_SOURCE_DIAL_SCHEDULER: return "dial_scheduler";
-    case P2P_DISCONNECT_SOURCE_SYNC: return "sync";
-    case P2P_DISCONNECT_SOURCE_PEER_POLICY: return "peer_policy";
-    case P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR: return "resource_governor";
-    case P2P_DISCONNECT_SOURCE_APPLICATION: return "application";
-    case P2P_DISCONNECT_SOURCE_SHUTDOWN: return "shutdown";
-    case P2P_DISCONNECT_SOURCE_UNKNOWN:
-    default: return "unknown";
-    }
-}
-
 /* One emitter for every close line, so the "peer_connected" open line always
  * has a partner in node.log. Fields mirror that line's style: addr first, then
  * peer_id, then the cause. `state` is the state the session actually reached,
@@ -616,27 +553,24 @@ void p2p_log_peer_close(const struct p2p_node *node, const char *event,
               (unsigned long long)node->endpoint_generation);
 }
 
-bool p2p_node_request_disconnect(
-    struct p2p_node *node, enum p2p_disconnect_reason reason,
-    enum p2p_disconnect_source source, uint64_t endpoint_generation)
+bool p2p_node_pop_complete_message(struct p2p_node *node,
+                                   struct net_message *msg)
 {
-    if (!node || reason <= P2P_DISCONNECT_NONE)
+    zcl_mutex_lock(&node->cs_recv);
+    if (node->recv_msg_count == 0 ||
+        !net_message_complete(&node->recv_msgs[0])) {
+        zcl_mutex_unlock(&node->cs_recv);
         return false;
-    if (endpoint_generation != 0 &&
-        endpoint_generation != node->endpoint_generation)
-        return false;
+    }
 
-    int expected = P2P_DISCONNECT_NONE;
-    if (!atomic_compare_exchange_strong_explicit(
-            &node->disconnect_reason, &expected, (int)reason,
-            memory_order_acq_rel, memory_order_acquire))
-        return false;
-
-    atomic_store_explicit(&node->disconnect_source, (int)source,
-                          memory_order_relaxed);
-    atomic_store_explicit(&node->disconnect_endpoint_generation,
-                          node->endpoint_generation, memory_order_relaxed);
-    atomic_store_explicit(&node->disconnect, true, memory_order_release);
+    bool was_full = node->recv_msg_count >= MAX_RECV_MESSAGES;
+    *msg = node->recv_msgs[0];
+    memmove(&node->recv_msgs[0], &node->recv_msgs[1],
+            (node->recv_msg_count - 1) * sizeof(struct net_message));
+    node->recv_msg_count--;
+    zcl_mutex_unlock(&node->cs_recv);
+    if (was_full)
+        connman_wake_socket_handler(node->owner);
     return true;
 }
 
@@ -1044,17 +978,41 @@ void p2p_node_push_inventory(struct p2p_node *node, const struct inv_item *inv)
 static _Thread_local struct byte_stream tls_msg_stream;
 static _Thread_local bool tls_msg_active = false;
 
-bool p2p_node_begin_message(struct p2p_node *node, const char *command,
-                             const unsigned char msgstart[MESSAGE_START_SIZE])
+static void p2p_node_begin_message_capacity(
+    struct p2p_node *node, const char *command,
+    const unsigned char msgstart[MESSAGE_START_SIZE], size_t capacity)
 {
     zcl_mutex_lock(&node->cs_send);
-    stream_init(&tls_msg_stream, 256);
+    stream_init(&tls_msg_stream, capacity);
     tls_msg_active = true;
 
     struct msg_header hdr;
     msg_header_init_full(&hdr, msgstart, command, 0);
     stream_write(&tls_msg_stream, (const uint8_t *)&hdr, MSG_HEADER_SIZE);
-    return true;
+}
+
+bool p2p_node_begin_message(struct p2p_node *node, const char *command,
+                             const unsigned char msgstart[MESSAGE_START_SIZE])
+{
+    p2p_node_begin_message_capacity(node, command, msgstart, 256);
+    return true; /* Legacy callers handle errors in end_message. */
+}
+
+bool p2p_node_begin_message_sized(
+    struct p2p_node *node, const char *command,
+    const unsigned char msgstart[MESSAGE_START_SIZE], size_t expected_payload_len)
+{
+    if (expected_payload_len > MAX_PROTOCOL_MESSAGE_LENGTH)
+        LOG_FAIL("net", "message capacity hint exceeds protocol limit: %zu",
+                 expected_payload_len);
+    p2p_node_begin_message_capacity(node, command, msgstart,
+                                    MSG_HEADER_SIZE + expected_payload_len);
+    if (!tls_msg_stream.error)
+        return true;
+    stream_free(&tls_msg_stream);
+    tls_msg_active = false;
+    zcl_mutex_unlock(&node->cs_send);
+    LOG_FAIL("net", "could not reserve message buffer for %s", command);
 }
 
 void p2p_node_write_message_data(struct p2p_node *node,
@@ -1075,13 +1033,34 @@ static void p2p_node_enqueue_segment(struct p2p_node *node, struct send_segment 
         node->send_tail->next = seg;
     node->send_tail = seg;
     node->send_size += seg->size;
-    if (was_empty)
-        socket_send_data(node);
-    bool wake = was_empty && node->send_size > 0 && !node->disconnect;
     struct connman *owner = node->owner;
+    if (was_empty && !node->disconnect && node->socket != ZCL_INVALID_SOCKET) {
+        if (owner && g_peer_bw_active)
+            connman_flush_send_budget(&owner->manager, node);
+        else
+            socket_send_data(node);
+    }
+    bool wake = was_empty && node->send_size > 0 && !node->disconnect;
     zcl_mutex_unlock(&node->cs_send);
     if (wake)
         connman_wake_socket_handler(owner);
+}
+
+/* Called with cs_send held. A refused Noise record cannot be skipped on
+ * a live session because sealing has already advanced the send nonce. */
+static bool p2p_node_refuse_send_ceiling(struct p2p_node *node, size_t add)
+{
+    size_t queued = node->send_size;
+    (void)p2p_node_request_disconnect(
+        node, P2P_DISCONNECT_RESOURCE_LIMIT,
+        P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR,
+        node->endpoint_generation);
+    zcl_mutex_unlock(&node->cs_send);
+    LOG_FAIL("net",
+             "send queue ceiling reached for node id=%d: queued=%zu "
+             "+%zu > cap=%zu — peer is not draining its socket, "
+             "disconnecting instead of buffering for it",
+             (int)node->id, queued, add, net_send_peer_bytes_hard_cap());
 }
 
 bool p2p_node_end_message(struct p2p_node *node)
@@ -1099,27 +1078,12 @@ bool p2p_node_end_message(struct p2p_node *node)
         LOG_FAIL("net", "message stream empty or error: size=%zu error=%d", total, tls_msg_stream.error);
     }
 
-    /* Hard per-peer send-queue ceiling — see net_send_peer_bytes_hard_cap().
-     * Checked BEFORE the checksum and the transport seal so a peer that has
-     * stopped reading cannot make us pay for work we are about to throw
-     * away. Refusing the segment is not enough on its own: the queue would
-     * simply stay full and every subsequent serve would fail silently, so
-     * the peer is also flagged for disconnect and its queued bytes are
-     * released by the ordinary teardown path. */
+    /* Reject before checksum and sealing when even the plaintext won't fit.
+     * The disconnect lets ordinary teardown release the stalled queue. */
     if (send_queue_would_exceed_hard_cap(node, total)) {
         stream_free(&tls_msg_stream);
         tls_msg_active = false;
-        (void)p2p_node_request_disconnect(
-            node, P2P_DISCONNECT_RESOURCE_LIMIT,
-            P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR,
-            node->endpoint_generation);
-        zcl_mutex_unlock(&node->cs_send);
-        LOG_FAIL("net",
-                 "send queue ceiling reached for node id=%d: queued=%zu "
-                 "+%zu > cap=%zu — peer is not draining its socket, "
-                 "disconnecting instead of buffering for it",
-                 (int)node->id, node->send_size, total,
-                 net_send_peer_bytes_hard_cap());
+        return p2p_node_refuse_send_ceiling(node, total);
     }
 
     uint8_t *buf = tls_msg_stream.data;
@@ -1172,8 +1136,17 @@ bool p2p_node_end_message(struct p2p_node *node)
             zcl_mutex_unlock(&node->cs_send);
             return true;
         }
-        seg = send_segment_create(ct, ct_len);
-        free(ct);
+        /* The queued bytes include the framing and tag of every Noise record. */
+        if (send_queue_would_exceed_hard_cap(node, ct_len)) {
+            free(ct);
+            return p2p_node_refuse_send_ceiling(node, ct_len);
+        }
+        seg = send_segment_take(ct, ct_len);
+        if (!seg)
+            (void)p2p_node_request_disconnect(
+                node, P2P_DISCONNECT_RESOURCE_LIMIT,
+                P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR,
+                node->endpoint_generation);
     } else {
         seg = send_segment_create(buf, total);
         stream_free(&tls_msg_stream);
@@ -1192,10 +1165,14 @@ bool p2p_node_end_message(struct p2p_node *node)
  * transport) verbatim onto the node's send stream. Mirrors the tail of
  * p2p_node_end_message but performs no framing/sealing. Lock order: callers on
  * the recv path hold cs_recv first, then this acquires cs_send. */
-void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
+static void p2p_node_queue_raw_bytes(struct p2p_node *node,
+                                     const uint8_t *bytes, size_t len,
+                                     uint8_t *owned)
 {
-    if (!node || !bytes || len == 0)
+    if (!node || !bytes || len == 0) {
+        free(owned);
         return;
+    }
 
     zcl_mutex_lock(&node->cs_send);
     /* Same hard ceiling as p2p_node_end_message(). Handshake records are
@@ -1209,6 +1186,7 @@ void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
             node->endpoint_generation);
         size_t queued = node->send_size;
         zcl_mutex_unlock(&node->cs_send);
+        free(owned);
         LOG_WARN("net",
                  "p2p_node_queue_raw: send queue ceiling reached node id=%d "
                  "queued=%zu +%zu cap=%zu",
@@ -1216,7 +1194,8 @@ void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
                  net_send_peer_bytes_hard_cap());
         return;
     }
-    struct send_segment *seg = send_segment_create(bytes, len);
+    struct send_segment *seg = owned ? send_segment_take(owned, len)
+                                     : send_segment_create(bytes, len);
     if (!seg) {
         (void)p2p_node_request_disconnect(
             node, P2P_DISCONNECT_RESOURCE_LIMIT,
@@ -1230,17 +1209,32 @@ void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
     p2p_node_enqueue_segment(node, seg);
 }
 
+void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
+{
+    p2p_node_queue_raw_bytes(node, bytes, len, NULL);
+}
+
+void p2p_node_queue_owned_raw(struct p2p_node *node, uint8_t *bytes, size_t len)
+{
+    p2p_node_queue_raw_bytes(node, bytes, len, bytes);
+}
+
 /* --- socket_send_data --- */
 
-void socket_send_data(struct p2p_node *node)
+size_t socket_send_data_budget(struct p2p_node *node, size_t budget)
 {
-    while (node->send_head) {
+    size_t written = 0;
+    while (node->send_head && written < budget) {
         struct send_segment *seg = node->send_head;
         size_t remain = seg->size - node->send_offset;
+        size_t available = budget - written;
+        if (remain > available)
+            remain = available;
         ssize_t sent = send(node->socket,
                             (const char *)(seg->data + node->send_offset),
                             remain, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (sent > 0) {
+            written += (size_t)sent;
             node->last_send = GetTime();
             node->send_bytes += (uint64_t)sent;
             node->send_offset += (size_t)sent;
@@ -1265,6 +1259,12 @@ void socket_send_data(struct p2p_node *node)
             break;
         }
     }
+    return written;
+}
+
+void socket_send_data(struct p2p_node *node)
+{
+    (void)socket_send_data_budget(node, SIZE_MAX);
 }
 
 /* --- net_manager --- */

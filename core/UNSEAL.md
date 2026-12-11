@@ -1454,3 +1454,7 @@ later lane flips it HARD.
 - 2026-12-11T00:46:40Z — REASON: Owner-authorized 2026-12-11: eliminate 100ms P2P receive-dispatch and 50ms partial-send pollset latency in core/modules/net via connman_wake_message_handler generation predicate and reactor wake fd; zero consensus predicate changes
   old ROOT: 66c5710b8674dbac9ee3eb2cc985a5651b522726f07066bd0a198d31aeee5d1a
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T03:05:09Z — REASON: Owner-authorized networking data plane: quota-aware readiness, authenticated paired-session limits with revocation cutoff, quota-enforced inline empty-queue sends, and bounded direct ciphertext queue ownership. No consensus predicate changes.
+  old ROOT: d54bc2875ca21a815c01ad5acd54a6fa5d2c3ffb95bb16bb6770eb5bc2a64983
+  by: owner unseal ritual (make core-unseal)

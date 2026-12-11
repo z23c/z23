@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 #define MESH_PAIRING_ID_HEX 64
 #define MESH_PAIRING_ENDPOINT_SIZE 71
@@ -111,6 +112,12 @@ bool db_mesh_pairing_insert(struct node_db *ndb,
 bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
                           struct db_mesh_pairing *out);
 /* Require a unique live authority for protocols that name a pairing row. */
+/* Cache revision advances on committed pairing writes. */
+struct net_pairing_state *db_mesh_pairing_bandwidth_state(void);
+/* Positive expiry for a unique committed live pairing, 0 for no authority,
+ * or -1 when an open transaction prevents a committed read. */
+int64_t db_mesh_pairing_committed_noise_expiry(struct node_db *ndb,
+                                               const uint8_t key[32], int64_t now);
 bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
                                      int64_t now, struct db_mesh_pairing *out);
 bool db_mesh_pairing_noise_allows(struct node_db *ndb, const uint8_t key[32],

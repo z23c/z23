@@ -36,7 +36,7 @@
 
 /* Root node digest over the whole sealed set (dirpath ""). */
 #define ZCL_CORE_SEAL_TREE \
-    "25c3d3cdb8682d37cc3ecf518e2a3a5c296139e9140a1e31a008fa664f1fde49"
+    "dec2eeec70925c4e532cec3fc192d4c77ebbb586435c4e037503fa048e025b78"
 
 /* SECTION lines in core/MANIFEST.sha3 at generation time. */
 #define ZCL_CORE_SEAL_SECTION_COUNT 80u
@@ -45,7 +45,7 @@
  * hotswap/hotswap_module.h defines it as an initializer element. */
 #define ZCL_CORE_SEAL_SECTION_ROWS \
     ZCL_HOTSWAP_SECTION_ROW("core", \
-        "aac800a5c2c93756d64863274945353c274ebd00cf6f02471b2bbcd2a89c3ad8") \
+        "fb5b59e3b7098728fe454cb44b98693306a6ba3cc6a82c1a0642110b440eb445") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams", \
         "d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/include", \
@@ -73,7 +73,7 @@
     ZCL_HOTSWAP_SECTION_ROW("core/math/src", \
         "b6203b36cb3dd3128ce5645e3cdfd52fb03f5c3fc6e7f7cb117a0ab1446dacc5") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules", \
-        "4bb88b6ba7ba071667ee9fd8c968b8661975546d5a0e57876aa1b318de8aef13") \
+        "cbccd2a100b397c464b4182e9dbb22fe5cfc28607a022476987ef9da5c64e636") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom", \
         "20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom/include", \
@@ -133,13 +133,13 @@
     ZCL_HOTSWAP_SECTION_ROW("core/modules/mining/src", \
         "8d6630f19af89a1b3ba4ffccc3f9b0f62cd838a7d7eca2a1f5a439d5cf6c5486") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net", \
-        "3fda13b2842dfdbfb1d6e00178e728b4dab9f2bd1365fb4266703c4e278bf112") \
+        "ee3f48f892b801ed58f060ce298d7f091f3135b44b6d33f920504e8e0ac9be89") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/include", \
-        "c07d72533acc3baeaa32cef0007c164935fac7aeb3950253835c3e1a9d617617") \
+        "49bc3145e8de954c5a36458fd7f36bbdf80190e812803625287a84da7c763ea4") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/include/net", \
-        "c4af3ebb0c2bf779787e2086c0d11f8af2362e0274bb9c7cbfaa3d79d066b639") \
+        "c82749abdb1d3f93209b8e4dffe6629909038b9891acb743cdfc5af8d397ef55") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/src", \
-        "c3453c28a6f1692c5a07cccc2346be780e9c17418bd2ebfa94710ad0dfd65188") \
+        "3cc85fed1bafa5295b21f7496164d1806d56032362b3b1fe0b9df4be257ca81e") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/noise", \
         "e42cfdc83e077ddbcdf0ef107b353614ca36a7b18c10492a396ebbbfe42e3eda") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/noise/include", \

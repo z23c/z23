@@ -29,6 +29,105 @@ static struct {
     .lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
+void p2p_node_add_ref(struct p2p_node *node)
+{
+    node->ref_count++;
+}
+
+void p2p_node_release(struct p2p_node *node)
+{
+    node->ref_count--;
+}
+
+int p2p_node_get_ref(struct p2p_node *node)
+{
+    return node->ref_count;
+}
+
+void p2p_node_close_socket(struct p2p_node *node)
+{
+    (void)p2p_node_request_disconnect(
+        node, P2P_DISCONNECT_LOCAL_SHUTDOWN,
+        P2P_DISCONNECT_SOURCE_SHUTDOWN,
+        node ? node->endpoint_generation : 0);
+    if (node->socket != ZCL_INVALID_SOCKET)
+        close_socket(&node->socket);
+}
+
+/* Indexed by enum p2p_disconnect_reason. P2P_DISCONNECT_NONE has no name and
+ * falls through to "unknown", as does any value outside the table. */
+static const char *const g_p2p_disconnect_reason_names[P2P_DISCONNECT_REASON_COUNT] = {
+    [P2P_DISCONNECT_REMOTE_CLOSE] = "remote_close",
+    [P2P_DISCONNECT_IO_ERROR] = "io_error",
+    [P2P_DISCONNECT_TRANSPORT_ERROR] = "transport_error",
+    [P2P_DISCONNECT_MESSAGE_PARSE] = "message_parse",
+    [P2P_DISCONNECT_CONNECT_TIMEOUT] = "connect_timeout",
+    [P2P_DISCONNECT_HANDSHAKE_TIMEOUT] = "handshake_timeout",
+    [P2P_DISCONNECT_PONG_TIMEOUT] = "pong_timeout",
+    [P2P_DISCONNECT_HARD_SILENCE] = "hard_silence",
+    [P2P_DISCONNECT_PROTOCOL_VIOLATION] = "protocol_violation",
+    [P2P_DISCONNECT_RESOURCE_LIMIT] = "resource_limit",
+    [P2P_DISCONNECT_SYNC_STALL] = "sync_stall",
+    [P2P_DISCONNECT_POLICY_ROTATION] = "policy_rotation",
+    [P2P_DISCONNECT_FEELER_COMPLETE] = "feeler_complete",
+    [P2P_DISCONNECT_FEELER_TIMEOUT] = "feeler_timeout",
+    [P2P_DISCONNECT_SELF_CONNECTION] = "self_connection",
+    [P2P_DISCONNECT_NOISE_UPGRADE] = "noise_upgrade",
+    [P2P_DISCONNECT_EVICTED] = "evicted",
+    [P2P_DISCONNECT_APPLICATION] = "application",
+    [P2P_DISCONNECT_LOCAL_SHUTDOWN] = "local_shutdown",
+};
+
+const char *p2p_disconnect_reason_name(enum p2p_disconnect_reason reason)
+{
+    if ((int)reason <= P2P_DISCONNECT_NONE ||
+        (int)reason >= P2P_DISCONNECT_REASON_COUNT)
+        return "unknown";
+    const char *name = g_p2p_disconnect_reason_names[reason];
+    return name ? name : "unknown";
+}
+
+const char *p2p_disconnect_source_name(enum p2p_disconnect_source source)
+{
+    switch (source) {
+    case P2P_DISCONNECT_SOURCE_SOCKET: return "socket";
+    case P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER: return "message_handler";
+    case P2P_DISCONNECT_SOURCE_KEEPALIVE: return "keepalive";
+    case P2P_DISCONNECT_SOURCE_DIAL_SCHEDULER: return "dial_scheduler";
+    case P2P_DISCONNECT_SOURCE_SYNC: return "sync";
+    case P2P_DISCONNECT_SOURCE_PEER_POLICY: return "peer_policy";
+    case P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR: return "resource_governor";
+    case P2P_DISCONNECT_SOURCE_APPLICATION: return "application";
+    case P2P_DISCONNECT_SOURCE_SHUTDOWN: return "shutdown";
+    case P2P_DISCONNECT_SOURCE_UNKNOWN:
+    default: return "unknown";
+    }
+}
+
+bool p2p_node_request_disconnect(
+    struct p2p_node *node, enum p2p_disconnect_reason reason,
+    enum p2p_disconnect_source source, uint64_t endpoint_generation)
+{
+    if (!node || reason <= P2P_DISCONNECT_NONE)
+        return false;
+    if (endpoint_generation != 0 &&
+        endpoint_generation != node->endpoint_generation)
+        return false;
+
+    int expected = P2P_DISCONNECT_NONE;
+    if (!atomic_compare_exchange_strong_explicit(
+            &node->disconnect_reason, &expected, (int)reason,
+            memory_order_acq_rel, memory_order_acquire))
+        return false;
+
+    atomic_store_explicit(&node->disconnect_source, (int)source,
+                          memory_order_relaxed);
+    atomic_store_explicit(&node->disconnect_endpoint_generation,
+                          node->endpoint_generation, memory_order_relaxed);
+    atomic_store_explicit(&node->disconnect, true, memory_order_release);
+    return true;
+}
+
 const char *peer_lifecycle_source_name(enum peer_lifecycle_source source)
 {
     switch (source) {

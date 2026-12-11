@@ -6,15 +6,38 @@
 #include "base/bytes.h"
 #include "base/hex.h"
 #include "crypto/sha3.h"
+#include "net/net.h"
 #include "net/netbase.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 #include "util/path_util.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <string.h>
 
-DEFINE_MODEL_CALLBACKS(mesh_pairing)
+static struct net_pairing_state g_mesh_pairing_bandwidth = {.revision = 1};
+static struct ar_callbacks g_mesh_pairing_callbacks;
+static pthread_once_t g_mesh_pairing_callbacks_once = PTHREAD_ONCE_INIT;
+
+static void mesh_pairing_bandwidth_init(void)
+{
+    zcl_mutex_init(&g_mesh_pairing_bandwidth.lock);
+}
+
+struct net_pairing_state *db_mesh_pairing_bandwidth_state(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, mesh_pairing_bandwidth_init);
+    return &g_mesh_pairing_bandwidth;
+}
+
+static void mesh_pairing_after_commit(void *record, void *ctx)
+{
+    (void)record;
+    (void)ctx;
+    atomic_fetch_add(&g_mesh_pairing_bandwidth.revision, 1);
+}
 
 bool mesh_pairing_id_derive(
     const uint8_t network_genesis[32], const uint8_t peer_master_pubkey[32],
@@ -50,8 +73,20 @@ static bool mesh_pairing_before_validate(void *record, void *ctx)
         row->peer_noise_pubkey, row->pairing_id);
 }
 
-DEFINE_MODEL_BEFORE_VALIDATE_READY(mesh_pairing,
-                                   mesh_pairing_before_validate)
+static void mesh_pairing_callbacks_init(void)
+{
+    ar_callbacks_init(&g_mesh_pairing_callbacks);
+    ar_register_before_validate(&g_mesh_pairing_callbacks,
+                                mesh_pairing_before_validate);
+    ar_register_after_commit(&g_mesh_pairing_callbacks, mesh_pairing_after_commit,
+                             sizeof(struct db_mesh_pairing));
+}
+
+struct ar_callbacks *db_mesh_pairing_callbacks(void)
+{
+    pthread_once(&g_mesh_pairing_callbacks_once, mesh_pairing_callbacks_init);
+    return &g_mesh_pairing_callbacks;
+}
 
 bool mesh_pairing_endpoint_parse(const char *text, struct net_service *endpoint,
                                  char canonical[MESH_PAIRING_ENDPOINT_SIZE])
@@ -149,7 +184,7 @@ bool db_mesh_pairing_insert(struct node_db *ndb,
         "delegation_sequence,paired_at,expires_at,revoked_at,"
         "revocation_generation,auth_mode,peer_endpoint,owner_capabilities) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        mesh_pairing_callbacks_ready(), "mesh_pairing", row,
+        db_mesh_pairing_callbacks(), "mesh_pairing", row,
         db_mesh_pairing_validate,
         AR_BIND_TEXT(st, 1, row->pairing_id);
         AR_BIND_BLOB(st, 2, row->network_genesis, 32);
@@ -269,6 +304,22 @@ bool db_mesh_pairing_find_live_noise(struct node_db *ndb, const uint8_t key[32],
         return false;
     *out = row;
     return true;
+}
+
+int64_t db_mesh_pairing_committed_noise_expiry(struct node_db *ndb,
+                                               const uint8_t key[32], int64_t now)
+{
+    if (!ndb || !ndb->open || !ndb->db)
+        return -1;
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    struct db_mesh_pairing row;
+    int64_t expiry = -1;
+    if (sqlite3_get_autocommit(ndb->db))
+        expiry = db_mesh_pairing_find_live_noise(ndb, key, now, &row)
+            ? row.expires_at : 0;
+    sqlite3_mutex_leave(lock);
+    return expiry;
 }
 
 bool db_mesh_pairing_noise_allows(struct node_db *ndb, const uint8_t key[32],
@@ -413,7 +464,7 @@ bool db_mesh_pairing_revoke(struct node_db *ndb, const char *pairing_id,
     row.revoked_at = revoked_at;
     row.revocation_generation++;
     sqlite3_stmt *st = NULL;
-    AR_BEGIN_SAVE(mesh_pairing_callbacks_ready(), "mesh_pairing", &row,
+    AR_BEGIN_SAVE(db_mesh_pairing_callbacks(), "mesh_pairing", &row,
                   db_mesh_pairing_validate);
     AR_PREPARE_BOOL(ndb, st,
         "UPDATE mesh_pairings SET revoked_at=?,revocation_generation=? "
@@ -423,9 +474,22 @@ bool db_mesh_pairing_revoke(struct node_db *ndb, const char *pairing_id,
     AR_BIND_INT(st, 2, (int64_t)row.revocation_generation);
     AR_BIND_TEXT(st, 3, row.pairing_id);
     AR_BIND_INT(st, 4, (int64_t)prior_generation);
-    bool ok = AR_STEP_ROW(st);
-    AR_FINALIZE(st);
-    AR_FINISH_SAVE(mesh_pairing_callbacks_ready(), &row, ok);
+    struct net_pairing_state *bandwidth = db_mesh_pairing_bandwidth_state();
+    zcl_mutex_lock(&bandwidth->lock);
+    bandwidth->revocations++;
+    atomic_fetch_add(&bandwidth->revision, 1);
+    zcl_mutex_unlock(&bandwidth->lock);
+    bool ok = ar_step_checked(st, "revoke pairing", NULL) == ZCL_STEP_ROW &&
+              ar_step_checked(st, "finish pairing revoke", NULL) == ZCL_STEP_DONE;
+    ok = sqlite3_finalize(st) == SQLITE_OK && ok;
+    /* Invalidate any lease resolved during the write, including on rollback.
+     * In an outer transaction the committed lookup already defers until the
+     * transaction ends. The after-commit hook also advances the revision. */
+    zcl_mutex_lock(&bandwidth->lock);
+    atomic_fetch_add(&bandwidth->revision, 1);
+    bandwidth->revocations--;
+    zcl_mutex_unlock(&bandwidth->lock);
+    AR_FINISH_SAVE(db_mesh_pairing_callbacks(), &row, ok);
 }
 
 static bool mesh_pairing_renew_save(struct node_db *ndb,
@@ -433,7 +497,7 @@ static bool mesh_pairing_renew_save(struct node_db *ndb,
                                     struct db_mesh_pairing *next)
 {
     sqlite3_stmt *st = NULL;
-    struct ar_callbacks *callbacks = mesh_pairing_callbacks_ready();
+    struct ar_callbacks *callbacks = db_mesh_pairing_callbacks();
     AR_BEGIN_SAVE(callbacks, "mesh_pairing", next, db_mesh_pairing_validate);
     AR_PREPARE_BOOL(ndb, st,
         "UPDATE mesh_pairings SET expires_at=?1,peer_endpoint=?2 "

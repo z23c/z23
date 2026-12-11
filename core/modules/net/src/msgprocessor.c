@@ -26,6 +26,7 @@
 #include "platform/time_compat.h"
 #include "storage/body_history.h"
 #include "msgprocessor_internal.h"
+#include "net_internal.h"
 #include "net/addrman.h"
 #include "net/checkpoint_header_fetch.h"
 #include "net/header_serve_repair.h"
@@ -1895,24 +1896,6 @@ static bool msg_checksum_matches(struct net_message *msg,
     return *expected == msg->hdr.nChecksum;
 }
 
-static bool msg_pop_complete_message(struct p2p_node *node,
-                                     struct net_message *msg)
-{
-    zcl_mutex_lock(&node->cs_recv);
-    if (node->recv_msg_count == 0 ||
-        !net_message_complete(&node->recv_msgs[0])) {
-        zcl_mutex_unlock(&node->cs_recv);
-        return false;
-    }
-
-    *msg = node->recv_msgs[0];
-    memmove(&node->recv_msgs[0], &node->recv_msgs[1],
-            (node->recv_msg_count - 1) * sizeof(struct net_message));
-    node->recv_msg_count--;
-    zcl_mutex_unlock(&node->cs_recv);
-    return true;
-}
-
 static bool msg_handle_received(struct msg_processor *mp,
                                 struct p2p_node *node,
                                 struct net_message *msg)
@@ -1966,7 +1949,7 @@ bool msg_process_messages(void *ctx, struct p2p_node *node)
     while (!p2p_node_processing_halted(node) &&
            processed < ZCL_MSG_PROCESS_MAX_PER_CYCLE) {
         struct net_message msg;
-        if (!msg_pop_complete_message(node, &msg))
+        if (!p2p_node_pop_complete_message(node, &msg))
             break;
         processed++;
 

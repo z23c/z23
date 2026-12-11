@@ -338,6 +338,9 @@ bool mesh_stream_test_inject(const char *service_name,
 bool mesh_stream_test_frame_as(struct msg_processor *mp, struct p2p_node *node,
                                const uint8_t peer_static[32],
                                const uint8_t *payload, size_t payload_len);
+bool mesh_stream_test_write_frame(struct msg_processor *mp, struct p2p_node *node,
+                                   const uint8_t *header, size_t header_len,
+                                   const uint8_t *payload, size_t payload_len);
 /* Binds the composition context a loopback test supplies (one message
  * processor over a net manager holding both peers) WITHOUT registering a
  * supervised drain, so a test can put real frames on the wire. Pass NULL

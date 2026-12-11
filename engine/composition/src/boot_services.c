@@ -3,6 +3,7 @@
 #define _GNU_SOURCE  /* pthread_timedjoin_np */
 #include "platform/time_compat.h"
 #include "config/boot_internal.h"
+#include "config/runtime.h"
 #include "boot_services_internal.h"
 #include "config/boot_refusal_reports.h"
 #include "util/sysinit.h"
@@ -76,6 +77,7 @@ void boot_reorg_observe_for_test(int event, bool relay);
 #include "services/reducer_drain.h"
 #include "jobs/tip_finalize_stage.h"         /* tip_finalize_stage_cursor + active_chain_tip */
 #include "models/block.h"
+#include "models/mesh_pairing.h"
 #include "models/utxo.h"
 #include "chain/chainparams.h"
 #include "chain/mmr.h"
@@ -223,10 +225,20 @@ static int64_t svc_init_wallet_submark(int64_t t_iw, const char *done,
     return now;
 }
 
+static int64_t boot_paired_bandwidth_expiry(const uint8_t remote_static[32])
+{
+    return db_mesh_pairing_committed_noise_expiry(
+        app_runtime_node_db(), remote_static, (int64_t)platform_time_wall_time_t());
+}
+
 static bool boot_connman_start(void *ctx)
 {
     struct boot_svc_ctx *svc = ctx;
-    return svc && svc->connman && connman_start(svc->connman);
+    if (!svc || !svc->connman)
+        return false;
+    svc->connman->manager.pairing_state = db_mesh_pairing_bandwidth_state();
+    svc->connman->manager.pairing_expiry = boot_paired_bandwidth_expiry;
+    return connman_start(svc->connman);
 }
 static void boot_connman_stop(void *ctx)
 {

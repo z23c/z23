@@ -35,18 +35,98 @@
 #include "core/utiltime.h"
 #include "util/safe_alloc.h"
 
-/* Process-wide per-peer bandwidth quotas, owned by connman.c. */
-extern struct peer_bandwidth g_peer_bw;
-extern bool g_peer_bw_active;
+/* Requires cs_recv or cs_send. The serial and pairing revision must match. */
+static bool connman_reactor_is_paired(const struct net_manager *nm,
+                                      const struct p2p_node *node)
+{
+    return !node->disconnect && node->paired_bw_expires_at > 0 &&
+           node->transport &&
+           node->paired_bw_serial == node->transport->connection_serial &&
+           nm->pairing_state &&
+           node->paired_bw_revision == atomic_load(&nm->pairing_state->revision) &&
+           node->paired_bw_expires_at > (int64_t)platform_time_wall_time_t();
+}
+
+/* Poll interest is advisory. Recheck under the same lock the model uses to
+ * start revocation, and keep it through the nonblocking socket operation. */
+static struct net_pairing_state *connman_reactor_lock_pairing(
+    const struct net_manager *nm, const struct p2p_node *node)
+{
+    if (!connman_reactor_is_paired(nm, node))
+        return NULL;
+    struct net_pairing_state *state = nm->pairing_state;
+    zcl_mutex_lock(&state->lock);
+    if (state->revocations == 0 && connman_reactor_is_paired(nm, node))
+        return state;
+    zcl_mutex_unlock(&state->lock);
+    return NULL;
+}
+
+static size_t connman_reactor_bandwidth(struct p2p_node *node, bool paired,
+                                        enum peer_bandwidth_dir dir, int *delay)
+{
+    *delay = 0;
+    if (!g_peer_bw_active)
+        return SIZE_MAX;
+    if (paired)
+        return peer_bandwidth_paired_probe(&g_peer_bw, &node->paired_bw_credit,
+                                          delay);
+    return peer_bandwidth_probe(&g_peer_bw, (uint32_t)node->id, dir, delay);
+}
+
+static void connman_reactor_charge(struct p2p_node *node, bool paired,
+                                  enum peer_bandwidth_dir dir, size_t bytes)
+{
+    if (!g_peer_bw_active || bytes == 0)
+        return;
+    if (paired)
+        peer_bandwidth_paired_charge(&g_peer_bw, &node->paired_bw_credit,
+                                    dir, bytes);
+    else
+        peer_bandwidth_consume(&g_peer_bw, (uint32_t)node->id, dir, bytes);
+}
+
+static short connman_reactor_interest(struct p2p_node *node, bool paired,
+                                       enum peer_bandwidth_dir dir,
+                                       short event, int *timeout_ms)
+{
+    int delay;
+    if (connman_reactor_bandwidth(node, paired, dir, &delay) > 0)
+        return event;
+    if (delay > 0 && delay < *timeout_ms)
+        *timeout_ms = delay;
+    return 0;
+}
+
+static short connman_reactor_peer_events(const struct net_manager *nm,
+                                          struct p2p_node *node, bool pending,
+                                          int *timeout_ms)
+{
+    if (node->disconnect)
+        return 0;
+    zcl_mutex_lock(&node->cs_recv);
+    bool paired = connman_reactor_is_paired(nm, node);
+    bool can_receive = connman_recv_cap_for_queue(node->recv_msg_count, 0x10000) > 0;
+    zcl_mutex_unlock(&node->cs_recv);
+    short events = 0;
+    if (can_receive)
+        events |= connman_reactor_interest(node, paired, PEER_BW_DOWN,
+                                           PLATFORM_SOCKET_POLL_READ, timeout_ms);
+    if (pending)
+        events |= connman_reactor_interest(node, paired, PEER_BW_UP,
+                                           PLATFORM_SOCKET_POLL_WRITE, timeout_ms);
+    return events;
+}
 
 size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
                                      platform_socket_pollfd *pfds,
                                      struct connman_reactor_node_fd *node_fds,
                                      size_t *n_node_fds,
                                      size_t *noise_advertising,
-                                     size_t *noise_handshaked)
+                                     size_t *noise_handshaked, int *timeout_ms)
 {
     size_t npfds = 0;
+    *timeout_ms = 50;
     *n_node_fds = 0;
     *noise_advertising = 0;
     *noise_handshaked = 0;
@@ -68,9 +148,8 @@ size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
         bool pending = node->send_size > 0;
         zcl_mutex_unlock(&node->cs_send);
         if (fd == ZCL_INVALID_SOCKET) continue;
-        short events = PLATFORM_SOCKET_POLL_READ;
-        if (pending)
-            events |= PLATFORM_SOCKET_POLL_WRITE;
+        short events = connman_reactor_peer_events(&cm->manager, node, pending,
+                                                   timeout_ms);
         pfds[npfds].fd = fd;
         pfds[npfds].events = events;
         pfds[npfds].revents = 0;
@@ -138,8 +217,8 @@ static bool connman_reactor_noise_feed(struct connman *cm,
     } else {
         /* Handshake replies / flushed sealed pending go out
          * unmodified; cs_recv held, this takes cs_send. */
-        if (wire_len)
-            p2p_node_queue_raw(node, wire, wire_len);
+        p2p_node_queue_owned_raw(node, wire, wire_len);
+        wire = NULL;
         *plain = (const char *)*dec;
         *plain_n = (unsigned int)dec_len;
         /* Responder saw v1 magic: drop the transport and
@@ -147,8 +226,10 @@ static bool connman_reactor_noise_feed(struct connman *cm,
          * raw bytes to replay through the parser. */
         if (node->transport->state ==
             NOISE_PLAINTEXT_FALLBACK) {
+            zcl_mutex_lock(&node->cs_send);
             noise_transport_free(node->transport);
             node->transport = NULL;
+            zcl_mutex_unlock(&node->cs_send);
         }
     }
     free(wire);
@@ -158,8 +239,7 @@ static bool connman_reactor_noise_feed(struct connman *cm,
 /* `n` > 0 bytes arrived in `buf`; cs_recv is held by the caller. */
 static void connman_reactor_recv_bytes(struct connman *cm,
                                        struct p2p_node *node,
-                                       const char *buf, int n,
-                                       uint32_t bw_id)
+                                       const char *buf, int n)
 {
     /* Noise transport seam: decrypt below the message layer. The
      * plaintext path (transport == NULL) is the UNCHANGED else
@@ -194,15 +274,11 @@ static void connman_reactor_recv_bytes(struct connman *cm,
         &node->last_activity_monotonic_us,
         platform_time_monotonic_us(), memory_order_relaxed);
     node->recv_bytes += (uint64_t)n;
-    /* Consume download tokens post-recv. */
-    if (g_peer_bw_active)
-        peer_bandwidth_consume(&g_peer_bw, bw_id,
-                               PEER_BW_DOWN, (size_t)n);
 }
 
 /* recv() returned 0 (remote close) or < 0 (error). */
 static void connman_reactor_recv_closed(struct connman *cm,
-                                        struct p2p_node *node, int n)
+                                        struct p2p_node *node, int n, int err)
 {
     if (n == 0) {
         connman_note_addnode_prehandshake_disconnect(
@@ -211,17 +287,14 @@ static void connman_reactor_recv_closed(struct connman *cm,
             node, P2P_DISCONNECT_REMOTE_CLOSE,
             P2P_DISCONNECT_SOURCE_SOCKET,
             node->endpoint_generation);
-    } else {
-        int err = platform_socket_last_error();
-        if (!platform_socket_error_would_block(err) &&
-            !platform_socket_error_interrupted(err)) {
-            connman_note_addnode_prehandshake_disconnect(
-                cm, node, "recv-error");
-            (void)p2p_node_request_disconnect(
-                node, P2P_DISCONNECT_IO_ERROR,
-                P2P_DISCONNECT_SOURCE_SOCKET,
-                node->endpoint_generation);
-        }
+    } else if (!platform_socket_error_would_block(err) &&
+               !platform_socket_error_interrupted(err)) {
+        connman_note_addnode_prehandshake_disconnect(
+            cm, node, "recv-error");
+        (void)p2p_node_request_disconnect(
+            node, P2P_DISCONNECT_IO_ERROR,
+            P2P_DISCONNECT_SOURCE_SOCKET,
+            node->endpoint_generation);
     }
 }
 
@@ -233,28 +306,38 @@ static bool connman_reactor_partial_message(const struct p2p_node *node)
     return count > 0 && !net_message_complete(&node->recv_msgs[count - 1]);
 }
 
+/* Under cs_recv, discard frames on disconnect or report new message work. */
+static bool connman_reactor_finish_receive(struct p2p_node *node,
+                                            size_t queued_before,
+                                            bool had_partial, bool noise_pending)
+{
+    if (node->disconnect) {
+        for (size_t i = 0; i < node->recv_msg_count; i++)
+            net_message_free(&node->recv_msgs[i]);
+        node->recv_msg_count = 0;
+        return false;
+    }
+    return node->recv_msg_count > queued_before ||
+           (had_partial && !connman_reactor_partial_message(node)) ||
+           (noise_pending && node->transport &&
+            node->transport->state == NOISE_ESTABLISHED);
+}
+
 static void connman_reactor_recv_node(struct connman *cm,
                                       struct p2p_node *node,
                                       zcl_socket_t target_fd)
 {
-    /* Bandwidth quota: check download budget before recv.
-     * If no tokens available, skip this peer until refill. */
-    uint32_t bw_id = (uint32_t)node->id;
-    size_t bw_avail = g_peer_bw_active
-        ? peer_bandwidth_available(&g_peer_bw, bw_id, PEER_BW_DOWN)
-        : SIZE_MAX;
-    if (bw_avail == 0) return;
-
     zcl_mutex_lock(&node->cs_recv);
+    struct net_pairing_state *pairing =
+        connman_reactor_lock_pairing(&cm->manager, node);
+    int delay;
+    size_t bw_avail = connman_reactor_bandwidth(node, pairing != NULL, PEER_BW_DOWN,
+                                               &delay);
     /* Backpressure: if the message queue is full, skip recv
      * until the processing thread drains it. This prevents
      * disconnecting fast senders (e.g. snapshot serving over
      * localhost) just because we can't parse fast enough. */
     size_t queued_before = node->recv_msg_count;
-    if (queued_before >= MAX_RECV_MESSAGES) {
-        zcl_mutex_unlock(&node->cs_recv);
-        return;
-    }
     char buf[0x10000];
     /* Cap recv size to bandwidth budget and remaining queue
      * space. If a fast peer is close to filling the complete
@@ -264,49 +347,54 @@ static void connman_reactor_recv_node(struct connman *cm,
     size_t recv_cap = connman_recv_cap_for_queue(queued_before,
                                                  sizeof(buf));
     if (bw_avail < recv_cap) recv_cap = bw_avail;
+    bool had_partial = connman_reactor_partial_message(node);
+    bool noise_pending = node->transport &&
+                         node->transport->state != NOISE_ESTABLISHED;
+    int n = recv_cap ? platform_socket_receive(target_fd, buf, recv_cap) : 0;
+    int err = n < 0 ? platform_socket_last_error() : 0;
+    if (n > 0)
+        connman_reactor_charge(node, pairing != NULL, PEER_BW_DOWN, (size_t)n);
+    if (pairing)
+        zcl_mutex_unlock(&pairing->lock);
     if (recv_cap == 0) {
         zcl_mutex_unlock(&node->cs_recv);
         return;
     }
-    bool had_partial = connman_reactor_partial_message(node);
-    int n = platform_socket_receive(target_fd, buf, recv_cap);
     if (n > 0)
-        connman_reactor_recv_bytes(cm, node, buf, n, bw_id);
+        connman_reactor_recv_bytes(cm, node, buf, n);
     else
-        connman_reactor_recv_closed(cm, node, n);
-    bool wake_msg = !node->disconnect &&
-        (node->recv_msg_count > queued_before ||
-         (had_partial && !connman_reactor_partial_message(node)));
-    /* If disconnecting, clean up messages while holding lock */
-    if (node->disconnect) {
-        for (size_t mi = 0; mi < node->recv_msg_count; mi++)
-            net_message_free(&node->recv_msgs[mi]);
-        node->recv_msg_count = 0;
-    }
+        connman_reactor_recv_closed(cm, node, n, err);
+    bool wake_msg = connman_reactor_finish_receive(node, queued_before,
+                                                   had_partial, noise_pending);
     zcl_mutex_unlock(&node->cs_recv);
     if (wake_msg)
         connman_wake_message_handler(cm);
 }
 
-static void connman_reactor_send_node(struct p2p_node *node)
+void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *node)
 {
-    /* Bandwidth quota: check upload budget before send. */
-    uint32_t bw_id_s = (uint32_t)node->id;
-    size_t up_avail = g_peer_bw_active
-        ? peer_bandwidth_available(&g_peer_bw, bw_id_s, PEER_BW_UP)
-        : SIZE_MAX;
-    if (up_avail > 0) {
-        zcl_mutex_lock(&node->cs_send);
-        uint64_t before = node->send_bytes;
-        socket_send_data(node);
-        uint64_t sent = node->send_bytes - before;
-        zcl_mutex_unlock(&node->cs_send);
-        /* Consume upload tokens for actual bytes sent. */
-        if (g_peer_bw_active && sent > 0)
-            peer_bandwidth_consume(&g_peer_bw, bw_id_s,
-                                   PEER_BW_UP, (size_t)sent);
-    }
-    /* If up_avail == 0, skip send — peer is throttled. */
+    struct net_pairing_state *pairing = connman_reactor_lock_pairing(nm, node);
+
+    int delay;
+    size_t budget = connman_reactor_bandwidth(node, pairing != NULL, PEER_BW_UP, &delay);
+    /* Give other ready peers a turn even when this peer has a full burst. */
+    if (budget > 0x10000)
+        budget = 0x10000;
+    size_t sent = node->disconnect ? 0 : socket_send_data_budget(node, budget);
+    /* A paired read or write can also spend the shared burst. Charge before
+     * releasing the pairing lock so the next probe sees these bytes. */
+    connman_reactor_charge(node, pairing != NULL, PEER_BW_UP, sent);
+    if (pairing)
+        zcl_mutex_unlock(&pairing->lock);
+}
+
+static void connman_reactor_send_node(struct connman *cm, struct p2p_node *node)
+{
+    zcl_mutex_lock(&node->cs_recv);
+    zcl_mutex_lock(&node->cs_send);
+    connman_flush_send_budget(&cm->manager, node);
+    zcl_mutex_unlock(&node->cs_send);
+    zcl_mutex_unlock(&node->cs_recv);
 }
 
 void connman_reactor_dispatch_ready(
@@ -335,7 +423,7 @@ void connman_reactor_dispatch_ready(
             connman_reactor_recv_node(cm, node, target_fd);
 
         if ((rev & PLATFORM_SOCKET_POLL_WRITE) && !node->disconnect)
-            connman_reactor_send_node(node);
+            connman_reactor_send_node(cm, node);
 
         /* POLLHUP/POLLERR — peer disconnected or socket error */
         if ((rev & (PLATFORM_SOCKET_POLL_HANGUP |
@@ -517,13 +605,13 @@ void connman_reactor_close_flagged_node(struct p2p_node *node)
      * is cleanup, not a normal state change. The event was
      * already emitted (EV_TCP_DISCONNECTED above). */
     node->state = PEER_DISCONNECTED;
+    zcl_mutex_lock(&node->cs_send);
     p2p_node_close_socket(node);
 
     /* Clean send queue while holding cs_nodes. Use
      * send_segment_free (not a raw free) so each segment's
      * bytes are returned to the process-wide send budget;
      * otherwise g_send_total_bytes leaks on forced disconnect. */
-    zcl_mutex_lock(&node->cs_send);
     while (node->send_head) {
         struct send_segment *seg = node->send_head;
         node->send_head = seg->next;

@@ -159,12 +159,18 @@ struct connman_reactor_node_fd {
 
 /* Fill REACTOR_MAX_FDS + 1 slots with listeners, connected peers and the
  * wake socket last. Snapshot peers and count Noise ads under cs_nodes. */
+extern struct peer_bandwidth g_peer_bw;
+extern _Atomic bool g_peer_bw_active;
+
+/* Flush at most one reactor turn's upload budget with cs_send held. */
+void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *node);
+
 size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
                                      platform_socket_pollfd *pfds,
                                      struct connman_reactor_node_fd *node_fds,
                                      size_t *n_node_fds,
                                      size_t *noise_advertising,
-                                     size_t *noise_handshaked);
+                                     size_t *noise_handshaked, int *timeout_ms);
 void connman_reactor_accept_ready(struct connman *cm,
                                   const platform_socket_pollfd *pfds,
                                   size_t listen_count);

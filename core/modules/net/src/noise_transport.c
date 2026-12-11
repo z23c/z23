@@ -46,23 +46,44 @@ static bool buf_append(uint8_t **buf, size_t *len, size_t *cap,
 
 /* ── record sealing (ESTABLISHED) ─────────────────────────────────── */
 
+static bool reserve_sealed_output(uint8_t **out, size_t used, size_t *cap,
+                                  size_t plain_len)
+{
+    const size_t overhead = SESSION_FRAME_MAX_WIRE - SESSION_MAX_PAYLOAD;
+    size_t records = plain_len / SESSION_MAX_PAYLOAD +
+                     (plain_len % SESSION_MAX_PAYLOAD != 0);
+    if (plain_len > SIZE_MAX - used ||
+        records > (SIZE_MAX - used - plain_len) / overhead)
+        return false;
+    size_t needed = used + plain_len + records * overhead;
+    if (needed <= *cap)
+        return true;
+    uint8_t *reserved = zcl_realloc(*out, needed, "noise_transport.sealed");
+    if (!reserved)
+        return false;
+    *out = reserved;
+    *cap = needed;
+    return true;
+}
+
 /* Split `buf` into SESSION_MAX_PAYLOAD-byte DATA records; append each sealed
  * wire frame to (*out,*out_len,*out_cap). Caller holds t->lock. */
 static bool seal_locked(struct noise_transport *t, const uint8_t *buf, size_t total,
                         uint8_t **out, size_t *out_len, size_t *out_cap)
 {
+    if (!reserve_sealed_output(out, *out_len, out_cap, total))
+        return false;
     size_t off = 0;
     while (off < total) {
         size_t chunk = total - off;
         if (chunk > SESSION_MAX_PAYLOAD)
             chunk = SESSION_MAX_PAYLOAD;
-        uint8_t frame[SESSION_FRAME_MAX_WIRE];
         size_t flen = 0;
         if (!session_transport_encrypt(&t->rec, SESSION_CH_DATA,
-                                       buf + off, chunk, frame, &flen))
+                                       buf + off, chunk, *out + *out_len,
+                                       &flen))
             return false;
-        if (!buf_append(out, out_len, out_cap, frame, flen))
-            return false;
+        *out_len += flen;
         t->send_frames++;
         off += chunk;
     }

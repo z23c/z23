@@ -56,7 +56,7 @@ bool g_connect_only = false;
 
 /* Per-peer bandwidth quotas. */
 struct peer_bandwidth g_peer_bw;
-bool g_peer_bw_active = false;
+_Atomic bool g_peer_bw_active = false;
 
 static pthread_t g_thread_dns_seed;
 static pthread_t g_thread_socket;
@@ -1340,13 +1340,14 @@ static void connman_drain_socket_wake(struct connman *cm)
 }
 
 static bool connman_poll_sockets(struct connman *cm,
-                                 platform_socket_pollfd *pfds, size_t npfds)
+                                 platform_socket_pollfd *pfds, size_t npfds,
+                                 int timeout_ms)
 {
 #ifdef ZCL_TESTING
     if (cm->before_socket_poll_for_test)
         cm->before_socket_poll_for_test(cm);
 #endif
-    int nready = platform_socket_poll(pfds, npfds, 50 /* ms */);
+    int nready = platform_socket_poll(pfds, npfds, timeout_ms);
     if (nready > 0 && (pfds[npfds - 1].revents & PLATFORM_SOCKET_POLL_READ))
         connman_drain_socket_wake(cm);
     return nready >= 0 && !g_stop;
@@ -1370,9 +1371,10 @@ static void *thread_socket_handler(void *arg)
         struct connman_reactor_node_fd node_fds[REACTOR_MAX_FDS];
         size_t n_node_fds = 0;
         size_t noise_advertising = 0, noise_handshaked = 0;
+        int timeout_ms;
         size_t npfds = connman_reactor_build_pollset(
             cm, listen_count, pfds, node_fds, &n_node_fds,
-            &noise_advertising, &noise_handshaked);
+            &noise_advertising, &noise_handshaked, &timeout_ms);
         connman_note_noisetransport_sample(noise_advertising, noise_handshaked);
 
         /* Count listener and peer slots against the admission ceiling. */
@@ -1387,7 +1389,7 @@ static void *thread_socket_handler(void *arg)
                                  &g_sock_poll_iterations, 1,
                                  memory_order_relaxed) + 1);
 
-        if (!connman_poll_sockets(cm, pfds, npfds))
+        if (!connman_poll_sockets(cm, pfds, npfds, timeout_ms))
             continue;
 
         connman_reactor_accept_ready(cm, pfds, listen_count);
@@ -1544,6 +1546,43 @@ static bool connman_message_cycle_process_peer(struct connman *cm,
     return true;
 }
 
+/* Resolve each authenticated identity once per pairing revision, outside
+ * cs_nodes and the transport locks. A concurrent model write invalidates
+ * this revision in the reactor even if it races the lookup or publication. */
+static void connman_refresh_paired_bandwidth(struct net_manager *nm,
+                                              struct p2p_node *node)
+{
+    if (!nm->pairing_state || !nm->pairing_expiry)
+        return;
+    uint64_t revision = atomic_load(&nm->pairing_state->revision);
+    int64_t now = platform_time_monotonic_us();
+    struct noise_transport_snapshot session;
+    zcl_mutex_lock(&node->cs_recv);
+    bool refresh = node->transport &&
+        (node->paired_bw_revision != revision ||
+         node->paired_bw_serial == 0 ||
+         (node->paired_bw_expires_at == 0 && now >= node->paired_bw_retry_us)) &&
+        noise_transport_snapshot(node->transport, &session);
+    zcl_mutex_unlock(&node->cs_recv);
+    if (!refresh)
+        return;
+
+    int64_t expires_at = nm->pairing_expiry(session.remote_static);
+    if (expires_at < 0)
+        return;
+    zcl_mutex_lock(&node->cs_recv);
+    zcl_mutex_lock(&node->cs_send);
+    node->paired_bw_serial = session.connection_serial;
+    node->paired_bw_revision = revision;
+    node->paired_bw_expires_at = expires_at;
+    /* Two live rows can temporarily make identity resolution ambiguous. */
+    node->paired_bw_retry_us = now + 60 * INT64_C(1000000);
+    zcl_mutex_unlock(&node->cs_send);
+    zcl_mutex_unlock(&node->cs_recv);
+    if (expires_at > 0)
+        connman_wake_socket_handler(node->owner);
+}
+
 bool connman_run_message_cycle(struct connman *cm)
 {
     /* snapshot-then-iterate breaks the "cs_nodes held across
@@ -1596,6 +1635,7 @@ bool connman_run_message_cycle(struct connman *cm)
          * dead socket. */
         if (node->disconnect) continue;
 
+        connman_refresh_paired_bandwidth(&cm->manager, node);
         if (connman_message_cycle_send_peer(cm, node, trickle_denom))
             did_work = true;
     }

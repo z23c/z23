@@ -1241,6 +1241,35 @@ static void stream_test_clear_raw(struct p2p_node *node, struct send_segment *se
     zcl_mutex_unlock(&node->cs_send);
 }
 
+static int stream_test_frame_length_overflow(struct msg_processor *mp,
+                                             struct p2p_node *node)
+{
+    int failures = 0;
+    TEST("mesh stream: outbound frame length cannot wrap or exceed the limit") {
+        const uint8_t byte = 0;
+        struct send_segment *tail = node->send_tail;
+        size_t queued = node->send_size;
+        /* A wrapping sum must be refused before even allocating the message.
+         * The fault also stops a regressed path before it copies SIZE_MAX. */
+        zcl_alloc_fault_fail_next("stream_data");
+        bool refused_early =
+            !mesh_stream_test_write_frame(mp, node, &byte, 1, &byte, SIZE_MAX) &&
+            zcl_alloc_fault_armed_label() &&
+            !mesh_stream_test_write_frame(mp, node, &byte, SIZE_MAX, &byte, 1) &&
+            zcl_alloc_fault_armed_label() &&
+            !mesh_stream_test_write_frame(mp, node, &byte, 1, &byte,
+                                          MESH_STREAM_FRAME_MAX) &&
+            zcl_alloc_fault_armed_label();
+        zcl_alloc_fault_clear();
+        ASSERT(refused_early);
+        ASSERT_EQ(node->send_size, queued);
+        ASSERT(node->send_tail == tail);
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
 static int stream_test_case_least_queued(struct stream_multi *m,
                                          struct net_manager *nm,
                                          struct msg_processor *mp)
@@ -1585,6 +1614,7 @@ int test_mesh_stream(void)
         mp.params = chain_params_get();
         ASSERT(mp.params != NULL);
         svc.msg_processor = &mp;
+        failures += stream_test_frame_length_overflow(&mp, a);
 
         /* The pairing authority the guarded service reads later. */
         dbsvc.node_db = &f.ndb;

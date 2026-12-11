@@ -97,7 +97,7 @@ engine/models/src/fleet_board_post_wiki.c 7
 engine/models/src/mempool_entry.c 2
 engine/models/src/mesh_capability_grant.c 4
 engine/models/src/mesh_machine_observation.c 1
-engine/models/src/mesh_pairing.c 2
+engine/models/src/mesh_pairing.c 1
 engine/models/src/sapling_note.c 3
 engine/models/src/store.c 4
 engine/models/src/store_blob.c 1

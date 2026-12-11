@@ -19,6 +19,11 @@
  *   ZCL_PEER_DOWN_BPS  download tokens-per-second per peer (default 20 MB/s)
  *   ZCL_PEER_BURST     burst window in bytes               (default 1 MB)
  *
+ * Authenticated paired sessions share their own full-duplex budgets:
+ * ZCL_PAIRED_PEER_BPS defaults to 1 GiB/s per session and
+ * ZCL_PAIRED_AGGREGATE_BPS defaults to 2 GiB/s across the node.
+ * Each paired cap accepts an explicit 0 to disable that cap.
+ *
  * Setting a direction's bps to 0 disables that layer entirely for
  * that direction (tokens always flow).  Localhost + explicitly
  * trusted peers always bypass the quota and are treated as
@@ -29,10 +34,6 @@
  * Thread safety: every public function takes the module's internal
  * mutex, safe to call from multiple connman worker threads.
  *
- * NB: this commit ships the primitives + event emission + test
- * coverage.  Wire-up into `core/modules/net/src/connman.c` send/recv hot
- * paths is a follow-up — that touches tens of call sites and
- * deserves its own regression coverage on top of these unit tests.
  */
 
 #ifndef ZCL_NET_PEER_BANDWIDTH_H
@@ -68,11 +69,21 @@ struct peer_bw_bucket {
     int64_t   last_seen_us;        /* for LRU eviction */
 };
 
+/* Reactor-owned paired credits, with the session bucket stored on the live
+ * connection and the aggregate bucket stored on the bandwidth governor. */
+struct peer_bw_credit {
+    double tokens;
+    int64_t last_refill_us;
+};
+
 struct peer_bandwidth {
     /* Config */
     int64_t  up_bps;               /* bytes per second */
     int64_t  down_bps;
     int64_t  burst_bytes;
+    int64_t  paired_peer_bps;
+    int64_t  paired_aggregate_bps;
+    struct peer_bw_credit paired_aggregate;
 
     /* Bucket table (linear scan with LRU eviction) */
     struct peer_bw_bucket peers[PEER_BW_MAX_PEERS];
@@ -125,6 +136,19 @@ bool peer_bandwidth_consume(struct peer_bandwidth *pb,
 size_t peer_bandwidth_available(struct peer_bandwidth *pb,
                                  uint32_t peer_id,
                                  enum peer_bandwidth_dir dir);
+
+/* Return whole bytes and the rounded-up monotonic time until one whole
+ * byte is available. refill_ms is zero when I/O can proceed. */
+size_t peer_bandwidth_probe(struct peer_bandwidth *pb, uint32_t peer_id,
+                            enum peer_bandwidth_dir dir, int *refill_ms);
+size_t peer_bandwidth_paired_probe(struct peer_bandwidth *pb,
+                                   struct peer_bw_credit *session,
+                                   int *refill_ms);
+/* The reactor exclusively probes and charges paired credits, with one
+ * nonblocking socket operation between the probe and its charge. */
+void peer_bandwidth_paired_charge(struct peer_bandwidth *pb,
+                                  struct peer_bw_credit *session,
+                                  enum peer_bandwidth_dir dir, size_t bytes);
 
 /* Clear all bucket state (config preserved).  Tests call this
  * between cases. */
