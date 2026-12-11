@@ -17,7 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NODE_DB_SCHEMA_LATEST 99
+#define NODE_DB_SCHEMA_LATEST 100
 
 struct node_db_status {
     bool open;

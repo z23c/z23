@@ -9,6 +9,7 @@
 #include "config/mesh_relay.h"
 #include "mesh_relay_internal.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 
 #include <stdlib.h>
@@ -25,6 +26,7 @@ struct relay_endpoint_slot {
     bool live;
     bool is_client;
     bool close_requested;
+    bool abort_requested;
     bool hooks_bound;
     uint32_t handle;
     uint8_t peer_pub[32];
@@ -437,8 +439,26 @@ static bool relay_ep_tick_one(struct mesh_stream *st, size_t idx, uint32_t gen,
     return sent_ok;
 }
 
+static void relay_ep_check_tx(size_t idx, uint32_t gen)
+{
+    mesh_relay_check_tx_fn check = NULL;
+    void *ctx = NULL;
+    uint32_t handle = 0;
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+    if (ep && ep->live && ep->hooks_bound && ep->tx_len) {
+        check = ep->hooks.check_tx;
+        ctx = ep->hooks.ctx;
+        handle = ep->handle;
+    }
+    relay_unlock();
+    if (check && !check(handle, ctx))
+        (void)mesh_relay_abort(handle);
+}
+
 void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
 {
+    relay_ep_check_tx(idx, gen);
     bool sent_any = false;
     bool close_now = false;
     for (unsigned burst = 0; burst < RELAY_EP_TICK_BURST_MAX; burst++) {
@@ -460,7 +480,12 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
     if (on_tx_ready)
         on_tx_ready(tx_handle, tx_is_client, tx_ctx);
     if (close_now) {
-        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+        relay_lock();
+        struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
+        bool aborted = ep && ep->abort_requested;
+        relay_unlock();
+        mesh_stream_close(st, aborted ? MESH_STREAM_REFUSED_MALFORMED :
+                          MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return;
     }
 
@@ -653,7 +678,7 @@ void mesh_relay_grant(uint32_t handle, uint32_t credit)
     relay_unlock();
 }
 
-bool mesh_relay_close(uint32_t handle)
+static bool relay_ep_request_close(uint32_t handle, bool abort)
 {
     if (handle == 0)
         return false;
@@ -662,11 +687,27 @@ bool mesh_relay_close(uint32_t handle)
     struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
     if (ep && ep->live) {
         ep->close_requested = true;
+        if (abort && !ep->abort_requested) {
+            ep->abort_requested = true;
+            memory_cleanse(ep->tx_buf, MESH_RELAY_BUF_CAP);
+            ep->tx_len = 0;
+            ep->rx_grant = 0;
+        }
         relay_mark_need_tick_locked();
         ok = true;
     }
     relay_unlock();
     return ok;
+}
+
+bool mesh_relay_close(uint32_t handle)
+{
+    return relay_ep_request_close(handle, false);
+}
+
+bool mesh_relay_abort(uint32_t handle)
+{
+    return relay_ep_request_close(handle, true);
 }
 
 void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks)

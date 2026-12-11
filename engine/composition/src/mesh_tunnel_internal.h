@@ -101,6 +101,17 @@ enum mesh_stream_refusal mesh_tunnel_relay_open(
 #ifdef ZCL_TESTING
 void mesh_tunnel_relay_test_bind(struct boot_svc_ctx *svc);
 void mesh_tunnel_relay_test_reset(void);
+struct node_db;
+void mesh_tunnel_relay_test_authorities(struct node_db *initiator, struct node_db *acceptor,
+                                      const uint8_t acceptor_pub[32]);
+bool mesh_tunnel_relay_test_wiped(void);
+bool mesh_tunnel_relay_test_pairing_wiped(const struct node_db *ndb);
+bool mesh_tunnel_relay_test_wait_for_fin(void);
+struct mesh_stream_e2e;
+struct mesh_pairing_relay_credential;
+bool mesh_tunnel_relay_test_client(struct mesh_stream_e2e *session,
+    const uint8_t local[32], const uint8_t peer[32],
+    const struct mesh_pairing_relay_credential *credential, uint8_t *initial);
 #endif
 
 #endif /* ZCL_MESH_TUNNEL_INTERNAL_H */

@@ -959,7 +959,8 @@ static bool mesh_pairing_malformed_fixture(struct node_db *ndb,
         "peer_noise_pubkey BLOB,capability_mask INTEGER,"
         "delegation_sequence INTEGER,paired_at INTEGER,expires_at INTEGER,"
         "revoked_at INTEGER,revocation_generation INTEGER,auth_mode INTEGER,"
-        "peer_endpoint TEXT,owner_capabilities INTEGER);"
+        "peer_endpoint TEXT,owner_capabilities INTEGER,"
+        "relay_e2e_pairing_id TEXT,relay_e2e_secret BLOB);"
         "INSERT INTO mesh_pairings SELECT * FROM mesh_pairing_saved;"
         "DROP TABLE mesh_pairing_saved;"))
         return false;
@@ -1333,6 +1334,70 @@ _test_next:
     return failures;
 }
 
+static int test_mesh_owner_relay_credential(void)
+{
+    int failures = 0;
+    struct node_db issuer = {0}, joiner = {0};
+    const uint8_t owner[32] = {1}, peer[32] = {2}, other[32] = {3};
+    uint8_t invite[32], hash[32];
+    struct mesh_pairing_relay_credential initial = {0}, renewed = {0}, readback = {0}, distinct = {0};
+
+    TEST("mesh pairing: private invite provisions, renews, and revokes isolated relay credentials") {
+        struct db_mesh_pairing issuer_row, join_row, other_row, stored;
+        ASSERT(node_db_open(&issuer, ":memory:"));
+        ASSERT(node_db_open(&joiner, ":memory:"));
+        ASSERT(mesh_pairing_owner_invite_create(&issuer, owner, 0, 0, 1000, invite, hash));
+        ASSERT(mesh_pairing_owner_invite_redeem(&issuer, invite, owner, peer, 1001,
+                                                &issuer_row, &initial));
+        ASSERT_EQ(initial.generation, 0);
+        ASSERT(memcmp(initial.secret, invite, sizeof(invite)) != 0);
+        ASSERT_STR_EQ(initial.pairing_id, issuer_row.pairing_id);
+        join_row = issuer_row;
+        sha3_256(peer, 32, join_row.network_genesis);
+        memcpy(join_row.peer_noise_pubkey, owner, 32);
+        ASSERT(mesh_pairing_id_derive(join_row.network_genesis, join_row.peer_master_pubkey,
+                                      join_row.peer_noise_pubkey, join_row.pairing_id));
+        ASSERT(strcmp(join_row.pairing_id, issuer_row.pairing_id) != 0);
+        ASSERT(db_mesh_pairing_relay_install(&joiner, &join_row, &initial));
+        ASSERT(db_mesh_pairing_relay_load(&joiner, owner, 1002, &stored, &readback));
+        ASSERT_STR_EQ(readback.pairing_id, initial.pairing_id);
+        ASSERT(memcmp(readback.secret, initial.secret, sizeof(initial.secret)) == 0);
+
+        ASSERT(mesh_pairing_owner_invite_create(&issuer, owner, 0, 0, 1002, invite, hash));
+        ASSERT(mesh_pairing_owner_invite_redeem(&issuer, invite, owner, peer, 1003,
+                                                &issuer_row, &renewed));
+        ASSERT_EQ(renewed.generation, initial.generation + 1);
+        ASSERT(memcmp(renewed.secret, initial.secret, sizeof(initial.secret)) != 0);
+        ASSERT(db_mesh_pairing_relay_install(&joiner, &join_row, &renewed));
+        ASSERT(!db_mesh_pairing_relay_install(&joiner, &join_row, &initial));
+        ASSERT(db_mesh_pairing_relay_load(&issuer, peer, 1004, &stored, &readback));
+        ASSERT_EQ(stored.revocation_generation, renewed.generation);
+        ASSERT(memcmp(readback.secret, renewed.secret, sizeof(renewed.secret)) == 0);
+
+        ASSERT(mesh_pairing_owner_invite_create(&issuer, owner, 0, 0, 1004, invite, hash));
+        ASSERT(mesh_pairing_owner_invite_redeem(&issuer, invite, owner, other, 1005,
+                                                &other_row, &distinct));
+        ASSERT(memcmp(distinct.secret, renewed.secret, sizeof(renewed.secret)) != 0);
+        ASSERT(db_mesh_pairing_revoke(&issuer, issuer_row.pairing_id, 1006));
+        ASSERT(!db_mesh_pairing_relay_load(&issuer, peer, 1007, &stored, &readback));
+        ASSERT(mesh_pairing_owner_invite_create(&issuer, owner, 0, 0, 1007, invite, hash));
+        ASSERT(!mesh_pairing_owner_invite_redeem(&issuer, invite, owner, peer, 1008,
+                                                 &issuer_row, &readback));
+        PASS();
+    }
+_test_next:
+    memory_cleanse(invite, sizeof(invite));
+    memory_cleanse(&initial, sizeof(initial));
+    memory_cleanse(&renewed, sizeof(renewed));
+    memory_cleanse(&readback, sizeof(readback));
+    memory_cleanse(&distinct, sizeof(distinct));
+    if (issuer.open)
+        node_db_close(&issuer);
+    if (joiner.open)
+        node_db_close(&joiner);
+    return failures;
+}
+
 static int test_mesh_owner_invite_refusals(void)
 {
     int failures = 0;
@@ -1584,6 +1649,7 @@ int test_mesh_pairing(void)
     extern int mesh_invite_loopback_check(void);
     failures += mesh_invite_loopback_check();
     failures += test_mesh_owner_authority();
+    failures += test_mesh_owner_relay_credential();
     failures += test_mesh_owner_invite_refusals();
     failures += test_mesh_owner_capability_separation();
     failures += test_mesh_owner_migration();

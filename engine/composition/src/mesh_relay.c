@@ -81,6 +81,14 @@ static bool g_need_tick;
 #ifdef ZCL_TESTING
 static bool g_test_local_pub_set;
 static uint8_t g_test_local_pub[32];
+static mesh_relay_test_forward_fn g_test_forward;
+static void *g_test_forward_ctx;
+
+void mesh_relay_test_forward_hook(mesh_relay_test_forward_fn fn, void *ctx)
+{
+    g_test_forward = fn;
+    g_test_forward_ctx = ctx;
+}
 #endif
 
 static void relay_lock_init(void) { zcl_mutex_init(&g_relay_lock); }
@@ -483,6 +491,11 @@ static bool relay_splice_tick_one(struct mesh_stream *st, enum relay_role role,
         (void)mesh_stream_grant(st, plan.grant_n);
     bool sent_ok = false;
     if (plan.send_n > 0) {
+#ifdef ZCL_TESTING
+        if (g_test_forward)
+            g_test_forward(role == RELAY_ROLE_SPLICE_B, plan.chunk, plan.send_n,
+                           g_test_forward_ctx);
+#endif
         if (mesh_stream_send(st, plan.chunk, plan.send_n)) {
             sent_ok = true;
             relay_lock();

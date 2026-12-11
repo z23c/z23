@@ -1,9 +1,12 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * SPDX-License-Identifier: Apache-2.0
  * purpose: Automatic 1-hop "rel" NAT-traversal fallback for Mesh VPN SOCKS5
- * and TCP tunnels (Direct -> Tor -> 1-hop Relay). Carries the existing 8-byte
- * "ZTUN" preface in-band on the authenticated "rel" byte stream so zero wire
- * changes are needed on the relay splice.
+ * and TCP tunnels (Direct -> Tor -> 1-hop Relay). The relay sees a service
+ * selector and ciphertext, including an encrypted ZTUN open and target port.
+ * RFC 9257 and RFC 8446 PSK threat model: confidentiality and integrity against
+ * the relay, with symmetric forward secrecy for erased record epochs given
+ * traffic-state disclosure alone. The pairing PSK can recover recorded sessions.
+ * The ratchet provides no post-compromise recovery after endpoint disclosure.
  *
  * LOCK ORDER: g_vpn_lock -> g_stream_lock -> (g_tun_lock | g_relay_lock | g_rtun_lock).
  * g_rtun_lock is strictly disjoint from g_tun_lock and g_relay_lock: never
@@ -15,9 +18,17 @@
 // mesh_tunnel and mesh_stream closed status enums.
 
 #include "mesh_tunnel_internal.h"
-#include "config/mesh_relay.h"
+#include "mesh_relay_internal.h"
 
+#include "base/bytes.h"
 #include "base/cleanse.h"
+#include "base/serialize_le.h"
+#include "config/runtime.h"
+#include "config/mesh_stream_e2e.h"
+#include "crypto/hmac_sha3.h"
+#include "crypto/sha3.h"
+#include "models/mesh_pairing.h"
+#include "net/net.h"
 #include "net/netbase.h"
 #include "platform/socket_compat.h"
 #include "platform/time_compat.h"
@@ -32,7 +43,8 @@
 #define RTUN_TAG "net.mesh_tunnel_relay"
 #define MESH_TUNNEL_RELAY_MAX 16u
 #define RTUN_RECHECK_MS 30000
-#define RTUN_READ_CHUNK MESH_RELAY_DATA_MAX
+#define RTUN_HANDSHAKE_MS 10000
+#define RTUN_RECORD_OVERHEAD (MESH_STREAM_E2E_HEADER_SIZE + SHAKE_WRAP_TAG_SIZE)
 #define RTUN_READ_BURST_MAX 8u
 #define RTUN_POLL_TERMINAL (POLLERR | POLLHUP | POLLNVAL)
 
@@ -43,20 +55,28 @@ struct rtun_slot {
     bool used;
     bool is_acceptor;
     bool opened;
+    bool ready;
+    bool demux_credited;
     bool connecting;
     bool local_eof;
     bool local_hangup;
     bool remote_closed;
+    bool remote_fin;
+    bool write_shutdown;
     bool close_wanted;
+    bool close_submitted;
     uint32_t handle;
     platform_socket_t sock;
     uint64_t listener_id;
     uint8_t origin_pub[32];
     char peer_id[65];
+    uint64_t generation;
+    uint8_t credential_hash[32];
+    struct node_db *ndb;
     uint16_t target_port;
     int64_t next_recheck_ms;
     uint8_t hdr[8];
-    size_t hdr_got;
+    struct mesh_stream_e2e e2e;
     uint8_t prefix[32];
     uint32_t prefix_len;
     uint32_t prefix_off;
@@ -78,14 +98,19 @@ static platform_socket_t g_rtun_wake[2] = {
     PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID,
 };
 static bool g_rtun_wake_pending;
-static _Atomic int64_t g_rtun_recheck_due_ms;
+static const uint8_t k_rtun_magic[MESH_RELAY_SERVICE_MAGIC_LEN] = {'Z', 'T', 'R', '2'};
+static const uint8_t k_rtun_ack = 1;
 
 #ifdef ZCL_TESTING
 static zcl_cond_t g_rtun_test_processed;
 static bool g_rtun_test_sync;
 static bool g_rtun_test_poll_armed;
+static bool g_rtun_test_fin_sent;
 static uint64_t g_rtun_test_requested;
 static uint64_t g_rtun_test_completed;
+static struct node_db *g_rtun_test_accept_db;
+static struct node_db *g_rtun_test_initiate_db;
+static uint8_t g_rtun_test_accept_pub[32];
 #endif
 
 static void rtun_lock(void)
@@ -146,9 +171,8 @@ static void rtun_sock_close(platform_socket_t *sock)
 
 static void rtun_slot_clear_locked(struct rtun_slot *s)
 {
-    memory_cleanse(s->prefix, sizeof(s->prefix));
-    memory_cleanse(s->pending, sizeof(s->pending));
-    memset(s, 0, sizeof(*s));
+    mesh_stream_e2e_destroy(&s->e2e);
+    memory_cleanse(s, sizeof(*s));
     s->sock = PLATFORM_SOCKET_INVALID;
 }
 
@@ -184,6 +208,7 @@ static bool rtun_append_pending_locked(struct rtun_slot *s, const uint8_t *data,
     } else if (s->pending_off > 0) {
         uint32_t rem = s->pending_len - s->pending_off;
         memmove(s->pending, s->pending + s->pending_off, rem);
+        memory_cleanse(s->pending + rem, s->pending_off);
         s->pending_off = 0;
         s->pending_len = rem;
     }
@@ -197,12 +222,13 @@ static bool rtun_append_pending_locked(struct rtun_slot *s, const uint8_t *data,
 }
 
 static bool rtun_retry_later(void);
+static void rtun_release_slots(void);
 static bool rtun_flush_buf(platform_socket_t sock, const uint8_t *buf,
                            uint32_t len, uint32_t *off_inout);
 
 static uint32_t rtun_flush_slot_locked(struct rtun_slot *s)
 {
-    if (!s || !s->opened || s->connecting || s->close_wanted ||
+    if (!s || !s->ready || !s->opened || s->connecting || s->close_wanted ||
         s->sock == PLATFORM_SOCKET_INVALID)
         return 0;
     uint32_t prior_off = s->pending_off;
@@ -212,6 +238,7 @@ static uint32_t rtun_flush_slot_locked(struct rtun_slot *s)
                    rtun_flush_buf(s->sock, s->pending, s->pending_len,
                                   &s->pending_off);
     uint32_t written = s->pending_off - prior_off;
+    memory_cleanse(s->pending + prior_off, written);
     if (!pfx_ok || !pend_ok) {
         s->close_wanted = true;
     } else if (s->pending_off == s->pending_len) {
@@ -223,6 +250,120 @@ static uint32_t rtun_flush_slot_locked(struct rtun_slot *s)
 
 /* ── Inbound relay hooks (invoked under g_stream_lock, g_relay_lock free) ─ */
 
+struct rtun_setup {
+    struct mesh_stream_e2e e2e;
+    struct db_mesh_pairing row;
+    struct node_db *ndb;
+    uint64_t pairing_revision;
+    uint8_t credential_hash[32];
+};
+
+static bool rtun_check_authority(uint32_t handle, bool check_allow);
+static void rtun_abort(uint32_t handle);
+
+/* The pair identity and generation bind the handshake PSK. The envelope
+ * binds the ordered endpoint keys and fresh session nonces. Relay handles
+ * are local and need not agree at the two endpoints. */
+static bool rtun_start_e2e(struct mesh_stream_e2e *session, bool initiator,
+    const uint8_t local[32], const uint8_t peer[32],
+    const struct mesh_pairing_relay_credential *credential,
+    uint8_t hello[MESH_STREAM_E2E_HELLO_SIZE])
+{
+    static const uint8_t domain[] = "Z23/relay-tunnel/pairing/v1";
+    uint8_t generation[8], psk[32];
+    zcl_write_u64_le(generation, credential->generation);
+    struct hmac_sha3_256_ctx hmac;
+    hmac_sha3_256_init(&hmac, credential->secret, sizeof(credential->secret));
+    hmac_sha3_256_write(&hmac, domain, sizeof(domain) - 1u);
+    hmac_sha3_256_write(&hmac, (const uint8_t *)credential->pairing_id, MESH_PAIRING_ID_HEX);
+    hmac_sha3_256_write(&hmac, generation, sizeof(generation));
+    hmac_sha3_256_finalize(&hmac, psk);
+    bool ok = mesh_stream_e2e_start(session, initiator, local, peer,
+                  zcl_read_u32_be(k_rtun_magic), psk, hello);
+    memory_cleanse(&hmac, sizeof(hmac));
+    memory_cleanse(psk, sizeof(psk));
+    return ok;
+}
+
+static bool rtun_start_session(struct rtun_setup *setup, bool initiator,
+    const uint8_t local[32], const uint8_t peer[32], struct node_db *ndb,
+    uint8_t hello[MESH_STREAM_E2E_HELLO_SIZE])
+{
+    struct mesh_pairing_relay_credential credential = {0};
+    int64_t now = mesh_tunnel_now_unix();
+    setup->pairing_revision = atomic_load(&db_mesh_pairing_bandwidth_state()->revision);
+    bool ok = db_mesh_pairing_relay_load(ndb, peer, now, &setup->row, &credential);
+    if (!ok)
+        LOG_WARN(RTUN_TAG, "Protected tunnel requires a live relay credential. Renew the pairing with a fresh private invite.");
+    else
+        ok = rtun_start_e2e(&setup->e2e, initiator, local, peer, &credential, hello);
+    if (ok)
+        sha3_256(credential.secret, sizeof(credential.secret), setup->credential_hash);
+    setup->ndb = ndb;
+    memory_cleanse(&credential, sizeof(credential));
+    return ok;
+}
+
+static enum mesh_stream_refusal rtun_reserve(uint32_t handle, struct rtun_setup *setup,
+                                    bool acceptor, const uint8_t *header)
+{
+    rtun_lock();
+    struct rtun_slot *s = g_rtun_running ? rtun_alloc_locked() : NULL;
+    if (s) {
+        s->handle = handle;
+        s->is_acceptor = acceptor;
+        s->e2e = setup->e2e;
+        s->ndb = setup->ndb;
+        s->generation = setup->row.revocation_generation;
+        memcpy(s->credential_hash, setup->credential_hash, sizeof(s->credential_hash));
+        memcpy(s->origin_pub, setup->row.peer_noise_pubkey, sizeof(s->origin_pub));
+        memcpy(s->peer_id, setup->row.pairing_id, sizeof(s->peer_id));
+        if (header)
+            memcpy(s->hdr, header, sizeof(s->hdr));
+        s->next_recheck_ms = platform_time_monotonic_ms() + RTUN_HANDSHAKE_MS;
+        rtun_wake_locked();
+    }
+    enum mesh_stream_refusal result = s ? MESH_STREAM_OK :
+        (g_rtun_running ? MESH_STREAM_REFUSED_CAP : MESH_STREAM_REFUSED_UNAVAILABLE);
+    rtun_unlock();
+    mesh_stream_e2e_destroy(&setup->e2e);
+    memory_cleanse(setup->credential_hash, sizeof(setup->credential_hash));
+    /* A commit between loading the credential and publishing the slot could
+     * have missed it. Once published, the observer can see it. */
+    if (result == MESH_STREAM_OK &&
+        setup->pairing_revision != atomic_load(&db_mesh_pairing_bandwidth_state()->revision) &&
+        !rtun_check_authority(handle, false)) {
+        rtun_abort(handle);
+        return MESH_STREAM_REFUSED_PEER_UNPAIRED;
+    }
+    return result;
+}
+
+static void rtun_abort_locked(struct rtun_slot *s)
+{
+    s->close_wanted = true;
+    mesh_stream_e2e_destroy(&s->e2e);
+    memory_cleanse(s->credential_hash, sizeof(s->credential_hash));
+    memory_cleanse(s->hdr, sizeof(s->hdr));
+    memory_cleanse(s->prefix, sizeof(s->prefix));
+    memory_cleanse(s->pending, sizeof(s->pending));
+    /* End local I/O now. The poll worker still owns descriptor close so a
+     * descriptor in its snapshot cannot be freed and reused underneath it. */
+    if (s->sock != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_shutdown_both(s->sock);
+    rtun_wake_locked();
+}
+
+static void rtun_abort(uint32_t handle)
+{
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s)
+        rtun_abort_locked(s);
+    rtun_unlock();
+    (void)mesh_relay_abort(handle);
+}
+
 static bool rtun_on_deliver(const uint8_t origin_pubkey[32],
                             const uint8_t relay_pubkey[32],
                             uint32_t handle, void *ctx)
@@ -231,18 +372,22 @@ static bool rtun_on_deliver(const uint8_t origin_pubkey[32],
     (void)ctx;
     if (!origin_pubkey || handle == 0)
         return false;
-    rtun_lock();
-    struct rtun_slot *s = g_rtun_running ? rtun_alloc_locked() : NULL;
-    if (!s) {
-        rtun_unlock();
+    uint8_t local[32];
+    struct node_db *ndb = app_runtime_node_db();
+    if (!relay_local_pubkey(local))
+        return false;
+#ifdef ZCL_TESTING
+    if (g_rtun_test_accept_db) {
+        ndb = g_rtun_test_accept_db;
+        memcpy(local, g_rtun_test_accept_pub, sizeof(local));
+    }
+#endif
+    struct rtun_setup setup = {0};
+    if (!rtun_start_session(&setup, false, local, origin_pubkey, ndb, NULL)) {
+        mesh_stream_e2e_destroy(&setup.e2e);
         return false;
     }
-    s->is_acceptor = true;
-    s->handle = handle;
-    memcpy(s->origin_pub, origin_pubkey, 32);
-    rtun_wake_locked();
-    rtun_unlock();
-    return true;
+    return rtun_reserve(handle, &setup, true, NULL) == MESH_STREAM_OK;
 }
 
 static platform_socket_t rtun_dial_loopback(uint16_t port, bool *connecting_out)
@@ -269,49 +414,198 @@ static platform_socket_t rtun_dial_loopback(uint16_t port, bool *connecting_out)
     return sock;
 }
 
-static void rtun_finish_acceptor_open(uint32_t handle,
-                                      const uint8_t origin_pub[32],
-                                      const uint8_t hdr[8],
-                                      const uint8_t *tail, size_t tail_len)
+static bool rtun_check_authority(uint32_t handle, bool check_allow)
 {
-    uint16_t port = 0;
-    char peer_id[65];
-    memset(peer_id, 0, sizeof(peer_id));
-    bool ok = mesh_tunnel_decode_open_hdr(hdr, 8, &port) &&
-              mesh_tunnel_admit_inbound(origin_pub, port, peer_id) ==
-                  MESH_TUNNEL_OK;
-    int64_t now = platform_time_monotonic_ms();
-    uint32_t written = 0;
+    uint8_t peer[32];
+    uint8_t credential_hash[32];
+    char id[65];
+    uint64_t generation;
+    uint16_t port;
+    struct node_db *ndb;
     rtun_lock();
     struct rtun_slot *s = rtun_find_locked(handle);
-    bool accept = ok && g_rtun_running && s && !s->opened && !s->remote_closed;
+    if (!s || s->close_wanted) {
+        rtun_unlock();
+        return false;
+    }
+    memcpy(peer, s->origin_pub, sizeof(peer));
+    memcpy(id, s->peer_id, sizeof(id));
+    memcpy(credential_hash, s->credential_hash, sizeof(credential_hash));
+    generation = s->generation;
+    port = s->is_acceptor ? s->target_port : 0;
+    ndb = s->ndb;
+    rtun_unlock();
+
+    struct db_mesh_pairing row;
+    struct mesh_pairing_relay_credential credential = {0};
+    int rc = db_mesh_pairing_relay_load_committed(ndb, peer, mesh_tunnel_now_unix(),
+                                                  &row, &credential);
+    if (rc < 0) {
+        /* An outer transaction is open; defer until it commits or rolls back. */
+        memory_cleanse(&credential, sizeof(credential));
+        memory_cleanse(credential_hash, sizeof(credential_hash));
+        rtun_lock();
+        struct rtun_slot *defer = rtun_find_locked(handle);
+        if (defer && !defer->close_wanted)
+            defer->next_recheck_ms = 0;
+        rtun_unlock();
+        return true;
+    }
+    bool ok = rc > 0 && generation == credential.generation &&
+              strcmp(id, row.pairing_id) == 0;
+    uint8_t current_hash[32];
+    sha3_256(credential.secret, sizeof(credential.secret), current_hash);
+    ok = ok && memcmp(credential_hash, current_hash, sizeof(current_hash)) == 0;
+    memory_cleanse(&credential, sizeof(credential));
+    memory_cleanse(credential_hash, sizeof(credential_hash));
+    memory_cleanse(current_hash, sizeof(current_hash));
+    return ok && (!check_allow || !port || mesh_tunnel_recheck_inbound(peer, id, port));
+}
+
+static bool rtun_seal_send(uint32_t handle, const uint8_t *data, size_t len)
+{
+    uint8_t wire[MESH_STREAM_E2E_WIRE_MAX];
+    size_t written;
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    bool ok = s && !s->close_wanted && !s->remote_closed &&
+        mesh_stream_e2e_seal(&s->e2e, data, len, wire, sizeof(wire), &written);
+    rtun_unlock();
+    return ok && mesh_relay_send(handle, wire, written);
+}
+
+static bool rtun_finish_acceptor_open(uint32_t handle, const uint8_t hdr[8])
+{
+    uint8_t origin_pub[32];
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s)
+        memcpy(origin_pub, s->origin_pub, sizeof(origin_pub));
+    rtun_unlock();
+    uint16_t port = 0;
+    char peer_id[65];
+    if (!s || !mesh_tunnel_decode_open_hdr(hdr, 8, &port) ||
+        mesh_tunnel_admit_inbound(origin_pub, port, peer_id) != MESH_TUNNEL_OK)
+        return false;
+
+    rtun_lock();
+    s = rtun_find_locked(handle);
+    bool accept = g_rtun_running && s && !s->opened && !s->close_wanted &&
+                  !s->remote_closed && strcmp(peer_id, s->peer_id) == 0;
     if (accept) {
         s->sock = rtun_dial_loopback(port, &s->connecting);
         accept = s->sock != PLATFORM_SOCKET_INVALID;
-    }
-    if (accept) {
-        s->opened = true;
-        snprintf(s->peer_id, sizeof(s->peer_id), "%s", peer_id);
+        s->opened = accept;
         s->target_port = port;
-        s->next_recheck_ms = now + RTUN_RECHECK_MS;
-        int64_t due = atomic_load(&g_rtun_recheck_due_ms);
-        if (due == 0 || s->next_recheck_ms < due)
-            atomic_store(&g_rtun_recheck_due_ms, s->next_recheck_ms);
-        if (rtun_append_pending_locked(s, tail, tail_len))
-            written = rtun_flush_slot_locked(s);
-    } else if (s && !s->opened) {
-        rtun_slot_clear_locked(s);
+    }
+    rtun_unlock();
+    if (!accept || !rtun_seal_send(handle, &k_rtun_ack, sizeof(k_rtun_ack)))
+        return false;
+
+    rtun_lock();
+    s = rtun_find_locked(handle);
+    if (s) {
+        s->ready = true;
+        s->next_recheck_ms = platform_time_monotonic_ms() + RTUN_RECHECK_MS;
+        rtun_wake_locked();
+    }
+    rtun_unlock();
+    mesh_tunnel_note_stream_opened();
+    return true;
+}
+
+static bool rtun_send_open(uint32_t handle)
+{
+    uint8_t hdr[8] = {0};
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s) {
+        memcpy(hdr, s->hdr, sizeof(hdr));
+        memory_cleanse(s->hdr, sizeof(s->hdr));
+    }
+    rtun_unlock();
+    bool ok = s && rtun_seal_send(handle, hdr, sizeof(hdr));
+    memory_cleanse(hdr, sizeof(hdr));
+    return ok;
+}
+
+static bool rtun_process_data_locked(struct rtun_slot *s,
+    const struct mesh_stream_e2e_event *event, uint32_t *credit)
+{
+    *credit += RTUN_RECORD_OVERHEAD;
+    if (s->ready) {
+        if (s->local_hangup || !rtun_append_pending_locked(s, event->bytes, event->length))
+            return false;
+        *credit += rtun_flush_slot_locked(s);
+        return !s->close_wanted;
+    }
+    *credit += (uint32_t)event->length;
+    if (s->is_acceptor)
+        return event->length == sizeof(s->hdr);
+    if (event->length != sizeof(k_rtun_ack) || event->bytes[0] != k_rtun_ack)
+        return false;
+    s->ready = true;
+    s->next_recheck_ms = platform_time_monotonic_ms() + RTUN_RECHECK_MS;
+    *credit += rtun_flush_slot_locked(s);
+    return !s->close_wanted;
+}
+
+static bool rtun_process_event(uint32_t handle, const struct mesh_stream_e2e_event *event,
+                               uint32_t *credit)
+{
+    if (event->kind == MESH_STREAM_E2E_MORE)
+        return true;
+    if (event->kind == MESH_STREAM_E2E_REPLY) {
+        *credit += MESH_STREAM_E2E_HELLO_SIZE;
+        return mesh_relay_send(handle, event->bytes, event->length);
+    }
+    if (event->kind == MESH_STREAM_E2E_READY) {
+        *credit += MESH_STREAM_E2E_HELLO_SIZE;
+        return rtun_send_open(handle);
+    }
+
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    bool ok = s && !s->close_wanted && !s->remote_closed;
+    bool accept_open = false;
+    if (ok && event->kind == MESH_STREAM_E2E_DATA) {
+        accept_open = s->is_acceptor && !s->ready;
+        ok = rtun_process_data_locked(s, event, credit);
+    }
+    if (ok && event->kind == MESH_STREAM_E2E_FIN) {
+        *credit += RTUN_RECORD_OVERHEAD;
+        ok = s->ready;
+        s->remote_fin = ok;
     }
     rtun_wake_locked();
     rtun_unlock();
-    mesh_relay_grant(handle, written);
-    if (!accept) {
-        (void)mesh_relay_close(handle);
-        return;
-    }
-    mesh_tunnel_note_stream_opened();
-    LOG_INFO(RTUN_TAG, "relayed tunnel accepted: handle %u to loopback port %u",
-             (unsigned)handle, (unsigned)port);
+
+    return ok && (!accept_open || rtun_finish_acceptor_open(handle, event->bytes));
+}
+
+static bool rtun_selector_callback(uint32_t handle, bool is_client)
+{
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    /* The demux replays the already credited selector as its own callback. */
+    bool selector = s && !is_client && !s->demux_credited;
+    if (selector)
+        s->demux_credited = true;
+    rtun_unlock();
+    return selector;
+}
+
+static bool rtun_feed(uint32_t handle, const uint8_t *data, size_t len,
+                      struct mesh_stream_e2e_event *event)
+{
+    rtun_lock();
+    struct rtun_slot *s = rtun_find_locked(handle);
+    bool ok = s && !s->close_wanted && !s->remote_closed &&
+              mesh_stream_e2e_feed(&s->e2e, data, len, event);
+    if (!ok && s)
+        rtun_abort_locked(s);
+    rtun_unlock();
+    return ok;
 }
 
 static void rtun_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
@@ -320,47 +614,29 @@ static void rtun_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
 {
     (void)peer_pubkey;
     (void)ctx;
-    if (!data || len == 0)
+    if (!data || len == 0 || rtun_selector_callback(handle, is_client))
         return;
-    bool need_open = false;
-    uint8_t origin_pub[32];
-    uint8_t hdr[8];
-    const uint8_t *tail = NULL;
-    size_t tail_len = 0;
+    if (!rtun_check_authority(handle, false)) {
+        rtun_abort(handle);
+        return;
+    }
 
-    rtun_lock();
-    struct rtun_slot *s = rtun_find_locked(handle);
-    if (!g_rtun_running || !s || s->remote_closed || s->local_hangup) {
-        rtun_unlock();
-        return;
-    }
-    if (!is_client && !s->opened) {
-        size_t need = 8u - s->hdr_got;
-        size_t take = len < need ? len : need;
-        /* The demux replays the already credited magic as the first callback. */
-        uint32_t consumed = s->hdr_got == 0 ? 0 : (uint32_t)take;
-        memcpy(s->hdr + s->hdr_got, data, take);
-        s->hdr_got += take;
-        rtun_wake_locked();
-        if (s->hdr_got == 8u) {
-            need_open = true;
-            memcpy(origin_pub, s->origin_pub, 32);
-            memcpy(hdr, s->hdr, 8);
-            tail = data + take;
-            tail_len = len - take;
+    uint32_t credit = 0;
+    struct mesh_stream_e2e_event event;
+    bool ok = true;
+    while (len > 0 && ok) {
+        ok = rtun_feed(handle, data, len, &event) &&
+             rtun_process_event(handle, &event, &credit);
+        if (ok) {
+            data += event.consumed;
+            len -= event.consumed;
         }
-        rtun_unlock();
-        mesh_relay_grant(handle, consumed);
-        if (need_open)
-            rtun_finish_acceptor_open(handle, origin_pub, hdr, tail, tail_len);
-        return;
     }
-    uint32_t written = 0;
-    if (rtun_append_pending_locked(s, data, len))
-        written = rtun_flush_slot_locked(s);
-    rtun_wake_locked();
-    rtun_unlock();
-    mesh_relay_grant(handle, written);
+    memory_cleanse(&event, sizeof(event));
+    if (ok)
+        mesh_relay_grant(handle, credit);
+    else
+        rtun_abort(handle);
 }
 
 static void rtun_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
@@ -375,14 +651,14 @@ static void rtun_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
     struct rtun_slot *s = rtun_find_locked(handle);
     if (s && g_rtun_running) {
         s->remote_closed = true;
+        if (!mesh_stream_e2e_carrier_eof(&s->e2e))
+            rtun_abort_locked(s);
+        else
+            mesh_stream_e2e_destroy(&s->e2e);
         rtun_wake_locked();
     }
     rtun_unlock();
 }
-
-static const uint8_t k_rtun_magic[MESH_RELAY_SERVICE_MAGIC_LEN] = {
-    'Z', 'T', 'U', 'N'
-};
 
 static bool rtun_available(void)
 {
@@ -392,20 +668,6 @@ static bool rtun_available(void)
     return running;
 }
 
-static enum mesh_stream_refusal rtun_reserve_outbound(uint32_t handle)
-{
-    rtun_lock();
-    enum mesh_stream_refusal result = MESH_STREAM_REFUSED_UNAVAILABLE;
-    if (g_rtun_running) {
-        struct rtun_slot *s = rtun_alloc_locked();
-        result = s ? MESH_STREAM_OK : MESH_STREAM_REFUSED_CAP;
-        if (s)
-            s->handle = handle;
-    }
-    rtun_unlock();
-    return result;
-}
-
 static void rtun_cancel_outbound(uint32_t handle)
 {
     rtun_lock();
@@ -413,7 +675,7 @@ static void rtun_cancel_outbound(uint32_t handle)
     if (s)
         rtun_slot_clear_locked(s);
     rtun_unlock();
-    (void)mesh_relay_close(handle);
+    (void)mesh_relay_abort(handle);
 }
 
 static bool rtun_install_outbound(uint32_t handle, platform_socket_t sock,
@@ -422,7 +684,7 @@ static bool rtun_install_outbound(uint32_t handle, platform_socket_t sock,
 {
     rtun_lock();
     struct rtun_slot *s = rtun_find_locked(handle);
-    bool installed = g_rtun_running && s && !s->remote_closed &&
+    bool installed = g_rtun_running && s && !s->remote_closed && !s->close_wanted &&
                      zcl_set_socket_nonblocking(sock, true);
     if (installed) {
         s->sock = sock;
@@ -436,6 +698,20 @@ static bool rtun_install_outbound(uint32_t handle, platform_socket_t sock,
     }
     rtun_unlock();
     return installed;
+}
+
+static bool rtun_prepare_outbound(struct rtun_setup *setup, const uint8_t target[32],
+                                 uint8_t *initial)
+{
+    memcpy(initial, k_rtun_magic, sizeof(k_rtun_magic));
+    uint8_t local[32];
+    struct node_db *ndb = app_runtime_node_db();
+#ifdef ZCL_TESTING
+    if (g_rtun_test_initiate_db)
+        ndb = g_rtun_test_initiate_db;
+#endif
+    return relay_local_pubkey(local) && rtun_start_session(setup, true, local, target,
+                                                   ndb, initial + sizeof(k_rtun_magic));
 }
 
 enum mesh_stream_refusal mesh_tunnel_relay_open(
@@ -452,14 +728,22 @@ enum mesh_stream_refusal mesh_tunnel_relay_open(
     if (!rtun_available())
         return MESH_STREAM_REFUSED_UNAVAILABLE;
 
+    struct rtun_setup setup = {0};
+    uint8_t initial[MESH_RELAY_SERVICE_MAGIC_LEN + MESH_STREAM_E2E_HELLO_SIZE];
+    if (!rtun_prepare_outbound(&setup, target_static, initial)) {
+        mesh_stream_e2e_destroy(&setup.e2e);
+        return MESH_STREAM_REFUSED_PEER_UNPAIRED;
+    }
     uint32_t handle = 0;
     enum mesh_stream_refusal r =
         mesh_relay_open_service(target_static, k_rtun_magic, &handle);
-    if (r != MESH_STREAM_OK)
+    if (r != MESH_STREAM_OK) {
+        mesh_stream_e2e_destroy(&setup.e2e);
         return r;
+    }
 
-    r = rtun_reserve_outbound(handle);
-    if (r != MESH_STREAM_OK || !mesh_relay_send(handle, header, header_len)) {
+    r = rtun_reserve(handle, &setup, false, header);
+    if (r != MESH_STREAM_OK || !mesh_relay_send(handle, initial, sizeof(initial))) {
         rtun_cancel_outbound(handle);
         return r == MESH_STREAM_OK ? MESH_STREAM_REFUSED_UNAVAILABLE : r;
     }
@@ -507,6 +791,15 @@ static void rtun_on_tx_ready(uint32_t handle, bool is_client, void *ctx)
     rtun_unlock();
 }
 
+static bool rtun_check_tx(uint32_t handle, void *ctx)
+{
+    (void)ctx;
+    if (rtun_check_authority(handle, false))
+        return true;
+    rtun_abort(handle);
+    return false;
+}
+
 static bool rtun_pending_locked(const struct rtun_slot *s)
 {
     return s->prefix_off < s->prefix_len || s->pending_off < s->pending_len;
@@ -514,77 +807,71 @@ static bool rtun_pending_locked(const struct rtun_slot *s)
 
 static bool rtun_finished_locked(const struct rtun_slot *s)
 {
-    if (!s->opened)
-        return s->is_acceptor && s->remote_closed;
-    return s->close_wanted ||
-           ((s->remote_closed || (s->local_eof && (s->is_acceptor || s->local_hangup))) &&
-            !rtun_pending_locked(s));
+    return s->close_wanted || (s->opened && !rtun_pending_locked(s) &&
+           (s->remote_closed || (s->local_eof && s->remote_fin)));
 }
 
 static void rtun_try_reclaim(size_t index)
 {
     platform_socket_t sock = PLATFORM_SOCKET_INVALID;
     uint32_t handle = 0;
+    bool failed = false;
     rtun_lock();
     struct rtun_slot *s = &g_rtuns[index];
     if (g_rtun_running && s->used && rtun_finished_locked(s)) {
-        sock = s->sock;
-        handle = s->handle;
-        rtun_slot_clear_locked(s);
+        if (s->close_wanted || s->remote_closed) {
+            sock = s->sock;
+            handle = s->handle;
+            failed = s->close_wanted;
+            rtun_slot_clear_locked(s);
+        } else if (!s->close_submitted) {
+            sock = s->sock;
+            s->sock = PLATFORM_SOCKET_INVALID;
+            handle = s->handle;
+            s->close_submitted = true;
+        }
     }
     rtun_unlock();
     rtun_sock_close(&sock);
-    if (handle)
+    if (handle && failed)
+        (void)mesh_relay_abort(handle);
+    else if (handle)
         (void)mesh_relay_close(handle);
-}
-
-struct rtun_recheck_job {
-    uint32_t handle;
-    uint8_t origin[32];
-    char peer_id[65];
-    uint16_t port;
-};
-
-static size_t rtun_collect_rechecks(struct rtun_recheck_job *jobs, int64_t now)
-{
-    int64_t next = 0;
-    size_t count = 0;
-    rtun_lock();
-    for (size_t i = 0; g_rtun_running && i < MESH_TUNNEL_RELAY_MAX; i++) {
-        struct rtun_slot *s = &g_rtuns[i];
-        if (!s->used || !s->opened || !s->is_acceptor)
-            continue;
-        if (now >= s->next_recheck_ms) {
-            struct rtun_recheck_job *job = &jobs[count++];
-            job->handle = s->handle;
-            job->port = s->target_port;
-            memcpy(job->origin, s->origin_pub, sizeof(job->origin));
-            memcpy(job->peer_id, s->peer_id, sizeof(job->peer_id));
-            s->next_recheck_ms = now + RTUN_RECHECK_MS;
-        }
-        if (next == 0 || s->next_recheck_ms < next)
-            next = s->next_recheck_ms;
-    }
-    atomic_store(&g_rtun_recheck_due_ms, next);
-    rtun_unlock();
-    return count;
 }
 
 static void rtun_recheck_due(int64_t now)
 {
-    struct rtun_recheck_job jobs[MESH_TUNNEL_RELAY_MAX];
-    size_t count = rtun_collect_rechecks(jobs, now);
-    for (size_t i = 0; i < count; i++) {
-        const struct rtun_recheck_job *job = &jobs[i];
-        if (mesh_tunnel_recheck_inbound(job->origin, job->peer_id, job->port))
-            continue;
+    static _Atomic uint64_t seen_revision;
+    uint64_t revision = atomic_load(&db_mesh_pairing_bandwidth_state()->revision);
+    bool changed = atomic_exchange(&seen_revision, revision) != revision;
+    for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
         rtun_lock();
-        struct rtun_slot *s = rtun_find_locked(job->handle);
-        if (g_rtun_running && s) {
-            s->close_wanted = true;
-            rtun_wake_locked();
-        }
+        struct rtun_slot *s = &g_rtuns[i];
+        uint32_t handle = g_rtun_running && s->used && !s->close_wanted ? s->handle : 0;
+        bool due = now >= s->next_recheck_ms;
+        bool timed_out = due && !s->ready;
+        if (handle && due && !timed_out)
+            s->next_recheck_ms = now + RTUN_RECHECK_MS;
         rtun_unlock();
+        if (handle && (timed_out || ((changed || due) && !rtun_check_authority(handle, true))))
+            rtun_abort(handle);
+    }
+}
+
+static void mesh_tunnel_relay_reconcile_pairings(struct node_db *ndb,
+                                                 const struct db_mesh_pairing *row)
+{
+    for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
+        rtun_lock();
+        const struct rtun_slot *s = &g_rtuns[i];
+        uint32_t handle = g_rtun_running && s->used && s->ndb == ndb &&
+            memcmp(s->origin_pub, row->peer_noise_pubkey, sizeof(s->origin_pub)) == 0
+            ? s->handle : 0;
+        rtun_unlock();
+        /* Neither the model's connection mutex nor g_rtun_lock is held
+         * across the committed read or the relay's immediate poll wake. */
+        if (handle && !rtun_check_authority(handle, false))
+            rtun_abort(handle);
     }
 }
 
@@ -592,7 +879,7 @@ static bool rtun_watch_slot(size_t index, platform_socket_pollfd *watch)
 {
     rtun_lock();
     const struct rtun_slot *s = &g_rtuns[index];
-    if (!g_rtun_running || !s->used || !s->opened || rtun_finished_locked(s)) {
+    if (!g_rtun_running || !s->used || !s->opened || !s->ready || rtun_finished_locked(s)) {
         rtun_unlock();
         return false;
     }
@@ -608,57 +895,73 @@ static bool rtun_watch_slot(size_t index, platform_socket_pollfd *watch)
 
     /* Only the worker fills an opened slot's relay transmit queue. A
      * saturated queue rearms reads via on_tx_ready when the relay drains it. */
-    if (can_read && mesh_relay_tx_room(handle) > 0)
+    if (can_read && mesh_relay_tx_room(handle) > RTUN_RECORD_OVERHEAD)
         watch->events |= POLLIN;
     return !hung_up || (watch->events & POLLIN) != 0;
 }
 
-static void rtun_read_slot(struct rtun_slot *s, uint32_t handle, bool hung_up)
+static void rtun_read_slot(platform_socket_t sock, uint32_t handle, bool hung_up)
 {
     bool eof = false;
     bool failed = false;
-    uint8_t buf[RTUN_READ_CHUNK];
+    uint8_t buf[MESH_STREAM_E2E_CHUNK];
     for (unsigned burst = 0; burst < RTUN_READ_BURST_MAX; burst++) {
         size_t room = mesh_relay_tx_room(handle);
-        if (room == 0)
+        if (room <= RTUN_RECORD_OVERHEAD)
             break;
+        room -= RTUN_RECORD_OVERHEAD;
         size_t want = room < sizeof(buf) ? room : sizeof(buf);
-        int n = platform_socket_receive(s->sock, buf, want);
+        int n = platform_socket_receive(sock, buf, want);
         if (n <= 0) {
             eof = n == 0;
             failed = n < 0 && (hung_up || !rtun_retry_later());
+            if (eof)
+                failed = !rtun_seal_send(handle, NULL, 0);
             break;
         }
-        if (!mesh_relay_send(handle, buf, (size_t)n)) {
+        if (!rtun_seal_send(handle, buf, (size_t)n)) {
             failed = true;
             break;
         }
     }
+    memory_cleanse(buf, sizeof(buf));
     rtun_lock();
-    s->local_eof |= eof;
-    s->close_wanted |= failed;
+    struct rtun_slot *s = rtun_find_locked(handle);
+    if (s)
+        s->local_eof |= eof;
+#ifdef ZCL_TESTING
+    if (eof && !failed) {
+        g_rtun_test_fin_sent = true;
+        zcl_cond_broadcast(&g_rtun_test_processed);
+    }
+#endif
     rtun_unlock();
+    if (failed)
+        rtun_abort(handle);
 }
 
 static uint32_t rtun_service_output_locked(struct rtun_slot *s, short events)
 {
     if (events & (POLLERR | POLLNVAL)) {
-        s->close_wanted = true;
+        rtun_abort_locked(s);
         return 0;
     }
     if (events & POLLHUP) {
         s->local_hangup = true;
+        memory_cleanse(s->prefix, sizeof(s->prefix));
+        memory_cleanse(s->pending, s->pending_len);
         s->prefix_off = s->prefix_len;
         s->pending_off = s->pending_len;
-        s->close_wanted = s->connecting || s->remote_closed;
+        if (s->connecting)
+            rtun_abort_locked(s);
         return 0;
     }
     if (!(events & POLLOUT))
         return 0;
     if (s->connecting) {
         int pending = 0;
-        s->close_wanted = platform_socket_pending_error(s->sock, &pending) != 0 ||
-                          pending != 0;
+        s->close_wanted |= platform_socket_pending_error(s->sock, &pending) != 0 ||
+                           pending != 0;
         s->connecting = false;
     }
     return rtun_flush_slot_locked(s);
@@ -673,19 +976,44 @@ static void rtun_service_slot(size_t index, short events)
         rtun_try_reclaim(index);
         return;
     }
+    uint32_t handle = s->handle;
+    rtun_unlock();
+    if (!rtun_check_authority(handle, false)) {
+        rtun_abort(handle);
+        rtun_try_reclaim(index);
+        return;
+    }
+    rtun_lock();
     uint32_t written = rtun_service_output_locked(s, events);
     bool hung_up = s->local_hangup;
     bool read_ready = (events & (POLLIN | POLLHUP)) &&
-                      !s->connecting && !s->close_wanted && !s->remote_closed;
-    uint32_t handle = s->handle;
+                      !s->connecting && !s->close_wanted && !s->remote_closed &&
+                      !s->local_eof;
+    platform_socket_t sock = s->sock;
     rtun_unlock();
     mesh_relay_grant(handle, written);
     /* A graceful hangup can still have unread bytes. Once observed, the
      * descriptor is omitted while relay credit is exhausted so persistent
      * POLLHUP cannot spin the worker. The credit callback rearms the read. */
     if (read_ready)
-        rtun_read_slot(s, handle, hung_up);
+        rtun_read_slot(sock, handle, hung_up);
     rtun_try_reclaim(index);
+}
+
+static void rtun_apply_remote_fin(size_t index)
+{
+    rtun_lock();
+    struct rtun_slot *s = &g_rtuns[index];
+    if (s->used && s->ready && s->remote_fin && !s->write_shutdown &&
+        !s->connecting && !s->close_wanted && !rtun_pending_locked(s)) {
+#ifdef _WIN32
+        (void)shutdown(s->sock, SD_SEND);
+#else
+        (void)shutdown(s->sock, SHUT_WR);
+#endif
+        s->write_shutdown = true;
+    }
+    rtun_unlock();
 }
 
 static bool rtun_consume_wake(short events)
@@ -718,6 +1046,7 @@ static enum rtun_poll_result rtun_poll_once(int timeout_ms)
     size_t slots[1 + MESH_TUNNEL_RELAY_MAX];
     size_t count = 1;
     for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
+        rtun_apply_remote_fin(i);
         rtun_try_reclaim(i);
         if (rtun_watch_slot(i, &watches[count]))
             slots[count++] = i;
@@ -782,19 +1111,13 @@ static void *rtun_worker(void *unused)
     zcl_cond_broadcast(&g_rtun_test_processed);
 #endif
     rtun_unlock();
+    rtun_release_slots();
     return NULL;
 }
 
 void mesh_tunnel_relay_step(void)
 {
-    int64_t due = atomic_load(&g_rtun_recheck_due_ms);
-    /* Pairing revalidation follows the existing supervisor schedule. The
-     * socket worker wakes only for readiness, relay activity or shutdown. */
-    if (due != 0) {
-        int64_t now = platform_time_monotonic_ms();
-        if (now >= due)
-            rtun_recheck_due(now);
-    }
+    rtun_recheck_due(platform_time_monotonic_ms());
 
 #ifdef ZCL_TESTING
     /* The fixed-round VPN fixture synchronously drains ready sockets through
@@ -814,6 +1137,7 @@ static const struct mesh_relay_hooks k_rtun_hooks = {
     .on_deliver = rtun_on_deliver,
     .on_data = rtun_on_data,
     .on_tx_ready = rtun_on_tx_ready,
+    .check_tx = rtun_check_tx,
     .defer_rx_credit = true,
     .on_close = rtun_on_close,
 };
@@ -864,6 +1188,7 @@ static void rtun_start(void)
     g_rtun_running = true;
 #ifdef ZCL_TESTING
     g_rtun_test_poll_armed = false;
+    g_rtun_test_fin_sent = false;
 #endif
     rtun_unlock();
     return;
@@ -879,9 +1204,12 @@ void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc)
     pthread_mutex_lock(&g_rtun_lifecycle);
     if (!g_rtun_started) {
         if (mesh_relay_register_service(k_rtun_magic, &k_rtun_hooks)) {
+            mesh_pairing_register_change_hook(mesh_tunnel_relay_reconcile_pairings);
             rtun_start();
-            if (!g_rtun_started)
+            if (!g_rtun_started) {
+                mesh_pairing_register_change_hook(NULL);
                 mesh_relay_unregister_service(k_rtun_magic);
+            }
         } else {
             LOG_ERROR(RTUN_TAG, "relay tunnel service registration failed");
         }
@@ -900,7 +1228,7 @@ static void rtun_release_slots(void)
         rtun_slot_clear_locked(s);
         rtun_unlock();
         if (handle)
-            (void)mesh_relay_close(handle);
+            (void)mesh_relay_abort(handle);
     }
 }
 
@@ -927,16 +1255,15 @@ static bool rtun_stop(void)
     rtun_sock_close(&g_rtun_wake[0]);
     rtun_sock_close(&g_rtun_wake[1]);
     g_rtun_wake_pending = false;
-    atomic_store(&g_rtun_recheck_due_ms, 0);
     rtun_unlock();
     g_rtun_started = false;
-    rtun_release_slots();
     return true;
 }
 
 void mesh_tunnel_relay_shutdown(void)
 {
     pthread_mutex_lock(&g_rtun_lifecycle);
+    mesh_pairing_register_change_hook(NULL);
     if (rtun_stop())
         mesh_relay_unregister_service(k_rtun_magic);
     pthread_mutex_unlock(&g_rtun_lifecycle);
@@ -954,6 +1281,16 @@ bool mesh_tunnel_relay_test_wait_for_poll(void)
     bool armed = g_rtun_running && g_rtun_test_poll_armed;
     rtun_unlock();
     return armed;
+}
+
+bool mesh_tunnel_relay_test_wait_for_fin(void)
+{
+    rtun_lock();
+    while (g_rtun_running && !g_rtun_test_fin_sent)
+        zcl_cond_wait(&g_rtun_test_processed, &g_rtun_lock);
+    bool sent = g_rtun_test_fin_sent;
+    rtun_unlock();
+    return sent;
 }
 
 bool mesh_tunnel_relay_test_stopped(void)
@@ -985,5 +1322,51 @@ void mesh_tunnel_relay_test_bind(struct boot_svc_ctx *svc)
 void mesh_tunnel_relay_test_reset(void)
 {
     mesh_tunnel_relay_shutdown();
+    g_rtun_test_initiate_db = NULL;
+    g_rtun_test_accept_db = NULL;
+}
+
+void mesh_tunnel_relay_test_authorities(struct node_db *initiator, struct node_db *acceptor,
+                                      const uint8_t acceptor_pub[32])
+{
+    g_rtun_test_initiate_db = initiator;
+    g_rtun_test_accept_db = acceptor;
+    memcpy(g_rtun_test_accept_pub, acceptor_pub, sizeof(g_rtun_test_accept_pub));
+}
+
+static bool rtun_test_material_wiped(const struct rtun_slot *s)
+{
+    return !zcl_bytes_any_set((const uint8_t *)&s->e2e, sizeof(s->e2e)) &&
+           !zcl_bytes_any_set(s->hdr, sizeof(s->hdr)) &&
+           !zcl_bytes_any_set(s->prefix, sizeof(s->prefix)) &&
+           !zcl_bytes_any_set(s->pending, sizeof(s->pending)) &&
+           !zcl_bytes_any_set(s->credential_hash, sizeof(s->credential_hash));
+}
+
+bool mesh_tunnel_relay_test_pairing_wiped(const struct node_db *ndb)
+{
+    bool wiped = true;
+    rtun_lock();
+    for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
+        const struct rtun_slot *s = &g_rtuns[i];
+        if ((!ndb || s->ndb == ndb) && !rtun_test_material_wiped(s))
+            wiped = false;
+    }
+    rtun_unlock();
+    return wiped;
+}
+
+bool mesh_tunnel_relay_test_wiped(void)
+{
+    return mesh_tunnel_relay_test_pairing_wiped(NULL);
+}
+
+bool mesh_tunnel_relay_test_client(struct mesh_stream_e2e *session,
+    const uint8_t local[32], const uint8_t peer[32],
+    const struct mesh_pairing_relay_credential *credential, uint8_t *initial)
+{
+    memcpy(initial, k_rtun_magic, sizeof(k_rtun_magic));
+    return rtun_start_e2e(session, true, local, peer, credential,
+                          initial + sizeof(k_rtun_magic));
 }
 #endif

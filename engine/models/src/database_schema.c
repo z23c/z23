@@ -51,8 +51,8 @@ static const char *SCHEMA[] = {
     " WHERE status>=3",
 
     /* Private local mesh authority. Public identities are stored only after
-     * explicit operator confirmation; no key material or remote content root
-     * belongs in this table. */
+     * explicit operator confirmation. Migration 100 adds relay credentials
+     * after earlier table rebuilds. */
     "CREATE TABLE IF NOT EXISTS mesh_pairings("
     "pairing_id TEXT PRIMARY KEY CHECK(length(pairing_id)=64),"
     "network_genesis BLOB NOT NULL CHECK(length(network_genesis)=32),"

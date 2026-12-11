@@ -7,8 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MESH_INVITE_REDEEM 0x40u
-#define MESH_INVITE_REPLY 0x41u
+/* The credential-bearing exchange has its own kinds so a legacy issuer
+ * cannot consume an invite and then return a reply without a credential. */
+#define MESH_INVITE_REDEEM 0x42u
+#define MESH_INVITE_REPLY 0x43u
 
 struct boot_svc_ctx;
 struct json_value;

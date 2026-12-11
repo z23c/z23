@@ -71,13 +71,33 @@ struct db_mesh_pair_invite {
     int64_t expires_at;
 };
 
+/* Private projection. Ordinary pairing reads and callbacks never copy it.
+ * The issuer's pairing ID is shared, since the two local row IDs differ. */
+struct mesh_pairing_relay_credential {
+    char pairing_id[MESH_PAIRING_ID_HEX + 1];
+    uint64_t generation;
+    uint8_t secret[32];
+};
+
+/* 1 when a unique committed relay credential is live, 0 when absent/revoked/
+ * expired, or -1 when an open transaction prevents a committed read. */
+int db_mesh_pairing_relay_load_committed(struct node_db *ndb,
+    const uint8_t peer[32], int64_t now, struct db_mesh_pairing *row,
+    struct mesh_pairing_relay_credential *credential);
+bool db_mesh_pairing_relay_load(struct node_db *ndb, const uint8_t peer[32],
+    int64_t now, struct db_mesh_pairing *row,
+    struct mesh_pairing_relay_credential *credential);
+bool db_mesh_pairing_relay_install(struct node_db *ndb,
+    struct db_mesh_pairing *row, const struct mesh_pairing_relay_credential *credential);
+
 bool db_mesh_pair_invite_insert(struct node_db *ndb,
                                 const struct db_mesh_pair_invite *invite);
 /* Fill peer_master_pubkey and capability_mask from the invite and save the
  * pairing in the same transaction that consumes it. */
 bool db_mesh_pair_invite_accept(struct node_db *ndb,
                                 const uint8_t invite_hash[32],
-                                struct db_mesh_pairing *row);
+                                struct db_mesh_pairing *row, bool renew,
+                                struct mesh_pairing_relay_credential *credential);
 
 struct db_mesh_pairing_counts {
     int64_t total;
@@ -114,6 +134,10 @@ bool db_mesh_pairing_find(struct node_db *ndb, const char *pairing_id,
 /* Require a unique live authority for protocols that name a pairing row. */
 /* Cache revision advances on committed pairing writes. */
 struct net_pairing_state *db_mesh_pairing_bandwidth_state(void);
+/* One process-wide observer. Called synchronously after a pairing commits,
+ * with model-owned SQLite and bandwidth locks released. NULL unregisters it. */
+void mesh_pairing_register_change_hook(
+    void (*hook)(struct node_db *, const struct db_mesh_pairing *));
 /* Positive expiry for a unique committed live pairing, 0 for no authority,
  * or -1 when an open transaction prevents a committed read. */
 int64_t db_mesh_pairing_committed_noise_expiry(struct node_db *ndb,
@@ -154,6 +178,7 @@ bool db_mesh_pairing_count_states(struct node_db *ndb, int64_t now,
  * generation; later calls preserve the original timestamp and generation. */
 bool db_mesh_pairing_revoke(struct node_db *ndb, const char *pairing_id,
                             int64_t revoked_at);
+bool db_mesh_pairing_delete(struct node_db *ndb, const char *pairing_id);
 
 bool mesh_pairing_allows(const struct db_mesh_pairing *row,
                          uint64_t required_capability, int64_t now);

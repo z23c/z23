@@ -11,6 +11,7 @@
 #include "test/test_core.h"
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
 #include "../../../engine/composition/src/mesh_tun_internal.h"
+#include "../../../engine/composition/src/mesh_tunnel_internal.h"
 
 #include "base/cleanse.h"
 #include "base/safe_alloc.h"
@@ -42,6 +43,7 @@
 #include "services/mesh_dns_proto.h"
 #include "services/mesh_overlay_addr.h"
 #include "platform/time_compat.h"
+#include "platform/rng.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/file_io.h"
 #include "services/p2p_node_noise.h"
@@ -3348,6 +3350,52 @@ static bool rtun_test_bulk_and_ping(
     return ok;
 }
 
+struct rtun_wire_capture {
+    uint8_t header[8];
+    uint8_t tail[2][32];
+    size_t seen[2];
+    bool exposed;
+    bool tamper;
+    bool flipped;
+};
+
+static void rtun_observe_relay(bool toward_target, uint8_t *data, size_t size, void *ctx)
+{
+    struct rtun_wire_capture *capture = ctx;
+    unsigned direction = toward_target ? 0u : 1u;
+    static const uint8_t message[] = "hello-nat";
+    uint8_t bulk[32];
+    for (size_t i = 0; i < sizeof(bulk); i++)
+        bulk[i] = (uint8_t)((i * 31u + 17u) & 0xffu);
+    /* Observe the byte stream before hop encryption, across splice chunks. */
+    for (size_t i = 0; i < size; i++) {
+        uint8_t *tail = capture->tail[direction];
+        memmove(tail, tail + 1, sizeof(bulk) - 1u);
+        tail[sizeof(bulk) - 1u] = data[i];
+        size_t seen = ++capture->seen[direction];
+        capture->exposed |=
+            (seen >= sizeof(capture->header) &&
+             memcmp(tail + sizeof(bulk) - sizeof(capture->header), capture->header,
+                    sizeof(capture->header)) == 0) ||
+            (seen >= sizeof(message) - 1u &&
+             memcmp(tail + sizeof(bulk) - (sizeof(message) - 1u), message,
+                    sizeof(message) - 1u) == 0) ||
+            (seen >= sizeof(bulk) && memcmp(tail, bulk, sizeof(bulk)) == 0);
+    }
+    if (capture->tamper && toward_target && size && !capture->flipped) {
+        data[size - 1] ^= 0x80u;
+        capture->flipped = true;
+    }
+}
+
+static void rtun_close_authorities(struct node_db *a, struct node_db *b)
+{
+    if (a->open)
+        node_db_close(a);
+    if (b->open)
+        node_db_close(b);
+}
+
 static int run_vpn_tunnel_relay_fallback_tests(void)
 {
     int failures = 0;
@@ -3369,6 +3417,9 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     platform_socket_t att_ok = PLATFORM_SOCKET_INVALID;
     platform_socket_t cli_bad = PLATFORM_SOCKET_INVALID;
     platform_socket_t att_bad = PLATFORM_SOCKET_INVALID;
+    struct node_db endpoint_a = {0}, endpoint_b = {0};
+    struct mesh_pairing_relay_credential credential = {0};
+    struct rtun_wire_capture wire_capture = {0};
     uint8_t *tu_buf = NULL;
     memset(&nm, 0, sizeof(nm));
     memset(&mp, 0, sizeof(mp));
@@ -3395,6 +3446,16 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         r1_row.pairing_id[64] = '\0';
         memcpy(r1_row.peer_noise_pubkey, f.resp_noise_pub, 32);
         ASSERT(db_mesh_pairing_insert(&f.ndb, &r1_row));
+        /* R1 uses f.ndb for its hop grants. Only the endpoint databases
+         * contain the private A/B credential. */
+        ASSERT(node_db_open(&endpoint_a, ":memory:"));
+        ASSERT(node_db_open(&endpoint_b, ":memory:"));
+        struct db_mesh_pairing a_to_b = f.status_peer.pairing;
+        struct db_mesh_pairing b_to_a = f.term_peer.pairing;
+        memcpy(credential.pairing_id, b_to_a.pairing_id, sizeof(credential.pairing_id));
+        ASSERT(rng_host_fill(credential.secret, sizeof(credential.secret)));
+        ASSERT(db_mesh_pairing_relay_install(&endpoint_a, &a_to_b, &credential));
+        ASSERT(db_mesh_pairing_relay_install(&endpoint_b, &b_to_a, &credential));
 
         zcl_mutex_init(&nm.cs_nodes);
         zcl_mutex_init(&nm.cs_last_node_id);
@@ -3451,6 +3512,7 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         mesh_tunnel_test_bind(&svc);
         mesh_tunnel_test_reset();
         mesh_tunnel_relay_test_bind(&svc);
+        mesh_tunnel_relay_test_authorities(&endpoint_a, &endpoint_b, f.status_peer.noise_pub);
         mesh_ping_test_reset();
         ASSERT(mesh_distcc_test_bind(&svc));
 
@@ -3460,6 +3522,11 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         ASSERT_EQ(mesh_tunnel_allow(f.term_peer.pairing.pairing_id, echo_port,
                                     "relayed-echo"),
                   MESH_TUNNEL_OK);
+        memcpy(wire_capture.header, "ZTUN", 4);
+        wire_capture.header[4] = 1;
+        wire_capture.header[6] = (uint8_t)(echo_port >> 8);
+        wire_capture.header[7] = (uint8_t)echo_port;
+        mesh_relay_test_forward_hook(rtun_observe_relay, &wire_capture);
 
         ASSERT(rtun_test_make_pair(&cli_ok, &att_ok));
         const uint8_t socks_pfx[10] = {5, 0, 0, 1, 100, 64, 0, 1, 0, 80};
@@ -3501,6 +3568,24 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
             &nm, f.resp_noise_pub, f.status_peer.noise_pub, echo_conn, cli_ok,
             a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini, r_to_b, qrb,
             f.status_peer.ini, b_from_r, qb, f.res_status, &mp));
+        ASSERT(wire_capture.seen[0] > 0 && wire_capture.seen[1] > 256u * 1024u);
+        ASSERT(!wire_capture.exposed);
+
+        /* Flip a forwarded application record after the open completed.
+         * B must never pass its plaintext to the loopback socket. */
+        wire_capture.tamper = true;
+        ASSERT_EQ(platform_socket_send_nonblocking(cli_ok, msg, strlen(msg)),
+                  (int)strlen(msg));
+        platform_socket_t no_echo = PLATFORM_SOCKET_INVALID;
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, PLATFORM_SOCKET_INVALID, &no_echo);
+        ASSERT(wire_capture.flipped);
+        ASSERT(!wire_capture.exposed);
+        ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, rx, sizeof(rx)), 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(cli_ok, rx, sizeof(rx)), 0);
+        ASSERT(mesh_tunnel_relay_test_wiped());
+        mesh_relay_test_forward_hook(NULL, NULL);
 
         /* Fail-closed check: disallowed port over relay is closed by B. */
         nm.num_nodes = 2;
@@ -3519,6 +3604,83 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
                        f.res_status, &mp, PLATFORM_SOCKET_INVALID, &echo_conn);
         char junk[8];
         ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
+        rtun_test_close_sock(&cli_bad);
+
+        /* A fresh private renewal at B invalidates A's old generation. */
+        ++credential.generation;
+        ASSERT(rng_host_fill(credential.secret, sizeof(credential.secret)));
+        ASSERT(db_mesh_pairing_relay_install(&endpoint_b, &b_to_a, &credential));
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        ASSERT(rtun_test_make_pair(&cli_bad, &att_bad));
+        ASSERT_EQ(mesh_tunnel_attach_socket(f.status_peer.noise_pub, echo_port,
+                                            att_bad, NULL, 0, &sid_bad), MESH_TUNNEL_OK);
+        att_bad = PLATFORM_SOCKET_INVALID;
+        nm.num_nodes = 4;
+        mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, PLATFORM_SOCKET_INVALID, &no_echo);
+        ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
+        ASSERT(mesh_tunnel_relay_test_wiped());
+        rtun_test_close_sock(&cli_bad);
+
+        /* A legacy row is still live for mesh routing, but cannot open ZTUN. */
+        ASSERT(node_db_exec(&endpoint_a, "UPDATE mesh_pairings SET relay_e2e_secret=NULL"));
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        ASSERT(rtun_test_make_pair(&cli_bad, &att_bad));
+        ASSERT_EQ(mesh_tunnel_attach_socket(f.status_peer.noise_pub, echo_port,
+                                            att_bad, NULL, 0, &sid_bad),
+                  MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        ASSERT_EQ(sid_bad, 0);
+        rtun_test_close_sock(&cli_bad);
+        rtun_test_close_sock(&att_bad);
+
+        /* Install the current generation, then revoke a connected tunnel. */
+        ASSERT(db_mesh_pairing_relay_install(&endpoint_a, &a_to_b, &credential));
+        rtun_test_close_sock(&echo_conn);
+        ASSERT(rtun_test_make_pair(&cli_bad, &att_bad));
+        ASSERT_EQ(mesh_tunnel_attach_socket(f.status_peer.noise_pub, echo_port,
+                                            att_bad, NULL, 0, &sid_bad), MESH_TUNNEL_OK);
+        att_bad = PLATFORM_SOCKET_INVALID;
+        nm.num_nodes = 4;
+        mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, echo_ls, &echo_conn);
+        ASSERT(echo_conn != PLATFORM_SOCKET_INVALID);
+        ASSERT_EQ(platform_socket_send_nonblocking(cli_bad, msg, strlen(msg)), (int)strlen(msg));
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, echo_ls, &echo_conn);
+        ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, rx, sizeof(rx)),
+                  (int)strlen("ECHO:hello-nat"));
+        /* Both endpoints are idle and the fixture drives relay ticks only
+         * when explicitly pumped. Rollback must leave the tunnel alone even
+         * if relay ticks run while an uncommitted revocation is open. */
+        ASSERT(!mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
+        ASSERT(node_db_begin_immediate(&endpoint_b));
+        ASSERT(db_mesh_pairing_revoke(&endpoint_b, b_to_a.pairing_id, VPN_TEST_PAIRED_AT + 1));
+        mesh_tunnel_relay_step();
+        ASSERT(node_db_rollback(&endpoint_b));
+        mesh_tunnel_relay_step();
+        ASSERT(!mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
+        ASSERT(node_db_begin_immediate(&endpoint_b));
+        ASSERT(db_mesh_pairing_delete(&endpoint_b, b_to_a.pairing_id));
+        ASSERT(node_db_rollback(&endpoint_b));
+        ASSERT(!mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
+        /* The commit itself shuts down B's idle socket and wipes its local
+         * ZTUN state. Pump only afterward to propagate the close to A. */
+        ASSERT(db_mesh_pairing_revoke(&endpoint_b, b_to_a.pairing_id, VPN_TEST_PAIRED_AT + 1));
+        ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, junk, sizeof(junk)), 0);
+        ASSERT(mesh_tunnel_relay_test_pairing_wiped(&endpoint_b));
+        rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
+                       r_to_b, qrb, f.status_peer.ini, b_from_r, qb,
+                       f.res_status, &mp, PLATFORM_SOCKET_INVALID, &no_echo);
+        ASSERT_EQ(platform_socket_receive_nonblocking(cli_bad, junk, sizeof(junk)), 0);
+        ASSERT_EQ(platform_socket_receive_nonblocking(echo_conn, junk, sizeof(junk)), 0);
+        ASSERT(mesh_tunnel_relay_test_wiped());
 
         /* Shared "rel" magic demux: mesh_ping falls back to 1-hop "ZPNG"
          * alongside "ZTUN" when A has no direct/Tor session to B. */
@@ -3645,12 +3807,15 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     rtun_test_close_sock(&att_bad);
     rtun_test_close_sock(&echo_conn);
     rtun_test_close_sock(&echo_ls);
+    mesh_relay_test_forward_hook(NULL, NULL);
     mesh_relay_test_clear_local_pubkey();
     mesh_distcc_shutdown();
     mesh_vpn_test_time_ms(0);
     mesh_ping_test_time_us(0);
     mesh_ping_test_reset();
     mesh_tunnel_relay_test_reset();
+    memory_cleanse(&credential, sizeof(credential));
+    rtun_close_authorities(&endpoint_a, &endpoint_b);
     mesh_tunnel_test_reset();
     mesh_tunnel_test_bind(NULL);
     mesh_relay_test_reset();

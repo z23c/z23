@@ -661,12 +661,12 @@ bool mesh_pairing_owner_invite_create(
     return ok;
 }
 
-bool mesh_pairing_owner_invite_accept(
+static bool mesh_pairing_owner_invite_apply(
     struct node_db *ndb, const uint8_t invite_secret_32[32],
     const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
-    const char *peer_label, int64_t now, struct db_mesh_pairing *out_record)
+    int64_t now, struct db_mesh_pairing *out_record, bool renew,
+    struct mesh_pairing_relay_credential *credential)
 {
-    (void)peer_label;
     if (!ndb || !ndb->open || !invite_secret_32 || !local_noise_pub_32 ||
         !peer_noise_pub_32 || !out_record || now <= 0 ||
         now > INT64_MAX - MESH_PAIRING_MAX_LIFETIME_SECONDS ||
@@ -686,10 +686,33 @@ bool mesh_pairing_owner_invite_accept(
     memcpy(row.peer_noise_pubkey, peer_noise_pub_32, 32);
     uint8_t invite_hash[32];
     sha3_256(invite_secret_32, 32, invite_hash);
-    if (!db_mesh_pair_invite_accept(ndb, invite_hash, &row))
+    if (!db_mesh_pair_invite_accept(ndb, invite_hash, &row, renew, credential))
         LOG_FAIL("mesh_pairing", "invite accept: invite or pairing refused");
     *out_record = row;
     return true;
+}
+
+bool mesh_pairing_owner_invite_accept(
+    struct node_db *ndb, const uint8_t invite_secret_32[32],
+    const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
+    const char *peer_label, int64_t now, struct db_mesh_pairing *out_record)
+{
+    (void)peer_label;
+    struct mesh_pairing_relay_credential credential;
+    bool ok = mesh_pairing_owner_invite_apply(ndb, invite_secret_32, local_noise_pub_32,
+        peer_noise_pub_32, now, out_record, false, &credential);
+    memory_cleanse(&credential, sizeof(credential));
+    return ok;
+}
+
+bool mesh_pairing_owner_invite_redeem(
+    struct node_db *ndb, const uint8_t invite_secret_32[32],
+    const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
+    int64_t now, struct db_mesh_pairing *out_record,
+    struct mesh_pairing_relay_credential *credential)
+{
+    return mesh_pairing_owner_invite_apply(ndb, invite_secret_32, local_noise_pub_32,
+        peer_noise_pub_32, now, out_record, true, credential);
 }
 
 static enum mesh_pairing_reason mesh_pairing_authorize_owner(

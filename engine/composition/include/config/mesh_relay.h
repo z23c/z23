@@ -49,12 +49,15 @@ typedef void (*mesh_relay_on_close_fn)(const uint8_t peer_pubkey[32],
                                        bool is_client, void *ctx);
 typedef void (*mesh_relay_on_tx_ready_fn)(uint32_t handle, bool is_client,
                                           void *ctx);
+typedef bool (*mesh_relay_check_tx_fn)(uint32_t handle, void *ctx);
 
 struct mesh_relay_hooks {
     mesh_relay_on_deliver_fn on_deliver;
     mesh_relay_on_data_fn on_data;
     mesh_relay_on_close_fn on_close;
     mesh_relay_on_tx_ready_fn on_tx_ready;
+    /* Revalidate endpoint authority before a queued transmit burst. */
+    mesh_relay_check_tx_fn check_tx;
     void *ctx;
     /* Registered services can return credit explicitly as data is consumed. The relay
      * credits the inbound demux magic itself, even though on_data sees it. */
@@ -79,7 +82,7 @@ void mesh_relay_get_stats(struct mesh_relay_stats *out);
  * demux (preserving raw-byte splice tests). */
 void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks);
 
-/* Register or unregister a 4-byte in-band magic sub-service ("ZTUN", "ZPNG",
+/* Register or unregister a 4-byte in-band magic sub-service ("ZTR2", "ZPNG",
  * "Z23C") on the shared 1-hop "rel" endpoint demux. */
 bool mesh_relay_register_service(
     const uint8_t magic[MESH_RELAY_SERVICE_MAGIC_LEN],
@@ -119,12 +122,16 @@ void mesh_relay_grant(uint32_t handle, uint32_t credit);
 
 /* Request graceful close of a local endpoint or client relayed stream. */
 bool mesh_relay_close(uint32_t handle);
+/* Drop queued bytes and close both legs with a failure. */
+bool mesh_relay_abort(uint32_t handle);
 
 #ifdef ZCL_TESTING
 void mesh_relay_test_bind(struct boot_svc_ctx *svc);
 void mesh_relay_test_reset(void);
 void mesh_relay_test_set_local_pubkey(const uint8_t pubkey[32]);
 void mesh_relay_test_clear_local_pubkey(void);
+typedef void (*mesh_relay_test_forward_fn)(bool toward_target, uint8_t *data, size_t size, void *ctx);
+void mesh_relay_test_forward_hook(mesh_relay_test_forward_fn fn, void *ctx);
 #endif
 
 #endif /* ZCL_CONFIG_MESH_RELAY_H */

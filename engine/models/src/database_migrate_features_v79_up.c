@@ -706,7 +706,11 @@ static int db_migrate_owner_caps_rebuild(struct node_db *ndb,
         "owner_capabilities INTEGER NOT NULL DEFAULT 0 "
         "CHECK(owner_capabilities IN (%s)),"
         "UNIQUE(network_genesis,peer_master_pubkey,peer_noise_pubkey));"
-        "INSERT INTO mesh_pairings_v%d SELECT * FROM mesh_pairings;"
+        "INSERT INTO mesh_pairings_v%d SELECT pairing_id,network_genesis,"
+        "peer_master_pubkey,peer_noise_pubkey,capability_mask,"
+        "delegation_sequence,paired_at,expires_at,revoked_at,"
+        "revocation_generation,auth_mode,peer_endpoint,owner_capabilities "
+        "FROM mesh_pairings;"
         "DROP TABLE mesh_pairings;"
         "ALTER TABLE mesh_pairings_v%d RENAME TO mesh_pairings;"
         "CREATE INDEX idx_mesh_pairings_active "
@@ -867,6 +871,15 @@ static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
     if (db_migrate_pcn_pairing(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     if (db_migrate_owner_capability_upgrades(ndb, current_ver, floor_ver, applied) < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    if (db_migrate_additive_sql(ndb, current_ver, floor_ver, applied, 100,
+            "ALTER TABLE mesh_pairings ADD COLUMN relay_e2e_pairing_id TEXT "
+            "CHECK(relay_e2e_pairing_id IS NULL OR length(relay_e2e_pairing_id)=64);"
+            "ALTER TABLE mesh_pairings ADD COLUMN relay_e2e_secret BLOB "
+            "CHECK(relay_e2e_secret IS NULL OR "
+            "(typeof(relay_e2e_secret)='blob' AND length(relay_e2e_secret)=32 "
+            "AND relay_e2e_pairing_id IS NOT NULL))",
+            "INSERT OR IGNORE INTO schema_migrations(version) VALUES('100')") < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     *version_out = *current_ver;
     *floor_out = *floor_ver;

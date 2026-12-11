@@ -920,6 +920,7 @@ bool mesh_status_send(struct msg_processor *mp, struct p2p_node *node,
     frame[MESH_STATUS_FRAME_PREFIX_LEN] = kind;
     memcpy(frame + MESH_STATUS_FRAME_PREFIX_LEN + 1u, wire, wire_len);
     if (!p2p_node_begin_message(node, "zpkgswm", mp->params->pchMessageStart)) {
+        memory_cleanse(frame, wire_len + MESH_STATUS_FRAME_PREFIX_LEN + 1u);
         LOG_ERROR("net.mesh_status", "begin_message failed for peer %lld",
                   (long long)node->id);
         return false;

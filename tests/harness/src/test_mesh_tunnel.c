@@ -23,6 +23,7 @@
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_term_fixture.h"
 
+#include "base/cleanse.h"
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
@@ -38,6 +39,8 @@
 #include "rpc/server.h"
 #include "json/json.h"
 #include "config/mesh_relay.h"
+#include "config/mesh_stream_e2e.h"
+#include "platform/rng.h"
 #include "../../../engine/composition/src/mesh_tunnel_internal.h"
 
 #include <stdlib.h>
@@ -835,6 +838,7 @@ struct tunnel_relay_test {
     struct app_runtime_context runtime;
     struct p2p_node *peer;
     struct send_segment *queue;
+    struct mesh_stream_e2e endpoint;
     bool bound;
 };
 
@@ -880,6 +884,7 @@ static bool tunnel_relay_test_init(struct tunnel_relay_test *t, const char *dir)
 
 static void tunnel_relay_test_cleanup(struct tunnel_relay_test *t)
 {
+    mesh_stream_e2e_destroy(&t->endpoint);
     if (t->bound) {
         mesh_tunnel_relay_shutdown();
         mesh_relay_test_bind(NULL);
@@ -904,6 +909,50 @@ static bool tunnel_relay_test_frame(struct tunnel_relay_test *t, uint64_t id,
     return n != 0 && mesh_stream_frame(&t->processor, t->peer, frame, n, NULL);
 }
 
+static bool tunnel_relay_test_seal(struct tunnel_relay_test *t, const uint8_t *data, size_t len)
+{
+    uint8_t wire[MESH_STREAM_E2E_WIRE_MAX];
+    size_t written;
+    return mesh_stream_e2e_seal(&t->endpoint, data, len, wire, sizeof(wire), &written) &&
+        tunnel_relay_test_frame(t, 0, false, wire, written);
+}
+
+static bool tunnel_relay_test_client_start(struct tunnel_relay_test *t, uint16_t port)
+{
+    struct mesh_term_fixture *f = &t->fixture;
+    struct db_mesh_pairing row = f->status_peer.pairing;
+    struct mesh_pairing_relay_credential credential = {.generation = 1};
+    memcpy(credential.pairing_id, row.pairing_id, sizeof(credential.pairing_id));
+    uint8_t initial[MESH_RELAY_SERVICE_MAGIC_LEN + MESH_STREAM_E2E_HELLO_SIZE];
+    bool ok = rng_host_fill(credential.secret, sizeof(credential.secret)) &&
+        db_mesh_pairing_relay_install(&f->ndb, &row, &credential) &&
+        mesh_tunnel_relay_test_client(&t->endpoint, f->status_peer.noise_pub,
+                                     f->resp_noise_pub, &credential, initial);
+    memory_cleanse(&credential, sizeof(credential));
+    if (!ok || !tunnel_relay_test_frame(t, 0, false, initial, sizeof(initial)))
+        return false;
+    mesh_stream_test_pump_tick();
+    const size_t offset = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
+    uint8_t frame[TUNNEL_TEST_WIRE_MAX], kind;
+    struct mesh_stream_e2e_event event = {0};
+    bool more;
+    do {
+        size_t n = tunnel_take(t->peer, t->queue, f->term_peer.ini, frame, sizeof(frame), &more);
+        if (!more || !mesh_stream_test_read_header(frame, n, &kind, NULL))
+            return false;
+        if (kind == MESH_STREAM_KIND_DATA) {
+            ok = n == offset + MESH_STREAM_E2E_HELLO_SIZE &&
+                mesh_stream_e2e_feed(&t->endpoint, frame + offset, n - offset, &event) &&
+                event.kind == MESH_STREAM_E2E_READY;
+            memory_cleanse(&event, sizeof(event));
+            break;
+        }
+    } while (more);
+    uint8_t header[8];
+    tunnel_open_payload(port, header);
+    return ok && tunnel_relay_test_seal(t, header, sizeof(header));
+}
+
 static bool tunnel_relay_test_echo(platform_socket_t sock, uint8_t *echo,
                                   const uint8_t *expected, size_t len)
 {
@@ -921,12 +970,45 @@ static bool tunnel_relay_test_echo(platform_socket_t sock, uint8_t *echo,
     return true;
 }
 
-static bool tunnel_relay_test_returned(struct tunnel_relay_test *t,
-                                      const uint8_t *expected)
+struct tunnel_relay_test_rx {
+    const uint8_t *expected;
+    size_t total;
+    bool ack;
+    bool fin;
+};
+
+static bool tunnel_relay_test_check_data(struct tunnel_relay_test *t,
+    struct tunnel_relay_test_rx *rx, const uint8_t *wire, size_t len)
+{
+    while (len) {
+        struct mesh_stream_e2e_event event;
+        bool ok = mesh_stream_e2e_feed(&t->endpoint, wire, len, &event);
+        if (ok && event.kind == MESH_STREAM_E2E_DATA && !rx->ack) {
+            ok = event.length == 1 && event.bytes[0] == 1;
+            rx->ack = ok;
+        } else if (ok && event.kind == MESH_STREAM_E2E_DATA) {
+            ok = event.length <= TUNNEL_RELAY_TEST_BYTES - rx->total &&
+                memcmp(event.bytes, rx->expected + rx->total, event.length) == 0;
+            if (ok)
+                rx->total += event.length;
+        }
+        if (ok && event.kind == MESH_STREAM_E2E_FIN)
+            rx->fin = true;
+        size_t consumed = event.consumed;
+        memory_cleanse(&event, sizeof(event));
+        if (!ok)
+            return false;
+        wire += consumed;
+        len -= consumed;
+    }
+    return true;
+}
+
+static bool tunnel_relay_test_returned(struct tunnel_relay_test *t, const uint8_t *expected)
 {
     const size_t data_offset = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
-    size_t total = 0;
-    for (unsigned tick = 0; tick < 12; ++tick) {
+    struct tunnel_relay_test_rx rx = {.expected = expected};
+    for (unsigned tick = 0; tick < 12 && !rx.fin; ++tick) {
         mesh_stream_test_pump_tick();
         for (;;) {
             uint8_t frame[TUNNEL_TEST_WIRE_MAX];
@@ -940,13 +1022,12 @@ static bool tunnel_relay_test_returned(struct tunnel_relay_test *t,
                 return false;
             if (kind != MESH_STREAM_KIND_DATA)
                 continue;
-            if (n < data_offset || n - data_offset > TUNNEL_RELAY_TEST_BYTES - total ||
-                memcmp(frame + data_offset, expected + total, n - data_offset))
+            if (n < data_offset || !tunnel_relay_test_check_data(t, &rx,
+                                                               frame + data_offset, n - data_offset))
                 return false;
-            total += n - data_offset;
         }
     }
-    return total == TUNNEL_RELAY_TEST_BYTES;
+    return rx.ack && rx.fin && rx.total == TUNNEL_RELAY_TEST_BYTES;
 }
 
 static int tunnel_relay_readiness_case(void)
@@ -971,9 +1052,7 @@ static int tunnel_relay_readiness_case(void)
         uint8_t deliver[MESH_RELAY_OPEN_LEN];
         ASSERT_EQ(mesh_relay_encode_deliver(origin->noise_pub, deliver), MESH_RELAY_OK);
         ASSERT(tunnel_relay_test_frame(&t, 0, true, deliver, sizeof(deliver)));
-        uint8_t header[8];
-        tunnel_open_payload(port, header);
-        ASSERT(tunnel_relay_test_frame(&t, 0, false, header, sizeof(header)));
+        ASSERT(tunnel_relay_test_client_start(&t, port));
         served = tunnel_accept_local(listener);
         ASSERT(served != PLATFORM_SOCKET_INVALID);
 
@@ -982,12 +1061,13 @@ static int tunnel_relay_readiness_case(void)
         for (size_t i = 0; i < sizeof(expected); i++)
             expected[i] = (uint8_t)(i ^ (i >> 8));
         for (size_t off = 0; off < sizeof(expected); off += sizeof(echo)) {
-            ASSERT(tunnel_relay_test_frame(&t, 0, false, expected + off, sizeof(echo)));
+            ASSERT(tunnel_relay_test_seal(&t, expected + off, sizeof(echo)));
             ASSERT(tunnel_relay_test_echo(served, echo, expected + off, sizeof(echo)));
         }
 
-        /* The worker queues all echoed bytes before retiring the acceptor.
-         * Observe its socket EOF before advancing the encrypted stream. */
+        /* Both directions authenticate EOF, and the worker drains without
+         * any tunnel supervisor tick. */
+        ASSERT(tunnel_relay_test_seal(&t, NULL, 0));
 #if defined(_WIN32)
         ASSERT_EQ(shutdown(served, SD_SEND), 0);
 #else
@@ -995,6 +1075,7 @@ static int tunnel_relay_readiness_case(void)
 #endif
         ASSERT(platform_socket_wait_readable(served, TUNNEL_TEST_IO_WAIT_MS) > 0);
         ASSERT_EQ(platform_socket_receive_nonblocking(served, echo, sizeof(echo)), 0);
+        ASSERT(mesh_tunnel_relay_test_wait_for_fin());
         ASSERT(tunnel_relay_test_returned(&t, expected));
         PASS();
     }

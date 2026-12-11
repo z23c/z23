@@ -21,6 +21,7 @@
 #include "platform/time_compat.h"
 #include "services/mesh_pairing_service.h"
 #include "services/p2p_node_noise.h"
+#include "sha3/shake_wrap.h"
 #include "util/log_macros.h"
 
 #include <stdatomic.h>
@@ -47,7 +48,9 @@
 #define REPLY_ID (REPLY_OK + 1u)
 #define REPLY_EXPIRY (REPLY_ID + MESH_PAIRING_ID_HEX)
 #define REPLY_CAP (REPLY_EXPIRY + 8u)
-#define REPLY_SIZE (REPLY_CAP + 1u)
+#define REPLY_GENERATION (REPLY_CAP + 1u)
+#define REPLY_SECRET (REPLY_GENERATION + 8u)
+#define REPLY_SIZE (REPLY_SECRET + 32u + SHAKE_WRAP_TAG_SIZE)
 
 struct invite_token {
     struct net_address endpoint;
@@ -304,13 +307,25 @@ static bool label_valid(const char *label, size_t length)
     return true;
 }
 
-static void bmi_reply_encode(uint8_t reply[REPLY_SIZE],
-                         const struct db_mesh_pairing *row)
+static bool bmi_reply_encode(uint8_t reply[REPLY_SIZE], const uint8_t invite_secret[32],
+                         const struct db_mesh_pairing *row,
+                         const struct mesh_pairing_relay_credential *credential)
 {
     reply[REPLY_OK] = 1;
     memcpy(reply + REPLY_ID, row->pairing_id, MESH_PAIRING_ID_HEX);
     zcl_write_u64_le(reply + REPLY_EXPIRY, (uint64_t)row->expires_at);
     reply[REPLY_CAP] = (uint8_t)row->capability_mask;
+    zcl_write_u64_le(reply + REPLY_GENERATION, credential->generation);
+    /* Only the one-use invite may wrap this reply. Its request nonce is in
+     * the AD, and pinned Noise also authenticates the transport endpoints.
+     * The shared relay credential stays out of generic P2P message buffers. */
+    struct shake_wrap_state wrap = {0};
+    bool ok = shake_wrap_init(&wrap, invite_secret) &&
+        shake_wrap_seal(&wrap, reply, REPLY_SECRET, credential->secret,
+                        sizeof(credential->secret), reply + REPLY_SECRET,
+                        REPLY_SIZE - REPLY_SECRET);
+    shake_wrap_destroy(&wrap);
+    return ok;
 }
 
 static void invite_redeem(struct msg_processor *mp, struct p2p_node *peer,
@@ -323,18 +338,20 @@ static void invite_redeem(struct msg_processor *mp, struct p2p_node *peer,
     const char *wire_label = (const char *)wire + REQUEST_FIXED;
     if (!label_valid(wire_label, length))
         return;
-    char label[LABEL_MAX + 1u] = {0};
-    memcpy(label, wire_label, length);
     uint8_t reply[REPLY_SIZE] = {0};
     memcpy(reply, wire, NONCE_SIZE);
     const uint8_t *local = mp->net_mgr->identity_pub;
     struct db_mesh_pairing row;
+    struct mesh_pairing_relay_credential credential;
     int64_t now = (int64_t)platform_time_wall_time_t();
     if (memcmp(local, session->remote_static, 32) != 0 &&
-        mesh_pairing_owner_invite_accept(ndb, wire + NONCE_SIZE, local,
-                                         session->remote_static, label, now, &row))
-        bmi_reply_encode(reply, &row);
+        mesh_pairing_owner_invite_redeem(ndb, wire + NONCE_SIZE, local,
+                                         session->remote_static, now, &row, &credential))
+        if (!bmi_reply_encode(reply, wire + NONCE_SIZE, &row, &credential))
+            reply[REPLY_OK] = 0;
     (void)mesh_status_send(mp, peer, MESH_INVITE_REPLY, reply, sizeof(reply));
+    memory_cleanse(&credential, sizeof(credential));
+    memory_cleanse(reply, sizeof(reply));
 }
 
 static void exchange_receive(const struct p2p_node *peer,
@@ -477,7 +494,7 @@ static bool join_exchange(struct msg_processor *mp, struct p2p_node *peer,
     memory_cleanse(request, sizeof(request));
     bool received = sent && exchange_wait(platform_time_monotonic_ms() + JOIN_REPLY_WAIT_MS, reply);
     exchange_enter();
-    memset(&exchange, 0, sizeof(exchange));
+    memory_cleanse(&exchange, sizeof(exchange));
     exchange_leave();
     return received;
 }
@@ -498,11 +515,15 @@ static bool join_reply_expiry(const uint8_t reply[REPLY_SIZE],
     return true;
 }
 
+struct join_pairing {
+    struct db_mesh_pairing *row;
+    const struct mesh_pairing_relay_credential *credential;
+};
+
 static bool join_insert(struct node_db *ndb, void *ctx)
 {
-    struct node_db_status status;
-    node_db_get_status(ndb, &status);
-    return !status.tx_open && db_mesh_pairing_insert(ndb, ctx);
+    struct join_pairing *join = ctx;
+    return db_mesh_pairing_relay_install(ndb, join->row, join->credential);
 }
 
 static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
@@ -521,9 +542,21 @@ static bool join_save(struct db_service *dbsvc, const uint8_t local[32],
     sha3_256(local, 32, row.network_genesis);
     memcpy(row.peer_noise_pubkey, token->host, 32);
     memcpy(row.peer_master_pubkey, token->host, 32);
-    if (!mesh_pairing_id_derive(row.network_genesis, row.peer_master_pubkey,
-                               row.peer_noise_pubkey, row.pairing_id) ||
-        !db_service_run_write(dbsvc, join_insert, &row))
+    struct mesh_pairing_relay_credential credential = {
+        .generation = zcl_read_u64_le(reply + REPLY_GENERATION),
+    };
+    memcpy(credential.pairing_id, reply + REPLY_ID, MESH_PAIRING_ID_HEX);
+    struct shake_wrap_state wrap = {0};
+    bool unwrapped = shake_wrap_init(&wrap, token->secret) &&
+        shake_wrap_open(&wrap, reply, REPLY_SECRET, reply + REPLY_SECRET,
+                        REPLY_SIZE - REPLY_SECRET, credential.secret, sizeof(credential.secret));
+    shake_wrap_destroy(&wrap);
+    struct join_pairing join = {&row, &credential};
+    bool saved = unwrapped && mesh_pairing_id_derive(row.network_genesis, row.peer_master_pubkey,
+                                       row.peer_noise_pubkey, row.pairing_id) &&
+                 db_service_run_write(dbsvc, join_insert, &join);
+    memory_cleanse(&credential, sizeof(credential));
+    if (!saved)
         return invite_refuse(out, "LOCAL_SAVE_FAILED", "The issuer accepted the invite, but the local pairing could not be saved.");
     json_set_object(out);
     json_push_kv_bool(out, "ok", true);
@@ -770,9 +803,11 @@ static bool join_run(struct boot_svc_ctx *svc, const struct invite_token *token,
     uint8_t reply[REPLY_SIZE];
     bool received = join_exchange(svc->msg_processor, peer, &session, token, label, reply);
     join_release(nm, peer);
-    if (!received)
-        return invite_refuse(out, "NO_REDEMPTION_REPLY", "The issuer did not confirm redemption.");
-    return join_save(boot_db_service(svc), nm->identity_pub, token, reply, out);
+    bool saved = received
+        ? join_save(boot_db_service(svc), nm->identity_pub, token, reply, out)
+        : invite_refuse(out, "NO_REDEMPTION_REPLY", "The issuer did not confirm redemption.");
+    memory_cleanse(reply, sizeof(reply));
+    return saved;
 }
 
 static void join_apply_alias(struct json_value *out, const char *name)

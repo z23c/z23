@@ -147,6 +147,12 @@ bool mesh_pairing_owner_invite_accept(
     struct node_db *ndb, const uint8_t invite_secret_32[32],
     const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
     const char *peer_label, int64_t now, struct db_mesh_pairing *out_record);
+/* Redeem or renew over the private, authenticated owner invite exchange. */
+bool mesh_pairing_owner_invite_redeem(
+    struct node_db *ndb, const uint8_t invite_secret_32[32],
+    const uint8_t local_noise_pub_32[32], const uint8_t peer_noise_pub_32[32],
+    int64_t now, struct db_mesh_pairing *out_record,
+    struct mesh_pairing_relay_credential *credential);
 
 /* Authorize the private status operation against current local revocation and
  * chain state plus the exact established Noise peer. `network_genesis` is the
