@@ -33,20 +33,33 @@ static int tree_child_mode(void)
     return 99;
 }
 
-static int tree_parent_mode(const char *handle_text)
+static bool tree_start_child(DWORD *pid, bool inherit_streams)
 {
     wchar_t image[32768], line[32768];
-    if (!handle_text || !GetModuleFileNameW(NULL, image, 32768) ||
+    if (!GetModuleFileNameW(NULL, image, 32768) ||
         swprintf(line, 32768, L"\"%ls\" --tree-child", image) <= 0)
-        return 30;
+        return false;
     STARTUPINFOW startup = {.cb = sizeof(startup)};
+    if (inherit_streams) {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
     PROCESS_INFORMATION child = {0};
-    if (!CreateProcessW(image, line, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+    if (!CreateProcessW(image, line, NULL, NULL, inherit_streams, CREATE_NO_WINDOW,
                         NULL, NULL, &startup, &child))
-        return 31;
-    DWORD child_pid = child.dwProcessId, written = 0;
+        return false;
+    *pid = child.dwProcessId;
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
+    return true;
+}
+
+static int tree_parent_mode(const char *handle_text)
+{
+    DWORD child_pid = 0, written = 0;
+    if (!tree_start_child(&child_pid, false)) return 31;
     HANDLE output = (HANDLE)(uintptr_t)_strtoui64(handle_text, NULL, 10);
     bool reported = WriteFile(output, &child_pid, sizeof(child_pid), &written,
                               NULL) && written == sizeof(child_pid);
@@ -77,18 +90,10 @@ static int capture_large_mode(void)
 
 static int capture_tree_mode(void)
 {
-    wchar_t image[32768], line[32768];
-    if (!GetModuleFileNameW(NULL, image, 32768) ||
-        swprintf(line, 32768, L"\"%ls\" --tree-child", image) <= 0)
-        return 45;
-    STARTUPINFOW startup = {.cb = sizeof(startup)};
-    PROCESS_INFORMATION child = {0};
-    if (!CreateProcessW(image, line, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                        NULL, NULL, &startup, &child))
+    DWORD child_pid = 0;
+    if (!tree_start_child(&child_pid, true))
         return 46;
-    DWORD child_pid = child.dwProcessId;
-    CloseHandle(child.hThread);
-    CloseHandle(child.hProcess);
+    if (fputs("tree-stderr", stderr) < 0 || fflush(stderr) != 0) return 45;
     if (printf("%lu\n", (unsigned long)child_pid) < 0 || fflush(stdout) != 0)
         return 47;
     Sleep(INFINITE);
@@ -325,6 +330,141 @@ static int capture_mode(int argc, char **argv)
 }
 
 static const char *const child_mode_env[] = {"Z23_PROCESS_TEST=controlled", NULL};
+
+struct crash_notice {
+    DWORD root, grandchild;
+};
+
+static bool crash_report(HANDLE pipe, DWORD root, DWORD grandchild)
+{
+    struct crash_notice notice = {root, grandchild};
+    DWORD written = 0;
+    return WriteFile(pipe, &notice, sizeof(notice), &written, NULL) &&
+        written == sizeof(notice);
+}
+
+static HANDLE crash_pipe;
+
+/* Park immediately after CreateProcessW while the supervisor still owns the
+ * only Job handle. The observer kills this process without library cleanup. */
+static void crash_at_create(uint32_t pid)
+{
+    if (crash_report(crash_pipe, pid, 0)) Sleep(15000);
+    (void)TerminateProcess(GetCurrentProcess(), 97);
+}
+
+static int crash_supervisor_mode(const char *pipe_text, const char *mode)
+{
+    wchar_t image_w[32768];
+    char image[32768];
+    if (!GetModuleFileNameW(NULL, image_w, 32768) ||
+        !utf8(image_w, image, sizeof(image))) return 96;
+    crash_pipe = (HANDLE)(uintptr_t)_strtoui64(pipe_text, NULL, 10);
+    const uintptr_t handles[] = {(uintptr_t)crash_pipe};
+    const char *const argv[] = {image, mode, pipe_text, NULL};
+    struct platform_process_options options = {
+        .image = image, .argv = argv, .env = child_mode_env,
+        .inherited = handles, .inherited_count = 1,
+    };
+    struct platform_process child;
+    platform_process_init(&child);
+    platform_process_test_after_create(crash_at_create);
+    (void)platform_process_start_hidden(&child, &options);
+    platform_process_close(&child);
+    return 96;
+}
+
+static int crash_tree_mode(const char *pipe_text)
+{
+    DWORD grandchild = 0;
+    HANDLE pipe = (HANDLE)(uintptr_t)_strtoui64(pipe_text, NULL, 10);
+    if (!tree_start_child(&grandchild, false) ||
+        !crash_report(pipe, GetCurrentProcessId(), grandchild)) return 98;
+    return tree_child_mode();
+}
+
+static bool crash_observe(HANDLE pipe, struct crash_notice *notice)
+{
+    ULONGLONG began = GetTickCount64();
+    do {
+        DWORD available = 0, received = 0;
+        if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) return false;
+        if (available >= sizeof(*notice))
+            return ReadFile(pipe, notice, sizeof(*notice), &received, NULL) &&
+                received == sizeof(*notice);
+        Sleep(5);
+    } while (GetTickCount64() - began < 5000);
+    return false;
+}
+
+static bool crash_start(const wchar_t *image, HANDLE pipe, bool tree,
+                        PROCESS_INFORMATION *supervisor)
+{
+    wchar_t line[32768];
+    if (swprintf(line, 32768, L"\"%ls\" --crash-supervisor %llu %ls", image,
+                 (unsigned long long)(uintptr_t)pipe,
+                 tree ? L"--crash-tree" : L"--crash-root") <= 0) return false;
+    STARTUPINFOW startup = {.cb = sizeof(startup)};
+    /* Leave the supervisor outside our own private Jobs so the only Job
+     * capable of killing these descendants belongs to the supervisor. */
+    return CreateProcessW(image, line, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+                          NULL, NULL, &startup, supervisor) != 0;
+}
+
+static bool crash_reap(HANDLE process)
+{
+    if (!process) return false;
+    bool stopped = WaitForSingleObject(process, 2000) == WAIT_OBJECT_0;
+    if (!stopped) (void)TerminateProcess(process, 99);
+    CloseHandle(process);
+    return stopped;
+}
+
+static bool crash_is_live(HANDLE process)
+{
+    return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+}
+
+static bool crash_check(HANDLE reader, HANDLE supervisor, bool tree)
+{
+    struct crash_notice first = {0}, second = {0};
+    bool reported = crash_observe(reader, &first);
+    if (tree && reported) reported = crash_observe(reader, &second);
+    struct crash_notice created = first.grandchild ? second : first;
+    struct crash_notice spawned = first.grandchild ? first : second;
+    DWORD rights = SYNCHRONIZE | PROCESS_TERMINATE;
+    HANDLE root = OpenProcess(rights, FALSE, first.root);
+    HANDLE grandchild = OpenProcess(rights, FALSE, spawned.grandchild);
+    bool root_live = crash_is_live(root);
+    bool grandchild_live = crash_is_live(grandchild);
+    bool crashed = TerminateProcess(supervisor, 97) &&
+        WaitForSingleObject(supervisor, 2000) == WAIT_OBJECT_0;
+    bool root_stopped = crash_reap(root);
+    bool grandchild_stopped = crash_reap(grandchild);
+    bool tree_stopped = !tree ||
+        (spawned.root == created.root && grandchild_live && grandchild_stopped);
+    return reported && created.root && crashed && root_live && root_stopped && tree_stopped;
+}
+
+static bool supervisor_death(const wchar_t *image, bool tree)
+{
+    SECURITY_ATTRIBUTES security = {
+        .nLength = sizeof(security), .bInheritHandle = TRUE,
+    };
+    HANDLE reader = NULL, writer = NULL;
+    PROCESS_INFORMATION supervisor = {0};
+    bool started = CreatePipe(&reader, &writer, &security, 0) &&
+        SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0) &&
+        crash_start(image, writer, tree, &supervisor);
+    if (writer) CloseHandle(writer);
+    bool ok = started && crash_check(reader, supervisor.hProcess, tree);
+    if (started) {
+        CloseHandle(supervisor.hProcess);
+        CloseHandle(supervisor.hThread);
+    }
+    if (reader) CloseHandle(reader);
+    return ok;
+}
 
 struct child_mode_session {
     wchar_t image_w[32768];
@@ -569,6 +709,18 @@ static bool child_mode_capture_large(struct child_mode_session *s)
         large_result.output_truncated && strlen(large) == sizeof(large) - 1u;
 }
 
+static bool captured_descendant_stopped(const char *output)
+{
+    char *end = NULL;
+    unsigned long pid = strtoul(output, &end, 10);
+    if (!pid || (*end != '\n' && *end != '\r')) return false;
+    HANDLE child = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!child) return GetLastError() == ERROR_INVALID_PARAMETER;
+    bool stopped = WaitForSingleObject(child, 2000) == WAIT_OBJECT_0;
+    CloseHandle(child);
+    return stopped;
+}
+
 static bool child_mode_capture_timed(struct child_mode_session *s)
 {
     char timed_output[64];
@@ -576,18 +728,25 @@ static bool child_mode_capture_timed(struct child_mode_session *s)
     const char *const timed_argv[] = {s->image, "--capture-tree", NULL};
     struct platform_process_options options =
         child_mode_capture_options(s, timed_argv);
-    bool timed_ok = platform_process_capture_stdout(
-        &options, timed_output, sizeof(timed_output), 100u, &timed) &&
-        timed.timed_out && timed.exit_code == 124u;
-    char *pid_end = NULL;
-    unsigned long timed_pid = strtoul(timed_output, &pid_end, 10);
-    HANDLE timed_child = timed_pid && timed_pid <= UINT32_MAX
-        ? OpenProcess(SYNCHRONIZE, FALSE, (DWORD)timed_pid) : NULL;
-    bool timed_tree_reaped = timed_ok && pid_end &&
-        (*pid_end == '\n' || *pid_end == '\r') &&
-        (!timed_child || WaitForSingleObject(timed_child, 2000) == WAIT_OBJECT_0);
-    if (timed_child) CloseHandle(timed_child);
-    return timed_tree_reaped;
+    struct platform_process_evidence evidence;
+    ULONGLONG began = GetTickCount64();
+    bool captured = platform_process_capture_evidence(
+        &options, timed_output, sizeof(timed_output), 1000u, &timed, &evidence);
+    bool evidence_ok = evidence.stdout_complete && evidence.stderr_complete &&
+        evidence.stderr_len == sizeof("tree-stderr") - 1 &&
+        memcmp(evidence.stderr_tail, "tree-stderr", evidence.stderr_len) == 0;
+    ULONGLONG elapsed = GetTickCount64() - began;
+    bool stopped = captured_descendant_stopped(timed_output);
+    bool ok = captured && timed.timed_out && timed.exit_code == 124u &&
+        timed.job.valid && evidence_ok && elapsed < 4000 && stopped;
+    if (!ok)
+        fprintf(stderr,  // obs-ok:acceptance-failure-exits-synchronously
+                "timed tree: capture=%d timeout=%d exit=%lu job=%d stdout=%d "
+                "stderr=%d stderr bytes=%zu elapsed=%llu ms stopped=%d output=%s\n",
+                captured, timed.timed_out, (unsigned long)timed.exit_code,
+                timed.job.valid, evidence.stdout_complete, evidence.stderr_complete,
+                evidence.stderr_len, (unsigned long long)elapsed, stopped, timed_output);
+    return ok;
 }
 
 static void child_mode_capture_refused(struct child_mode_session *s)
@@ -730,35 +889,69 @@ static bool child_mode_tree_ok(const struct child_mode_session *s)
 
 static void child_mode_run_checks(struct child_mode_session *s)
 {
-    child_mode_run_hidden(s);
     child_mode_capture_checks(s);
     s->ok = s->ok && child_mode_capture_ok(s);
     child_mode_tree_reap(s);
     child_mode_detached_check(s);
     s->ok = s->ok && child_mode_tree_ok(s);
-    s->ok = s->ok && capture_file_stdin_cases(s->image, s->cwd, child_mode_env);
-    (void)DeleteFileW(s->proof);
-    (void)RemoveDirectoryW(s->temp_w);
-    (void)SetEnvironmentVariableW(L"Z23_PROCESS_UNEXPECTED", NULL);
+    bool stdin_ok = capture_file_stdin_cases(s->image, s->cwd, child_mode_env);
+    s->ok = s->ok && stdin_ok;
 }
 
-int main(int argc, char **argv)
+static bool child_mode_cleanup(struct child_mode_session *s)
+{
+    (void)DeleteFileW(s->proof);
+    (void)SetEnvironmentVariableW(L"Z23_PROCESS_UNEXPECTED", NULL);
+    return RemoveDirectoryW(s->temp_w) &&
+        GetFileAttributesW(s->temp_w) == INVALID_FILE_ATTRIBUTES &&
+        GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+static int fixture_mode(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--signal-event") == 0)
         return SetEvent((HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10)) ? 0 : 26;
     int capture_code = capture_mode(argc, argv);
     if (capture_code >= 0) return capture_code;
-    if (argc == 2 && strcmp(argv[1], "--tree-child") == 0)
+    if (strcmp(argv[1], "--tree-child") == 0 || strcmp(argv[1], "--crash-root") == 0)
         return tree_child_mode();
     if (argc == 3 && strcmp(argv[1], "--tree-parent") == 0)
         return tree_parent_mode(argv[2]);
-    if (argc > 1 && strcmp(argv[1], "--child") == 0)
+    if (argc == 4 && strcmp(argv[1], "--crash-supervisor") == 0)
+        return crash_supervisor_mode(argv[2], argv[3]);
+    if (argc == 3 && strcmp(argv[1], "--crash-tree") == 0)
+        return crash_tree_mode(argv[2]);
+    if (strcmp(argv[1], "--child") == 0)
         return child_mode(argc, argv);
+    return 95;
+}
+
+static bool child_mode_job_checks(struct child_mode_session *s)
+{
+    bool immediate = supervisor_death(s->image_w, false);
+    bool tree = supervisor_death(s->image_w, true);
+    printf("supervisor death at creation: %s, child and grandchild: %s\n",
+           immediate ? "PASS" : "FAIL", tree ? "PASS" : "FAIL");
+    return immediate && tree;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) return fixture_mode(argc, argv);
     struct child_mode_session s = {0};
     int setup = child_mode_prepare(&s);
     if (setup != 0) return setup;
+    /* Warm the Win32 launch path before measuring the supervisor's handles. */
+    child_mode_run_hidden(&s);
+    DWORD before = 0, after = 0;
+    bool counted_before = GetProcessHandleCount(GetCurrentProcess(), &before) != 0;
     child_mode_run_checks(&s);
-    if (!s.ok) {
+    bool job_checks = child_mode_job_checks(&s);
+    bool cleaned = child_mode_cleanup(&s);
+    bool counted = GetProcessHandleCount(GetCurrentProcess(), &after) && counted_before;
+    long long delta = (long long)after - before;
+    printf("process lifecycle handle delta=%lld, temp leftovers=%u\n", delta, !cleaned);
+    if (!(s.ok && job_checks && cleaned && counted && delta == 0)) {
         if (runtime_is_wine() && s.code == 22) {
             fputs("process-lifecycle-acceptance: REFUSE: Wine cannot prove "
                   "PROC_THREAD_ATTRIBUTE_HANDLE_LIST isolation\n", stderr);

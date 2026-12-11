@@ -6,7 +6,6 @@
  * entry has ONE body; the Windows mechanics are static helpers above it and
  * every other host answers PLATFORM_CONFINE_MISSING_OS. */
 #include "platform/confined_process.h"
-#include "process_lifecycle_internal.h"
 #include "base/safe_alloc.h"
 #include "util/log_macros.h"
 
@@ -17,7 +16,6 @@
 #define CF_MAX_CPU_SECONDS 1000000000ull
 #define CF_SCAN_DEPTH 64
 #define CF_SCAN_ENTRIES 2000000ull
-#define CF_DRAIN_SLICES 200 /* x 25 ms: bounded wait for an empty job */
 
 const char *platform_confine_missing_name(enum platform_confine_missing m)
 {
@@ -49,6 +47,7 @@ bool platform_confined_exit_is_crash(uint32_t exit_code)
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include "process_lifecycle_internal.h"
 
 #define CF_LABEL_LOW L"S:(ML;OICI;NW;;;LW)"
 #define CF_LABEL_MEDIUM L"S:(ML;OICI;NW;;;ME)"
@@ -340,28 +339,6 @@ static bool cf_text_make(const struct platform_confined_spec *spec,
             (t->cwd && platform_process_windows_absolute(t->cwd)));
 }
 
-/* The one inheritable handle: NUL, as stdin, stdout and stderr. */
-static LPPROC_THREAD_ATTRIBUTE_LIST cf_handle_list(HANDLE *nul)
-{
-    SIZE_T size = 0;
-    LPPROC_THREAD_ATTRIBUTE_LIST attrs;
-    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &size);
-    attrs = zcl_malloc(size, "confine-attribute-list");
-    if (!attrs)
-        return NULL;
-    if (!InitializeProcThreadAttributeList(attrs, 2, 0, &size)) {
-        free(attrs);
-        return NULL;
-    }
-    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   nul, sizeof(*nul), NULL, NULL)) {
-        DeleteProcThreadAttributeList(attrs);
-        free(attrs);
-        return NULL;
-    }
-    return attrs;
-}
-
 static HANDLE cf_null_handle(void)
 {
     SECURITY_ATTRIBUTES security;
@@ -415,6 +392,8 @@ static bool cf_create(HANDLE token, HANDLE job, struct cf_launch_text *t,
     (void)SetErrorMode(previous);
     if (started && !resumed) {
         (void)TerminateProcess(pi->hProcess, 125u);
+        JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION accounting;
+        (void)platform_process_windows_drain_job(job, 125u, &accounting);
         CloseHandle(pi->hThread);
         CloseHandle(pi->hProcess);
     }
@@ -436,12 +415,14 @@ cf_launch(struct platform_process *process,
         return PLATFORM_CONFINE_BAD_SPEC;
     }
     nul = cf_null_handle();
+    /* NUL is the only inherited handle, used for all three streams. */
+    enum platform_process_windows_attributes_result attributes =
+        PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
     if (nul != INVALID_HANDLE_VALUE)
-        attrs = cf_handle_list(&nul);
-    if (!attrs)
+        attributes = platform_process_windows_attributes(&attrs, &nul, 1, &job);
+    if (attributes == PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED)
         m = PLATFORM_CONFINE_MISSING_HANDLE_LIST;
-    else if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                                        &job, sizeof(job), NULL, NULL))
+    else if (attributes == PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED)
         m = PLATFORM_CONFINE_MISSING_JOB_OBJECT;
     else if (cf_create(token, job, &text, nul, attrs, &pi)) {
         CloseHandle(pi.hThread);
@@ -534,30 +515,22 @@ static enum platform_confine_missing cf_probe(void)
 static bool cf_report(const struct platform_process *process,
                       struct platform_confined_report *report)
 {
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION acct;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
     HANDLE job = (HANDLE)process->containment;
     DWORD code = 0;
     LONGLONG cap;
-    (void)TerminateJobObject(job, 1u);
-    for (int i = 0; i < CF_DRAIN_SLICES; i++) {
-        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
-                                       &acct, sizeof(acct), NULL))
-            return false;
-        if (acct.ActiveProcesses == 0)
-            break;
-        Sleep(25);
-    }
-    if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation,
+    if (!platform_process_windows_drain_job(job, 1u, &acct) ||
+        !QueryInformationJobObject(job, JobObjectExtendedLimitInformation,
                                    &limits, sizeof(limits), NULL) ||
         !GetExitCodeProcess((HANDLE)process->native, &code))
         return false;
     cap = limits.BasicLimitInformation.PerJobUserTimeLimit.QuadPart;
     report->exit_code = code;
     report->crashed = platform_confined_exit_is_crash(code);
-    report->cpu_limit_hit = cap > 0 && acct.TotalUserTime.QuadPart >= cap;
+    report->cpu_limit_hit = cap > 0 && acct.BasicInfo.TotalUserTime.QuadPart >= cap;
     report->peak_memory_bytes = (uint64_t)limits.PeakJobMemoryUsed;
-    return acct.ActiveProcesses == 0;
+    return true;
 }
 
 static enum platform_confine_missing cf_self_token(void)

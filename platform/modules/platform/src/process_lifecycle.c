@@ -5,7 +5,6 @@
 #endif
 #include "platform/process_lifecycle.h"
 #include "platform/os_proc.h"
-#include "process_lifecycle_internal.h"
 #include "base/safe_alloc.h"
 
 #include <errno.h>
@@ -41,6 +40,7 @@ static bool process_start_shape_ok(const struct platform_process *process,
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "process_lifecycle_internal.h"
 
 void platform_process_child_prepare_headless(void)
 {
@@ -249,20 +249,35 @@ static bool process_inherited_handles(HANDLE *handles,
     return ok;
 }
 
-static bool process_startup_attributes(STARTUPINFOEXW *startup,
-                                       HANDLE *handles, size_t handle_count,
-                                       bool handles_ok)
+enum platform_process_windows_attributes_result
+platform_process_windows_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out,
+                                    HANDLE *handles, size_t handle_count,
+                                    HANDLE *job)
 {
-    SIZE_T attribute_size = 0;
-    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_size);
-    startup->lpAttributeList = zcl_malloc(attribute_size,
-                                          "process-attribute-list");
-    return handles_ok && startup->lpAttributeList &&
-           InitializeProcThreadAttributeList(startup->lpAttributeList, 1, 0,
-                                             &attribute_size) &&
-           UpdateProcThreadAttribute(startup->lpAttributeList, 0,
-               PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
-               handle_count * sizeof(*handles), NULL, NULL);
+    SIZE_T size = 0;
+    *out = NULL;
+    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &size);
+    if (!size) return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = zcl_malloc(size, "process-attribute-list");
+    if (!attrs) return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
+    if (!InitializeProcThreadAttributeList(attrs, 2, 0, &size)) {
+        free(attrs);
+        return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
+    }
+    enum platform_process_windows_attributes_result result =
+        PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
+    if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                  handles, handle_count * sizeof(*handles), NULL, NULL)) {
+        if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                      job, sizeof(*job), NULL, NULL)) {
+            *out = attrs;
+            return PLATFORM_PROCESS_ATTRIBUTES_READY;
+        }
+        result = PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED;
+    }
+    DeleteProcThreadAttributeList(attrs);
+    free(attrs);
+    return result;
 }
 
 static bool process_job_configure(HANDLE job)
@@ -275,23 +290,30 @@ static bool process_job_configure(HANDLE job)
         job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
 }
 
-static void process_settle_launch(struct platform_process *process,
-                                  HANDLE job,
-                                  const PROCESS_INFORMATION *information,
-                                  bool started, bool resumed)
+#if defined(ZCL_TESTING)
+static _Thread_local void (*process_after_create)(uint32_t pid);
+
+void platform_process_test_after_create(void (*hook)(uint32_t pid))
 {
-    if (resumed) {
-        CloseHandle(information->hThread);
-        process->native = (uintptr_t)information->hProcess;
-        process->containment = (uintptr_t)job;
-        process->pid = information->dwProcessId;
-        return;
-    }
-    if (started) {
-        CloseHandle(information->hThread);
-        CloseHandle(information->hProcess);
-    }
-    if (job) CloseHandle(job);
+    process_after_create = hook;
+}
+#endif
+
+static bool process_create(STARTUPINFOEXW *startup, PROCESS_INFORMATION *info,
+                           const wchar_t *image, wchar_t *line,
+                           const wchar_t *cwd, wchar_t *environment)
+{
+    UINT previous_mode = SetErrorMode(
+        SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    DWORD flags = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS |
+                  CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    bool started = CreateProcessW(image, line, NULL, NULL, TRUE, flags,
+                                  environment, cwd, &startup->StartupInfo, info) != 0;
+#if defined(ZCL_TESTING)
+    if (started && process_after_create) process_after_create(info->dwProcessId);
+#endif
+    (void)SetErrorMode(previous_mode);
+    return started;
 }
 
 static bool process_start_strings(
@@ -304,6 +326,22 @@ static bool process_start_strings(
            (!options->cwd ||
             (utf16(options->cwd, cwd) && absolute_image(*cwd))) &&
            *environment;
+}
+
+static STARTUPINFOEXW process_startup(HANDLE null_handle, HANDLE stdout_handle,
+                                     HANDLE stdin_handle, HANDLE stderr_handle)
+{
+    STARTUPINFOEXW startup = {
+        .StartupInfo = {
+            .cb = sizeof(STARTUPINFOEXW),
+            .dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            .wShowWindow = SW_HIDE,
+            .hStdInput = process_real_handle(stdin_handle) ? stdin_handle : null_handle,
+            .hStdOutput = process_real_handle(stdout_handle) ? stdout_handle : null_handle,
+            .hStdError = process_real_handle(stderr_handle) ? stderr_handle : null_handle,
+        },
+    };
+    return startup;
 }
 
 static bool process_start_hidden_with_stdout(
@@ -335,40 +373,28 @@ static bool process_start_hidden_with_stdout(
     handles_ok = process_inherited_handles(
         handles, options, 1u + (size_t)capture_stdout + (size_t)file_stdin + (size_t)capture_stderr,
         stdout_handle, stdin_handle, stderr_handle, handles_ok);
-    STARTUPINFOEXW startup = {0};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.StartupInfo.wShowWindow = SW_HIDE;
-    startup.StartupInfo.hStdInput = file_stdin ? stdin_handle : null_handle;
-    startup.StartupInfo.hStdOutput = capture_stdout ? stdout_handle : null_handle;
-    startup.StartupInfo.hStdError = process_real_handle(stderr_handle) ? stderr_handle : null_handle;
-    if (!process_startup_attributes(&startup, handles, handle_count,
-                                    handles_ok)) {
-        free(startup.lpAttributeList); free(handles); CloseHandle(null_handle);
-        goto done;
-    }
+    STARTUPINFOEXW startup = process_startup(null_handle, stdout_handle, stdin_handle,
+                                            stderr_handle);
+    /* Default Job security makes this handle non-inheritable. Job-list
+     * attachment takes effect during creation, before the child can run. */
     HANDLE job = CreateJobObjectW(NULL, NULL);
-    bool job_ok = process_job_configure(job);
     PROCESS_INFORMATION information = {0};
-    UINT previous_mode = SetErrorMode(
-        SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
-        SEM_NOOPENFILEERRORBOX);
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
-                  BELOW_NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT |
-                  EXTENDED_STARTUPINFO_PRESENT;
-    bool started = job_ok && CreateProcessW(
-        image, line, NULL, NULL, TRUE, flags, environment, cwd,
-        &startup.StartupInfo, &information) != 0;
-    bool assigned = started &&
-        AssignProcessToJobObject(job, information.hProcess) != 0;
-    bool resumed = assigned &&
-        ResumeThread(information.hThread) != (DWORD)-1;
-    (void)SetErrorMode(previous_mode);
-    if (started && !resumed)
-        (void)TerminateProcess(information.hProcess, 125u);
-    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    bool started = handles_ok && process_job_configure(job) &&
+        platform_process_windows_attributes(&startup.lpAttributeList, handles,
+                                            handle_count, &job) ==
+            PLATFORM_PROCESS_ATTRIBUTES_READY &&
+        process_create(&startup, &information, image, line, cwd, environment);
+    if (startup.lpAttributeList)
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList); free(handles); CloseHandle(null_handle);
-    process_settle_launch(process, job, &information, started, resumed);
+    if (started) {
+        CloseHandle(information.hThread);
+        process->native = (uintptr_t)information.hProcess;
+        process->containment = (uintptr_t)job;
+        process->pid = information.dwProcessId;
+    } else if (job) {
+        CloseHandle(job);
+    }
 done:
     free(image); free(cwd); free(line); free(environment);
     return process->native != UINTPTR_MAX;
@@ -444,12 +470,68 @@ bool platform_process_terminate(struct platform_process *process,
     return TerminateProcess((HANDLE)process->native, exit_code) != 0;
 }
 
+bool platform_process_windows_drain_job(
+    HANDLE job, DWORD exit_code, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION *accounting)
+{
+    const DWORD budget_ms = 5000, poll_ms = 5;
+    ULONGLONG start = GetTickCount64();
+    bool terminated = false;
+    for (;;) {
+        if (!QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation,
+                                       accounting, sizeof(*accounting), NULL))
+            return false;
+        if (accounting->BasicInfo.ActiveProcesses == 0) return true;
+        if (!terminated) {
+            if (!TerminateJobObject(job, exit_code)) return false;
+            terminated = true;
+        }
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (elapsed >= budget_ms) return false;
+        DWORD remaining = budget_ms - (DWORD)elapsed;
+        Sleep(remaining < poll_ms ? remaining : poll_ms);
+    }
+}
+
+static void process_job_accounting(
+    HANDLE job, const JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION *accounting,
+    struct platform_process_job_accounting *out)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                   &limits, sizeof(limits), NULL)) return;
+    *out = (struct platform_process_job_accounting){
+        .valid = true,
+        .cpu_user_us = accounting->BasicInfo.TotalUserTime.QuadPart / 10,
+        .cpu_kernel_us = accounting->BasicInfo.TotalKernelTime.QuadPart / 10,
+        .read_bytes = accounting->IoInfo.ReadTransferCount,
+        .write_bytes = accounting->IoInfo.WriteTransferCount,
+        .other_bytes = accounting->IoInfo.OtherTransferCount,
+        .peak_memory_bytes = limits.PeakJobMemoryUsed,
+    };
+}
+
+bool platform_process_close_windows_job(
+    struct platform_process *process, uint32_t exit_code,
+    struct platform_process_job_accounting *accounting)
+{
+    if (accounting) *accounting = (struct platform_process_job_accounting){0};
+    if (!process || process->containment == UINTPTR_MAX) return false;
+    HANDLE job = (HANDLE)process->containment;
+    JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION totals;
+    bool drained = platform_process_windows_drain_job(job, exit_code, &totals);
+    if (drained && accounting) process_job_accounting(job, &totals, accounting);
+    /* Kill-on-close remains the fallback if the kernel cannot confirm drain. */
+    bool closed = CloseHandle(job) != 0;
+    process->containment = UINTPTR_MAX;
+    return drained && closed;
+}
+
 void platform_process_close(struct platform_process *process)
 {
     if (!process || process->native == UINTPTR_MAX) return;
-    CloseHandle((HANDLE)process->native);
     if (process->containment != UINTPTR_MAX)
-        CloseHandle((HANDLE)process->containment);
+        (void)platform_process_close_windows_job(process, 125u, NULL);
+    CloseHandle((HANDLE)process->native);
     platform_process_init(process);
 }
 
@@ -607,6 +689,12 @@ static bool process_capture_pipe(HANDLE *read_handle, HANDLE *write_handle)
     return false;
 }
 
+static void process_capture_close_readers(HANDLE output, HANDLE error)
+{
+    CloseHandle(output);
+    if (error) CloseHandle(error);
+}
+
 bool platform_process_start_windows_capture(
     struct platform_process *process, const struct platform_process_options *options,
     uintptr_t *output, uintptr_t *error, bool merge)
@@ -623,8 +711,7 @@ bool platform_process_start_windows_capture(
                                          merge ? write : error_write);
     CloseHandle(write);
     if (!started) {
-        CloseHandle(read);
-        if (error_read) CloseHandle(error_read);
+        process_capture_close_readers(read, error_read);
     } else {
         *output = (uintptr_t)read;
         if (error) *error = (uintptr_t)error_read;
@@ -704,22 +791,15 @@ static void process_capture_stop_containment(struct platform_process *process,
     *stopped = true;
 }
 
-static bool process_capture_expire(struct platform_process *process,
-                                   struct platform_process_capture_result *result)
+static bool process_capture_reap(struct platform_process *process,
+                                 struct platform_process_capture_result *result)
 {
-    result->timed_out = true;
-    result->exit_code = 124u;
-    bool terminated = platform_process_terminate(process, 124u);
-    return platform_process_wait(process, 5000u, NULL) ==
-               PLATFORM_PROCESS_WAIT_EXITED && terminated;
-}
-
-static void process_capture_reap(struct platform_process *process,
-                                 bool exited)
-{
-    if (!exited) (void)platform_process_terminate(process, 125u);
-    (void)platform_process_wait(process, 5000u, NULL);
+    uint32_t code = result->timed_out ? 124u : 125u;
+    bool drained = platform_process_close_windows_job(process, code, &result->job);
+    bool exited = platform_process_wait(process, 5000u, NULL) ==
+        PLATFORM_PROCESS_WAIT_EXITED;
     platform_process_close(process);
+    return drained && exited;
 }
 
 #if defined(ZCL_TESTING)
@@ -751,15 +831,11 @@ static bool process_capture_drain(HANDLE read_handle, char *out,
                                   unsigned char *tail, size_t *tail_used, uint64_t *total,
                                   bool strict)
 {
-    for (;;) {
-        DWORD available = 0;
-        if (!process_capture_final_peek(read_handle, &available, strict))
-            return !strict || GetLastError() == ERROR_BROKEN_PIPE;
-        if (available == 0) return true;
-        DWORD received = 0;
-        if (!process_pipe_read(read_handle, out, out_size, used, available,
-                               &received, result, tail, tail_used, total)) return false;
-    }
+    DWORD available = 0;
+    if (!process_capture_final_peek(read_handle, &available, strict))
+        return !strict || GetLastError() == ERROR_BROKEN_PIPE;
+    return process_capture_read_available(read_handle, out, out_size, used,
+                                          &available, result, tail, tail_used, total);
 }
 
 struct process_capture_context {
@@ -769,7 +845,7 @@ struct process_capture_context {
     struct platform_process_evidence *evidence;
     char *out, ignored[1];
     size_t out_size, used, ignored_used;
-    bool pipe_closed, error_closed, exited, containment_stopped;
+    bool pipe_closed, error_closed, containment_stopped;
 };
 
 static bool process_capture_start(struct process_capture_context *c,
@@ -786,10 +862,7 @@ static bool process_capture_start(struct process_capture_context *c,
                                                     (HANDLE)stdin_native, error_write);
     CloseHandle(write_handle);
     if (error_write) CloseHandle(error_write);
-    if (!started) {
-        CloseHandle(c->read_handle);
-        if (c->error_read) CloseHandle(c->error_read);
-    }
+    if (!started) process_capture_close_readers(c->read_handle, c->error_read);
     return started;
 }
 
@@ -820,40 +893,60 @@ static bool process_capture_loop(struct process_capture_context *c, uint32_t tim
         enum platform_process_wait_result waited = platform_process_wait(&c->process, 0, &exit_code);
         if (waited == PLATFORM_PROCESS_WAIT_FAILED) return false;
         if (waited == PLATFORM_PROCESS_WAIT_EXITED) {
-            c->exited = true; c->result->exit_code = exit_code;
+            c->result->exit_code = exit_code;
             process_capture_stop_containment(&c->process, exit_code, &c->containment_stopped);
             if (available == 0 && c->pipe_closed && c->error_closed) return true;
         }
         if (GetTickCount64() - began >= timeout_ms) {
-            bool ok = process_capture_expire(&c->process, c->result);
-            c->exited = true; return ok;
+            c->result->timed_out = true;
+            c->result->exit_code = 124u;
+            return true;
         }
         if (available == 0 && error_available == 0) Sleep(1u);
     }
 }
 
+/* ActiveProcesses can reach zero before Windows releases all pipe writers. */
+static bool process_capture_settle_pipes(struct process_capture_context *c)
+{
+    ULONGLONG began = GetTickCount64();
+    for (;;) {
+        if (c->pipe_closed && c->error_closed) return true;
+        DWORD out_available, err_available;
+        if (!process_capture_available(c, &out_available, &err_available)) return false;
+        if (c->pipe_closed && c->error_closed) return true;
+        if (GetTickCount64() - began >= 5000u) return false;
+        Sleep(5u);
+    }
+}
+
+static bool process_capture_finish_evidence(struct process_capture_context *c, bool ok)
+{
+    struct platform_process_evidence *e = c->evidence;
+    bool drained = process_capture_drain(c->error_read, c->ignored, sizeof(c->ignored),
+        &c->ignored_used, &c->ignored_result, e->stderr_tail, &e->stderr_len,
+        &e->stderr_observed, true);
+    DWORD remaining = 0;
+    bool stdout_ok = process_capture_peek(c->read_handle, &c->pipe_closed, &remaining);
+    bool stdout_complete = c->pipe_closed && remaining == 0;
+    bool stderr_ok = process_capture_peek(c->error_read, &c->error_closed, &remaining);
+    ok = ok && drained && stdout_ok && stderr_ok;
+    e->stdout_complete = ok && stdout_complete;
+    e->stderr_complete = ok && c->error_closed && remaining == 0;
+    return ok;
+}
+
 static bool process_capture_finish(struct process_capture_context *c, bool ok)
 {
     struct platform_process_evidence *e = c->evidence;
-    process_capture_reap(&c->process, c->exited);
+    ok = process_capture_reap(&c->process, c->result) && ok;
+    if (ok) ok = process_capture_settle_pipes(c);
     ok = process_capture_drain(c->read_handle, c->out, c->out_size, &c->used, c->result,
                                e ? e->stdout_tail : NULL, e ? &e->stdout_len : NULL,
                                e ? &e->stdout_observed : NULL, e != NULL) && ok;
-    if (e) {
-        ok = process_capture_drain(c->error_read, c->ignored, sizeof(c->ignored), &c->ignored_used,
-                                   &c->ignored_result, e->stderr_tail, &e->stderr_len,
-                                   &e->stderr_observed, true) && ok;
-        DWORD remaining = 0;
-        bool stdout_ok = process_capture_peek(c->read_handle, &c->pipe_closed, &remaining);
-        e->stdout_complete = stdout_ok && c->pipe_closed && remaining == 0;
-        bool stderr_ok = process_capture_peek(c->error_read, &c->error_closed, &remaining);
-        e->stderr_complete = stderr_ok && c->error_closed && remaining == 0;
-        ok = stdout_ok && stderr_ok && ok;
-        if (!ok) { e->stdout_complete = false; e->stderr_complete = false; }
-    }
+    if (e) ok = process_capture_finish_evidence(c, ok);
     c->out[c->used] = 0;
-    CloseHandle(c->read_handle);
-    if (c->error_read) CloseHandle(c->error_read);
+    process_capture_close_readers(c->read_handle, c->error_read);
     return ok;
 }
 #endif

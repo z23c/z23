@@ -31,10 +31,20 @@ struct platform_process_options {
     size_t inherited_count;
 };
 
+/* Final Windows Job Object totals, including terminated descendants.
+ * valid requires a drained job and both accounting queries to succeed. */
+struct platform_process_job_accounting {
+    bool valid;
+    int64_t cpu_user_us, cpu_kernel_us;
+    uint64_t read_bytes, write_bytes, other_bytes;
+    uint64_t peak_memory_bytes; /* PeakJobMemoryUsed, in bytes. */
+};
+
 struct platform_process_capture_result {
     uint32_t exit_code;
     bool timed_out;
     bool output_truncated;
+    struct platform_process_job_accounting job;
 };
 
 #define PLATFORM_PROCESS_EVIDENCE_TAIL 512u
@@ -66,6 +76,13 @@ bool platform_process_start_hidden(struct platform_process *process,
 bool platform_process_start_windows_capture(
     struct platform_process *process, const struct platform_process_options *options,
     uintptr_t *output, uintptr_t *error, bool merge);
+/* Stop any live members, wait up to five seconds for the Job to empty, and
+ * close its handle even if the drain fails. Optionally collect accounting.
+ * The direct process handle stays open for exit observation. The return
+ * value reports drain/close success. Accounting has its own validity flag. */
+bool platform_process_close_windows_job(
+    struct platform_process *process, uint32_t exit_code,
+    struct platform_process_job_accounting *accounting);
 #endif
 /* Run one operator-approved host tool and capture stdout only. The executable
  * must be an absolute, trusted host path supplied in options->image; this is
@@ -88,6 +105,7 @@ bool platform_process_capture_evidence(
     struct platform_process_evidence *evidence);
 #if defined(_WIN32) && defined(ZCL_TESTING)
 void platform_process_capture_test_final_error(uint32_t error);
+void platform_process_test_after_create(void (*hook)(uint32_t pid));
 #endif
 
 /* Trusted Windows host-test capture with a private file as stdin. This is not
@@ -115,8 +133,8 @@ bool platform_process_terminate(struct platform_process *process,
  * On Windows the child retains the Job Object, so its descendants are reaped
  * when the persistent child exits. */
 bool platform_process_detach(struct platform_process *process);
-/* Closing an owned Windows process also closes its kill-on-close Job Object,
- * so descendants cannot outlive the bounded caller. */
+/* Closing an owned Windows process also stops, drains and closes its
+ * kill-on-close Job Object. */
 void platform_process_close(struct platform_process *process);
 
 #endif

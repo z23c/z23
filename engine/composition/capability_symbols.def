@@ -1653,6 +1653,8 @@ ZCL_CAPABILITY_SYMBOL("QueryFullProcessImageNameA", CAP_PROCESS,
     "Inspects the executable identity behind a process handle.")
 ZCL_CAPABILITY_SYMBOL("QueryFullProcessImageNameW", CAP_PROCESS,
     "Inspects the executable identity behind a process handle.")
+ZCL_CAPABILITY_SYMBOL("QueryInformationJobObject", CAP_PROCESS,
+    "Observes job membership counts, resource limits and accounting.")
 ZCL_CAPABILITY_SYMBOL("ResumeThread", CAP_PROCESS,
     "Changes execution of a thread handle.")
 ZCL_CAPABILITY_SYMBOL("SetHandleInformation", CAP_PROCESS,

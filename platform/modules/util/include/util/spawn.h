@@ -245,9 +245,9 @@ int zcl_spawn_capture_cancelable_fd(
     int timeout_ms, zcl_spawn_cancel_fn should_cancel, void *cancel_ctx,
     bool *cancelled);
 
-/* What this host's kernel accounted to one captured child. Nothing here is
- * parsed from the child's output. `launched` is set once fork() succeeds.
- * Usage comes from wait4() on that exact child: its own CPU plus every
+/* What this host's kernel accounted to one captured child. All fields come
+ * from the kernel. On POSIX, `launched` is set once fork() succeeds and
+ * usage comes from wait4() on that child: its own CPU plus every
  * descendant it reaped. On Linux the byte counters are read from
  * /proc/<pid>/io while the exited child is still an unreaped zombie
  * (waitid WNOWAIT), so they cover the same reaped descendants. `reaped`
@@ -263,18 +263,24 @@ struct zcl_spawn_measure {
     int64_t wall_us;             /* fork() to reap, host monotonic clock */
     int64_t cpu_user_us;
     int64_t cpu_system_us;
-    int64_t max_rss_kib;
+    int64_t max_rss_kib;         /* POSIX maximum resident set. */
     int64_t in_blocks;           /* ru_inblock: block-layer reads */
     int64_t out_blocks;          /* ru_oublock: block-layer writes */
     uint64_t read_bytes;         /* rchar: bytes through read-like calls */
     uint64_t write_bytes;        /* wchar: bytes through write-like calls */
     uint64_t storage_read_bytes; /* read_bytes: fetched from storage */
     uint64_t storage_write_bytes;/* write_bytes: sent toward storage */
+    bool job_accounting_valid;  /* Windows: final whole-tree CPU and Job fields below. */
+    uint64_t job_read_bytes, job_write_bytes, job_other_bytes;
+    uint64_t job_peak_memory_bytes; /* Windows PeakJobMemoryUsed, in bytes. */
 };
 
 /* zcl_spawn_capture_cancelable() with host accounting. `measure` may be
  * NULL; when present it is always initialized. Windows records launch,
- * observed exit, PID, elapsed time and CPU time of the direct child. */
+ * observed exit, PID and elapsed time. With job_accounting_valid set,
+ * cpu_user_us and cpu_system_us cover the whole Job in microseconds,
+ * including exited descendants. The Windows Job fields describe transfer
+ * bytes and peak Job memory, independently of the POSIX usage fields. */
 int zcl_spawn_capture_cancelable_measured(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled,

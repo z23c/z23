@@ -167,7 +167,7 @@ static bool spawn_windows_read(struct spawn_windows_capture *c,
     DWORD available = 0;
     if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
         if (GetLastError() != ERROR_BROKEN_PIPE) return false;
-        stream->eof = notify;
+        stream->eof = true;
         return true;
     }
     if (!available) return true;
@@ -177,7 +177,7 @@ static bool spawn_windows_read(struct spawn_windows_capture *c,
     if (!ReadFile(pipe, chunk, want, &n, NULL) &&
         GetLastError() != ERROR_BROKEN_PIPE) return false;
     if (!n) {
-        stream->eof = notify;
+        stream->eof = true;
         return true;
     }
     spawn_windows_keep(c, stream, chunk, n, notify);
@@ -223,35 +223,44 @@ static bool spawn_windows_drain(struct spawn_windows_capture *c, int timeout_ms)
     }
 }
 
-/* Preserve queued partial text after an abort. The observation describes
- * the original capture, so EOF induced by termination is not recorded. */
+/* Preserve queued bytes after an abort. Windows can retire the Job's
+ * last member before releasing its pipe writers. Wait for EOF within the
+ * cleanup budget and retain the original capture's EOF flags. */
 static bool spawn_windows_pending(struct spawn_windows_capture *c)
 {
-    bool progress;
-    do {
-        progress = false;
-        if (!spawn_windows_read(c, &c->output, false, &progress) ||
-            !spawn_windows_read(c, &c->error, false, &progress)) return false;
-    } while (progress);
-    return true;
+    bool stdout_eof = c->output.eof, stderr_eof = c->error.eof;
+    ULONGLONG began = GetTickCount64();
+    bool ok = true;
+    while (!spawn_windows_drained(c)) {
+        bool progress = false;
+        ok = spawn_windows_read(c, &c->output, false, &progress) &&
+             spawn_windows_read(c, &c->error, false, &progress);
+        if (!ok || spawn_windows_drained(c)) break;
+        if (GetTickCount64() - began >= SPAWN_REAP_MS) {
+            ok = false;
+            break;
+        }
+        if (!progress) Sleep(SPAWN_POLL_MS);
+    }
+    c->output.eof = stdout_eof;
+    c->error.eof = stderr_eof;
+    return ok;
 }
 
-static int64_t spawn_windows_cpu_us(FILETIME t)
-{
-    return (int64_t)(((uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) / 10);
-}
-
-static void spawn_windows_measure(struct spawn_windows_capture *c)
+static void spawn_windows_measure(const struct spawn_windows_capture *c,
+                                  const struct platform_process_job_accounting *job)
 {
     struct zcl_spawn_measure *m = c->opts->measure;
     if (!m) return;
     m->wall_us = (int64_t)(GetTickCount64() - c->started) * 1000;
     m->reaped = c->exited;
-    FILETIME created, exited, kernel, user;
-    if (c->exited && GetProcessTimes((HANDLE)c->process.native, &created, &exited, &kernel, &user)) {
-        m->cpu_user_us = spawn_windows_cpu_us(user);
-        m->cpu_system_us = spawn_windows_cpu_us(kernel);
-    }
+    m->job_accounting_valid = job->valid;
+    m->cpu_user_us = job->cpu_user_us;
+    m->cpu_system_us = job->cpu_kernel_us;
+    m->job_read_bytes = job->read_bytes;
+    m->job_write_bytes = job->write_bytes;
+    m->job_other_bytes = job->other_bytes;
+    m->job_peak_memory_bytes = job->peak_memory_bytes;
 }
 
 static void spawn_windows_evidence(const struct spawn_windows_capture *c, bool ok, int status)
@@ -291,11 +300,14 @@ static int spawn_windows_result(struct spawn_windows_capture *c, bool ok)
 
 static bool spawn_windows_stop(struct spawn_windows_capture *c, bool ok)
 {
-    bool stopped = platform_process_terminate(&c->process, SPAWN_KILLED_STATUS);
+    struct platform_process_job_accounting job;
+    bool stopped = platform_process_close_windows_job(
+        &c->process, SPAWN_KILLED_STATUS, c->opts->measure ? &job : NULL);
     bool reaped = spawn_windows_wait(c, SPAWN_REAP_MS);
-    if (!stopped || !reaped || !c->exited) return false;
-    if (ok && !c->opts->exact && (c->timed_out || c->cancelled))
-        return spawn_windows_pending(c);
+    ok = stopped && reaped && c->exited && ok;
+    if (ok && (c->timed_out || c->cancelled))
+        ok = spawn_windows_pending(c);
+    spawn_windows_measure(c, &job);
     return ok;
 }
 
@@ -322,7 +334,6 @@ int zcl_spawn_windows_capture(const char *const argv[], void *buf, size_t cap,
     bool ok = spawn_windows_drain(&c, timeout_ms);
     if (o->on_end) o->on_end(o->observe_ctx);
     ok = spawn_windows_stop(&c, ok);
-    spawn_windows_measure(&c);
     platform_process_close(&c.process);
     CloseHandle((HANDLE)c.output.handle);
     if (c.error.handle) CloseHandle((HANDLE)c.error.handle);
