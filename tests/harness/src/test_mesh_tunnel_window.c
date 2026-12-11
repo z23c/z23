@@ -1212,6 +1212,7 @@ static int tunnel_live_drain_revocation(struct tunnel_test_wire *wire, const cha
         ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
         ASSERT(tunnel_budget_matches(TUNNEL_TEST_SEEDED_WINDOW, 1));
         ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(mesh_tcp_poll_test_uses_poll());
         ASSERT(mesh_tunnel_relay_test_stopped());
         while (!mesh_tcp_poll_test_wait_armed() && platform_time_monotonic_ms() < armed_by)
             platform_sleep_ms(1); /* real-clock: rendezvous with the live socket wait. */

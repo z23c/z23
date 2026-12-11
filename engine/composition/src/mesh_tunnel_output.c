@@ -368,12 +368,20 @@ static void tunnel_shrink_receive(struct mesh_tunnel_session *s, uint32_t capaci
         LOG_ERROR("net.mesh_tunnel", "receive backing shrank but lease release failed");
 }
 
+/* The stream owns this allocation through service_state. Only the pinned
+ * local reader uses the hint, including while the stream lock is dropped. */
+struct tunnel_stream_state {
+    struct mesh_tunnel_session session;
+    struct mesh_peer_hint hint;
+    bool idle_reclaim;
+};
+
 /* Detached sessions retain their reservation against the total tunnel limit. */
 struct mesh_tunnel_session *mesh_tunnel_session_alloc(void)
 {
     struct mesh_tunnel_session *s = NULL;
     if (atomic_fetch_add(&g_sessions, 1) < MESH_STREAM_TABLE_MAX)
-        s = zcl_calloc(1, sizeof(*s), "mesh_tunnel_session");
+        s = zcl_calloc(1, sizeof(struct tunnel_stream_state), "mesh_tunnel_session");
     if (!s)
         atomic_fetch_sub(&g_sessions, 1);
     return s;
@@ -449,15 +457,18 @@ static enum mesh_stream_send_state tunnel_read_local(
     uint32_t allowance)
 {
     platform_socket_t sock = s->sock;
+    struct tunnel_stream_state *state = (struct tunnel_stream_state *)s;
+    struct mesh_peer_hint hint = state->hint;
     mesh_stream_io_unlock();
     struct noise_transport_snapshot snap;
-    struct p2p_node *peer = mesh_stream_find_peer(nm, st, &snap);
+    struct p2p_node *peer = mesh_stream_find_hinted(nm, st, &hint, &snap);
     static _Thread_local uint8_t read_buffer[MESH_TUNNEL_READ_CHUNK];
     size_t take = allowance < sizeof(read_buffer) ? allowance : sizeof(read_buffer);
     bool found = peer != NULL;
     struct tunnel_read_result read = tunnel_pull(peer, sock, read_buffer, take);
     int n = read.bytes;
     mesh_stream_io_relock();
+    state->hint = hint;
     bool sent = n > 0 && mesh_stream_send_to_peer_locked(st, peer, &snap,
                                                          read_buffer, (size_t)n);
     if (peer) {
@@ -698,6 +709,7 @@ static void tunnel_sample_delivery(const struct mesh_stream *st,
 static void tunnel_idle_target(struct mesh_tunnel_session *s, int64_t now)
 {
     if (s->last_progress_ns > 0 && now - s->last_progress_ns >= TUNNEL_IDLE_NS) {
+        ((struct tunnel_stream_state *)s)->idle_reclaim = s->receive_capacity > MESH_TUNNEL_WINDOW;
         if (s->target_bytes > MESH_TUNNEL_WINDOW)
             s->target_bytes = MESH_TUNNEL_WINDOW;
         s->rate_Bps = 0;
@@ -705,26 +717,43 @@ static void tunnel_idle_target(struct mesh_tunnel_session *s, int64_t now)
     }
 }
 
-static void tunnel_flush_available_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
-                                          bool flush_remainder)
+/* Keep slack during active delivery. After idle or under pressure, wait
+ * for outstanding credit to drain to target before reclaiming small drops. */
+static void tunnel_resize_receive(const struct mesh_stream *st, struct mesh_tunnel_session *s,
+                                  uint32_t committed, bool pressure)
 {
-    if (flush_remainder) {
-        tunnel_idle_target(s, clock_now_monotonic_ns());
-        uint32_t cap = tunnel_window_cap(st, s);
-        if (s->target_bytes > cap)
-            s->target_bytes = cap;
-    }
-    uint32_t committed = s->pending_len + st->recv_credit;
+    struct tunnel_stream_state *state = (struct tunnel_stream_state *)s;
     uint32_t target = s->target_bytes;
+    if (target > MESH_TUNNEL_WINDOW)
+        state->idle_reclaim = false;
     uint32_t needed = committed > target ? committed : target;
     if (needed < MESH_TUNNEL_WINDOW)
         needed = MESH_TUNNEL_WINDOW;
     if (needed > s->receive_capacity) {
         tunnel_grow_receive(st, s, needed);
     } else if (needed < s->receive_capacity &&
-               (needed == target || needed <= s->receive_capacity / 2u)) {
+               (needed <= s->receive_capacity / 2u ||
+                ((pressure || state->idle_reclaim) && needed == target))) {
         tunnel_shrink_receive(s, needed);
+        if (s->receive_capacity == MESH_TUNNEL_WINDOW)
+            state->idle_reclaim = false;
     }
+}
+
+static void tunnel_flush_available_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                                          bool flush_remainder)
+{
+    bool pressure = false;
+    if (flush_remainder) {
+        tunnel_idle_target(s, clock_now_monotonic_ns());
+        uint32_t cap = tunnel_window_cap(st, s);
+        pressure = cap < s->receive_capacity;
+        if (s->target_bytes > cap)
+            s->target_bytes = cap;
+    }
+    uint32_t committed = s->pending_len + st->recv_credit;
+    tunnel_resize_receive(st, s, committed, pressure);
+    uint32_t target = s->target_bytes;
     uint32_t backed = target < s->receive_capacity ? target : s->receive_capacity;
     if (committed >= backed)
         return;

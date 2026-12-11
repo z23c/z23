@@ -14,6 +14,7 @@
 
 #include <limits.h>
 #ifdef ZCL_TESTING
+#include "mesh_stream_internal.h"
 #include <stdatomic.h>
 static atomic_bool g_test_wait_armed;
 #endif
@@ -310,7 +311,8 @@ bool mesh_tcp_poll_start(const struct mesh_tcp_poll_ops *ops)
         return false;
     }
     g_stopping = false;
-    g_events = zcl_socket_events_create(MESH_TCP_POLL_CAP, false);
+    /* Snapshot registrations live for one wait. Keep add/remove in userspace. */
+    g_events = zcl_socket_events_create(MESH_TCP_POLL_CAP, true);
     bool ok = g_events != NULL;
     if (ok) {
         // thread-supervision-ok:single readiness worker stopped by the event wake and joined before service teardown
@@ -364,6 +366,15 @@ bool mesh_tcp_poll_stop(void)
 }
 
 #ifdef ZCL_TESTING
+bool mesh_tcp_poll_test_uses_poll(void)
+{
+    poll_lock();
+    bool ok = g_events && (zcl_socket_events_backend(g_events) == ZCL_SOCKET_EVENTS_POLL ||
+                           zcl_socket_events_backend(g_events) == ZCL_SOCKET_EVENTS_WSAPOLL);
+    poll_unlock();
+    return ok;
+}
+
 bool mesh_tcp_poll_test_wait_armed(void)
 {
     return atomic_load(&g_test_wait_armed);
@@ -379,7 +390,7 @@ bool mesh_tcp_poll_test_stopped(void)
 
 void mesh_tcp_poll_test_turn(const struct mesh_tcp_poll_ops *ops)
 {
-    zcl_socket_events *events = zcl_socket_events_create(MESH_TCP_POLL_CAP, false);
+    zcl_socket_events *events = zcl_socket_events_create(MESH_TCP_POLL_CAP, true);
     if (!events)
         return;
     (void)poll_turn(ops, 0, events, true);

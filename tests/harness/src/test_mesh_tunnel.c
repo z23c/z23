@@ -1,6 +1,117 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
 #include "test/mesh_tunnel_fixture.h"
 
+static bool tunnel_hint_matches(struct net_manager *nm, const struct mesh_stream *st,
+                                struct mesh_peer_hint *hint, struct p2p_node *expected)
+{
+    struct noise_transport_snapshot snap;
+    struct p2p_node *peer = mesh_stream_find_hinted(nm, st, hint, &snap);
+    bool ok = peer == expected && (!peer || stream_binds_session(st, &snap));
+    if (peer)
+        mesh_stream_drop_peer(nm, peer);
+    return ok;
+}
+
+static int tunnel_hint_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct net_manager *nm = wire->mp->net_mgr;
+    struct mesh_stream st = {0};
+    struct mesh_peer_hint hint = {0};
+    struct noise_transport_snapshot snap;
+    TEST("mesh tunnel: cached slot follows table moves but never changes Noise binding") {
+        ASSERT(p2p_node_noise_snapshot(wire->a, &snap));
+        memcpy(st.peer_static, snap.remote_static, 32);
+        memcpy(st.transcript_hash, snap.transcript_hash, 32);
+        st.connection_generation = snap.connection_generation;
+        size_t hits = mesh_stream_test_hint_hits();
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        ASSERT_EQ(hint.node_id, wire->a->id);
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        ASSERT_EQ(mesh_stream_test_hint_hits(), hits + 1u);
+        nm->nodes[0] = wire->b;
+        nm->nodes[1] = wire->a;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        ASSERT_EQ(hint.slot_plus_one, 2u);
+        ASSERT_EQ(mesh_stream_test_hint_hits(), hits + 1u);
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        ASSERT_EQ(mesh_stream_test_hint_hits(), hits + 2u);
+        st.connection_generation++;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, NULL));
+        ASSERT_EQ(hint.slot_plus_one, 0u);
+        st.connection_generation--;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        st.transcript_hash[0] ^= 1;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, NULL));
+        st.transcript_hash[0] ^= 1;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->a));
+        st.peer_static[0] ^= 1;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, NULL));
+        ASSERT(p2p_node_noise_snapshot(wire->b, &snap));
+        memcpy(st.peer_static, snap.remote_static, 32);
+        memcpy(st.transcript_hash, snap.transcript_hash, 32);
+        st.connection_generation = snap.connection_generation;
+        ASSERT(tunnel_hint_matches(nm, &st, &hint, wire->b));
+        ASSERT_EQ(hint.node_id, wire->b->id);
+        PASS();
+    }
+_test_next:
+    nm->nodes[0] = wire->a;
+    nm->nodes[1] = wire->b;
+    return failures;
+}
+
+static int tunnel_ring_hysteresis_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct mesh_tunnel_session *s = mesh_tunnel_session_alloc();
+    struct mesh_receive_ring other = {0};
+    struct mesh_stream st = {.negotiated_features = MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M};
+    const uint32_t unit = MESH_TUNNEL_WINDOW;
+    memcpy(st.peer_static, wire->f->resp_noise_pub, 32);
+    TEST("mesh tunnel: small target changes retain backing until pressure or a material drop") {
+        ASSERT(s);
+        ASSERT(mesh_tunnel_test_budget_limit(6u * unit));
+        ASSERT(mesh_tunnel_reserve_initial(s, st.peer_static, MESH_BUFFER_TIER_PAIRED, 4u * unit));
+        for (unsigned i = 0; i < 64; ++i) {
+            st.recv_credit = s->target_bytes = (3u + i % 2u) * unit;
+            mesh_tunnel_flush_credit(&st, s, false);
+            ASSERT_EQ(s->receive_capacity, 4u * unit);
+            ASSERT_EQ(st.recv_credit, s->target_bytes);
+            ASSERT(tunnel_budget_matches(4u * unit, 1));
+        }
+        ASSERT(mesh_receive_ring_reserve(&other, st.peer_static,
+                                        MESH_BUFFER_TIER_PAIRED, unit, unit));
+        st.recv_credit = 3u * unit;
+        mesh_tunnel_flush_credit(&st, s, true);
+        ASSERT_EQ(s->receive_capacity, 3u * unit);
+        ASSERT(tunnel_budget_matches(4u * unit, 2));
+        mesh_receive_ring_clear(&other);
+        st.recv_credit = s->target_bytes = 3u * unit / 2u;
+        mesh_tunnel_flush_credit(&st, s, false);
+        ASSERT_EQ(s->receive_capacity, 3u * unit / 2u);
+        ASSERT(tunnel_budget_matches(s->receive_capacity, 1));
+        st.recv_credit = s->target_bytes = unit;
+        mesh_tunnel_flush_credit(&st, s, false);
+        ASSERT_EQ(s->receive_capacity, 3u * unit / 2u);
+        atomic_store(&g_tunnel_relay_credit_us, INT64_C(4000000));
+        platform_clock_set_source(&g_tunnel_relay_credit_clock);
+        s->last_progress_ns = INT64_C(1000000000);
+        mesh_tunnel_flush_credit(&st, s, true);
+        ASSERT_EQ(s->receive_capacity, unit);
+        ASSERT(tunnel_budget_matches(unit, 1));
+        PASS();
+    }
+_test_next:
+    platform_clock_clear_source();
+    mesh_receive_ring_clear(&other);
+    if (s)
+        mesh_tunnel_session_free(s);
+    if (!mesh_tunnel_test_budget_limit(MESH_BUFFER_BUDGET_BULK_DEFAULT))
+        failures++;
+    return failures;
+}
+
 int test_mesh_tunnel(void)
 {
     extern int mesh_tunnel_schema_cases(void);
@@ -332,6 +443,7 @@ int test_mesh_tunnel(void)
     }
 
     failures += tunnel_deny_live_case(&wire, peer_b);
+    failures += tunnel_hint_case(&wire);
     failures += tunnel_health_flow_case(&wire, peer_b);
     failures += tunnel_health_inbound_case(&wire, peer_b);
     failures += tunnel_health_refused_case(&wire, peer_b);
@@ -384,6 +496,7 @@ int test_mesh_tunnel(void)
     failures += tunnel_sink_inline_revocation_case(&wire, peer_b, false);
     failures += tunnel_sink_inline_revocation_case(&wire, peer_b, true);
     failures += tunnel_seed_peer_pressure_case(&wire);
+    failures += tunnel_ring_hysteresis_case(&wire);
     failures += tunnel_growth_case(&wire, true);
     failures += tunnel_growth_case(&wire, false);
     failures += tunnel_record_boundary_case(&f);

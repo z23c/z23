@@ -167,6 +167,7 @@ int tunnel_readiness_worker_case(struct tunnel_test_wire *wire,
         wire->b->send_head = wire->b->send_tail = NULL;
 
         ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(mesh_tcp_poll_test_uses_poll());
         uint64_t listener_id = 0;
         uint16_t listener_port = 0;
         ASSERT_EQ(mesh_tunnel_listen(listen_peer, 22, 0, &listener_id,
@@ -195,6 +196,7 @@ int tunnel_readiness_worker_case(struct tunnel_test_wire *wire,
         ASSERT_EQ(listeners, (size_t)0);
         ASSERT(mesh_tcp_poll_test_stopped());
         ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(mesh_tcp_poll_test_uses_poll());
         mesh_tunnel_shutdown();
         ASSERT(mesh_tcp_poll_test_stopped());
         PASS();
@@ -355,6 +357,7 @@ int tunnel_stalled_drain_case(struct tunnel_test_wire *wire, bool shutdown)
         int size = 0;
         ASSERT_EQ(platform_socket_get_send_buffer(c.attached, &size), 0);
         ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(mesh_tcp_poll_test_uses_poll());
         if (shutdown) {
             int64_t started = platform_time_monotonic_ms();
             mesh_tunnel_shutdown();

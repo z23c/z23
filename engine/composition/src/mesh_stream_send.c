@@ -173,3 +173,41 @@ void mesh_stream_drop_peer(struct net_manager *nm, struct p2p_node *peer)
     p2p_node_release(peer);
     zcl_mutex_unlock(&nm->cs_nodes);
 }
+
+#ifdef ZCL_TESTING
+static _Thread_local size_t g_hint_hits;
+size_t mesh_stream_test_hint_hits(void) { return g_hint_hits; }
+#endif
+
+struct p2p_node *mesh_stream_find_hinted(struct net_manager *nm, const struct mesh_stream *st,
+                                         struct mesh_peer_hint *hint,
+                                         struct noise_transport_snapshot *snap)
+{
+    struct p2p_node *peer = boot_mesh_capture_hint(nm, hint);
+    if (peer) {
+        if (p2p_node_noise_snapshot(peer, snap) && stream_binds_session(st, snap)) {
+#ifdef ZCL_TESTING
+            g_hint_hits++;
+#endif
+            return peer;
+        }
+        mesh_stream_drop_peer(nm, peer);
+    }
+
+    /* Reordering or reconnect can invalidate either half of the hint.
+     * Only the original bound session may repopulate it. */
+    hint->slot_plus_one = 0;
+    peer = mesh_stream_find_peer(nm, st, snap);
+    if (peer) {
+        zcl_mutex_lock(&nm->cs_nodes);
+        for (size_t i = 0; i < nm->num_nodes; ++i) {
+            if (nm->nodes[i] == peer) {
+                hint->node_id = peer->id;
+                hint->slot_plus_one = i + 1u;
+                break;
+            }
+        }
+        zcl_mutex_unlock(&nm->cs_nodes);
+    }
+    return peer;
+}

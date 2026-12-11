@@ -13,6 +13,22 @@ struct db_mesh_pairing;
 struct msg_processor;
 struct net_manager;
 
+/* A table position is only a hint. Never retain an unreferenced node. */
+struct mesh_peer_hint {
+    size_t slot_plus_one;
+    int32_t node_id;
+};
+
+struct p2p_node *boot_mesh_capture_hint(struct net_manager *nm,
+                                        const struct mesh_peer_hint *hint);
+struct p2p_node *mesh_stream_find_hinted(struct net_manager *nm, const struct mesh_stream *st,
+                                         struct mesh_peer_hint *hint,
+                                         struct noise_transport_snapshot *snap);
+#ifdef ZCL_TESTING
+size_t mesh_stream_test_hint_hits(void);
+bool mesh_tcp_poll_test_uses_poll(void);
+#endif
+
 struct stream_data_authority {
     const _Atomic bool *ended;
     const struct mesh_stream_service *service;

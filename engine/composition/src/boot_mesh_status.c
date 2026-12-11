@@ -12,6 +12,7 @@
 #include "config/boot_mesh_status_compute.h"
 #include "boot_mesh_invite_private.h"
 #include "boot_mesh_status_internal.h"
+#include "mesh_stream_internal.h"
 
 #include "config/boot_internal.h"
 #include "config/boot_zcode_dht.h"
@@ -513,6 +514,22 @@ static void mesh_observe_release(struct net_manager *nm,
 static struct p2p_node *mesh_find_session(
     struct net_manager *nm, const struct mesh_session_want *want,
     struct noise_transport_snapshot *session_out);
+
+struct p2p_node *boot_mesh_capture_hint(struct net_manager *nm,
+                                        const struct mesh_peer_hint *hint)
+{
+    if (!hint->slot_plus_one)
+        return NULL;
+    zcl_mutex_lock(&nm->cs_nodes);
+    size_t slot = hint->slot_plus_one - 1u;
+    struct p2p_node *peer = slot < nm->num_nodes ? nm->nodes[slot] : NULL;
+    if (peer && peer->id == hint->node_id && boot_zcode_dht_peer_ready(peer))
+        p2p_node_add_ref(peer);
+    else
+        peer = NULL;
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return peer;
+}
 
 static size_t mesh_capture_ready(struct net_manager *nm, struct p2p_node **candidates,
                                  int transport)
