@@ -190,11 +190,16 @@ static void probe_audio_opus(struct media_hw_probe *probe)
         .mSampleRate = 48000, .mFormatID = kAudioFormatOpus,
         .mFramesPerPacket = 960, .mChannelsPerFrame = 2
     };
+#ifdef kAppleSoftwareAudioCodecManufacturer
+    const uint32_t manufacturer = kAppleSoftwareAudioCodecManufacturer;
+#else
+    const uint32_t manufacturer = ((uint32_t)0x6170706cu); /* 'appl' */
+#endif
     for (enum media_direction dir = MEDIA_DIR_ENCODE; dir <= MEDIA_DIR_DECODE; ++dir) {
         bool encode = dir == MEDIA_DIR_ENCODE;
         const AudioClassDescription software = {
             encode ? kAudioEncoderComponentType : kAudioDecoderComponentType,
-            kAudioFormatOpus, kAppleSoftwareAudioCodecManufacturer
+            kAudioFormatOpus, manufacturer
         };
         AudioConverterRef converter = NULL;
         OSStatus status = AudioConverterNewSpecific(encode ? &pcm : &opus,
