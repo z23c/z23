@@ -459,10 +459,21 @@ static int test_rnp_pass(const char *root)
     return failures;
 }
 
-static int test_rnp_locale_source_order(void)
+static int rnp_node_sources(char *out, size_t cap, int mutation, const char *inputs)
+{
+    /* Only query the ordered inventory. Never build with a fixture record. */
+    char record[160];
+    int n = snprintf(record, sizeof record, "BUILD_SOURCE_RECORD=%064d 1 %064d", 1, mutation);
+    if (n < 0 || (size_t)n >= sizeof record)
+        return -1;
+    return rnp_run(".", (const char *const[]){
+        "make", "-s", "print-node-c23-srcs", record, inputs, NULL}, out, cap);
+}
+
+static int test_rnp_source_order(const char *root)
 {
     int failures = 0;
-    static char c_sources[262144], utf8_sources[262144];
+    static char c_sources[262144], other[262144];
     char cwd[PATH_MAX], locale[64];
     TEST("node source order is independent of locale") {
         ASSERT(getcwd(cwd, sizeof cwd) != NULL);
@@ -477,10 +488,26 @@ static int test_rnp_locale_source_order(void)
             c_sources, sizeof c_sources), 0);
         ASSERT_EQ(rnp_run(cwd, (const char *const[]){
             "env", "LC_ALL=en_US.UTF-8", "make", "-s", "print-node-c23-srcs", NULL},
-            utf8_sources, sizeof utf8_sources), 0);
+            other, sizeof other), 0);
         ASSERT(strstr(c_sources, "engine/models/src/database.c\n") != NULL);
         ASSERT(strstr(c_sources, "tools/mind/") != NULL);
-        ASSERT(strcmp(c_sources, utf8_sources) == 0);
+        ASSERT(strcmp(c_sources, other) == 0);
+        PASS();
+    }
+    TEST("Ironwood release source follows input bytes across mutation records") {
+        char input[PATH_MAX];
+        const char prefix[] = "IRONWOOD_PARAMS_INPUTS=";
+        int n = snprintf(input, sizeof input, "%s%s/params.bin", prefix, root);
+        ASSERT(n > 0 && (size_t)n < sizeof input);
+        const char *path = input + strlen(prefix);
+        ASSERT_EQ(rnp_put(path, "a"), 0);
+        ASSERT_EQ(rnp_node_sources(c_sources, sizeof c_sources, 2, input), 0);
+        ASSERT(strstr(c_sources, "build/gen/iw_") != NULL);
+        ASSERT_EQ(rnp_node_sources(other, sizeof other, 3, input), 0);
+        ASSERT(strcmp(c_sources, other) == 0);
+        ASSERT_EQ(rnp_put(path, "b"), 0);
+        ASSERT_EQ(rnp_node_sources(other, sizeof other, 3, input), 0);
+        ASSERT(strcmp(c_sources, other) != 0);
         PASS();
     }
     _test_next:;
@@ -497,7 +524,7 @@ int test_repro_network_policy(void)
     failures += test_rnp_order(root);
     failures += test_rnp_caller(root);
     failures += test_rnp_fixture(root);
-    failures += test_rnp_locale_source_order();
+    failures += test_rnp_source_order(root);
     failures += test_rnp_gitlink();
     failures += test_rnp_pass(root);
     if (failures == 0)

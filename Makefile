@@ -1514,13 +1514,32 @@ GUEST_KERNEL_TOOL_SRCS = tools/gen_guest_kernel.c tools/command/native_builtin_k
 COMMAND_SRCS += $(GUEST_KERNEL_GEN)
 IRONWOOD_PARAMS_DIR = engine/services/resources/ironwood
 IRONWOOD_PARAMS_INPUTS = $(addprefix $(IRONWOOD_PARAMS_DIR)/,ipa-generators.bin ipa-u-w.bin postnu63-custom-gates.bin postnu63-permutation-gates.bin postnu63-lookup-gates.bin sinsemilla-merkle-parameters.bin)
-# The staged Windows depfile includes the generated stem under the full epoch path.
-# Bind both source identities in one full digest so the compiler can open that path.
-IRONWOOD_PARAMS_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell printf '%s\n' '$(BUILD_SOURCE_ID)' '$(BUILD_MUTATION)' | sha256sum | awk 'length($$1) == 64 && $$1 !~ /[^0-9a-f]/ { print $$1 }'))
+# The development closure gate identifies retired objects from the exact
+# source record. Keep that contract on both dev links.
+IRONWOOD_DEV_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell printf '%s\n' '$(BUILD_SOURCE_ID)' '$(BUILD_MUTATION)' | sha256sum | awk 'length($$1) == 64 && $$1 !~ /[^0-9a-f]/ { print $$1 }'))
+ifeq ($(IRONWOOD_DEV_KEY),)
+$(error cannot hash the Ironwood development source record)
+endif
+# The compiler records the input name in debug info. Hash the generator and
+# ordered inputs, so an edit and revert restore the name. Keep one digest
+# under the full Windows epoch path and reject a partial input manifest.
+IRONWOOD_PARAMS_HASH = inputs="$$(sha256sum tools/gen_ironwood_params.c $(IRONWOOD_PARAMS_INPUTS))" && \
+    printf '%s\n' "$$inputs" | sha256sum | awk 'length($$1) == 64 && $$1 !~ /[^0-9a-f]/ { print $$1 }'
+ifeq ($(origin IRONWOOD_PARAMS_GEN),command line)
+IRONWOOD_PARAMS_KEY := $(IRONWOOD_DEV_KEY)
+IRONWOOD_DEV_GEN := $(IRONWOOD_PARAMS_GEN)
+else
+IRONWOOD_PARAMS_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell $(IRONWOOD_PARAMS_HASH)))
 ifeq ($(IRONWOOD_PARAMS_KEY),)
-$(error cannot hash the Ironwood parameter generator source identity)
+$(error cannot hash the Ironwood generator and parameter inputs)
 endif
 IRONWOOD_PARAMS_GEN = build/gen/iw_$(IRONWOOD_PARAMS_KEY).c
+IRONWOOD_DEV_GEN = build/gen/iw_$(IRONWOOD_DEV_KEY).c
+# Never publish new bytes under a pre-edit name if an input changed during
+# tool compilation or generation. Epoch admission still checks the checkout.
+IRONWOOD_PARAMS_VERIFY = test "$$($(IRONWOOD_PARAMS_HASH))" = "$(IRONWOOD_PARAMS_KEY)" || \
+    { echo 'Ironwood generator inputs changed during build' >&2; exit 1; }
+endif
 IRONWOOD_PARAMS_TOOL = build/bin/gen_ironwood_params_$(IRONWOOD_PARAMS_KEY)
 COMMAND_SRCS += $(IRONWOOD_PARAMS_GEN)
 # Declarative rows and the boot owner's private header are C include inputs; the whole-program release
@@ -1552,7 +1571,8 @@ ALL_OBJS = $(patsubst %.c,$(OBJ_DIR)/%.o,$(ALL_SRCS))
 
 # The DEV binary keeps everything: the release source set plus the dev-only
 # executors excluded from ALL_SRCS above.
-DEV_SRCS = $(NODE_ENTRY_SRCS) $(ALL_SRCS) $(DEV_ONLY_SRCS)
+DEV_COMMON_SRCS := $(patsubst $(IRONWOOD_PARAMS_GEN),$(IRONWOOD_DEV_GEN),$(ALL_SRCS)) $(DEV_ONLY_SRCS)
+DEV_SRCS = $(NODE_ENTRY_SRCS) $(DEV_COMMON_SRCS)
 DEV_OBJS = $(patsubst %.c,$(DEV_OBJ_DIR)/%.o,$(DEV_SRCS))
 DEV_OBJ_COMPLETE = $(DEV_OBJ_DIR)/.complete
 DEV_PACKAGE_VERIFY_OBJ = $(DEV_OBJ_DIR)/tools/package_verify.o
@@ -1560,7 +1580,7 @@ DEV_PACKAGE_VERIFY_GUI_STUB_OBJ = $(DEV_OBJ_DIR)/tools/package_verify_wallet_gui
 DEV_PACKAGE_VERIFY_NODE_OBJS = $(filter-out \
 	$(DEV_OBJ_DIR)/contexts/wallet/views/src/wallet_gui.o \
 	$(DEV_OBJ_DIR)/contexts/wallet/views/src/wallet_gui_bot.o,\
-	$(patsubst %.c,$(DEV_OBJ_DIR)/%.o,$(ALL_SRCS) $(DEV_ONLY_SRCS))) \
+	$(patsubst %.c,$(DEV_OBJ_DIR)/%.o,$(DEV_COMMON_SRCS))) \
 	$(DEV_PACKAGE_VERIFY_GUI_STUB_OBJ)
 DEV_PACKAGE_VERIFY_LINK_RSP = $(DEV_OBJ_DIR)/package-verify-link-inputs.rsp
 DEV_PACKAGE_VERIFY_BIN = $(BIN_DIR)/z23-package-verify-dev
@@ -4659,13 +4679,15 @@ $(GUEST_KERNEL_TOOL): $(GUEST_KERNEL_TOOL_SRCS) tools/command/native_builtin_ker
 
 $(IRONWOOD_PARAMS_TOOL): tools/gen_ironwood_params.c
 	@mkdir -p $(dir $@)
-	@tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
-	    $(ZCL_BUILD_CC) -std=c23 -O2 -Wall -Wextra -o "$$tmp" $< && mv -f "$$tmp" $@
+	@set -e; tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	    $(ZCL_BUILD_CC) -std=c23 -O2 -Wall -Wextra -o "$$tmp" $<; \
+	    $(or $(IRONWOOD_PARAMS_VERIFY),:); mv -f "$$tmp" $@
 
-$(IRONWOOD_PARAMS_GEN): $(IRONWOOD_PARAMS_INPUTS) $(IRONWOOD_PARAMS_TOOL)
+$(sort $(IRONWOOD_PARAMS_GEN) $(IRONWOOD_DEV_GEN)): $(IRONWOOD_PARAMS_INPUTS) $(IRONWOOD_PARAMS_TOOL)
 	@mkdir -p $(dir $@)
-	@tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
-	    $(IRONWOOD_PARAMS_TOOL) $(IRONWOOD_PARAMS_INPUTS) "$$tmp" && mv -f "$$tmp" $@
+	@set -e; tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	    $(IRONWOOD_PARAMS_TOOL) $(IRONWOOD_PARAMS_INPUTS) "$$tmp"; \
+	    $(or $(IRONWOOD_PARAMS_VERIFY),:); mv -f "$$tmp" $@
 
 # The linked source is always this generated file, so a change of the stamp
 # changes the one source every object and link depends on: the packed kernel,
