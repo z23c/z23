@@ -85,11 +85,14 @@ bool reducer_frontier_trusted_base_matches(sqlite3 *db, int32_t height,
            memcmp(stored_hash, hash, sizeof(stored_hash)) == 0;
 }
 
-bool reducer_frontier_coin_authority_covers(sqlite3 *db, int32_t height)
+bool reducer_frontier_coin_authority_covers(sqlite3 *db, int32_t height,
+                                             bool *reads_complete)
 {
     int32_t applied = -1;
-    return db && height >= 0 &&
-           coins_kv_is_proven_authority(db, &applied) && applied > height;
+    bool read_ok;
+    bool proven = coins_kv_proven_authority_observed(db, &applied, &read_ok);
+    *reads_complete &= read_ok;
+    return proven && applied > height;
 }
 
 bool reducer_seed_floor_height_read(sqlite3 *db, int32_t *out, bool *found)

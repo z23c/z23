@@ -323,7 +323,9 @@ static bool log_ok_at(sqlite3 *db, const char *log_table, int32_t height,
      * concat below cannot inject. Bind the height parameter. */
     char sql[160];
     bool profile_bound = log_success_requires_full_validation(log_table);
-    bool have_itag = reducer_frontier_itag_column_present(db, log_table);
+    bool have_itag;
+    if (!reducer_frontier_itag_read_column(db, log_table, &have_itag))
+        LOG_FAIL("reducer", "integrity tag column probe failed: %s", log_table);
     int n = snprintf(sql, sizeof(sql),
                      "SELECT ok%s%s FROM %s WHERE height = ?",
                      profile_bound ? ", status" : "",
@@ -402,7 +404,9 @@ static bool log_contiguous_prefix(sqlite3 *db, const char *log_table,
      * recorded failure — both terminate the contiguous prefix. */
     char sql[192];
     bool profile_bound = log_success_requires_full_validation(log_table);
-    bool have_itag = reducer_frontier_itag_column_present(db, log_table);
+    bool have_itag;
+    if (!reducer_frontier_itag_read_column(db, log_table, &have_itag))
+        LOG_FAIL("reducer", "integrity tag column probe failed: %s", log_table);
     int n = snprintf(sql, sizeof(sql),
                      "SELECT height, ok%s%s FROM %s "
                      "WHERE height > ? AND height < ? ORDER BY height",
@@ -504,7 +508,8 @@ static bool trusted_base_fail_disproves_seed(const char *log_table)
 }
 
 static bool reducer_anchor_candidate_ok(sqlite3 *db, int32_t height,
-                                        bool allow_rowless_first)
+                                        bool allow_rowless_first,
+                                        bool *reads_complete)
 {
     int64_t first = (int64_t)height + 1;
     if (first > INT32_MAX)
@@ -512,8 +517,10 @@ static bool reducer_anchor_candidate_ok(sqlite3 *db, int32_t height,
 
     for (int i = 0; i < k_logs_n; i++) {
         int64_t raw_cursor = 0;
-        if (!cursor_at(db, k_logs[i].cursor_name, &raw_cursor))
+        if (!cursor_at(db, k_logs[i].cursor_name, &raw_cursor)) {
+            *reads_complete = false;
             return false;
+        }
         /* Normalize tip_finalize's served-tip cursor to the next-height frame:
          * a seed anchor at H stamps tip_finalize cursor == H, whose next-height
          * equivalent is H+1 == first, so this candidate gate matches the
@@ -525,8 +532,10 @@ static bool reducer_anchor_candidate_ok(sqlite3 *db, int32_t height,
             continue;
 
         enum log_row_state row;
-        if (!log_ok_at(db, k_logs[i].log_table, (int32_t)first, &row))
+        if (!log_ok_at(db, k_logs[i].log_table, (int32_t)first, &row)) {
+            *reads_complete = false;
             return false;
+        }
         if (row == LOG_ROW_FAIL &&
             (!allow_rowless_first ||
              trusted_base_fail_disproves_seed(k_logs[i].log_table)))
@@ -539,7 +548,8 @@ static bool reducer_anchor_candidate_ok(sqlite3 *db, int32_t height,
 
 static bool reducer_trusted_anchor_raise_base(sqlite3 *db,
                                               int32_t covered_floor,
-                                              int32_t *out)
+                                              int32_t *out,
+                                              bool *reads_complete)
 {
     /* The durable trusted-base declaration outlives its (pipeline-consumed)
      * anchor row — see REDUCER_TRUSTED_BASE_HEIGHT_KEY. Same vetting as a
@@ -549,21 +559,21 @@ static bool reducer_trusted_anchor_raise_base(sqlite3 *db,
     if (!reducer_frontier_trusted_base_height_read(db, &base_h, &base_found))
         return false; /* raw-return-ok:trusted-base reader logged failure */
     if (base_found && base_h >= covered_floor && base_h > *out &&
-        reducer_frontier_coin_authority_covers(db, base_h) &&
-        reducer_anchor_candidate_ok(db, base_h, true))
+        reducer_frontier_coin_authority_covers(db, base_h, reads_complete) &&
+        reducer_anchor_candidate_ok(db, base_h, true, reads_complete))
         *out = base_h;
     return true;
 }
 
 static bool reducer_trusted_anchor(sqlite3 *db, int32_t compiled_anchor,
-                                   int32_t *out)
+                                   int32_t *out, bool *reads_complete)
 {
     /* The compiled checkpoint is a candidate, not synthetic state. If this
      * datadir's proven coin frontier does not cover it, search from genesis
      * so a lower, genuinely covered imported base can still be selected. */
     int32_t covered_floor = compiled_anchor;
     if (covered_floor > 0 &&
-        !reducer_frontier_coin_authority_covers(db, covered_floor))
+        !reducer_frontier_coin_authority_covers(db, covered_floor, reads_complete))
         covered_floor = 0;
     *out = covered_floor;
     sqlite3_stmt *st = NULL;
@@ -581,8 +591,8 @@ static bool reducer_trusted_anchor(sqlite3 *db, int32_t compiled_anchor,
         int rc = sqlite3_step(st);  // raw-sql-ok:progress-kv-kernel-store
         if (rc == SQLITE_ROW) {
             int32_t h = (int32_t)sqlite3_column_int64(st, 0);
-            if (reducer_frontier_coin_authority_covers(db, h) &&
-                reducer_anchor_candidate_ok(db, h, false)) {
+            if (reducer_frontier_coin_authority_covers(db, h, reads_complete) &&
+                reducer_anchor_candidate_ok(db, h, false, reads_complete)) {
                 *out = h;
                 break;
             }
@@ -599,7 +609,7 @@ static bool reducer_trusted_anchor(sqlite3 *db, int32_t compiled_anchor,
     if (!rc_ok)
         return false;
 
-    return reducer_trusted_anchor_raise_base(db, covered_floor, out);
+    return reducer_trusted_anchor_raise_base(db, covered_floor, out, reads_complete);
 }
 
 /* served_floor = MAX(height FROM tip_finalize_log WHERE ok=1), or 0.
@@ -745,12 +755,12 @@ enum frontier_coin_tear_verdict {
  * *coins_applied and *reps feed the caller's WARN. */
 static enum frontier_coin_tear_verdict frontier_coin_tear_verdict(
     sqlite3 *progress_db, int32_t ua_contig, int32_t *coins_applied,
-    uint64_t *reps)
+    uint64_t *reps, bool *coins_read_ok)
 {
     bool coins_found = false;
-    bool coins_read_ok =
+    *coins_read_ok =
         coins_kv_get_applied_height(progress_db, coins_applied, &coins_found);
-    if (!coins_read_ok) {
+    if (!*coins_read_ok) {
         /* A read ERROR (not an absent key) silently disarms the tear
          * diagnostic — surface it so the messenger going quiet is itself
          * visible. Throttled like the tear WARN below; caller holds the lock. */
@@ -769,15 +779,53 @@ static enum frontier_coin_tear_verdict frontier_coin_tear_verdict(
     return FRONTIER_COIN_TEAR_NONE;
 }
 
+static bool frontier_note_coin_tear(sqlite3 *db, int32_t ua_contig)
+{
+    int32_t coins_applied = 0;
+    uint64_t reps = 0;
+    bool read_ok;
+    enum frontier_coin_tear_verdict tear =
+        frontier_coin_tear_verdict(db, ua_contig, &coins_applied, &reps, &read_ok);
+    if (tear == FRONTIER_COIN_TEAR_DISARMED)
+        LOG_WARN("reducer",
+                 "coins_applied_height read failed — coin-tear diagnostic "
+                 "disarmed this pass repeated=%llu",
+                 (unsigned long long)reps);
+    else if (tear == FRONTIER_COIN_TEAR_TORN)
+        LOG_WARN("reducer",
+                 "coins_applied=%d > utxo_apply_frontier=%d "
+                 "(coin tear vs own applied log) repeated=%llu",
+                 coins_applied, ua_contig + 1, (unsigned long long)reps);
+    return read_ok;
+}
+
 bool reducer_frontier_compute_hstar(sqlite3 *progress_db,
                                     int32_t *hstar,
                                     int32_t *served_floor)
 {
+    int32_t effective_floor;
+    bool reads_complete;
+    return reducer_frontier_compute_hstar_observed(progress_db, hstar,
+                                                    served_floor,
+                                                    &effective_floor,
+                                                    &reads_complete);
+}
+
+bool reducer_frontier_compute_hstar_observed(sqlite3 *progress_db,
+                                             int32_t *hstar,
+                                             int32_t *served_floor,
+                                             int32_t *effective_floor,
+                                             bool *reads_complete)
+{
+    *reads_complete = false;
     if (!progress_db)
         LOG_FAIL("reducer", "compute_hstar: NULL progress_db");
     if (!hstar || !served_floor)
         LOG_FAIL("reducer", "compute_hstar: NULL out param(s)");
 
+    struct itag_fold_version itag_version;
+    int32_t verify_wm = reducer_frontier_itag_fold_begin(progress_db,
+                                                         &itag_version);
     if (!frontier_schema_gate(progress_db))
         return false;
 
@@ -795,8 +843,11 @@ bool reducer_frontier_compute_hstar(sqlite3 *progress_db,
      * candidate gate rejects any stored anchor above them and the floor stays
      * 0; a normal boot returns the compiled anchor read. */
     int32_t compiled_anchor = reducer_frontier_floor();
+    *effective_floor = compiled_anchor;
     int32_t anchor = compiled_anchor;
-    if (!reducer_trusted_anchor(progress_db, compiled_anchor, &anchor))
+    bool anchor_reads_complete = true;
+    if (!reducer_trusted_anchor(progress_db, compiled_anchor, &anchor,
+                                 &anchor_reads_complete))
         LOG_FAIL("reducer", "trusted anchor read failed");
 
     *served_floor = 0;
@@ -814,9 +865,6 @@ bool reducer_frontier_compute_hstar(sqlite3 *progress_db,
      * the sentinel survives). */
     int32_t hs = INT32_MAX;
     int32_t ua_contig = anchor;  /* utxo_apply's OWN contiguous frontier (C4) */
-    /* Per-boot integrity-tag watermark: verify only the delta above it (rows
-     * at/below were tag-verified earlier this boot). See reducer_frontier_itag.h. */
-    int32_t verify_wm = reducer_frontier_itag_watermark(progress_db);
     for (int i = 0; i < k_logs_n; i++) {
         int64_t raw_cursor = 0;
         if (!cursor_at(progress_db, k_logs[i].cursor_name, &raw_cursor))
@@ -867,21 +915,7 @@ bool reducer_frontier_compute_hstar(sqlite3 *progress_db,
      * persistent tear fires once per pair change / 300 s keep-alive with the
      * suppressed count. Caller holds progress_store_tx_lock(); the throttle's
      * atomics keep the counters torn-read-safe regardless. */
-    int32_t coins_applied = 0;
-    uint64_t reps = 0;
-    enum frontier_coin_tear_verdict tear =
-        frontier_coin_tear_verdict(progress_db, ua_contig, &coins_applied,
-                                   &reps);
-    if (tear == FRONTIER_COIN_TEAR_DISARMED)
-        LOG_WARN("reducer",
-                 "coins_applied_height read failed — coin-tear diagnostic "
-                 "disarmed this pass repeated=%llu",
-                 (unsigned long long)reps);
-    else if (tear == FRONTIER_COIN_TEAR_TORN)
-        LOG_WARN("reducer",
-                 "coins_applied=%d > utxo_apply_frontier=%d "
-                 "(coin tear vs own applied log) repeated=%llu",
-                 coins_applied, ua_contig + 1, (unsigned long long)reps);
+    bool diagnostic_read_ok = frontier_note_coin_tear(progress_db, ua_contig);
 
     /* HARD GUARD — never rewind across finality. */
     hs = frontier_max_i32(hs, anchor);
@@ -889,7 +923,9 @@ bool reducer_frontier_compute_hstar(sqlite3 *progress_db,
     /* Advance the watermark to the resolved H*: [anchor+1 .. hs] is now
      * tag-verified in every log (hs <= each log's verified prefix), so later
      * folds verify only the delta above it. See reducer_frontier_itag.h. */
-    reducer_frontier_itag_watermark_publish(progress_db, hs);
+    *reads_complete = anchor_reads_complete && diagnostic_read_ok;
+    itag_version.valid &= *reads_complete;
+    reducer_frontier_itag_watermark_publish(progress_db, &itag_version, hs);
 
     *hstar = hs;
     return true;
@@ -913,7 +949,9 @@ bool reducer_frontier_log_frontier(sqlite3 *progress_db,
     int32_t h = anchor;
     int64_t cursor = 0;
 
-    bool ok = reducer_trusted_anchor(progress_db, compiled_anchor, &anchor);
+    bool reads_complete = true;
+    bool ok = reducer_trusted_anchor(progress_db, compiled_anchor, &anchor,
+                                      &reads_complete);
     if (ok)
         ok = cursor_at(progress_db, cursor_name, &cursor);
     if (ok && (strcmp(log_table, "tip_finalize_log") == 0 ||

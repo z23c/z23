@@ -76,6 +76,11 @@ sqlite3 *progress_store_db(void);
  * a COUNT(*) on every schema-ensure call. */
 uint64_t progress_store_epoch(void);
 
+/* Read main.data_version and the pager version while holding tx_lock.
+ * Returns false when closed, transaction-pinned or unable to read either. */
+bool progress_store_read_data_version(int64_t *version,
+                                       unsigned int *pager_version);
+
 /* Max length of the consensus.db path (for progress_store_path buffers). */
 #define PROGRESS_STORE_PATH_MAX 1024
 

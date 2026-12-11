@@ -5,6 +5,9 @@
 #include "reducer_frontier_itag.h"
 
 #include "jobs/stage_row_itag.h"
+#include "jobs/reducer_frontier.h"
+#include "jobs/mint_skip_crypto.h"
+#include "storage/progress_store.h"
 #include "event/event.h"
 #include "platform/time_compat.h"
 #include "util/ar_step_readonly.h"
@@ -19,7 +22,7 @@
 #include <string.h>
 
 struct itag_watermark_state {
-    uint64_t epoch;
+    struct itag_fold_version version;
     int32_t height;
 };
 
@@ -42,10 +45,8 @@ static bool itag_log_table(const char *table)
     return false;
 }
 
-/* A watermark is a promise about exact rows, not merely this connection.
- * Preserve append-only O(delta), but revoke the promise if a trusted-prefix
- * row is inserted/deleted or any existing verdict row is rewritten. SQLite
- * calls this synchronously on the mutating connection before the next fold. */
+/* Revoke the prefix as soon as a local verdict write can affect it. The
+ * pager check also covers commits that bypass SQLite's row update hook. */
 static void itag_watermark_update(void *ctx, int op, const char *db_name,
                                   const char *table, sqlite3_int64 rowid)
 {
@@ -66,27 +67,92 @@ static struct itag_watermark_state *itag_watermark_state(sqlite3 *db,
     if (state || !create) return state;
     state = zcl_malloc(sizeof(*state), "reducer frontier itag watermark");
     if (!state) return NULL;
-    state->epoch = 0;
-    state->height = -1;
+    *state = (struct itag_watermark_state){.height = -1};
     if (sqlite3_set_clientdata(db, key, state, free) != SQLITE_OK)
         return NULL; /* SQLite invokes the destructor on registration failure. */
     sqlite3_update_hook(db, itag_watermark_update, state);
     return state;
 }
 
+static bool itag_read_data_version(sqlite3 *db, struct itag_fold_version *version)
+{
+    if (db == progress_store_db())
+        return progress_store_read_data_version(&version->data_version,
+                                                 &version->pager_version);
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA main.data_version", -1, &stmt, NULL) !=
+        SQLITE_OK)
+        return false;
+    enum zcl_step step = ar_step_checked(stmt, "reducer: itag data version", NULL);
+    if (step == ZCL_STEP_ROW)
+        version->data_version = sqlite3_column_int64(stmt, 0);
+    int rc = sqlite3_finalize(stmt);
+    return step == ZCL_STEP_ROW && rc == SQLITE_OK &&
+           sqlite3_file_control(db, "main", SQLITE_FCNTL_DATA_VERSION,
+                                &version->pager_version) == SQLITE_OK;
+}
+
+int32_t reducer_frontier_itag_fold_begin(sqlite3 *db,
+                                        struct itag_fold_version *version)
+{
+    *version = (struct itag_fold_version){0};
+    /* Clientdata is owned by this open SQLite handle. A pinned transaction
+     * can see changes that roll back. Fast mint uses different log evidence. */
+    if (!db || mint_skip_crypto_get() || !sqlite3_get_autocommit(db) ||
+        sqlite3_txn_state(db, "main") != SQLITE_TXN_NONE)
+        return -1;
+    if (!itag_read_data_version(db, version)) {
+        reducer_frontier_forget_verified_prefix(db);
+        return -1;
+    }
+    version->valid = true;
+    version->epoch = (uint64_t)atomic_load(&g_itag_watermark_epoch);
+    struct itag_watermark_state *state = itag_watermark_state(db, false);
+    if (!state)
+        return -1;
+    const struct itag_fold_version *previous = &state->version;
+    /* Local DDL and backup writes can bypass the hook and be interleaved with
+     * ordinary row writes. Reuse the prefix only at the same pager version. */
+    if (previous->epoch != version->epoch ||
+        previous->data_version != version->data_version ||
+        previous->pager_version != version->pager_version)
+        state->height = -1;
+    return state->height;
+}
+
 int32_t reducer_frontier_itag_watermark(sqlite3 *db)
+{
+    struct itag_fold_version version;
+    return reducer_frontier_itag_fold_begin(db, &version);
+}
+
+uint64_t reducer_frontier_verification_state(sqlite3 *db, int32_t *prefix)
 {
     struct itag_watermark_state *state = itag_watermark_state(db, false);
     uint64_t epoch = (uint64_t)atomic_load(&g_itag_watermark_epoch);
-    return state && state->epoch == epoch ? state->height : -1;
+    *prefix = state && state->version.epoch == epoch ? state->height : -1;
+    return epoch;
 }
 
-void reducer_frontier_itag_watermark_publish(sqlite3 *db, int32_t hstar)
+void reducer_frontier_forget_verified_prefix(sqlite3 *db)
 {
+    struct itag_watermark_state *state = itag_watermark_state(db, false);
+    if (state) state->height = -1;
+}
+
+void reducer_frontier_itag_watermark_publish(sqlite3 *db,
+                                             const struct itag_fold_version *version,
+                                             int32_t hstar)
+{
+    if (!version->valid)
+        return;
     struct itag_watermark_state *state = itag_watermark_state(db, true);
     if (!state) return;
     state->height = hstar;
-    state->epoch = (uint64_t)atomic_load(&g_itag_watermark_epoch);
+    /* Bind to the version at fold entry so a commit during the scan cannot
+     * make an older prefix reusable under the new version. */
+    state->version = *version;
 }
 
 void reducer_frontier_itag_watermark_reset(void)
@@ -180,7 +246,8 @@ bool reducer_frontier_itag_row_fails(const char *log_table, int64_t height,
     return false;
 }
 
-bool reducer_frontier_itag_column_present(sqlite3 *db, const char *table)
+bool reducer_frontier_itag_read_column(sqlite3 *db, const char *table,
+                                       bool *present)
 {
     char sql[96];
     int n = snprintf(sql, sizeof(sql), "PRAGMA table_info(%s)", table);
@@ -188,19 +255,17 @@ bool reducer_frontier_itag_column_present(sqlite3 *db, const char *table)
         return false;  // raw-return-ok:bounded-name-cannot-overflow
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
-        return false;  // raw-return-ok:absent-column-means-skip-verify
-    bool present = false;
+        return false;  // raw-return-ok:caller-reports-probe-error
+    *present = false;
     enum zcl_step step;
     while ((step = ar_step_checked(st, "reducer: itag column probe", NULL)) ==
            ZCL_STEP_ROW) {
         const unsigned char *name = sqlite3_column_text(st, 1);  /* col 1 = name */
         if (name && strcmp((const char *)name, "itag") == 0) {
-            present = true;
+            *present = true;
             break;
         }
     }
-    sqlite3_finalize(st);
-    /* A probe cut short answers "present": the fold then selects itag and
-     * either verifies it or fails its PREPARE, never skipping verification. */
-    return present || step == ZCL_STEP_ERROR;
+    int rc = sqlite3_finalize(st);
+    return step != ZCL_STEP_ERROR && rc == SQLITE_OK;
 }

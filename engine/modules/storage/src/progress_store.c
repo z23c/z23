@@ -70,6 +70,8 @@ static bool g_checkpoint_failed = false;
 static pthread_mutex_t g_tx_lock;
 static pthread_once_t g_tx_lock_once = PTHREAD_ONCE_INIT;
 static _Atomic(sqlite3 *) g_db = NULL;
+/* Owned by the singleton and accessed only under g_tx_lock. */
+static sqlite3_stmt *g_data_version_stmt;
 static _Atomic(progress_store_quick_check_skip_probe_fn) g_qc_skip_probe = NULL;
 /* g_path is the retained-dirfd path SQLite actually opened.  Keeping the
  * directory descriptor alive also keeps later WAL and independent-reader
@@ -957,6 +959,31 @@ void progress_store_tx_unlock(void)
     pthread_mutex_unlock(&g_tx_lock);
 }
 
+bool progress_store_read_data_version(int64_t *version,
+                                       unsigned int *pager_version)
+{
+    sqlite3 *db = progress_store_db();
+    if (!db || !sqlite3_get_autocommit(db) ||
+        sqlite3_txn_state(db, "main") != SQLITE_TXN_NONE)
+        return false;
+    if (!g_data_version_stmt &&
+        sqlite3_prepare_v2(db, "PRAGMA main.data_version", -1,
+                           &g_data_version_stmt, NULL) != SQLITE_OK)
+        return false;
+
+    int rc = sqlite3_step(g_data_version_stmt); // raw-sql-ok:progress-kv-kernel-store
+    if (rc == SQLITE_ROW)
+        *version = sqlite3_column_int64(g_data_version_stmt, 0);
+    int reset = sqlite3_reset(g_data_version_stmt);
+    /* The pager version catches local changes that total_changes omits,
+     * including DDL and a SQLite backup into main. */
+    return rc == SQLITE_ROW && reset == SQLITE_OK &&
+           sqlite3_get_autocommit(db) &&
+           sqlite3_txn_state(db, "main") == SQLITE_TXN_NONE &&
+           sqlite3_file_control(db, "main", SQLITE_FCNTL_DATA_VERSION,
+                                pager_version) == SQLITE_OK;
+}
+
 bool progress_store_set_sync_mode(bool ibd)
 {
     sqlite3 *db = progress_store_db();
@@ -1031,6 +1058,8 @@ enum progress_store_close_result progress_store_close_checked(void)
     enum progress_store_close_result result = PROGRESS_STORE_CLOSE_OK;
     if (db) {
         g_closing_db = db;
+        sqlite3_finalize(g_data_version_stmt);
+        g_data_version_stmt = NULL;
         if (sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) != SQLITE_OK)
             g_checkpoint_failed = true;
         int rc = sqlite3_close(db);

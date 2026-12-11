@@ -2823,6 +2823,21 @@ static int case_itag_watermark_follows_hstar(void)
              reducer_frontier_itag_watermark(db) == 3);
     RF_CHECK("itag-wm: no untagged rows counted without an itag column",
              reducer_frontier_itag_null_count() == 0);
+
+    sqlite3_int64 changes = sqlite3_total_changes64(db);
+    RF_CHECK("itag-wm: local DDL bypasses row accounting",
+             sqlite3_exec(db, "CREATE TABLE itag_ddl_fixture (id INTEGER)",
+                          NULL, NULL, NULL) == SQLITE_OK &&
+             sqlite3_total_changes64(db) == changes);
+    RF_CHECK("itag-wm: subsequent local row write changes the total",
+             rf_fixture_set_cursor(db, "body_fetch", 4) &&
+             sqlite3_total_changes64(db) > changes);
+    RF_CHECK("itag-wm: the subsequent write cannot mask the DDL",
+             reducer_frontier_itag_watermark(db) == -1);
+    RF_CHECK("itag-wm: a new fold republishes the watermark",
+             reducer_frontier_compute_hstar(db, &hstar, &served) &&
+             reducer_frontier_itag_watermark(db) == 3);
+
     reducer_frontier_provable_tip_reset();
     RF_CHECK("itag-wm: tip reset revokes the watermark",
              reducer_frontier_itag_watermark(db) == -1);

@@ -108,7 +108,7 @@ engine/modules/sim/src/simnet_chaos_faults.c 1
 engine/modules/storage/src/block_index_projection.c 3
 engine/modules/storage/src/block_index_projection_binding.c 3
 engine/modules/storage/src/census_read.c 11
-engine/modules/storage/src/coins_kv.c 6
+engine/modules/storage/src/coins_kv.c 5
 engine/modules/storage/src/coins_view_sqlite.c 12
 engine/modules/storage/src/consensus_db.c 1
 engine/modules/storage/src/contacts_projection.c 1

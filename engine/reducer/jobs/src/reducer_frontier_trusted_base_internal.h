@@ -11,6 +11,7 @@ struct sqlite3;
 
 /* True only when coins_kv is proven authority and its NEXT-height applied
  * frontier covers `height`. A provenance marker alone is not coverage. */
-bool reducer_frontier_coin_authority_covers(struct sqlite3 *db, int32_t height);
+bool reducer_frontier_coin_authority_covers(struct sqlite3 *db, int32_t height,
+                                             bool *reads_complete);
 
 #endif

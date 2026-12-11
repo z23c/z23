@@ -229,6 +229,18 @@ bool reducer_frontier_compute_hstar(
     int32_t *served_floor           /* OUT: MAX(tip_finalize ok=1 height), or 0 */
 );
 
+/* Same fold, also reporting the effective floor and whether all frontier
+ * reads completed. This includes reads against a pinned transaction. */
+bool reducer_frontier_compute_hstar_observed(sqlite3 *db, int32_t *hstar,
+                                             int32_t *served_floor,
+                                             int32_t *effective_floor,
+                                             bool *reads_complete);
+
+/* Connection-local verified prefix and process-wide reset epoch. Read or
+ * invalidate the prefix under progress_store_tx_lock(). */
+uint64_t reducer_frontier_verification_state(sqlite3 *db, int32_t *prefix);
+void reducer_frontier_forget_verified_prefix(sqlite3 *db);
+
 /* The contiguous ok=1 prefix of ONE success-checked *_log above the trusted
  * anchor — the same per-log frontier reducer_frontier_compute_hstar MIN-folds.
  * The single DRY reader callers use to derive a per-stage frontier instead of

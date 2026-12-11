@@ -490,13 +490,17 @@ bool coins_kv_mark_migration_complete(struct sqlite3 *db);
  * errors return false — degrading to the STRICTER legacy gates, never the
  * permissive derived path. SELECT-only. */
 bool coins_kv_is_proven_authority(struct sqlite3 *db, int32_t *out_applied);
+/* Same predicate, with read completeness through a required output. */
+bool coins_kv_proven_authority_observed(struct sqlite3 *db, int32_t *out_applied,
+                                        bool *read_ok);
 
 /* The SAME three rungs, with the first unmet one NAMED — the sole
  * implementation, so the predicate above and its explanation cannot drift.
  * On false, *reason (when non-NULL, cap > 0) receives one short
  * machine-readable token: coins_store_closed, coins_applied_height_read_error,
  * coins_applied_height_absent, coins_kv_migration_marker_read_error,
- * coins_kv_migration_marker_absent, or coins_kv_empty. On true *reason is "".
+ * coins_kv_migration_marker_absent, coins_kv_nonempty_read_error, or
+ * coins_kv_empty. On true *reason is "".
  * SELECT-only. */
 bool coins_kv_proven_authority_reason(struct sqlite3 *db, int32_t *out_applied,
                                       char *reason, size_t reason_cap);
@@ -556,6 +560,11 @@ bool coins_kv_contains_refold_marker(struct sqlite3 *db);
  * non-NULL, cap > 0) receives a short machine-readable cause. SELECT-only. */
 bool coins_kv_tip_is_self_derived(struct sqlite3 *db, int32_t hstar,
                                   char *reason, size_t reason_cap);
+/* The return value reports read completeness. An incomplete read also
+ * leaves the required self_derived output false. */
+bool coins_kv_read_tip_self_derived(struct sqlite3 *db, int32_t hstar,
+                                    bool *self_derived,
+                                    char *reason, size_t reason_cap);
 
 /* One-time idempotent boot backfill for existing datadirs that predate this
  * key: if coins_applied_height is ABSENT, seed it (in its OWN BEGIN IMMEDIATE —

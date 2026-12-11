@@ -24,15 +24,24 @@
 #include "chain/mmr.h"
 #include "chain/checkpoints.h"
 #include "jobs/stage_helpers.h"
+#include "jobs/mint_skip_crypto.h"
 #include "jobs/node_pace.h"
+#include "jobs/reducer_frontier.h"
+#include "jobs/reducer_frontier_schema.h"
+#include "jobs/stage_row_itag.h"
+#include "jobs/utxo_apply_delta.h"
+#include "models/header_admit_log.h"
 #include "storage/anchor_kv.h"
 #include "storage/coins_kv.h"
+#include "storage/coins_ram.h"
 #include "storage/nullifier_kv.h"
 #include "storage/progress_store.h"
 #include "storage/utxo_mirror_schema.h"
 #include "util/blocker.h"
+#include "util/boot_scan.h"
 #include "validation/main_state.h"
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <sqlite3.h>
@@ -149,6 +158,411 @@ static int test_snapshot_offer_trust_policy(void)
     return failures;
 }
 
+void reducer_frontier_test_set_compiled_anchor(int32_t height);
+
+struct replay_sql_trace {
+    unsigned int version_reads;
+    unsigned int other_statements;
+    unsigned int commits_remaining;
+    unsigned int applied_reads;
+    unsigned int interrupt_applied_at;
+    bool interrupt_pending;
+    sqlite3 *commit_during_fold;
+    int write_result;
+};
+
+static void trace_replay_meta(struct replay_sql_trace *trace, sqlite3_stmt *stmt)
+{
+    char *expanded = sqlite3_expanded_sql(stmt);
+    if (!expanded)
+        return;
+    if (trace->interrupt_applied_at &&
+        strstr(expanded, "'" COINS_APPLIED_HEIGHT_KEY "'") &&
+        ++trace->applied_reads == trace->interrupt_applied_at)
+        trace->interrupt_pending = true;
+    /* The nullifier read follows both anchor reads. A later anchor change
+     * would leave this fold's old anchor values looking eligible. */
+    if (trace->commits_remaining &&
+        strstr(expanded, "'nullifier_kv.activation_cursor'")) {
+        trace->write_result = TEST_DB_EXEC(trace->commit_during_fold,
+            "UPDATE anchor_state SET activation_cursor=activation_cursor+1");
+        trace->commits_remaining--;
+    }
+    sqlite3_free(expanded);
+}
+
+static int trace_replay_sql(unsigned int type, void *arg, void *stmt,
+                            void *sql)
+{
+    (void)type;
+    (void)sql;
+    struct replay_sql_trace *trace = arg;
+    const char *text = sqlite3_sql(stmt);
+    if (text && strcmp(text, "PRAGMA main.data_version") == 0)
+        trace->version_reads++;
+    else {
+        trace->other_statements++;
+        if (text && strcmp(text, "SELECT value FROM progress_meta WHERE key = ?") == 0)
+            trace_replay_meta(trace, stmt);
+    }
+    return 0;
+}
+
+static int replay_interrupt(void *arg)
+{
+    struct replay_sql_trace *trace = arg;
+    bool interrupt = trace->interrupt_pending;
+    trace->interrupt_pending = false;
+    return interrupt;
+}
+
+static bool seed_replay_fixture(sqlite3 *db, int32_t applied)
+{
+    return reducer_frontier_ensure_schema(db) &&
+        TEST_DB_EXEC(db, "INSERT OR REPLACE INTO stage_cursor"
+            "(name,cursor,updated_at) VALUES ('validate_headers',2,0),"
+            "('script_validate',2,0),('body_persist',2,0),('proof_validate',2,0),"
+            "('utxo_apply',2,0),('tip_finalize',1,0)") == SQLITE_OK &&
+        TEST_DB_BEGIN(db) == SQLITE_OK &&
+        coins_kv_set_applied_height_in_tx(db, applied) &&
+        TEST_DB_COMMIT(db) == SQLITE_OK &&
+        anchor_kv_initialize_history(db, 0) &&
+        nullifier_kv_initialize_history(db, 0);
+}
+
+static bool seed_replay_log_prefix(sqlite3 *db)
+{
+    if (!db_header_admit_log_ensure_schema(db) ||
+        !utxo_apply_ensure_delta_schema(db) ||
+        TEST_DB_EXEC(db,
+            "INSERT INTO validate_headers_log(height,hash,ok,validated_at)"
+            " VALUES(1,zeroblob(32),1,0);"
+            "INSERT INTO header_admit_log(height,hash,admitted_at)"
+            " VALUES(1,zeroblob(32),0);"
+            "INSERT INTO script_validate_log(height,status,ok,tx_count,input_count,validated_at)"
+            " VALUES(1,'verified',1,0,0,0);"
+            "INSERT INTO proof_validate_log(height,status,ok,sapling_spends_total,"
+            "sapling_outputs_total,sprout_joinsplits_total,validated_at)"
+            " VALUES(1,'verified',1,0,0,0,0);"
+            "INSERT INTO utxo_apply_log(height,status,ok,spent_count,added_count,"
+            "total_value_delta,applied_at) VALUES(1,'verified',1,0,0,0,0);"
+            "INSERT INTO utxo_apply_delta(height,branch_hash,spent_blob,added_blob)"
+            " VALUES(1,zeroblob(32),x'',x'');"
+            "INSERT INTO tip_finalize_log(height,status,ok,work_delta_high,work_delta_low,"
+            "utxo_size_after,reorg_depth,finalized_at) VALUES(1,'ok',1,0,0,0,0,0);"
+        ) != SQLITE_OK)
+        return false;
+    uint8_t tag[STAGE_ROW_ITAG_LEN];
+    stage_row_itag_compute("body_persist_log", 1, 1, NULL, 0, tag);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO body_persist_log"
+            "(height,source,ok,persisted_at,itag) VALUES(1,'fixture',1,0,?)",
+            -1, &stmt, NULL) != SQLITE_OK)
+        return false;
+    bool ok = sqlite3_bind_blob(stmt, 1, tag, sizeof(tag), SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static int test_snapshot_replay_cold_watermark(void)
+{
+    int failures = 0;
+    char dir[256], path[PROGRESS_STORE_PATH_MAX], reason[128];
+    sqlite3 *external = NULL;
+    test_make_tmpdir(dir, sizeof(dir), "snapshot_sync_service", "cold_watermark");
+    TEST("first replay check revokes a prefix verified by another caller") {
+        ASSERT(progress_store_open(dir));
+        sqlite3 *db = progress_store_db();
+        reducer_frontier_test_set_compiled_anchor(0);
+        ASSERT(seed_replay_fixture(db, 2));
+        ASSERT(seed_replay_log_prefix(db));
+        int32_t hstar, served_floor, prefix;
+        progress_store_tx_lock();
+        bool folded = reducer_frontier_compute_hstar(db, &hstar, &served_floor);
+        reducer_frontier_verification_state(db, &prefix);
+        progress_store_tx_unlock();
+        ASSERT(folded);
+        ASSERT_EQ(hstar, 1);
+        ASSERT_EQ(prefix, 1);
+        ASSERT(progress_store_path(path, sizeof(path)));
+        ASSERT_EQ(sqlite3_open_v2(path, &external, SQLITE_OPEN_READWRITE, NULL),
+                  SQLITE_OK);
+        ASSERT_EQ(TEST_DB_EXEC(external,
+            "UPDATE body_persist_log SET itag=zeroblob(16) WHERE height=1"),
+            SQLITE_OK);
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "transparent_applied_height=2!=hstar+1=1");
+        PASS();
+    } _test_next:;
+    sqlite3_close(external);
+    reducer_frontier_test_set_compiled_anchor(-1);
+    progress_store_close();
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static bool replay_check_with_applied_fault(sqlite3 *db,
+                                             struct replay_sql_trace *trace,
+                                             unsigned int read_number,
+                                             char *reason, size_t reason_size)
+{
+    trace->applied_reads = 0;
+    trace->interrupt_applied_at = read_number;
+    sqlite3_progress_handler(db, 1, replay_interrupt, trace);
+    bool allowed = boot_block_swarm_state_can_serve(reason, reason_size);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    trace->interrupt_applied_at = 0;
+    return allowed;
+}
+
+static int test_snapshot_replay_incomplete_frontier(void)
+{
+    int failures = 0;
+    char dir[256], reason[128];
+    struct replay_sql_trace trace = {0};
+    test_make_tmpdir(dir, sizeof(dir), "snapshot_sync_service", "frontier_read");
+    TEST("a transient frontier read failure withholds replayed history") {
+        ASSERT(progress_store_open(dir));
+        sqlite3 *db = progress_store_db();
+        reducer_frontier_test_set_compiled_anchor(1);
+        ASSERT(seed_replay_fixture(db, 1));
+        ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_replay_sql,
+                                   &trace), SQLITE_OK);
+        /* Interrupt the trusted-anchor probe. The coin-tear diagnostic reads
+         * the same applied height later in the fold and succeeds. */
+        ASSERT(!replay_check_with_applied_fault(db, &trace, 1, reason,
+                                                sizeof(reason)));
+        ASSERT_STR_EQ(reason, "frontier_read_incomplete");
+        ASSERT_EQ(trace.applied_reads, 2u);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+
+        ASSERT_EQ(TEST_DB_BEGIN(db), SQLITE_OK);
+        ASSERT(!replay_check_with_applied_fault(db, &trace, 1, reason,
+                                                sizeof(reason)));
+        ASSERT_STR_EQ(reason, "frontier_read_incomplete");
+        ASSERT_EQ(trace.applied_reads, 2u);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(TEST_DB_EXEC(db, "ROLLBACK"), SQLITE_OK);
+        PASS();
+    } _test_next:;
+    reducer_frontier_test_set_compiled_anchor(-1);
+    progress_store_close();
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+enum replay_cache_mode {
+    REPLAY_TEST_OVERRIDE,
+    REPLAY_TEST_RAM_WRITER,
+    REPLAY_TEST_RAM_MINT_DRIVE,
+    REPLAY_TEST_FAST_MINT,
+};
+
+static bool replay_check_in_mode(enum replay_cache_mode mode)
+{
+    if (mode == REPLAY_TEST_OVERRIDE)
+        boot_snapshot_offer_test_set_trust_override(0);
+    if (mode == REPLAY_TEST_RAM_WRITER)
+        coins_ram_writer_enter();
+    if (mode == REPLAY_TEST_RAM_MINT_DRIVE)
+        coins_ram_mint_drive_enter();
+    if (mode == REPLAY_TEST_FAST_MINT)
+        mint_skip_crypto_set(true);
+
+    bool allowed = boot_block_swarm_state_can_serve(NULL, 0);
+
+    if (mode == REPLAY_TEST_OVERRIDE)
+        boot_snapshot_offer_test_set_trust_override(-1);
+    if (mode == REPLAY_TEST_RAM_WRITER)
+        coins_ram_writer_exit();
+    if (mode == REPLAY_TEST_RAM_MINT_DRIVE)
+        coins_ram_mint_drive_exit();
+    if (mode == REPLAY_TEST_FAST_MINT)
+        mint_skip_crypto_set(false);
+    return allowed;
+}
+
+static int test_replay_cache_bypass(enum replay_cache_mode mode,
+                                     const char *description)
+{
+    int failures = 0;
+    atomic_uint_least64_t *folds =
+        boot_scan_counter("reducer_frontier.hstar_full_recompute");
+    TEST(description) {
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        uint64_t warm = atomic_load(folds);
+        bool override = mode == REPLAY_TEST_OVERRIDE;
+        ASSERT_EQ(replay_check_in_mode(mode), !override);
+        ASSERT_EQ(atomic_load(folds), warm + !override);
+
+        /* Change the key before entering the mode again. A reusable result
+         * from this call would suppress the next ordinary fold. */
+        reducer_frontier_provable_tip_reset();
+        ASSERT_EQ(replay_check_in_mode(mode), !override);
+        uint64_t cold = atomic_load(folds);
+        ASSERT_EQ(cold, warm + 2 * !override);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), cold + 1);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), cold + 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_replay_cache_overlay_modes(sqlite3 *db)
+{
+    int failures = 0;
+    TEST("initialize the RAM overlay for replay cache checks") {
+        ASSERT_EQ(setenv("ZCL_FOLD_INRAM", "1", 1), 0);
+        ASSERT(coins_ram_init(db, 0, coins_kv_set_applied_height_in_tx));
+        ASSERT(coins_ram_active());
+        PASS();
+        failures += test_replay_cache_bypass(REPLAY_TEST_RAM_WRITER,
+            "replay cache bypasses RAM overlay writers");
+        failures += test_replay_cache_bypass(REPLAY_TEST_RAM_MINT_DRIVE,
+            "replay cache bypasses RAM overlay mint drives");
+    } _test_next:;
+    coins_ram_shutdown();
+    return failures;
+}
+
+static int test_snapshot_replay_cache(void)
+{
+    int failures = 0;
+    char dir[256], path[PROGRESS_STORE_PATH_MAX], reason[128];
+    sqlite3 *external = NULL;
+    sqlite3_stmt *reader = NULL;
+    struct replay_sql_trace trace = {0};
+    test_make_tmpdir(dir, sizeof(dir), "snapshot_sync_service", "replay_cache");
+    atomic_uint_least64_t *folds =
+        boot_scan_counter("reducer_frontier.hstar_full_recompute");
+
+    TEST("replayed history tracks local writes, external commits and store lifetime") {
+        ASSERT(progress_store_open(dir));
+        sqlite3 *db = progress_store_db();
+        reducer_frontier_test_set_compiled_anchor(0);
+        ASSERT(seed_replay_fixture(db, 1));
+        ASSERT(progress_store_path(path, sizeof(path)));
+        ASSERT_EQ(sqlite3_open_v2(path, &external, SQLITE_OPEN_READWRITE, NULL),
+                  SQLITE_OK);
+
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_replay_sql,
+                                   &trace), SQLITE_OK);
+        uint64_t warm_folds = atomic_load(folds);
+        for (int i = 0; i < 8; i++)
+            ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds);
+        ASSERT_EQ(trace.other_statements, 0u);
+        ASSERT_EQ(trace.version_reads, 8u);
+
+        ASSERT_EQ(TEST_DB_EXEC(db, "UPDATE anchor_state SET activation_cursor=3"),
+                  SQLITE_OK);
+        ASSERT(!boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "shielded_history_incomplete");
+        ASSERT_EQ(atomic_load(folds), warm_folds + 1);
+        sqlite3_int64 local_changes = sqlite3_total_changes64(db);
+        ASSERT_EQ(TEST_DB_EXEC(external, "UPDATE anchor_state SET activation_cursor=0"),
+                  SQLITE_OK);
+        ASSERT_EQ(sqlite3_total_changes64(db), local_changes);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 2);
+
+        /* BEGIN is already pinned for cache purposes before its first read. */
+        ASSERT_EQ(TEST_DB_BEGIN(db), SQLITE_OK);
+        trace = (struct replay_sql_trace){0};
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(trace.version_reads, 0u);
+        ASSERT_EQ(atomic_load(folds), warm_folds + 4);
+        ASSERT_EQ(TEST_DB_EXEC(db, "ROLLBACK"), SQLITE_OK);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 4);
+
+        /* A live read VM pins main even in autocommit. It sees the prior
+         * cursor until reset, while the next unpinned check sees the commit. */
+        ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT * FROM anchor_state", -1,
+                                     &reader, NULL), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(reader), SQLITE_ROW);
+        ASSERT(sqlite3_get_autocommit(db));
+        ASSERT_EQ(sqlite3_txn_state(db, "main"), SQLITE_TXN_READ);
+        ASSERT_EQ(TEST_DB_EXEC(external, "UPDATE anchor_state SET activation_cursor=4"),
+                  SQLITE_OK);
+        trace = (struct replay_sql_trace){0};
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(trace.version_reads, 0u);
+        sqlite3_finalize(reader);
+        reader = NULL;
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "shielded_history_incomplete");
+
+        ASSERT_EQ(TEST_DB_EXEC(db, "UPDATE anchor_state SET activation_cursor=0"),
+                  SQLITE_OK);
+        warm_folds = atomic_load(folds);
+        trace = (struct replay_sql_trace){
+            .commit_during_fold = external, .commits_remaining = 1,
+            .write_result = SQLITE_ERROR,
+        };
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "shielded_history_incomplete");
+        ASSERT_EQ(trace.write_result, SQLITE_OK);
+        ASSERT_EQ(atomic_load(folds), warm_folds + 2);
+
+        ASSERT_EQ(TEST_DB_EXEC(db, "UPDATE anchor_state SET activation_cursor=0"),
+                  SQLITE_OK);
+        warm_folds = atomic_load(folds);
+        trace.commits_remaining = 2;
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "state_changed_during_check");
+        ASSERT_EQ(trace.commits_remaining, 0u);
+        ASSERT_EQ(trace.write_result, SQLITE_OK);
+        ASSERT_EQ(atomic_load(folds), warm_folds + 2);
+        ASSERT(!boot_block_swarm_state_can_serve(reason, sizeof(reason)));
+        ASSERT_STR_EQ(reason, "shielded_history_incomplete");
+        ASSERT_EQ(atomic_load(folds), warm_folds + 3);
+
+        ASSERT_EQ(TEST_DB_EXEC(db, "UPDATE anchor_state SET activation_cursor=0"),
+                  SQLITE_OK);
+        ASSERT(!replay_check_with_applied_fault(db, &trace, 2, reason,
+                                                sizeof(reason)));
+        ASSERT_STR_EQ(reason, "transparent_applied_height_read_error");
+        warm_folds = atomic_load(folds);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 1);
+
+        failures += test_replay_cache_bypass(REPLAY_TEST_OVERRIDE,
+            "replay cache bypasses trust overrides");
+        failures += test_replay_cache_overlay_modes(db);
+        failures += test_replay_cache_bypass(REPLAY_TEST_FAST_MINT,
+            "replay cache bypasses the fast-mint evidence profile");
+
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        reducer_frontier_provable_tip_reset();
+        warm_folds = atomic_load(folds);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 1);
+        ASSERT_EQ(sqlite3_close(external), SQLITE_OK);
+        external = NULL;
+        ASSERT_EQ(progress_store_close_checked(), PROGRESS_STORE_CLOSE_OK);
+        ASSERT(progress_store_open(dir));
+        warm_folds = atomic_load(folds);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 1);
+        ASSERT(boot_block_swarm_state_can_serve(NULL, 0));
+        ASSERT_EQ(atomic_load(folds), warm_folds + 1);
+        PASS();
+    } _test_next:;
+    sqlite3_finalize(reader);
+    sqlite3_close(external);
+    reducer_frontier_test_set_compiled_anchor(-1);
+    progress_store_close();
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 static int test_boot_publish_block_swarm(void)
 {
     int failures = 0;
@@ -166,14 +580,8 @@ static int test_boot_publish_block_swarm(void)
     return failures;
 }
 
-/* engine/composition/src/boot_snapshot_offer.c routes the offer-advertisement trust bit
- * through sync_trust_cap_allowed(sync_trust_derive(...), SYNC_CAP_SEED_BUNDLE)
- * instead of reading the raw self_derived predicate directly. By
- * construction SYNC_CAP_SEED_BUNDLE is granted iff self_derived holds
- * (ARTIFACT_VERIFIED and SOVEREIGN both carry it, no other trust state
- * does), so the centralized expression must equal the raw self_derived bit
- * for every (proven, refold, self_derived) combination — this is the
- * equivalence the routing change relies on. */
+/* Snapshot serving reads self_derivation once. The seed-bundle capability
+ * requires that same bit for every combination of the other trust inputs. */
 static int test_snapshot_offer_seed_cap_matches_self_derived(void)
 {
     int failures = 0;
@@ -2539,6 +2947,9 @@ int test_snapshot_sync_service(void)
     test_make_tmpdir(progress_dir, sizeof(progress_dir),
                      "snapshot_sync_service", "progress");
     progress_store_close();
+    failures += test_snapshot_replay_cold_watermark();
+    failures += test_snapshot_replay_incomplete_frontier();
+    failures += test_snapshot_replay_cache();
     if (!progress_store_open(progress_dir)) {
         fprintf(stderr, "snapshot_sync_service: progress store open failed\n");
         test_cleanup_tmpdir(progress_dir);

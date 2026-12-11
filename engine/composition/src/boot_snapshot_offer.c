@@ -1,26 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Boot snapshot-offer worker — the fast-sync snapshot offer + manifest
- * builder, lifted out of boot_background_workers.c so that file stays under
- * the E1 800-line ceiling. The offer's height, hash and work come from
- * services/snapshot_offer_anchor.h.
+ * Builds fast-sync snapshot offers and block-piece manifests.
  *
  * UTXO snapshot export stays opt-in (ZCL_PUBLISH_FASTSYNC_ON_BOOT) because
  * it takes live DB read locks. Block-piece swarm publishing is default-on
  * once bodies are within BOOT_BLOCK_SWARM_MAX_HEADER_LAG of the header tip,
  * so caught-up z23 peers can feed IBD without a RAM snapshot cache.
- * It is a supervised background worker
- * (Shape 5 — MONITOR): it shares the
- * worker_on_stall handler + boot_register_worker_supervisor helper exposed by
- * boot_background_workers.h and implemented in boot_worker_supervisor.c
- * (single source, not duplicated here), reaches the boot context through the
- * boot_services.c accessors declared in boot_internal.h (boot_node_db /
- * boot_profile_has_file_service / boot_serialize_utxo_snapshot), and reaches
- * the single MMB leaf store declared by boot_flyclient.h through
- * boot_internal.h.
- *
- * The start/join pair is called from its existing sites in app_init_services /
- * app_shutdown_svc (boot_services.c), boot order preserved.
  */
 
 #include "config/boot_internal.h"
@@ -33,12 +18,13 @@
 #include "chain/mmb.h"
 #include "controllers/blockchain_controller.h"
 #include "controllers/file_controller.h"
+#include "jobs/mint_skip_crypto.h"
 #include "jobs/reducer_frontier.h"
 #include "net/file_service.h"
 #include "net/fast_sync.h"
-#include "services/sync_trust_policy.h"
 #include "storage/anchor_kv.h"
 #include "storage/coins_kv.h"
+#include "storage/coins_ram.h"
 #include "storage/nullifier_kv.h"
 #include "storage/progress_store.h"
 #include "supervisors/domains.h"
@@ -51,24 +37,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-/* ── Supervisor liveness (Model A — MONITOR; disk_monitor.c exemplar) ─
- *
- * The snapshot-offer worker keeps its own pthread and gains an observe-only
- * liveness_contract registered ONCE at boot_start_offer_service. The
- * supervisor never owns or tears down the thread (period_secs == 0); it only
- * watches the heartbeat the worker emits at each phase checkpoint and fires
- * worker_on_stall (log + EV_RECOVERY_ACTION) when the deadline lapses. */
+/* The worker owns its thread. The supervisor monitors its heartbeat. */
 #define SNAPSHOT_OFFER_SUPERVISOR_DEADLINE_SEC      1800
 
 static struct liveness_contract g_offer_contract;
 static _Atomic supervisor_child_id g_offer_sup_id = SUPERVISOR_INVALID_ID;
 
 static void *build_snapshot_offer_thread(void *arg);
-/* The supervisor register helper (boot_register_worker_supervisor), the
- * observe-only stall handler (worker_on_stall), and the generic thread
- * start/named-join plumbing (boot_start_thread_service /
- * boot_join_thread_service_named) are shared via boot_background_workers.h,
- * so this TU spawns no raw worker thread of its own. */
 
 bool boot_start_offer_service(struct boot_svc_ctx *svc)
 {
@@ -258,29 +233,15 @@ static bool snapshot_offer_payload_authority_is_bound(char *reason,
     return false;
 }
 
-/* Offer-advertisement trust bit: centralized through
- * services/sync_trust_policy.h rather than reading the raw
- * self-derived predicate directly. S = self_derived is unchanged;
- * X = proven_authority && refold_marker mirrors bx_qualified's
- * reading (engine/composition/src/bundle_exporter.c). By construction,
- * SYNC_CAP_SEED_BUNDLE is granted iff S holds (ARTIFACT_VERIFIED
- * and SOVEREIGN both carry it, no other state does), so this is
- * behavior-preserving: the resulting bit equals the raw S value in
- * every case, just resolved through the single policy table. */
+/* The seed-bundle capability is equivalent to transparent self-derivation.
+ * Read its authority once and keep read completeness separate from trust. */
 static bool snapshot_offer_transparent_self_derived(
-    sqlite3 *db, bool hstar_known, int32_t hstar,
-    char *transparent_reason, size_t transparent_reason_size)
+    sqlite3 *db, bool hstar_known, int32_t hstar, bool *self_derived,
+    char *reason, size_t reason_size)
 {
-    bool transparent_self_derived_raw = hstar_known &&
-        coins_kv_tip_is_self_derived(db, hstar, transparent_reason,
-                                     transparent_reason_size);
-    bool offer_proven = coins_kv_is_proven_authority(db, NULL);
-    bool offer_refold =
-        offer_proven && coins_kv_contains_refold_marker(db);
-    enum sync_trust_state offer_trust_state = sync_trust_derive(
-        offer_proven, offer_refold, transparent_self_derived_raw);
-    return sync_trust_cap_allowed(offer_trust_state,
-                                  SYNC_CAP_SEED_BUNDLE);
+    *self_derived = false;
+    return hstar_known && coins_kv_read_tip_self_derived(
+        db, hstar, self_derived, reason, reason_size);
 }
 
 /* Reads the three shielded-pool activation cursors; true only when all three
@@ -298,9 +259,6 @@ static bool snapshot_offer_read_activation_cursors(
                                           nullifier_found);
 }
 
-/* Records why a replayed-history check failed, in the original check order.
- * Moved whole into one helper — the chain is not split, and its entries,
- * order and default are unchanged. */
 static void snapshot_offer_write_withhold_reason(
     bool hstar_known, bool transparent_self_derived,
     const char *transparent_reason, bool cursors_read,
@@ -322,23 +280,54 @@ static void snapshot_offer_write_withhold_reason(
                        "shielded_history_incomplete");
 }
 
-static bool snapshot_offer_state_has_replayed_history_at(int32_t *out_hstar,
-                                                          char *reason,
-                                                          size_t reason_size)
-{
-#ifdef ZCL_TESTING
-    int override = snapshot_offer_trust_override_apply(out_hstar, reason,
-                                                       reason_size);
-    if (override >= 0)
-        return override != 0;
-#endif
-    sqlite3 *db = progress_store_db();
-    if (!db) {
-        if (reason && reason_size)
-            (void)snprintf(reason, reason_size, "progress_store_unavailable");
-        return false;
-    }
+struct replay_key {
+    sqlite3 *db;
+    uint64_t store_epoch, verification_epoch;
+    int64_t total_changes, data_version;
+    unsigned int pager_version;
+    int32_t floor, verified_prefix;
+};
 
+struct replay_verdict {
+    bool allowed;
+    int32_t hstar;
+    char reason[128];
+};
+
+static struct {
+    struct replay_key key;
+    struct replay_verdict verdict;
+    bool valid;
+} g_replay_cache;  /* guarded by progress_store_tx_lock */
+
+static bool replay_key_read(sqlite3 *db, struct replay_key *key)
+{
+    if (!progress_store_read_data_version(&key->data_version,
+                                          &key->pager_version))
+        return false;
+    key->db = db;
+    key->store_epoch = progress_store_epoch();
+    key->total_changes = sqlite3_total_changes64(db);
+    key->floor = reducer_frontier_floor();
+    key->verification_epoch =
+        reducer_frontier_verification_state(db, &key->verified_prefix);
+    return true;
+}
+
+static bool replay_key_equal(const struct replay_key *a,
+                             const struct replay_key *b)
+{
+    return a->store_epoch == b->store_epoch && a->db == b->db &&
+           a->total_changes == b->total_changes &&
+           a->data_version == b->data_version &&
+           a->pager_version == b->pager_version && a->floor == b->floor &&
+           a->verification_epoch == b->verification_epoch &&
+           a->verified_prefix == b->verified_prefix;
+}
+
+static bool replay_verdict_compute(sqlite3 *db, struct replay_verdict *verdict,
+                                   int32_t *floor)
+{
     int32_t hstar = -1;
     int32_t served_floor = -1;
     int64_t sprout_cursor = -1;
@@ -349,32 +338,115 @@ static bool snapshot_offer_state_has_replayed_history_at(int32_t *out_hstar,
     bool nullifier_found = false;
     char transparent_reason[96] = {0};
 
-    progress_store_tx_lock();
-    bool hstar_known = reducer_frontier_compute_hstar(
-        db, &hstar, &served_floor);
-    bool transparent_self_derived = snapshot_offer_transparent_self_derived(
-        db, hstar_known, hstar, transparent_reason,
+    bool frontier_reads_complete = false;
+    bool hstar_known = reducer_frontier_compute_hstar_observed(
+        db, &hstar, &served_floor, floor, &frontier_reads_complete);
+    if (!frontier_reads_complete) {
+        *verdict = (struct replay_verdict){
+            .hstar = -1,
+            .reason = "frontier_read_incomplete",
+        };
+        return false;
+    }
+    bool transparent_self_derived;
+    bool transparent_read_ok = snapshot_offer_transparent_self_derived(
+        db, hstar_known, hstar, &transparent_self_derived, transparent_reason,
         sizeof(transparent_reason));
     bool cursors_read = snapshot_offer_read_activation_cursors(
         db, &sprout_cursor, &sprout_found,
         &sapling_cursor, &sapling_found,
         &nullifier_cursor, &nullifier_found);
-    progress_store_tx_unlock();
-
-    bool allowed = cursors_read && boot_snapshot_offer_trust_policy(
+    verdict->allowed = cursors_read && boot_snapshot_offer_trust_policy(
         hstar_known, transparent_self_derived,
         sprout_found, sprout_cursor, sapling_found, sapling_cursor,
         nullifier_found, nullifier_cursor);
-    if (!allowed && reason && reason_size) {
+    if (!verdict->allowed) {
         snapshot_offer_write_withhold_reason(
             hstar_known, transparent_self_derived, transparent_reason,
             cursors_read, sprout_found, sapling_found, nullifier_found,
-            reason, reason_size);
+            verdict->reason, sizeof(verdict->reason));
     }
-    (void)served_floor;
+    verdict->hstar = verdict->allowed ? hstar : -1;
+    return transparent_read_ok && cursors_read;
+}
+
+static bool replay_key_stable(sqlite3 *db, struct replay_key before,
+                               struct replay_key *after, int32_t floor)
+{
+    if (!replay_key_read(db, after))
+        return false;
+    /* The fold can advance its own verified prefix. The reset epoch and
+     * underlying database version still have to match. A failed fold may
+     * leave the observed floor unset. */
+    before.verified_prefix = after->verified_prefix;
+    return (floor < 0 || floor == before.floor) && replay_key_equal(&before, after);
+}
+
+static struct replay_verdict replay_verdict_read(sqlite3 *db, bool use_cache)
+{
+    struct replay_verdict verdict = {0};
+    if (!sqlite3_get_autocommit(db) || sqlite3_txn_state(db, "main") != SQLITE_TXN_NONE) {
+        int32_t floor = -1;
+        (void)replay_verdict_compute(db, &verdict, &floor);
+        return verdict;
+    }
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        struct replay_key before, after;
+        if (!replay_key_read(db, &before))
+            continue;
+        if (use_cache && g_replay_cache.valid &&
+            replay_key_equal(&before, &g_replay_cache.key))
+            return g_replay_cache.verdict;
+
+        int32_t floor = -1;
+        bool read_ok = replay_verdict_compute(db, &verdict, &floor);
+        if (!replay_key_stable(db, before, &after, floor)) {
+            reducer_frontier_forget_verified_prefix(db);
+            continue;
+        }
+        if (use_cache && read_ok) {
+            g_replay_cache.key = after;
+            g_replay_cache.verdict = verdict;
+            g_replay_cache.valid = true;
+        }
+        return verdict;
+    }
+
+    return (struct replay_verdict){
+        .hstar = -1,
+        .reason = "state_changed_during_check",
+    };
+}
+
+static bool snapshot_offer_state_has_replayed_history_at(int32_t *out_hstar,
+                                                          char *reason,
+                                                          size_t reason_size)
+{
+#ifdef ZCL_TESTING
+    int override = snapshot_offer_trust_override_apply(out_hstar, reason,
+                                                       reason_size);
+    if (override >= 0)
+        return override != 0;
+#endif
+    progress_store_tx_lock();
+    sqlite3 *db = progress_store_db();
+    if (!db) {
+        progress_store_tx_unlock();
+        if (reason && reason_size)
+            (void)snprintf(reason, reason_size, "progress_store_unavailable");
+        return false;
+    }
+    /* These callers can see a mutable RAM overlay or different log evidence. */
+    bool use_cache = !coins_ram_writer_thread() &&
+        !coins_ram_mint_drive_thread() && !mint_skip_crypto_get();
+    struct replay_verdict verdict = replay_verdict_read(db, use_cache);
+    progress_store_tx_unlock();
+    if (!verdict.allowed && reason && reason_size)
+        (void)snprintf(reason, reason_size, "%s", verdict.reason);
     if (out_hstar)
-        *out_hstar = allowed ? hstar : -1;
-    return allowed;
+        *out_hstar = verdict.hstar;
+    return verdict.allowed;
 }
 
 bool boot_block_swarm_state_can_serve(char *reason, size_t reason_size)

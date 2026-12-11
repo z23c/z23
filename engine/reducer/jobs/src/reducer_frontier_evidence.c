@@ -77,24 +77,29 @@ static void hash_prefix(sqlite3_stmt *st, int column, uint8_t out[4])
  * legacy double-quoted-identifier fallback silently reads an absent "col" as a
  * STRING LITERAL and prepares fine, wrongly reporting the column present.
  * table/col here are compile-time constants (no injection surface). */
-static bool column_exists(sqlite3 *db, const char *table, const char *col)
+static bool read_block_hash_presence(sqlite3 *db, const char *table,
+                                      bool *present)
 {
     char sql[160];
     int n = snprintf(sql, sizeof(sql),
-                     "SELECT 1 FROM pragma_table_info('%s') WHERE name='%s'",
-                     table, col);
+                     "SELECT 1 FROM pragma_table_info('%s') WHERE name='block_hash'",
+                     table);
     if (n < 0 || n >= (int)sizeof(sql))
         return false;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return false;
-    /* A failed probe answers "present": the split scan then references the
-     * witness, so it either checks it or its PREPARE fails and the H* fold
-     * errors. Reading the failure as "absent" would drop the check silently. */
     enum zcl_step step = ar_step_checked(st, "reducer: witness column probe",
                                          NULL);
-    sqlite3_finalize(st);
-    return step != ZCL_STEP_DONE;
+    int rc = sqlite3_finalize(st);
+    *present = step == ZCL_STEP_ROW;
+    return step != ZCL_STEP_ERROR && rc == SQLITE_OK;
+}
+
+static bool read_hash_witness_columns(sqlite3 *db, bool *script, bool *proof)
+{
+    return read_block_hash_presence(db, "script_validate_log", script) &&
+           read_block_hash_presence(db, "proof_validate_log", proof);
 }
 
 /* Clamp H* below the first missing, malformed, or mixed-fork binding.  Every
@@ -127,8 +132,9 @@ bool reducer_frontier_apply_hash_agreement(sqlite3 *db, int32_t anchor,
      * so present-and-check == always-check there; only the legitimate historical
      * NULLs are skipped. The strict witnesses stay strict, so a NULL/missing
      * mandatory row (LEFT JOIN miss) still clamps. */
-    const bool script_bh = column_exists(db, "script_validate_log", "block_hash");
-    const bool proof_bh  = column_exists(db, "proof_validate_log", "block_hash");
+    bool script_bh, proof_bh;
+    if (!read_hash_witness_columns(db, &script_bh, &proof_bh))
+        LOG_FAIL("reducer", "hash-agreement column probe failed");
 
     /* With v.hash checked as a 32-byte blob, BLOB-affinity witnesses that
      * are NULL, malformed or different all compare IS NOT to it. */

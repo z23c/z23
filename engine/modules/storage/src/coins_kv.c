@@ -954,63 +954,6 @@ bool coins_kv_verify_against_checkpoint(sqlite3 *db,
     return false;
 }
 
-/* ── Per-boundary UTXO root table (keystone reproducibility anchor) ──────
- *
- * Stored under a per-height key "mmb_utxo_root:<height>" as a raw 32-byte
- * blob. progress_meta is the right home: it is the same handle every leaf
- * builder already reaches (progress_store_db()), so catch-up and rebuild can
- * read the boundary root the live connect path stamped without re-folding the
- * historical UTXO set. The blob is the literal coins_kv_commitment output —
- * no integer encoding to drift across hosts. */
-
-static void coins_kv_boundary_root_key(int32_t height, char *buf, size_t cap)
-{
-    snprintf(buf, cap, "mmb_utxo_root:%d", (int)height);
-}
-
-bool coins_kv_boundary_root_set(sqlite3 *db, int32_t height,
-                                const uint8_t utxo_root[32])
-{
-    if (!db || !utxo_root || height < 0) return false;
-    char key[40];
-    coins_kv_boundary_root_key(height, key, sizeof(key));
-    return progress_meta_set(db, key, utxo_root, 32);
-}
-
-/* In-tx variant: run the INSERT inside the caller's ALREADY-OPEN transaction.
- * The tip_finalize reducer step calls this from inside the stage's batch
- * BEGIN IMMEDIATE + per-step SAVEPOINT, so the own-BEGIN _set above would fail
- * with "cannot start a transaction within a transaction". progress_meta_set_in_tx
- * issues no inner BEGIN/COMMIT, so the boundary root commits atomically with the
- * finalize log row in the same step transaction. */
-bool coins_kv_boundary_root_set_in_tx(sqlite3 *db, int32_t height,
-                                      const uint8_t utxo_root[32])
-{
-    if (!db || !utxo_root || height < 0) return false;
-    char key[40];
-    coins_kv_boundary_root_key(height, key, sizeof(key));
-    return progress_meta_set_in_tx(db, key, utxo_root, 32);
-}
-
-bool coins_kv_boundary_root_get(sqlite3 *db, int32_t height,
-                                uint8_t out_utxo_root[32], bool *found)
-{
-    if (found) *found = false;
-    if (!db || !out_utxo_root || height < 0) return false;
-    char key[40];
-    coins_kv_boundary_root_key(height, key, sizeof(key));
-    uint8_t blob[32] = {0};
-    size_t n = 0;
-    bool f = false;
-    if (!progress_meta_get(db, key, blob, sizeof(blob), &n, &f))
-        return false;
-    if (f && n == 32) {
-        memcpy(out_utxo_root, blob, 32);
-        if (found) *found = true;
-    }
-    return true;
-}
-
 /* ── coins_applied_height — contiguous applied-frontier counter ──────────
  *
  * Stored as a stable 8-byte little-endian int64 blob under
@@ -1033,8 +976,8 @@ bool coins_kv_get_applied_height(sqlite3 *db, int32_t *out, bool *found)
     uint8_t blob[8] = {0};
     size_t n = 0;
     bool f = false;
-    if (!progress_meta_get(db, COINS_APPLIED_HEIGHT_KEY,
-                           blob, sizeof(blob), &n, &f))
+    if (!progress_meta_get_blob_exact(db, COINS_APPLIED_HEIGHT_KEY,
+                                      blob, sizeof(blob), &n, &f))
         return false;
     if (!f) {
         /* Absent → clean "unknown"; a fresh datadir is NOT 0-as-applied. */
@@ -1077,35 +1020,47 @@ static bool ckv_authority_unmet(char *reason, size_t reason_cap,
     return false;
 }
 
-static bool ckv_authority_nonempty(sqlite3 *db)
+static bool ckv_authority_read_nonempty(sqlite3 *db, bool *nonempty)
 {
-    if (coins_kv_overlay_safe())
-        return coins_ram_count() > 0;
+    if (coins_kv_overlay_safe()) {
+        *nonempty = coins_ram_count() > 0;
+        return true;
+    }
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM coins LIMIT 1", -1,
                            &stmt, NULL) != SQLITE_OK) {
         sqlite3_finalize(stmt);
         return false;
     }
-    bool nonempty = sqlite3_step(stmt) == SQLITE_ROW; // raw-sql-ok:progress-kv-kernel-store
+    int rc = sqlite3_step(stmt); // raw-sql-ok:progress-kv-kernel-store
     sqlite3_finalize(stmt);
-    return nonempty;
+    *nonempty = rc == SQLITE_ROW;
+    return rc == SQLITE_ROW || rc == SQLITE_DONE;
 }
 
-bool coins_kv_proven_authority_reason(sqlite3 *db, int32_t *out_applied,
-                                      char *reason, size_t reason_cap)
+static bool ckv_authority_read_error(bool *read_ok, char *reason,
+                                      size_t reason_cap, const char *token)
 {
+    *read_ok = false;
+    return ckv_authority_unmet(reason, reason_cap, token);
+}
+
+static bool ckv_proven_authority(sqlite3 *db, int32_t *out_applied,
+                                 char *reason, size_t reason_cap, bool *read_ok)
+{
+    *read_ok = true;
     if (out_applied) *out_applied = -1;
     if (reason && reason_cap) reason[0] = '\0';
     if (!db)
-        return ckv_authority_unmet(reason, reason_cap, "coins_store_closed");
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "coins_store_closed");
 
     /* (1) durable applied frontier present. */
     int32_t applied = 0;
     bool found = false;
     if (!coins_kv_get_applied_height(db, &applied, &found))
-        return ckv_authority_unmet(reason, reason_cap,
-                                   "coins_applied_height_read_error");
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "coins_applied_height_read_error");
     if (!found)
         return ckv_authority_unmet(reason, reason_cap,
                                    "coins_applied_height_absent");
@@ -1117,21 +1072,38 @@ bool coins_kv_proven_authority_reason(sqlite3 *db, int32_t *out_applied,
     uint8_t mig = 0;
     size_t mlen = 0;
     bool mfound = false;
-    if (!progress_meta_get(db, COINS_KV_MIGRATION_COMPLETE_KEY,
-                           &mig, sizeof(mig), &mlen, &mfound))
+    if (!progress_meta_get_blob_exact(db, COINS_KV_MIGRATION_COMPLETE_KEY,
+                                      &mig, sizeof(mig), &mlen, &mfound))
         /* read error → the stricter legacy gates */
-        return ckv_authority_unmet(reason, reason_cap,
-                                   "coins_kv_migration_marker_read_error");
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "coins_kv_migration_marker_read_error");
     if (!mfound || mlen != 1 || mig != 1)
         return ckv_authority_unmet(reason, reason_cap,
                                    "coins_kv_migration_marker_absent");
 
     /* (3) the set is non-empty. */
-    if (!ckv_authority_nonempty(db))
+    bool nonempty;
+    if (!ckv_authority_read_nonempty(db, &nonempty))
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "coins_kv_nonempty_read_error");
+    if (!nonempty)
         return ckv_authority_unmet(reason, reason_cap, "coins_kv_empty");
 
     if (out_applied) *out_applied = applied;
     return true;
+}
+
+bool coins_kv_proven_authority_reason(sqlite3 *db, int32_t *out_applied,
+                                      char *reason, size_t reason_cap)
+{
+    bool read_ok;
+    return ckv_proven_authority(db, out_applied, reason, reason_cap, &read_ok);
+}
+
+bool coins_kv_proven_authority_observed(sqlite3 *db, int32_t *out_applied,
+                                        bool *read_ok)
+{
+    return ckv_proven_authority(db, out_applied, NULL, 0, read_ok);
 }
 
 bool coins_kv_is_proven_authority(sqlite3 *db, int32_t *out_applied)
@@ -1231,14 +1203,15 @@ bool coins_kv_contains_refold_marker(sqlite3 *db)
 }
 
 /* Self-folded marker read; the caller already holds the progress tx lock. */
-static bool ckv_self_folded_marker_locked(sqlite3 *db)
+static bool ckv_read_self_folded_marker_locked(sqlite3 *db, bool *self_folded)
 {
     uint8_t v = 0;
     size_t n = 0;
     bool mfound = false;
-    return progress_meta_get(db, COINS_KV_SELF_FOLDED_KEY,
-                             &v, sizeof(v), &n, &mfound) &&
-           mfound && n == 1 && v == 0x01;
+    bool read_ok = progress_meta_get_blob_exact(db, COINS_KV_SELF_FOLDED_KEY,
+                                                 &v, sizeof(v), &n, &mfound);
+    *self_folded = mfound && n == 1 && v == 0x01;
+    return read_ok;
 }
 
 /* The ONE standalone frontier-write txn: BEGIN IMMEDIATE, write, COMMIT. On
@@ -1279,51 +1252,61 @@ static bool ckv_reset_reseed_txn(sqlite3 *db, char **err)
     return ok;
 }
 
-bool coins_kv_tip_is_self_derived(sqlite3 *db, int32_t hstar,
-                                  char *reason, size_t reason_cap)
+static bool ckv_tip_self_derived_locked(sqlite3 *db, int32_t hstar,
+                                         char *reason, size_t reason_cap,
+                                         bool *read_ok)
 {
-    if (reason && reason_cap)
-        reason[0] = '\0';
-    if (!db) {
-        ckv_reason_text(reason, reason_cap, "null_db");
-        return false;
-    }
-
-    /* ONE consistent durable snapshot across all reads (recursive lock — safe
-     * whether or not the caller already holds it). */
-    progress_store_tx_lock();
-
+    *read_ok = true;
     /* Part 2: coins_applied_height present AND == hstar + 1. */
     int32_t applied = 0;
     bool found = false;
-    if (!coins_kv_get_applied_height(db, &applied, &found)) {
-        progress_store_tx_unlock();
-        ckv_reason_text(reason, reason_cap, "applied_height_read_error");
-        return false;
-    }
-    if (!found) {
-        progress_store_tx_unlock();
-        ckv_reason_text(reason, reason_cap, "applied_height_absent");
-        return false;
-    }
-    if (applied != hstar + 1) {
-        progress_store_tx_unlock();
+    if (!db)
+        return ckv_authority_read_error(read_ok, reason, reason_cap, "null_db");
+    if (!coins_kv_get_applied_height(db, &applied, &found))
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "applied_height_read_error");
+    if (!found)
+        return ckv_authority_unmet(reason, reason_cap, "applied_height_absent");
+    int64_t expected = (int64_t)hstar + 1;
+    if (applied != expected) {
         if (reason && reason_cap)
             snprintf(reason, reason_cap,
-                     "applied_height=%d!=hstar+1=%d", (int)applied, (int)hstar + 1);
+                     "applied_height=%d!=hstar+1=%lld", (int)applied,
+                     (long long)expected);
         return false;
     }
 
     /* Part 3: NOT borrowed-and-stamped, OR self-folded marker present. */
-    bool borrowed_stamped = coins_kv_is_proven_authority(db, NULL);
-    bool self_folded = ckv_self_folded_marker_locked(db);
-    progress_store_tx_unlock();
+    bool borrowed_stamped = ckv_proven_authority(db, NULL, NULL, 0, read_ok);
+    if (!*read_ok)
+        return ckv_authority_unmet(reason, reason_cap, "proven_authority_read_error");
+    bool self_folded;
+    if (!ckv_read_self_folded_marker_locked(db, &self_folded))
+        return ckv_authority_read_error(read_ok, reason, reason_cap,
+                                        "refold_marker_read_error");
+    return !borrowed_stamped || self_folded ||
+        ckv_authority_unmet(reason, reason_cap, "borrowed_seed_no_refold_marker");
+}
 
-    if (borrowed_stamped && !self_folded) {
-        ckv_reason_text(reason, reason_cap, "borrowed_seed_no_refold_marker");
-        return false;
-    }
-    return true;
+bool coins_kv_read_tip_self_derived(sqlite3 *db, int32_t hstar, bool *self_derived,
+                                    char *reason, size_t reason_cap)
+{
+    if (reason && reason_cap)
+        reason[0] = '\0';
+    bool read_ok;
+    progress_store_tx_lock();
+    *self_derived = ckv_tip_self_derived_locked(db, hstar, reason, reason_cap,
+                                                &read_ok);
+    progress_store_tx_unlock();
+    return read_ok;
+}
+
+bool coins_kv_tip_is_self_derived(sqlite3 *db, int32_t hstar,
+                                  char *reason, size_t reason_cap)
+{
+    bool self_derived;
+    (void)coins_kv_read_tip_self_derived(db, hstar, &self_derived, reason, reason_cap);
+    return self_derived;
 }
 
 /* Read the durably committed utxo_apply stage cursor straight off the

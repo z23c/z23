@@ -3,7 +3,7 @@
  * reducer_frontier_itag — the fold-read side of the W4-4 per-row integrity tag.
  *
  * Split out of reducer_frontier.c (file-size ceiling) but conceptually part of
- * the L0 fold: the watermark that keeps a normal fold O(delta), the column
+ * the L0 fold: the watermark for repeated folds at the same version, the column
  * presence probe, and the typed mismatch error. The per-row verify itself stays
  * inline in the fold (log_ok_at / log_contiguous_prefix) and calls
  * stage_row_itag_verify(); see jobs/stage_row_itag.h for the tag contract.
@@ -53,10 +53,19 @@ struct sqlite3;
  *   _watermark_reset()    — drop to -1 (refold/reorg: re-verify what we refold).
  * State is connection-owned so one fixture/datadir cannot lend a trusted
  * prefix to another. A write hook invalidates mutations at/below the trusted
- * prefix while preserving append-only O(delta); the fold path is serialized
- * on progress_store's lock. */
+ * prefix, and a database or pager version change invalidates reuse. The fold
+ * path is serialized on progress_store's lock. */
 int32_t reducer_frontier_itag_watermark(struct sqlite3 *db);
+struct itag_fold_version {
+    uint64_t epoch;
+    int64_t data_version;
+    unsigned int pager_version;
+    bool valid;
+};
+int32_t reducer_frontier_itag_fold_begin(struct sqlite3 *db,
+                                        struct itag_fold_version *version);
 void reducer_frontier_itag_watermark_publish(struct sqlite3 *db,
+                                             const struct itag_fold_version *version,
                                              int32_t hstar);
 void    reducer_frontier_itag_watermark_reset(void);
 
@@ -70,8 +79,8 @@ int64_t reducer_frontier_itag_scan_floor(int32_t anchor, int64_t cursor,
  * exactly as before this feature). Cheap metadata read; NOT cached because the
  * same table name can back different schemas across the many test dbs in one
  * process. */
-bool reducer_frontier_itag_column_present(struct sqlite3 *db,
-                                          const char *table);
+bool reducer_frontier_itag_read_column(struct sqlite3 *db, const char *table,
+                                       bool *present);
 
 /* Typed, de-stormed error naming the (table, height) whose integrity tag failed
  * to verify: a WARN + a named recovery event, throttled (first sight / key
