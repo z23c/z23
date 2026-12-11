@@ -15,6 +15,16 @@
 #include <string.h>
 #include <wchar.h>
 
+#define WINTUN_RING_CAPACITY_MIN 0x20000u
+#define WINTUN_RING_CAPACITY_DEFAULT (8u * 1024u * 1024u)
+#define WINTUN_RING_CAPACITY_MAX 0x4000000u
+
+static bool wintun_ring_capacity_valid(uint32_t bytes)
+{
+    return bytes >= WINTUN_RING_CAPACITY_MIN && bytes <= WINTUN_RING_CAPACITY_MAX &&
+           (bytes & (bytes - 1u)) == 0;
+}
+
 struct wintun_adapter;
 struct wintun_session;
 typedef struct wintun_adapter *wintun_adapter_handle;
@@ -102,6 +112,10 @@ static void wintun_close(void **self)
 static enum mesh_tun_status wintun_create(struct mesh_tun_wintun *device,
                                           struct mesh_tun_error *error)
 {
+    const uint32_t capacity = WINTUN_RING_CAPACITY_DEFAULT;
+    if (!wintun_ring_capacity_valid(capacity))
+        return mesh_tun_fail(error, "invalid Wintun ring capacity", ERROR_INVALID_PARAMETER);
+
     /* Each handle owns a fresh adapter. Closing it also removes its routes
      * and addresses. Never adopt or reconfigure an existing adapter. */
     uint32_t nonce[4];
@@ -122,7 +136,7 @@ static enum mesh_tun_status wintun_create(struct mesh_tun_wintun *device,
         return mesh_tun_fail(error, "WintunCreateAdapter (requires elevation)",
                              GetLastError());
     device->adapter_luid(device->adapter, &device->luid);
-    device->session = device->start_session(device->adapter, 4u * 1024u * 1024u);
+    device->session = device->start_session(device->adapter, capacity);
     if (!device->session)
         return mesh_tun_fail(error, "WintunStartSession", GetLastError());
     device->readable = device->read_event(device->session);
@@ -210,10 +224,18 @@ static enum mesh_tun_conflict wintun_inspect(void *self, const struct mesh_tun_l
     return conflict;
 }
 
+static DWORD wintun_dad_wait_slice_ms(ULONGLONG elapsed_ms)
+{
+    if (elapsed_ms >= 5000u)
+        return 0;
+    ULONGLONG remaining = 5000u - elapsed_ms;
+    return remaining < 10u ? (DWORD)remaining : 10u;
+}
+
 static DWORD wintun_wait_address(MIB_UNICASTIPADDRESS_ROW *row)
 {
     const ULONGLONG start = GetTickCount64();
-    while (GetTickCount64() - start < 5000) {
+    for (;;) {
         DWORD status = GetUnicastIpAddressEntry(row);
         if (status != NO_ERROR)
             return status;
@@ -221,10 +243,44 @@ static DWORD wintun_wait_address(MIB_UNICASTIPADDRESS_ROW *row)
             return NO_ERROR;
         if (row->DadState != IpDadStateTentative)
             return ERROR_ADDRESS_ALREADY_ASSOCIATED;
-        Sleep(100);
+        DWORD pause = wintun_dad_wait_slice_ms(GetTickCount64() - start);
+        if (pause == 0)
+            return ERROR_TIMEOUT;
+        Sleep(pause);
     }
-    return ERROR_TIMEOUT;
 }
+
+static void wintun_prepare_interface_row(MIB_IPINTERFACE_ROW *iface,
+                                         const struct mesh_tun_l3 *config, bool ipv6)
+{
+    iface->NlMtu = config->mtu;
+    /* The L3 tunnel has no link-layer neighbors for DAD or router discovery. */
+    iface->DadTransmits = 0;
+    iface->RouterDiscoveryBehavior = RouterDiscoveryDisabled;
+    iface->UseAutomaticMetric = FALSE;
+    iface->Metric = 0;
+    /* GetIpInterfaceEntry may report an automatic IPv4 site prefix. */
+    if (!ipv6)
+        iface->SitePrefixLength = 0;
+}
+
+#ifdef ZCL_TESTING
+void mesh_tun_wintun_prepare_interface_row_for_test(MIB_IPINTERFACE_ROW *iface,
+                                                        const struct mesh_tun_l3 *config, bool ipv6)
+{
+    wintun_prepare_interface_row(iface, config, ipv6);
+}
+
+bool mesh_tun_wintun_ring_capacity_valid_for_test(uint32_t bytes)
+{
+    return wintun_ring_capacity_valid(bytes);
+}
+
+DWORD mesh_tun_wintun_dad_wait_slice_ms_for_test(ULONGLONG elapsed_ms)
+{
+    return wintun_dad_wait_slice_ms(elapsed_ms);
+}
+#endif
 
 static bool wintun_apply_family(void *self, const struct mesh_tun_l3 *config, bool ipv6,
                                 struct mesh_tun_error *error)
@@ -236,14 +292,11 @@ static bool wintun_apply_family(void *self, const struct mesh_tun_l3 *config, bo
     iface.Family = ipv6 ? AF_INET6 : AF_INET;
     DWORD status = GetIpInterfaceEntry(&iface);
     if (status == NO_ERROR) {
-        iface.NlMtu = config->mtu;
-        /* GetIpInterfaceEntry may report an automatic IPv4 site prefix. */
-        if (!ipv6)
-            iface.SitePrefixLength = 0;
+        wintun_prepare_interface_row(&iface, config, ipv6);
         status = SetIpInterfaceEntry(&iface);
     }
     if (status != NO_ERROR) {
-        mesh_tun_fail(error, "configure Wintun interface MTU", status);
+        mesh_tun_fail(error, "configure Wintun IP interface", status);
         return false;
     }
     MIB_UNICASTIPADDRESS_ROW address;
@@ -293,9 +346,13 @@ static enum mesh_tun_status wintun_read(void *self, uint8_t *packet,
                                        size_t capacity, size_t *length)
 {
     const struct mesh_tun_wintun *device = self;
+    if (!length)
+        return MESH_TUN_BAD_FRAME;
     *length = 0;
     if (!device || !device->session)
         return MESH_TUN_CLOSED;
+    if (!packet)
+        return MESH_TUN_BAD_FRAME;
     DWORD size;
     BYTE *received = device->receive_packet(device->session, &size);
     if (!received) {
@@ -304,7 +361,7 @@ static enum mesh_tun_status wintun_read(void *self, uint8_t *packet,
             return MESH_TUN_AGAIN;
         return code == ERROR_HANDLE_EOF ? MESH_TUN_CLOSED : MESH_TUN_ERROR;
     }
-    bool valid = packet && size <= capacity && mesh_tun_packet_version(received, size);
+    bool valid = size <= capacity && mesh_tun_packet_version(received, size);
     if (valid) {
         memcpy(packet, received, size);
         *length = size;
@@ -318,6 +375,8 @@ static enum mesh_tun_status wintun_write(void *self, const uint8_t *packet, size
     const struct mesh_tun_wintun *device = self;
     if (!device || !device->session)
         return MESH_TUN_CLOSED;
+    if (!packet || length == 0 || length > MESH_TUN_PACKET_MAX)
+        return MESH_TUN_BAD_FRAME;
     if (!mesh_tun_packet_version(packet, length))
         return MESH_TUN_BAD_FRAME;
     BYTE *send = device->allocate_packet(device->session, (DWORD)length);

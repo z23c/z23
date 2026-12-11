@@ -527,6 +527,7 @@ ZCL_WINDOWS_ACCEPTANCE_mesh_tun_wintun_SOURCES := \
 	platform/adapters/outbound/network/src/mesh_tun_wintun.c \
 	platform/adapters/outbound/network/src/mesh_tun_device.c \
 	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_mesh_tun_wintun_FLAGS := -DZCL_TESTING
 ZCL_WINDOWS_ACCEPTANCE_mesh_tun_wintun_LIBS := -Wl,--wrap=__imp_LoadLibraryExW \
 	-Wl,--wrap=__imp_WaitForMultipleObjects -liphlpapi -lbcrypt
 

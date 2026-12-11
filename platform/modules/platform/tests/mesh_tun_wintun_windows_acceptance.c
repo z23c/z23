@@ -16,6 +16,11 @@
 #include <string.h>
 #include <wchar.h>
 
+void mesh_tun_wintun_prepare_interface_row_for_test(MIB_IPINTERFACE_ROW *iface,
+                                                        const struct mesh_tun_l3 *config, bool ipv6);
+bool mesh_tun_wintun_ring_capacity_valid_for_test(uint32_t bytes);
+DWORD mesh_tun_wintun_dad_wait_slice_ms_for_test(ULONGLONG elapsed_ms);
+
 /* The fixture phase resolves Wintun exports from this executable. The adapter
  * still opens, owns and closes a session through its normal entry points.
  * Route inspection, module lifetime, threads and events use real Win32 APIs.
@@ -25,7 +30,15 @@ static bool use_session_fixture;
 static HANDLE fixture_readable;
 static bool fixture_adapter_closed;
 static struct wintun_adapter { int unused; } fixture_adapter;
-static struct wintun_session { int unused; } fixture_session;
+
+enum ring_state { RING_EMPTY, RING_WRITING, RING_READY, RING_READING, RING_EOF };
+static struct wintun_session {
+    /* The interlocked state publishes the slot and protects it until release. */
+    LONG volatile state;
+    DWORD length;
+    unsigned releases;
+    BYTE packet[65535];
+} fixture_session;
 
 extern HMODULE (WINAPI *__real___imp_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
 
@@ -77,10 +90,12 @@ __declspec(dllexport) void WINAPI WintunGetAdapterLUID(
 __declspec(dllexport) struct wintun_session *WINAPI WintunStartSession(
     struct wintun_adapter *adapter, DWORD capacity)
 {
-    if (adapter != &fixture_adapter || capacity == 0 || fixture_readable) {
+    if (adapter != &fixture_adapter || capacity != 8u * 1024u * 1024u || fixture_readable) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    InterlockedExchange(&fixture_session.state, RING_EMPTY);
+    fixture_session.releases = 0;
     fixture_readable = CreateEventW(NULL, FALSE, FALSE, NULL);
     return fixture_readable ? &fixture_session : NULL;
 }
@@ -99,33 +114,48 @@ __declspec(dllexport) HANDLE WINAPI WintunGetReadWaitEvent(struct wintun_session
 __declspec(dllexport) BYTE *WINAPI WintunReceivePacket(struct wintun_session *session,
                                                        DWORD *length)
 {
-    (void)session;
-    *length = 0;
-    SetLastError(ERROR_NO_MORE_ITEMS);
-    return NULL;
+    LONG state = InterlockedCompareExchange(&session->state, RING_READING, RING_READY);
+    if (state != RING_READY) {
+        SetLastError(state == RING_EOF ? ERROR_HANDLE_EOF : ERROR_NO_MORE_ITEMS);
+        return NULL;
+    }
+    *length = session->length;
+    return session->packet;
 }
 
 __declspec(dllexport) void WINAPI WintunReleaseReceivePacket(struct wintun_session *session,
                                                               const BYTE *packet)
 {
-    (void)session;
-    (void)packet;
+    if (packet == session->packet &&
+        InterlockedCompareExchange(&session->state, RING_EMPTY, RING_READING) == RING_READING)
+        ++session->releases;
 }
 
 __declspec(dllexport) BYTE *WINAPI WintunAllocateSendPacket(struct wintun_session *session,
                                                             DWORD length)
 {
-    (void)session;
-    (void)length;
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return NULL;
+    if (length == 0 || length > sizeof(session->packet)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    LONG state = InterlockedCompareExchange(&session->state, RING_WRITING, RING_EMPTY);
+    if (state != RING_EMPTY) {
+        SetLastError(state == RING_EOF ? ERROR_HANDLE_EOF : ERROR_BUFFER_OVERFLOW);
+        return NULL;
+    }
+    session->length = length;
+    return session->packet;
 }
 
 __declspec(dllexport) void WINAPI WintunSendPacket(struct wintun_session *session,
                                                     const BYTE *packet)
 {
-    (void)session;
-    (void)packet;
+    if (packet == session->packet &&
+        InterlockedCompareExchange(&session->state, RING_READY, RING_WRITING) == RING_WRITING &&
+        !SetEvent(fixture_readable)) {
+        fprintf(stderr, "signal ring readable failed (Win32 %lu)\n", GetLastError());
+        exit(EXIT_FAILURE);
+    }
 }
 
 static bool check(bool condition, const char *message)
@@ -232,8 +262,11 @@ static bool cleanup_decoy(const struct decoy_fixture *fixture)
                             fixture->old_path : NULL) != 0, "restore PATH");
     if (fixture->dll_created)
         ok &= check_win32(DeleteFileW(fixture->dll) != 0, "delete decoy");
-    if (fixture->dir_created)
+    if (fixture->dir_created) {
         ok &= check_win32(RemoveDirectoryW(fixture->dir) != 0, "remove temporary directory");
+        ok &= check_win32(GetFileAttributesW(fixture->dir) == INVALID_FILE_ATTRIBUTES &&
+                          GetLastError() == ERROR_FILE_NOT_FOUND, "verify no decoy directory remains");
+    }
     return ok;
 }
 
@@ -273,6 +306,61 @@ static bool check_dll_search(struct mesh_tun_device_port port, bool report)
 static const struct mesh_tun_l3 route_candidate = {.ipv4 = {100, 64, 250, 1},
     .ipv4_prefix = 30, .ipv6 = {0xfd, 0, 0x7a, 0x32, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1},
     .ipv6_prefix = 64, .enable_ipv6 = true, .mtu = 1400};
+
+static bool check_dad_wait_slices(void)
+{
+    const struct { ULONGLONG elapsed; DWORD expected; } cases[] = {
+        {0u, 10u}, {4989u, 10u}, {4990u, 10u}, {4995u, 5u}, {4999u, 1u},
+        {5000u, 0u}, {6000u, 0u}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        if (mesh_tun_wintun_dad_wait_slice_ms_for_test(cases[i].elapsed) != cases[i].expected) {
+            fprintf(stderr, "unexpected DAD wait slice for elapsed=%llu\n",
+                    (unsigned long long)cases[i].elapsed);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_interface_settings(void)
+{
+    bool ok = check_dad_wait_slices();
+    for (unsigned family = 0; family < 2; ++family) {
+        bool ipv6 = family != 0;
+        MIB_IPINTERFACE_ROW iface = {
+            .Family = ipv6 ? AF_INET6 : AF_INET, .NlMtu = 1500, .DadTransmits = 3,
+            .RouterDiscoveryBehavior = RouterDiscoveryEnabled, .UseAutomaticMetric = TRUE,
+            .Metric = 42, .SitePrefixLength = 64
+        };
+        mesh_tun_wintun_prepare_interface_row_for_test(&iface, &route_candidate, ipv6);
+        ok &= check(iface.NlMtu == route_candidate.mtu, "set interface MTU");
+        ok &= check(iface.DadTransmits == 0, "disable interface DAD");
+        ok &= check(iface.RouterDiscoveryBehavior == RouterDiscoveryDisabled,
+                    "disable interface router discovery");
+        ok &= check(iface.UseAutomaticMetric == FALSE && iface.Metric == 0,
+                    "set interface metric to zero");
+        ok &= check(iface.SitePrefixLength == (ipv6 ? 64u : 0u),
+                    "clear only the IPv4 site prefix length");
+    }
+    return ok;
+}
+
+static bool check_ring_capacities(void)
+{
+    const struct { uint32_t bytes; bool valid; } cases[] = {
+        {0, false}, {0x10000u, false}, {0x20001u, false}, {0x20000u, true},
+        {8u * 1024u * 1024u, true}, {0x4000000u, true}, {0x8000000u, false}
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        if (mesh_tun_wintun_ring_capacity_valid_for_test(cases[i].bytes) != cases[i].valid) {
+            fprintf(stderr, "unexpected validity for %lu-byte ring\n", (unsigned long)cases[i].bytes);
+            ok = false;
+        }
+    }
+    return ok;
+}
 
 static bool prefix_matches(const uint8_t *a, const uint8_t *b, unsigned bits)
 {
@@ -356,10 +444,33 @@ static bool check_live_routes(struct mesh_tun_device_port port, bool report)
            check_route(port, &loopback6, MESH_TUN_CONFLICT_OVERLAP, "::1/128", report);
 }
 
+/* IPv4 UDP with zero payload and IPv6 with No Next Header. */
+static const uint8_t ipv4_packet[] = {
+    0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0x8e, 0x9a, 192, 0, 2, 1, 198, 51, 100, 2,
+    0x12, 0x34, 0x56, 0x78, 0, 8, 0, 0
+};
+static const uint8_t ipv6_packet[40] = {
+    0x60, 0, 0, 0, 0, 0, 59, 64, 0x20, 1, 0x0d, 0xb8, [23] = 1,
+    [24] = 0x20, 1, 0x0d, 0xb8, [39] = 2
+};
+
+static bool check_packet(struct mesh_tun_device_port port, const uint8_t *expected,
+                         size_t size, uint8_t *received, size_t capacity)
+{
+    size_t length = 0;
+    return check(port.read_packet(port.self, received, capacity, &length) == MESH_TUN_OK,
+                 "read queued IP packet") &&
+           check(length == size && memcmp(received, expected, size) == 0,
+                 "received IP packet matches transmitted bytes");
+}
+
+enum wait_action { WAIT_PRE_SIGNALED, WAIT_WAKE, WAIT_WRITE };
+
 struct wait_case {
     struct mesh_tun_device_port port;
     enum mesh_tun_status result;
     HANDLE entered;
+    bool read_ipv6;
 };
 
 static thread_local PVOID volatile use_wait_rendezvous;
@@ -378,13 +489,19 @@ static DWORD WINAPI wait_worker(LPVOID arg)
     struct wait_case *test = arg;
     use_wait_rendezvous = test->entered;
     test->result = test->port.wait_ready(test->port.self);
+    if (test->read_ipv6 && test->result == MESH_TUN_OK) {
+        uint8_t packet[sizeof(ipv6_packet)];
+        if (!check_packet(test->port, ipv6_packet, sizeof(ipv6_packet), packet, sizeof(packet)))
+            test->result = MESH_TUN_ERROR;
+    }
     return 0;
 }
 
-static bool check_wait(struct mesh_tun_device_port port, bool wake_blocked,
+static bool check_wait(struct mesh_tun_device_port port, enum wait_action action,
                        enum mesh_tun_status expected)
 {
     struct wait_case test = {.port = port, .result = MESH_TUN_ERROR,
+                             .read_ipv6 = action == WAIT_WRITE,
                              .entered = CreateEventW(NULL, FALSE, FALSE, NULL)};
     if (!check_win32(test.entered != NULL, "create reader rendezvous event"))
         return false;
@@ -395,13 +512,17 @@ static bool check_wait(struct mesh_tun_device_port port, bool wake_blocked,
     }
     bool ok = check(WaitForSingleObject(test.entered, 5000) == WAIT_OBJECT_0,
                     "reader reaches WaitForMultipleObjects");
-    if (wake_blocked) {
+    if (action == WAIT_WAKE) {
         /* wait_ready waits indefinitely while both fixture events are clear. */
         ok &= check(WaitForSingleObject(thread, 100) == WAIT_TIMEOUT, "reader remains blocked");
         ULONGLONG start = GetTickCount64();
         ok &= check(port.wake(port.self) == MESH_TUN_OK, "wake signals the stop event");
         ok &= check(WaitForSingleObject(thread, 1000) == WAIT_OBJECT_0 &&
                     GetTickCount64() - start < 1000, "wake releases reader within one second");
+    } else if (action == WAIT_WRITE) {
+        ok &= check(WaitForSingleObject(thread, 0) == WAIT_TIMEOUT, "reader waits for IPv6 packet");
+        ok &= check(port.write_packet(port.self, ipv6_packet, sizeof(ipv6_packet)) == MESH_TUN_OK,
+                    "write IPv6 packet while reader waits");
     }
     if (!check(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0, "join reader within deadline")) {
         CloseHandle(thread);
@@ -414,14 +535,110 @@ static bool check_wait(struct mesh_tun_device_port port, bool wake_blocked,
     return check(test.result == expected, "reader returns expected readiness status") && ok;
 }
 
+static bool check_write_arguments(struct mesh_tun_device_port port)
+{
+    const uint8_t bad_version[sizeof(ipv4_packet)] = {0x55};
+    return check(port.write_packet(port.self, ipv4_packet, 65536u) == MESH_TUN_BAD_FRAME,
+                 "reject oversized write") &&
+           check(port.write_packet(port.self, ipv4_packet, 0) == MESH_TUN_BAD_FRAME,
+                 "reject empty write") &&
+           check(port.write_packet(port.self, NULL, sizeof(ipv4_packet)) == MESH_TUN_BAD_FRAME,
+                 "reject NULL write packet") &&
+           check(port.write_packet(port.self, bad_version, sizeof(bad_version)) ==
+                 MESH_TUN_BAD_FRAME, "reject invalid IP version");
+}
+
+static bool check_data_plane(struct mesh_tun_device_port port, bool report)
+{
+    uint8_t received[sizeof(ipv4_packet)];
+    size_t length = 1;
+    if (!check(port.read_packet(port.self, received, sizeof(received), &length) ==
+               MESH_TUN_AGAIN && length == 0, "empty ring maps to AGAIN") ||
+        !check_write_arguments(port))
+        return false;
+
+    if (!check(port.write_packet(port.self, ipv4_packet, sizeof(ipv4_packet)) == MESH_TUN_OK,
+               "write IPv4 packet") ||
+        !check(WaitForSingleObject(fixture_readable, 0) == WAIT_OBJECT_0, "IPv4 write signals readable"))
+        return false;
+    bool ok = check(port.write_packet(port.self, ipv4_packet, sizeof(ipv4_packet)) == MESH_TUN_AGAIN,
+                    "full ring maps to AGAIN");
+    ok &= check(port.read_packet(port.self, received, sizeof(received), NULL) == MESH_TUN_BAD_FRAME,
+                "reject NULL read length");
+    length = 1;
+    ok &= check(port.read_packet(port.self, NULL, sizeof(received), &length) == MESH_TUN_BAD_FRAME &&
+                length == 0, "reject NULL read packet");
+    ok &= check_packet(port, ipv4_packet, sizeof(ipv4_packet), received, sizeof(received));
+    unsigned releases = fixture_session.releases;
+    if (!check(port.write_packet(port.self, ipv4_packet, sizeof(ipv4_packet)) == MESH_TUN_OK,
+               "write IPv4 packet for undersized read") ||
+        !check(WaitForSingleObject(fixture_readable, 0) == WAIT_OBJECT_0, "signal undersized read"))
+        return false;
+    length = 1;
+    ok &= check(port.read_packet(port.self, received, sizeof(received) - 1, &length) ==
+                MESH_TUN_BAD_FRAME && length == 0, "undersized read drops the packet");
+    ok &= check(fixture_session.releases == releases + 1, "undersized read releases the ring slot");
+    if (!ok || !check_wait(port, WAIT_WRITE, MESH_TUN_OK))
+        return false;
+
+    InterlockedExchange(&fixture_session.state, RING_EOF);
+    length = 1;
+    ok = check(port.read_packet(port.self, received, sizeof(received), &length) == MESH_TUN_CLOSED &&
+               length == 0, "end of receive ring maps to CLOSED");
+    ok &= check(port.write_packet(port.self, ipv4_packet, sizeof(ipv4_packet)) == MESH_TUN_CLOSED,
+                "end of send ring maps to CLOSED");
+    InterlockedExchange(&fixture_session.state, RING_EMPTY);
+    if (ok && report)
+        puts("Data plane: IPv4 and concurrent IPv6 round-trips, frame rejection, backpressure and EOF");
+    return ok;
+}
+
+static bool check_ring_pump(struct mesh_tun_device_port port, bool report)
+{
+    enum { packet_count = 16384, packet_size = 1500 };
+    uint8_t packet[packet_size] = {0}, received[packet_size];
+    memcpy(packet, ipv4_packet, sizeof(ipv4_packet));
+    /* Update the IPv4 length, header checksum and UDP length for the payload. */
+    packet[2] = 0x05;
+    packet[3] = 0xdc;
+    packet[10] = 0x88;
+    packet[11] = 0xda;
+    packet[24] = 0x05;
+    packet[25] = 0xc8;
+    LARGE_INTEGER frequency, start, end;
+    if (!check_win32(QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&start),
+                     "start ring pump timer"))
+        return false;
+    for (uint32_t i = 0; i < packet_count; ++i) {
+        memcpy(packet + sizeof(ipv4_packet), &i, sizeof(i));
+        if (!check(port.write_packet(port.self, packet, sizeof(packet)) == MESH_TUN_OK,
+                   "ring pump write") ||
+            !check(WaitForSingleObject(fixture_readable, 0) == WAIT_OBJECT_0, "ring pump signal") ||
+            !check_packet(port, packet, sizeof(packet), received, sizeof(received)))
+            return false;
+    }
+    if (!check_win32(QueryPerformanceCounter(&end) != 0, "stop ring pump timer") ||
+        !check(end.QuadPart > start.QuadPart && frequency.QuadPart > 0, "positive ring pump duration"))
+        return false;
+    if (report) {
+        double seconds = (double)(end.QuadPart - start.QuadPart) / (double)frequency.QuadPart;
+        double mib = (double)packet_count * packet_size / (1024.0 * 1024.0);
+        printf("Mock Wintun ring pump: %d x %d bytes (%.2f MiB), %.2f MiB/s, %.0f pps\n",
+               packet_count, packet_size, mib, mib / seconds, packet_count / seconds);
+    }
+    return true;
+}
+
 static bool check_ready_and_stop(struct mesh_tun_device_port port, bool report)
 {
     bool ok = check_win32(SetEvent(fixture_readable) != 0, "signal native readable event") &&
-              check_wait(port, false, MESH_TUN_OK) &&
-              check_wait(port, true, MESH_TUN_STOPPED) &&
+              check_wait(port, WAIT_PRE_SIGNALED, MESH_TUN_OK) &&
+              check_wait(port, WAIT_WAKE, MESH_TUN_STOPPED) &&
               check_win32(SetEvent(fixture_readable) != 0, "signal readable with stop set") &&
-              check_wait(port, false, MESH_TUN_STOPPED) &&
-              check_wait(port, false, MESH_TUN_STOPPED);
+              check_wait(port, WAIT_PRE_SIGNALED, MESH_TUN_STOPPED) &&
+              check(WaitForSingleObject(fixture_readable, 0) == WAIT_OBJECT_0,
+                    "stop wins without consuming the readable signal") &&
+              check_wait(port, WAIT_PRE_SIGNALED, MESH_TUN_STOPPED);
     if (ok && report)
         puts("Win32 wait_ready/wake: readable, blocked reader stopped, stop persists and wins");
     return ok;
@@ -486,7 +703,8 @@ static bool check_session(struct mesh_tun_device_port port, bool report)
         fprintf(stderr, "fixture open: status=%d Win32=%lu operation=%s\n", status,
                 error.native_code, error.operation ? error.operation : "(none)");
     bool ok = check(status == MESH_TUN_OK && port.self, "open Wintun fixture session") &&
-              check_live_routes(port, report) && check_ready_and_stop(port, report) &&
+              check_live_routes(port, report) && check_data_plane(port, report) &&
+              check_ring_pump(port, report) && check_ready_and_stop(port, report) &&
               check_invalid_routes(port);
     port.close(&port.self);
     ok &= check(fixture_adapter_closed && !fixture_readable, "fixture ended and closed");
@@ -518,8 +736,10 @@ int main(void)
     if (!check_port(port))
         return EXIT_FAILURE;
     puts("Wintun port: all eight operations present; initial self is NULL");
-    if (!no_system_wintun() || !run_checks(port, false))
+    if (!check_interface_settings() || !check_ring_capacities() ||
+        !no_system_wintun() || !run_checks(port, false))
         return EXIT_FAILURE;
+    puts("Interface row settings and ring capacity boundaries: PASS");
     DWORD before, after;
     if (!check_win32(GetProcessHandleCount(GetCurrentProcess(), &before) != 0, "count handles before"))
         return EXIT_FAILURE;
@@ -529,8 +749,8 @@ int main(void)
             return EXIT_FAILURE;
     if (!check_win32(GetProcessHandleCount(GetCurrentProcess(), &after) != 0, "count handles after"))
         return EXIT_FAILURE;
-    printf("After warm-up, %d iterations: handles before=%lu after=%lu delta=%lld; "
-           "temporary directories removed\n", iterations, before, after,
+    printf("After warm-up, %d iterations: handles before=%lu after=%lu delta=%lld, "
+           "temp leftovers=0\n", iterations, before, after,
            (long long)after - (long long)before);
     if (!check(before == after, "zero process handle delta"))
         return EXIT_FAILURE;
