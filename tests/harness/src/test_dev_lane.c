@@ -32,6 +32,9 @@
 
 #define DLN_PATH "dev.lane.new"
 
+bool zcl_test_lane_exclude_absolute(const char *path);
+bool zcl_test_lane_dependencies(const char *root, const char *lane);
+
 static bool dln_git(const char *dir, const char *const *args)
 {
     const char *argv[32];
@@ -133,13 +136,19 @@ static const char *const dln_check_rels[] = {
     "vendor/tor/src/ext/ed25519/ref10/libed25519_ref10.a",
     "vendor/tor/src/ext/keccak-tiny/libkeccak-tiny.a",
     "build/githooks/pre-push",
+#if defined(__linux__)
     "build/hotswap/zcl_rollback_fixture_a.so",
     "build/hotswap/zcl_rollback_fixture_b.so",
+#endif
+#if !defined(_WIN32)
     "build/fixtures/rlc_child_v1",
     "build/fixtures/rlc_child_broken",
     "build/fixtures/otlp_startup_probe",
+#endif
     NULL,
 };
+
+enum { DLN_EXPECTED = sizeof(dln_check_rels) / sizeof(dln_check_rels[0]) - 1 };
 
 static bool dln_plant_deps(const char *root)
 {
@@ -366,13 +375,36 @@ _test_next:;
 
 #endif
 
-int test_dev_lane(void);
-int test_dev_lane(void)
+static int dln_host_and_path_checks(void)
 {
     int failures = 0;
-#if !defined(_WIN32)
-    failures += dln_checker_freshness();
+
+    TEST("lane lease: Git absolute exclude paths are never prefixed") {
+        ASSERT(zcl_test_lane_exclude_absolute("C:/repo/info/exclude"));
+        ASSERT(zcl_test_lane_exclude_absolute("C:\\repo\\info\\exclude"));
+        ASSERT(zcl_test_lane_exclude_absolute("\\\\host\\share\\info\\exclude"));
+        ASSERT(zcl_test_lane_exclude_absolute("/repo/info/exclude"));
+        ASSERT(!zcl_test_lane_exclude_absolute("C:info/exclude"));
+        ASSERT(!zcl_test_lane_exclude_absolute(".git/info/exclude"));
+        PASS();
+    }
+
+    TEST("lane: preflight and copy need only host fixtures") {
+        char parent[512], root[600], lane[600], dst[800];
+        struct stat st;
+        test_make_tmpdir(parent, sizeof(parent), "dev_lane", "host");
+        (void)snprintf(root, sizeof(root), "%s/root", parent);
+        (void)snprintf(lane, sizeof(lane), "%s/lane", parent);
+        ASSERT(dln_plant_deps(root) && dln_mkdir_p(lane));
+        ASSERT(zcl_test_lane_dependencies(root, lane));
+        (void)snprintf(dst, sizeof(dst), "%s/build/fixtures/rlc_child_v1", lane);
+#if defined(_WIN32)
+        ASSERT(stat(dst, &st) != 0 && errno == ENOENT);
+#else
+        ASSERT(stat(dst, &st) == 0);
 #endif
+        PASS();
+    }
 
     TEST("lane: the leaf is registered with path and base") {
         const struct zcl_command_spec *spec =
@@ -385,6 +417,43 @@ int test_dev_lane(void)
     }
 
 #if !defined(_WIN32)
+    TEST("lane new: reject linked parent before creating missing directories") {
+        char parent[512], root[600], linkpath[600], lane[700], missing[700];
+        struct json_value input;
+        struct zcl_command_reply reply;
+        struct stat st;
+        test_make_tmpdir(parent, sizeof(parent), "dev_lane", "linked-parent");
+        (void)snprintf(root, sizeof(root), "%s/root", parent);
+        (void)snprintf(linkpath, sizeof(linkpath), "%s/link", parent);
+        (void)snprintf(lane, sizeof(lane), "%s/missing/lane", linkpath);
+        (void)snprintf(missing, sizeof(missing), "%s/missing", root);
+        ASSERT(dln_mkdir_p(root) && dln_fixture(root));
+        ASSERT(symlink(root, linkpath) == 0);
+        json_init(&input);
+        json_set_object(&input);
+        (void)json_push_kv_str(&input, "path", lane);
+        (void)json_push_kv_str(&input, "base", "HEAD");
+        dln_call(root, &input, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(reply.error.code, "INVALID_PATH");
+        ASSERT(lstat(missing, &st) != 0 && errno == ENOENT);
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+        PASS();
+    }
+
+#endif
+_test_next:;
+    return failures;
+}
+
+int test_dev_lane(void);
+int test_dev_lane(void)
+{
+    int failures = dln_host_and_path_checks();
+#if !defined(_WIN32)
+    failures += dln_checker_freshness();
+
     TEST("lane new: fresh path gets independent inodes and hooks") {
         char parent[512], root[600], lane[600], check[800], srcp[800];
         struct json_value input;
@@ -398,6 +467,12 @@ int test_dev_lane(void)
         ASSERT(dln_mkdir_p(root));
         ASSERT(dln_fixture(root));
 
+        (void)snprintf(check, sizeof(check), "%s/vendor/lib/alias.a", root);
+        ASSERT(symlink("libfoo.a", check) == 0);
+        (void)snprintf(srcp, sizeof(srcp), "%s/vendor/lib/libfoo.a", root);
+        struct timespec times[2] = {{1600000000, 0}, {1600000001, 123456789}};
+        ASSERT(chmod(srcp, 0640) == 0);
+        ASSERT(utimensat(AT_FDCWD, srcp, times, 0) == 0);
         json_init(&input);
         json_set_object(&input);
         (void)json_push_kv_str(&input, "path", lane);
@@ -407,9 +482,11 @@ int test_dev_lane(void)
         ASSERT(dln_bool(&reply, "ok"));
         ASSERT_STR_EQ(dln_str(&reply, "path"), lane);
         ASSERT(strlen(dln_str(&reply, "head")) == 40);
-        ASSERT(dln_int(&reply, "dependencies") == 15);
+        ASSERT(dln_int(&reply, "dependencies") == DLN_EXPECTED);
         ASSERT(dln_int(&reply, "libtor_links") == 1);
         ASSERT(dln_bool(&reply, "hooks_installed"));
+        (void)snprintf(check, sizeof(check), "%s/vendor/lib/alias.a", lane);
+        ASSERT(lstat(check, &dst) == -1 && errno == ENOENT);
         const char *const local_tools[] = {"z23-lint", "z23-fleet-observe", "gen_capability_inventory"};
         for (size_t j = 0; j < sizeof(local_tools) / sizeof(local_tools[0]); j++) {
             ASSERT((size_t)snprintf(check, sizeof(check), "%s/build/bin/%s", lane, local_tools[j]) < sizeof(check));
@@ -426,6 +503,11 @@ int test_dev_lane(void)
             ASSERT(stat(check, &dst) == 0);
             ASSERT(src.st_ino != dst.st_ino);
             ASSERT(dst.st_nlink == 1);
+            if (strcmp(dln_check_rels[i], "vendor/lib/libfoo.a") == 0) {
+                ASSERT((dst.st_mode & 0777) == 0640);
+                ASSERT(src.st_mtime == dst.st_mtime);
+                ASSERT(src.st_mtim.tv_nsec == dst.st_mtim.tv_nsec);
+            }
         }
         (void)snprintf(check, sizeof(check), "%s/build/githooks", lane);
         ASSERT(stat(check, &dst) == 0);
@@ -468,7 +550,7 @@ int test_dev_lane(void)
         (void)json_push_kv_str(&input, "base", "HEAD");
         dln_call(root, &input, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
-        ASSERT(dln_int(&reply, "dependencies") == 15);
+        ASSERT(dln_int(&reply, "dependencies") == DLN_EXPECTED);
         zcl_command_reply_free(&reply);
 
         for (i = 0; dln_check_rels[i]; i++) {
@@ -537,6 +619,13 @@ int test_dev_lane(void)
         ASSERT(st.st_mtime == before.st_mtime);
         ASSERT(st.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
 
+        zcl_command_reply_free(&reply);
+        ASSERT(symlink("tor", missing) == 0);
+        dln_call(root, &input, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT(strstr(reply.error.code,
+                      "lane.dependency_unavailable:vendor/lib") != NULL);
+        ASSERT(lstat(other, &st) != 0 && errno == ENOENT);
         zcl_command_reply_free(&reply);
         json_free(&input);
         {
@@ -625,11 +714,15 @@ int test_dev_lane(void)
         ASSERT(strlen(reply.error.evidence) <= 255);
         ASSERT(strlen(reply.error.next_action) <= 255);
         ASSERT(dln_tally(reply.error.evidence, &shown, &hidden));
-        ASSERT(hidden > 0 && shown + hidden == 15);
+        ASSERT(hidden > 0 && shown + hidden == DLN_EXPECTED);
         ASSERT(!strstr(reply.error.next_action, "; +"));
         ASSERT(strstr(reply.error.next_action, "make tor-full") != NULL);
         ASSERT(strstr(reply.error.next_action, "make install-hooks") != NULL);
+#if defined(__linux__)
         ASSERT(strstr(reply.error.next_action, "make test_parallel") != NULL);
+#else
+        ASSERT(strstr(reply.error.next_action, "make test_parallel") == NULL);
+#endif
         ASSERT(strstr(reply.error.next_action, "make build/fixtures/rlc_child_v1") != NULL);
         vend = strstr(reply.error.next_action, "make vendor");
         ASSERT(vend != NULL);

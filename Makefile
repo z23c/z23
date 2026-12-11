@@ -13571,10 +13571,12 @@ NODE_C23_OBJECT_CFLAGS = $(NODE_C23_OBJECT_CFLAGS_BASE)
 # the translation unit; this flag keeps that sealed unused static from
 # failing -Werror on Windows alone.
 ifeq ($(ZCL_HOST_WINDOWS),1)
-$(NODE_C23_OBJ_DIR)/core/modules/net/src/https_server_install.o: NODE_C23_OBJECT_CFLAGS += -Wno-unused-function
 # rf_peers_first_bad is called only from the POSIX body of
 # rom_fetch_download_parallel; same sealed-file reasoning as above.
-$(NODE_C23_OBJ_DIR)/core/modules/net/src/rom_fetch.o: NODE_C23_OBJECT_CFLAGS += -Wno-unused-function
+WINDOWS_NET_POSIX_HELPER_OBJS := core/modules/net/src/https_server_install.o \
+	core/modules/net/src/rom_fetch.o
+$(addprefix $(NODE_C23_OBJ_DIR)/,$(WINDOWS_NET_POSIX_HELPER_OBJS)): NODE_C23_OBJECT_CFLAGS += -Wno-unused-function
+$(addprefix $(DEV_OBJ_DIR)/,$(WINDOWS_NET_POSIX_HELPER_OBJS)): DEV_COMPILE_CFLAGS += -Wno-unused-function
 endif
 # Clang 23 alone also diagnoses a global that is only ever assigned
 # (-Wunused-but-set-global; GCC has no such diagnostic). The two counters

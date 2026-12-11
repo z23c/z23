@@ -215,6 +215,23 @@ static const char *dll_signing_setup(const char *root, const char *lane)
     return NULL;
 }
 
+/* Git can emit either separator for an absolute Windows path. */
+static bool dll_exclude_absolute(const char *path)
+{
+    bool drive = (path[0] >= 'A' && path[0] <= 'Z') ||
+                 (path[0] >= 'a' && path[0] <= 'z');
+    return path[0] == '/' || (path[0] == '\\' && path[1] == '\\') ||
+           (drive && path[1] == ':' && (path[2] == '/' || path[2] == '\\'));
+}
+
+#ifdef ZCL_TESTING
+bool zcl_test_lane_exclude_absolute(const char *path);
+bool zcl_test_lane_exclude_absolute(const char *path)
+{
+    return dll_exclude_absolute(path);
+}
+#endif
+
 /* Keep the lease out of the lane's `git status` via the worktree's own
  * info/exclude. Best effort: a failure leaves the lease untracked only. */
 static void dll_exclude_lease(const char *lane)
@@ -230,7 +247,7 @@ static void dll_exclude_lease(const char *lane)
         rel[--n] = '\0';
     if (!n)
         return;
-    if (rel[0] == '/')
+    if (dll_exclude_absolute(rel))
         (void)snprintf(abs, sizeof(abs), "%s", rel);
     else if (!zcl_path_join(abs, sizeof(abs), lane, rel))
         return;

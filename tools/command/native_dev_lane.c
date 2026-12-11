@@ -20,17 +20,13 @@
  * that file. Materialisation uses platform_file_clone_fd() (Linux FICLONE)
  * with a byte-copy fallback, then preserves mode+mtime and rename()s into
  * place. Recursion follows dl_materialize() in native_dev_land.c:2563-2598
- * (plain files and directories only; fail closed on symlinks and devices)
+ * (plain files and directories only; skip symlinks and devices inside them)
  * and dl_dirs_make()/:219-234 for mkdir of missing parents.
  *
  * PROCESS RULE. `git` and `make` run only through zcl_spawn_capture()
  * (util/spawn.h). No popen(), system(), or shell command string.
  */
 
-/* realpath() is declared by glibc only through the fortify inline unless a
- * feature-test macro asks for it; without this the file compiles today by
- * accident of -O2 and is a hard C23 error at -O0 or on another libc. Must
- * precede the first #include, which is where <features.h> is read. */
 #if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -40,7 +36,15 @@
 #include "command/native_dev_lane_lease.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "platform/directory_compat.h"
 #include "platform/file_clone.h"
+#include "platform/file_metadata.h"
+#include "platform/path_compat.h"
+#if defined(_WIN32)
+#include "platform/private_directory.h"
+#include "platform/private_file.h"
+#include <windows.h>
+#endif
 #include "util/path_util.h"
 #include "util/spawn.h"
 #include "proof_dependencies.h"
@@ -92,9 +96,24 @@ static void dln_strip(char *s)
         s[--n] = '\0';
 }
 
-static bool dln_is_abs(const char *path)
+static bool dln_special_entry(const char *path, enum platform_file_shape shape)
 {
-    return path && path[0] == '/';
+    return shape == PLATFORM_FILE_SHAPE_SYMLINK ||
+           (shape == PLATFORM_FILE_SHAPE_OTHER &&
+            platform_directory_probe_real(path) != PLATFORM_DIRECTORY_PROBE_OK);
+}
+
+/* Only real directories and ordinary files can satisfy a dependency. */
+static enum platform_file_shape dln_dependency_shape(const char *path)
+{
+    enum platform_file_shape shape = platform_file_shape_read(path);
+    return dln_special_entry(path, shape) ? PLATFORM_FILE_SHAPE_UNREADABLE : shape;
+}
+
+static bool dln_dependency_present(const char *path)
+{
+    enum platform_file_shape shape = dln_dependency_shape(path);
+    return shape == PLATFORM_FILE_SHAPE_REGULAR || shape == PLATFORM_FILE_SHAPE_OTHER;
 }
 
 static bool dln_sha_ok(const char *s)
@@ -213,8 +232,8 @@ static bool dln_collect_missing(const char *root, const char *path,
     for (size_t i = 0; i < req_count; i++) {
         const char *req = req_rows[i].path;
         char source[DLN_PATH_CAP], target[DLN_PATH_CAP];
-        struct stat st;
-        if (!(req_rows[i].consumers & ZCL_DEP_LANE))
+        if (!(req_rows[i].consumers & ZCL_DEP_LANE) ||
+            !zcl_dep_host_applies(req_rows[i].host))
             continue;
         if (!zcl_path_join(source, sizeof(source), root, req) ||
             !zcl_path_join(target, sizeof(target), path, req)) {
@@ -223,7 +242,7 @@ static bool dln_collect_missing(const char *root, const char *path,
             m->count = -1;
             return false;
         }
-        if (lstat(target, &st) != 0 && lstat(source, &st) != 0)
+        if (!dln_dependency_present(target) && !dln_dependency_present(source))
             dln_missing_add(m, req);
     }
     dln_list_close(&m->paths);
@@ -290,9 +309,15 @@ static int dln_git(const char *dir, const char *const args[], char *out,
 
 static bool dln_mkdir_one(const char *path)
 {
-    struct stat st;
     if (!path || !path[0])
         return false;
+#if defined(_WIN32)
+    enum platform_directory_probe_result probe = platform_directory_probe_real(path);
+    return probe == PLATFORM_DIRECTORY_PROBE_OK ||
+           (probe == PLATFORM_DIRECTORY_PROBE_MISSING &&
+            platform_private_directory_create(path));
+#else
+    struct stat st;
     if (mkdir(path, 0700) == 0)
         return true;
     if (errno != EEXIST) {
@@ -300,6 +325,7 @@ static bool dln_mkdir_one(const char *path)
         return false;
     }
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
 }
 
 /* Mirror of dl_dirs_make()'s mkdir-parents shape: create every missing
@@ -310,11 +336,20 @@ static bool dln_mkdir_parents(const char *path)
     char *slash;
     if (!path || snprintf(buf, sizeof(buf), "%s", path) >= (int)sizeof(buf))
         return false;
+    char *start = buf + 1;
+#if defined(_WIN32)
+    if (!platform_path_drive_absolute(buf))
+        return false;
+    for (char *p = buf; *p; p++)
+        if (*p == '\\')
+            *p = '/';
+    start = buf + 3;
+#endif
     slash = strrchr(buf, '/');
-    if (!slash || slash == buf)
+    if (!slash || slash < start)
         return true;
     *slash = '\0';
-    for (char *p = buf + 1;; p++) {
+    for (char *p = start;; p++) {
         if (*p != '/' && *p != '\0')
             continue;
         char saved = *p;
@@ -328,6 +363,64 @@ static bool dln_mkdir_parents(const char *path)
     return true;
 }
 
+#if defined(_WIN32)
+/* Keep the private ACL of the new file. Transfer timestamps and the read-only
+ * attribute through the same handles used for I/O, never a reopened path. */
+static bool dln_copy_windows(struct platform_private_file *input,
+                             struct platform_private_file *output)
+{
+    FILE_BASIC_INFO info;
+    unsigned char buffer[65536];
+    uint64_t size;
+    if (!GetFileInformationByHandleEx((HANDLE)input->native, FileBasicInfo,
+                                      &info, sizeof(info)) ||
+        !platform_private_file_size(input, &size))
+        return false;
+    for (uint64_t offset = 0; offset < size;) {
+        size_t n = size - offset < sizeof(buffer) ? (size_t)(size - offset)
+                                                 : sizeof(buffer);
+        if (!platform_private_file_read_at(input, buffer, n, offset) ||
+            !platform_private_file_write_at(output, buffer, n, offset))
+            return false;
+        offset += n;
+    }
+    info.ChangeTime.QuadPart = 0;
+    info.FileAttributes = (info.FileAttributes & FILE_ATTRIBUTE_READONLY)
+                              ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL;
+    return SetFileInformationByHandle((HANDLE)output->native, FileBasicInfo,
+                                      &info, sizeof(info)) != 0;
+}
+
+static bool dln_clone_file(const char *source, const char *target)
+{
+    struct platform_private_file input, output;
+    char temporary[DLN_PATH_CAP];
+    bool exists = false;
+    int n = snprintf(temporary, sizeof(temporary), "%s.tmp.%lu.%llu", target,
+                     GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    platform_private_file_init(&input);
+    platform_private_file_init(&output);
+    if (n <= 0 || (size_t)n >= sizeof(temporary) ||
+        !platform_private_file_open_observation(source, &input)) {
+        dln_log("open_source", source);
+        return false;
+    }
+    bool ok = platform_private_file_create(temporary, &output);
+    if (ok) {
+        ok = dln_copy_windows(&input, &output) &&
+             platform_private_file_publish_no_clobber(&output, temporary,
+                                                       target, &exists) &&
+             !exists;
+        if (!ok && !platform_private_file_retire(&output, temporary))
+            dln_log("retire", temporary);
+        platform_private_file_close(&output);
+    }
+    platform_private_file_close(&input);
+    if (!ok)
+        dln_log("copy", target);
+    return ok;
+}
+#else
 static bool dln_write_all(int fd, const void *data, size_t size)
 {
     const unsigned char *p = data;
@@ -378,47 +471,40 @@ static enum dln_copy_result dln_clone_copy_bytes(
     }
 }
 
-enum dln_meta_result {
-    DLN_META_OK,
-    DLN_META_CHMOD_FAILED,
-    DLN_META_TIMES_FAILED,
-};
-
-/* Give the clone the source's mode and times, when ok is still true. */
-static enum dln_meta_result dln_clone_set_meta(int output,
-                                               const struct stat *source_st,
-                                               bool ok)
+static bool dln_clone_set_meta(int output, const struct stat *source_st,
+                               const char *temporary)
 {
-    if (!ok)
-        return DLN_META_OK;
-    if (fchmod(output, source_st->st_mode & 07777) != 0)
-        return DLN_META_CHMOD_FAILED;
-    {
-        const struct timespec times[2] = {
-            source_st->st_atim,
-            source_st->st_mtim,
-        };
-        if (futimens(output, times) != 0)
-            return DLN_META_TIMES_FAILED;
+    const struct timespec times[2] = { source_st->st_atim, source_st->st_mtim };
+    if (fchmod(output, source_st->st_mode & 07777) != 0) {
+        dln_log("fchmod", temporary);
+        return false;
     }
-    return DLN_META_OK;
+    if (futimens(output, times) != 0) {
+        dln_log("futimens", temporary);
+        return false;
+    }
+    return true;
 }
 
 /* Clone or copy `source` onto a new inode at `target`. NEVER link(). */
-static bool dln_clone_file(const char *source, const char *target,
-                           const struct stat *source_st)
+static bool dln_clone_file(const char *source, const char *target)
 {
+    struct stat source_st;
     int input = -1;
     int output = -1;
     char temporary[DLN_PATH_CAP];
     bool ok;
     enum platform_file_clone_result cloned = PLATFORM_FILE_CLONE_UNAVAILABLE;
     enum dln_copy_result copied_bytes;
-    enum dln_meta_result meta;
 
     input = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (input < 0) {
         dln_log("open_source", source);
+        return false;
+    }
+    if (fstat(input, &source_st) != 0 || !S_ISREG(source_st.st_mode)) {
+        dln_log("invalid_source", source);
+        (void)close(input);
         return false;
     }
     ok = dln_clone_temp_name(temporary, sizeof(temporary), target);
@@ -449,20 +535,9 @@ static bool dln_clone_file(const char *source, const char *target,
     }
     if (close(input) != 0)
         ok = false;
-    input = -1;
-    if (output >= 0) {
-        meta = dln_clone_set_meta(output, source_st, ok);
-        if (meta == DLN_META_CHMOD_FAILED) {
-            dln_log("fchmod", temporary);
-            ok = false;
-        } else if (meta == DLN_META_TIMES_FAILED) {
-            dln_log("futimens", temporary);
-            ok = false;
-        }
-        if (close(output) != 0)
-            ok = false;
-        output = -1;
-    }
+    ok = ok && dln_clone_set_meta(output, &source_st, temporary);
+    if (close(output) != 0)
+        ok = false;
     if (ok && rename(temporary, target) != 0) {
         dln_log("rename", target);
         ok = false;
@@ -471,6 +546,8 @@ static bool dln_clone_file(const char *source, const char *target,
         (void)unlink(temporary);
     return ok;
 }
+
+#endif
 
 /* True for the "." and ".." entries that readdir() returns. */
 static bool dln_is_dot_entry(const char *name)
@@ -489,11 +566,11 @@ static bool dln_child_paths(char *child_source, char *child_target,
 
 /* Copy one regular file: make its parents, then clone it onto a new inode. */
 static bool dln_materialize_regular(const char *source, const char *target,
-                                    const struct stat *source_st, int *copied)
+                                    int *copied)
 {
     if (!dln_mkdir_parents(target))
         return false;
-    if (!dln_clone_file(source, target, source_st))
+    if (!dln_clone_file(source, target))
         return false;
     if (copied)
         (*copied)++;
@@ -502,29 +579,27 @@ static bool dln_materialize_regular(const char *source, const char *target,
 
 /* Recursion shape of dl_materialize() (native_dev_land.c:2563-2598) on
  * file_clone: skip an already-present target; copy a regular file onto a
- * new inode; mkdir+recurse a directory; refuse anything else. */
+ * new inode; mkdir+recurse a directory. Skip special entries only below the root. */
 static bool dln_materialize(const char *source, const char *target,
-                            int *copied)
+                            int *copied, bool child)
 {
-    struct stat source_st, target_st;
+    enum platform_file_shape shape = platform_file_shape_read(source);
+    enum platform_file_shape destination = dln_dependency_shape(target);
     DIR *dir;
     struct dirent *entry;
     bool ok;
 
-    if (lstat(source, &source_st) != 0) {
-        dln_log("lstat_source", source);
+    if (dln_special_entry(source, shape))
+        return child;
+    if (shape == PLATFORM_FILE_SHAPE_MISSING ||
+        shape == PLATFORM_FILE_SHAPE_UNREADABLE) {
+        dln_log("invalid_source", source);
         return false;
     }
-    if (lstat(target, &target_st) == 0)
-        return true;
-    if (S_ISREG(source_st.st_mode))
-        return dln_materialize_regular(source, target, &source_st, copied);
-    if (!S_ISDIR(source_st.st_mode)) {
-        /* Regular files only: a symlink or device is not copied. A named
-         * directory walk still succeeds after skipping those children. */
-        dln_log("skip_non_regular", source);
-        return true;
-    }
+    if (destination != PLATFORM_FILE_SHAPE_MISSING)
+        return destination == shape;
+    if (shape == PLATFORM_FILE_SHAPE_REGULAR)
+        return dln_materialize_regular(source, target, copied);
     dir = opendir(source);
     if (!dir) {
         dln_log("opendir", source);
@@ -543,7 +618,7 @@ static bool dln_materialize(const char *source, const char *target,
             continue;
         if (!dln_child_paths(child_source, child_target, source, target,
                              entry->d_name) ||
-            !dln_materialize(child_source, child_target, copied))
+            !dln_materialize(child_source, child_target, copied, true))
             ok = false;
     }
     return closedir(dir) == 0 && ok;
@@ -551,7 +626,7 @@ static bool dln_materialize(const char *source, const char *target,
 
 static bool dln_git_common_abs(const char *dir, char *out, size_t cap)
 {
-    char got[DLN_PATH_CAP], joined[DLN_PATH_CAP], resolved[PATH_MAX];
+    char got[DLN_PATH_CAP], joined[DLN_PATH_CAP];
     static const char *const args[] = { "rev-parse", "--git-common-dir",
                                         NULL };
     const char *src;
@@ -560,21 +635,14 @@ static bool dln_git_common_abs(const char *dir, char *out, size_t cap)
         !got[0])
         return false;
     dln_strip(got);
-    if (got[0] == '/') {
+    if (platform_path_is_absolute(got)) {
         src = got;
     } else {
         if (!zcl_path_join(joined, sizeof(joined), dir, got))
             return false;
         src = joined;
     }
-    if (realpath(src, resolved)) {
-        if (snprintf(out, cap, "%s", resolved) >= (int)cap)
-            return false;
-        return true;
-    }
-    if (snprintf(out, cap, "%s", src) >= (int)cap)
-        return false;
-    return true;
+    return platform_directory_canonical_real(src, out, cap);
 }
 
 static bool dln_is_worktree_of(const char *path, const char *root)
@@ -589,10 +657,9 @@ static bool dln_is_worktree_of(const char *path, const char *root)
 static bool dln_has_git(const char *path)
 {
     char marker[DLN_PATH_CAP];
-    struct stat st;
     if (!zcl_path_join(marker, sizeof(marker), path, ".git"))
         return false;
-    return lstat(marker, &st) == 0;
+    return dln_dependency_present(marker);
 }
 
 static bool dln_materialize_one(const char *root, const char *dest,
@@ -604,7 +671,7 @@ static bool dln_materialize_one(const char *root, const char *dest,
         dln_log("path_too_long", rel);
         return false;
     }
-    return dln_materialize(source, target, copied);
+    return dln_materialize(source, target, copied, false);
 }
 
 /* Set failed_rel to rel when the caller passed a buffer for it. */
@@ -632,12 +699,11 @@ enum dln_ext_visit {
 static enum dln_ext_visit dln_ext_group_entry(const char *ext,
                                               const char *name, char *group)
 {
-    struct stat st;
     if (dln_is_dot_entry(name))
         return DLN_EXT_SKIP;
     if (!zcl_path_join(group, DLN_PATH_CAP, ext, name))
         return DLN_EXT_FAILED;
-    if (lstat(group, &st) != 0 || !S_ISDIR(st.st_mode))
+    if (platform_directory_probe_real(group) != PLATFORM_DIRECTORY_PROBE_OK)
         return DLN_EXT_SKIP;
     return DLN_EXT_DESCEND;
 }
@@ -649,14 +715,12 @@ static enum dln_ext_visit dln_ext_member_entry(
     const char *group, const char *name, char *member, int *copied,
     char *failed_rel, size_t failed_cap)
 {
-    struct stat st;
     if (dln_is_dot_entry(name))
         return DLN_EXT_SKIP;
     if (!zcl_path_join(member, DLN_PATH_CAP, group, name))
         return DLN_EXT_FAILED;
-    if (lstat(member, &st) != 0)
-        return DLN_EXT_SKIP;
-    if (S_ISREG(st.st_mode) && dln_ends_with_a(name)) {
+    if (dln_ends_with_a(name) &&
+        platform_file_shape_read(member) == PLATFORM_FILE_SHAPE_REGULAR) {
         char rel[DLN_PATH_CAP];
         int n = snprintf(rel, sizeof(rel), "vendor/tor/src/ext/%s/%s",
                          group_name, name);
@@ -668,7 +732,7 @@ static enum dln_ext_visit dln_ext_member_entry(
         }
         return DLN_EXT_SKIP;
     }
-    if (!S_ISDIR(st.st_mode))
+    if (platform_directory_probe_real(member) != PLATFORM_DIRECTORY_PROBE_OK)
         return DLN_EXT_SKIP;
     return DLN_EXT_DESCEND;
 }
@@ -685,7 +749,6 @@ static bool dln_ext_scan_files(const char *root, const char *dest,
     while (ok && (entry = readdir(files)) != NULL) {
         char file[DLN_PATH_CAP];
         char rel[DLN_PATH_CAP];
-        struct stat st;
         int n;
         if (dln_is_dot_entry(entry->d_name))
             continue;
@@ -693,7 +756,7 @@ static bool dln_ext_scan_files(const char *root, const char *dest,
             ok = false;
             break;
         }
-        if (lstat(file, &st) != 0 || !S_ISREG(st.st_mode) ||
+        if (platform_file_shape_read(file) != PLATFORM_FILE_SHAPE_REGULAR ||
             !dln_ends_with_a(entry->d_name))
             continue;
         n = snprintf(rel, sizeof(rel), "vendor/tor/src/ext/%s/%s/%s",
@@ -716,14 +779,14 @@ static bool dln_materialize_ext_archives(const char *root, const char *dest,
     char ext[DLN_PATH_CAP];
     DIR *d1;
     struct dirent *e1;
-    struct stat st;
     bool ok = true;
 
     if (!zcl_path_join(ext, sizeof(ext), root, "vendor/tor/src/ext"))
         return false;
-    if (lstat(ext, &st) != 0)
+    enum platform_directory_probe_result probe = platform_directory_probe_real(ext);
+    if (probe == PLATFORM_DIRECTORY_PROBE_MISSING)
         return true;
-    if (!S_ISDIR(st.st_mode)) {
+    if (probe != PLATFORM_DIRECTORY_PROBE_OK) {
         dln_set_failed_rel(failed_rel, failed_cap, "vendor/tor/src/ext");
         dln_log("ext_not_dir", ext);
         return false;
@@ -788,6 +851,7 @@ static bool dln_materialize_required(struct zcl_command_reply *reply,
         const char *req = req_rows[i].path;
         char source[DLN_PATH_CAP], target[DLN_PATH_CAP], why[256];
         if (!(req_rows[i].consumers & ZCL_DEP_LANE) ||
+            !zcl_dep_host_applies(req_rows[i].host) ||
             req_rows[i].acquire != ZCL_DEP_COPY)
             continue;
         if (!zcl_path_join(source, sizeof(source), root, req) ||
@@ -797,7 +861,7 @@ static bool dln_materialize_required(struct zcl_command_reply *reply,
                      "materialize", req, req);
             return false;
         }
-        if (!dln_materialize(source, target, copied)) {
+        if (!dln_materialize(source, target, copied, false)) {
             (void)snprintf(why, sizeof(why), "lane.materialize_failed:%s",
                            req);
             dln_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -808,6 +872,20 @@ static bool dln_materialize_required(struct zcl_command_reply *reply,
     }
     return true;
 }
+
+#ifdef ZCL_TESTING
+/* Exercise both dependency passes without requiring Git or make on Windows. */
+bool zcl_test_lane_dependencies(const char *root, const char *lane);
+bool zcl_test_lane_dependencies(const char *root, const char *lane)
+{
+    struct zcl_command_reply reply = {0};
+    int copied = 0;
+    bool ok = dln_preflight(&reply, root, lane) &&
+              dln_materialize_required(&reply, root, lane, &copied);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+#endif
 
 /* Read one request field as a string; "" when the request has no input. */
 static const char *dln_input_str(const struct zcl_command_request *request,
@@ -844,15 +922,54 @@ static bool dln_lane_find_root(struct zcl_command_reply *reply, char *cwd,
     return true;
 }
 
+/* Probe from the root to the nearest existing ancestor. Each no-follow
+ * probe checks its final component before we descend through it. */
+static bool dln_lane_path_valid(const char *path)
+{
+    char buf[DLN_PATH_CAP];
+    size_t length = strlen(path);
+    if (length >= sizeof(buf))
+        return false;
+    memcpy(buf, path, length + 1);
+#if defined(_WIN32)
+    if (!platform_path_drive_absolute(buf))
+        return false;
+    for (char *p = buf; *p; ++p)
+        if (*p == '\\') *p = '/';
+    char *part = buf + 3;
+#else
+    if (!platform_path_is_absolute(buf))
+        return false;
+    char *part = buf + 1;
+#endif
+    bool missing = false;
+    while (*part) {
+        char *end = strchr(part, '/');
+        if (end) *end = '\0';
+        if (!strcmp(part, ".."))
+            return false;
+        if (*part && !missing) {
+            enum platform_directory_probe_result probe = platform_directory_probe_real(buf);
+            if (probe == PLATFORM_DIRECTORY_PROBE_REFUSED)
+                return false;
+            missing = probe == PLATFORM_DIRECTORY_PROBE_MISSING;
+        }
+        if (!end) break;
+        *end = '/';
+        part = end + 1;
+    }
+    return true;
+}
+
 /* Check the path and base arguments, and that base resolves in the root. */
 static bool dln_lane_validate(struct zcl_command_reply *reply,
                               const char *root, const char *path,
                               const char *base)
 {
-    if (!path[0] || !dln_is_abs(path)) {
+    if (!dln_lane_path_valid(path)) {
         dln_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                  "INVALID_PATH", "validate",
-                 "path must be an absolute worktree path", path);
+                 "expected an absolute worktree path without links or '..'", path);
         return false;
     }
     if (!base[0]) {
@@ -959,12 +1076,12 @@ static bool dln_lane_read_head(struct zcl_command_reply *reply,
 
 /* Refuse unless vendor/tor/libtor.a exists; fills libtor_st on success. */
 static bool dln_lane_check_libtor(struct zcl_command_reply *reply,
-                                  const char *path, struct stat *libtor_st)
+                                  const char *path, struct platform_file_metadata *libtor_st)
 {
     char libtor_path[DLN_PATH_CAP];
     if (!zcl_path_join(libtor_path, sizeof(libtor_path), path,
                        "vendor/tor/libtor.a") ||
-        lstat(libtor_path, libtor_st) != 0) {
+        platform_file_metadata_read(libtor_path, libtor_st) != PLATFORM_FILE_METADATA_OK) {
         dln_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
                  "lane.dependency_unavailable:vendor/tor/libtor.a", "deps",
                  "lane.dependency_unavailable:vendor/tor/libtor.a "
@@ -1014,7 +1131,7 @@ void zcl_native_handle_dev_lane_new(
     char root[DLN_PATH_CAP];
     char head[80];
     int copied = 0;
-    struct stat libtor_st;
+    struct platform_file_metadata libtor_st;
 
     if (!dln_lane_find_root(reply, cwd, root))
         return;
@@ -1070,7 +1187,7 @@ void zcl_native_handle_dev_lane_new(
     (void)json_push_kv_str(&reply->data, "head", head);
     (void)json_push_kv_int(&reply->data, "dependencies", copied);
     (void)json_push_kv_int(&reply->data, "libtor_links",
-                           (int64_t)libtor_st.st_nlink);
+                           (int64_t)libtor_st.links);
     (void)json_push_kv_bool(&reply->data, "hooks_installed", true);
     reply->status = ZCL_COMMAND_STATUS_PASSED;
 #endif
