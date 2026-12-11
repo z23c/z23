@@ -8075,6 +8075,99 @@ static int test_net_scatter_send(void)
     return !ok;
 }
 
+static bool bulk_test_write(struct transport_wake_fixture *fx,
+                            const uint8_t *expected, size_t length)
+{
+    zcl_mutex_lock(&fx->peer->cs_send);
+    size_t sent = socket_send_data_budget(fx->peer, length);
+    zcl_mutex_unlock(&fx->peer->cs_send);
+    return sent == length && scatter_read_equals(fx->remote, expected, length);
+}
+
+static bool bulk_test_sample_rate(struct transport_wake_fixture *fx,
+                                  int64_t *now_ns,
+                                  const uint8_t frame[65536])
+{
+    for (size_t i = 0; i < 8; i++)
+        p2p_node_queue_raw(fx->peer, frame, 65536);
+    for (size_t i = 0; i < 8; i++) {
+        if (i == 7)
+            *now_ns += 1000000;
+        if (!bulk_test_write(fx, frame, 65536))
+            return false;
+    }
+    return fx->peer->drain_rate_Bps == 524288000 &&
+           fx->peer->bulk_hi_bytes == 262144 && fx->peer->bulk_lo_bytes == 131072;
+}
+
+static bool bulk_test_control_drain(struct transport_wake_fixture *fx,
+                                    const uint8_t frame[65536])
+{
+    struct p2p_node *node = fx->peer;
+    /* Control shares FIFO ordering and still enters an aged, paused queue. */
+    if (!p2p_node_begin_message(node, "verack", fx->cm.manager.message_start) ||
+        !p2p_node_end_message(node) || node->send_size != 3 * 65536u + MSG_HEADER_SIZE)
+        return false;
+    struct msg_header control;
+    msg_header_init_full(&control, fx->cm.manager.message_start, "verack", 0);
+    uint8_t hash[32];
+    hash256((const uint8_t *)"", 0, hash);
+    memcpy(&control.nChecksum, hash, sizeof(control.nChecksum));
+    return bulk_test_write(fx, frame, 65536) &&
+           p2p_node_bulk_send_congested(node) &&
+           bulk_test_write(fx, frame, 65536) &&
+           !p2p_node_bulk_send_congested(node) &&
+           bulk_test_write(fx, frame, 65536) &&
+           bulk_test_write(fx, (const uint8_t *)&control, MSG_HEADER_SIZE) &&
+           p2p_node_send_sojourn_ns(node) == 0 && !node->disconnect;
+}
+
+static bool bulk_test_sojourn(struct transport_wake_fixture *fx, int64_t *now_ns)
+{
+    static const uint8_t frame[65536] = {0x01, 0x83};
+    struct p2p_node *node = fx->peer;
+    if (!bulk_test_sample_rate(fx, now_ns, frame))
+        return false;
+    for (size_t i = 0; i < 3; i++)
+        p2p_node_queue_raw(node, frame, sizeof(frame));
+    if (p2p_node_bulk_send_congested(node) || p2p_node_send_sojourn_ns(node))
+        return false;
+    *now_ns += 499999;
+    if (p2p_node_bulk_send_congested(node) || p2p_node_send_sojourn_ns(node) != 499999)
+        return false;
+    ++*now_ns;
+    return p2p_node_bulk_send_congested(node) && p2p_node_send_sojourn_ns(node) == 500000 &&
+           bulk_test_control_drain(fx, frame);
+}
+
+static int64_t bulk_test_now_ns(void *clock)
+{
+    return *(int64_t *)clock;
+}
+
+static int64_t bulk_test_wall_ms(void *clock)
+{
+    return bulk_test_now_ns(clock) / 1000000;
+}
+
+static int test_net_bulk_send_sojourn(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    transport_quota_start(1, 1);
+    g_peer_bw.burst_bytes = 0;
+    int64_t now_ns = 2000000000;
+    clock_iface_t iface = {bulk_test_now_ns, bulk_test_wall_ms, &now_ns};
+    clock_set_default(&iface);
+    bool ok = transport_fixture_connect(&fx) && bulk_test_sojourn(&fx, &now_ns);
+    clock_reset_default();
+    transport_quota_stop();
+    transport_fixture_free(&fx);
+    printf("net: bulk send sojourn and control bypass %s\n", transport_verdict(ok));
+    return !ok;
+}
+
 static bool transport_pair_handshake(struct transport_wake_fixture *fx,
                                      struct noise_transport_snapshot *snapshot)
 {
@@ -8365,6 +8458,7 @@ int test_net(void)
     failures += test_connman_quota_refill();
     failures += test_connman_full_receive_queue_wake();
     failures += test_net_scatter_send();
+    failures += test_net_bulk_send_sojourn();
     failures += test_net_noise_send_queue_refusal(false);
     failures += test_net_noise_send_queue_refusal(true);
     failures += test_connman_paired_session_bandwidth();

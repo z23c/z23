@@ -63,11 +63,12 @@ struct noise_transport {
     uint64_t connection_generation;     /* exact shared transcript token */
     uint64_t connection_serial;         /* non-zero, local process-monotonic */
 
-    /* Inbound accumulator: a handshake message or one session frame may span
-     * recv() boundaries. Bounded by SESSION_FRAME_MAX_WIRE — a claimed frame
-     * larger than that is malformed and fails closed. */
-    uint8_t acc[SESSION_FRAME_MAX_WIRE];
-    size_t  acc_len;
+    /* A handshake message or record may span recv() boundaries. Allocate a
+     * larger accumulator only when accepting a large-record offer. */
+    uint8_t legacy_acc[SESSION_FRAME_MAX_WIRE];
+    uint8_t *acc;
+    size_t acc_len, acc_cap;
+    uint16_t record_offer;             /* outstanding local offer, guarded by lock */
 
     /* Outbound application bytes assembled BEFORE the handshake completes
      * (e.g. the initiator's push_version fires before Noise finishes). Buffered
@@ -94,8 +95,8 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
 
 /* WRITE seam. Take one already-assembled v1 message (header+payload,
  * buf[0..total)). If ESTABLISHED, seal it into >=1 session DATA records appended
- * to *out (heap, caller frees) — a >SESSION_MAX_PAYLOAD message becomes N
- * records the receiver's v1 accumulator reassembles transparently. If still
+ * to *out (heap, caller frees), splitting at the current transmit limit for
+ * transparent reassembly by the receiver's v1 accumulator. If still
  * handshaking, buffer it (out=NULL,*out_len=0, returns true) for a sealed flush
  * on completion. Returns false (state->NOISE_FAILED) on a terminal state or AEAD
  * failure — caller drops the peer. */
@@ -142,6 +143,13 @@ bool noise_transport_handshake_expired(const struct noise_transport *t,
  * with an empty payload, derived from the pattern tokens: 1216, 1200 and 64
  * for Noise XXhfs. 0 when `idx` is outside the pattern's messages. */
 size_t noise_transport_handshake_msg_len(int idx);
+
+/* Called after mutual encrypted version advertisement. A nonzero return is
+ * the pending offer the ACK must echo. Clear it if the offer cannot be sent. */
+uint16_t noise_transport_offer_records(struct noise_transport *t);
+void noise_transport_cancel_record_offer(struct noise_transport *t);
+bool noise_transport_accept_record_control(struct noise_transport *t,
+                                            bool ack, uint16_t payload);
 
 /* Cleanse all secret material and free. NULL-safe. */
 void noise_transport_free(struct noise_transport *t);

@@ -34,6 +34,8 @@ enum {
     NODE_NOISE_HYBRID = (1 << 26),
     /* In-band state offers and transfers over the existing peer link. */
     NODE_STATE_OFFER_LINK = (1 << 27),
+    /* Encrypted version exchange supports directional 16 KiB Noise records. */
+    NODE_NOISE_LARGE_RECORDS = (1 << 28),
     /* NOTE — file-service (bundle-seeder) capability is NOT a service bit and
      * must not become one. It is advertised by the "zfileaddr" P2P message
      * (sent in core/modules/net/src/msg_version.c after a ZCL23 handshake, handled by

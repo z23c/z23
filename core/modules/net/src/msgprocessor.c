@@ -1532,6 +1532,7 @@ static const struct msg_dispatch_entry g_msg_dispatch[] = {
     /* ── Bitcoin P2P ── */
     { "version",      mp_handle_version,      false, false, "p2p" },
     { "verack",       mp_handle_verack,       false, false, "p2p" },
+    { "noiserec",     process_noiserec,       true,  false, "p2p" },
     { "ping",         mp_handle_ping,         true,  false, "p2p" },
     { "pong",         mp_handle_pong,         true,  false, "p2p" },
     { "addr",         mp_handle_addr,         true,  false, "p2p" },
@@ -1881,6 +1882,7 @@ static bool msg_dispatch_popped_message(struct msg_processor *mp,
         return false;
     if (!ok) {
         printf("Peer %s: error processing %s\n", node->addr_name, cmd);
+        return !node->disconnect;
     }
     return true;
 }
@@ -1965,6 +1967,13 @@ bool msg_process_messages(void *ctx, struct p2p_node *node)
                      node->addr_name, ccmd, msg.hdr.nMessageSize,
                      expected, msg.hdr.nChecksum);
             net_message_free(&msg);
+            if (strcmp(ccmd, "noiserec") == 0) {
+                (void)p2p_node_request_disconnect(
+                    node, P2P_DISCONNECT_PROTOCOL_VIOLATION,
+                    P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER,
+                    node->endpoint_generation);
+                break;
+            }
             continue;
         }
 

@@ -23,6 +23,8 @@
 #include "net/port_policy.h"
 #include "net/peer_scoring.h"
 #include "net/fast_sync.h"
+#include "net/noise_transport.h"
+#include "base/serialize_le.h"
 #include "core/serialize.h"
 #include "util/timedata.h"
 #include "event/event.h"
@@ -395,6 +397,8 @@ void msg_version_build(struct version_message *ver,
         ver->services |= NODE_BLOOM;
     if (mp->net_mgr && mp->net_mgr->noise_enabled)
         ver->services |= NODE_NOISE_HYBRID;
+    if (node->transport)
+        ver->services |= NODE_NOISE_LARGE_RECORDS;
     /* A zclassicd v2.1.2-beta6 client refuses to fast-sync from a bootstrap
      * peer whose version does not carry NODE_BOOTSTRAP, and it looks for it
      * on the ORDINARY P2P port. Advertised only while the engine's beta6
@@ -436,9 +440,12 @@ void push_version(struct msg_processor *mp, struct p2p_node *node)
     stream_init(&s, 256);
     version_message_serialize(&ver, &s);
 
-    p2p_node_begin_message(node, "version", mp->params->pchMessageStart);
-    p2p_node_write_message_data(node, s.data, s.size);
-    p2p_node_end_message(node);
+    if (p2p_node_begin_message(node, "version", mp->params->pchMessageStart)) {
+        p2p_node_write_message_data(node, s.data, s.size);
+        if (p2p_node_end_message(node))
+            node->noise_large_records_advertised =
+                (ver.services & NODE_NOISE_LARGE_RECORDS) != 0;
+    }
 
     stream_free(&s);
     peer_lifecycle_note_version_sent(node, ver.services, ver.start_height,
@@ -449,6 +456,69 @@ void push_verack(struct msg_processor *mp, struct p2p_node *node)
 {
     p2p_node_begin_message(node, "verack", mp->params->pchMessageStart);
     p2p_node_end_message(node);
+}
+
+/* One-byte opcode and LE16 payload limit. Each message fits in a legacy
+ * record even if the sender has already upgraded its transmit direction. */
+static bool push_noiserec(struct msg_processor *mp, struct p2p_node *node,
+                          bool ack, uint16_t payload)
+{
+    uint8_t control[3] = {ack};
+    zcl_write_u16_le(control + 1, payload);
+    if (!p2p_node_begin_message(node, "noiserec", mp->params->pchMessageStart))
+        return false;
+    p2p_node_write_message_data(node, control, sizeof(control));
+    return p2p_node_end_message(node);
+}
+
+static void offer_noise_records(struct msg_processor *mp, struct p2p_node *node)
+{
+    if (!node->noise_large_records_advertised || !node->noise_large_records_peer)
+        return;
+    zcl_mutex_lock(&node->cs_send);
+    uint16_t payload = node->transport ? noise_transport_offer_records(node->transport) : 0;
+    zcl_mutex_unlock(&node->cs_send);
+    /* Enqueue may flush immediately under cs_send. The reactor can queue a
+     * reply, but only zcl_connman_msg dispatches it, after this call returns.
+     * Transport helpers take its lock under cs_send. */
+    if (!payload || push_noiserec(mp, node, false, payload))
+        return;
+    zcl_mutex_lock(&node->cs_send);
+    if (node->transport)
+        noise_transport_cancel_record_offer(node->transport);
+    zcl_mutex_unlock(&node->cs_send);
+    LOG_WARN("net", "peer %s: could not queue noiserec offer", node->addr_name);
+}
+
+static bool reject_noiserec(struct p2p_node *node, const char *reason)
+{
+    (void)p2p_node_request_disconnect(
+        node, P2P_DISCONNECT_PROTOCOL_VIOLATION,
+        P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER, node->endpoint_generation);
+    LOG_FAIL("net", "peer %s: refused noiserec: %s", node->addr_name, reason);
+}
+
+bool process_noiserec(struct msg_processor *mp, struct p2p_node *node,
+                       struct byte_stream *s)
+{
+    if (!node->noise_large_records_advertised || !node->noise_large_records_peer)
+        return reject_noiserec(node, "missing mutual capability");
+    if (s->size != 3 || s->data[0] > 1)
+        return reject_noiserec(node, "invalid control body");
+    bool ack = s->data[0] == 1;
+    uint16_t payload = zcl_read_u16_le(s->data + 1);
+    zcl_mutex_lock(&node->cs_send);
+    bool accepted = node->transport &&
+                    noise_transport_accept_record_control(node->transport, ack, payload);
+    zcl_mutex_unlock(&node->cs_send);
+    if (!accepted)
+        return reject_noiserec(node, "unexpected opcode or payload limit");
+    if (ack || push_noiserec(mp, node, true, payload))
+        return true;
+    (void)p2p_node_request_disconnect(
+        node, P2P_DISCONNECT_TRANSPORT_ERROR,
+        P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER, node->endpoint_generation);
+    LOG_FAIL("net", "peer %s: could not queue noiserec ACK", node->addr_name);
 }
 
 /* The wire timestamp is arbitrary int64 and the wall clock is int64;
@@ -771,6 +841,10 @@ bool process_version(struct msg_processor *mp, struct p2p_node *node,
      * the bit before any bytes are sent and net.c starts Noise XX. */
     if (msg_version_enforce_noise(mp, node))
         return true;
+
+    node->noise_large_records_peer =
+        (node->services & NODE_NOISE_LARGE_RECORDS) != 0;
+    offer_noise_records(mp, node);
 
     /* For outbound connections, we already sent version; now we received
      * their version and sent verack. Mark connected once we also get their

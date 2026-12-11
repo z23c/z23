@@ -619,6 +619,7 @@ void connman_reactor_close_flagged_node(struct p2p_node *node)
     }
     node->send_tail = NULL;
     node->send_size = 0;
+    node->send_offset = 0;
     zcl_mutex_unlock(&node->cs_send);
 
     /* Clean recv messages */

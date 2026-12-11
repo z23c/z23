@@ -1474,3 +1474,8 @@ later lane flips it HARD.
 - 2026-12-11T11:05:28Z — REASON: Owner-authorized relocation of queued socket send helpers from the reactor into a dedicated source file. No consensus predicate changes.
   old ROOT: e91d9a2ff89067274c160c0e91e8167154d5a16f899fa39458820b3d9964c47d
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T12:55:00Z — REASON: Owner-authorized negotiated Noise record limits (16,383 B), fail-closed noiserec control handling, and 500 us CoDel send-queue pacing. Zero consensus predicate changes.
+  old ROOT: b3b775075d3e9d01b09544cb51e060038436bda221f44de045d83e4965888a47
+  new ROOT: the final ROOT row in core/MANIFEST.sha3 (this log is a sealed input)
+  by: owner unseal ritual (make core-unseal)

@@ -431,8 +431,8 @@ _test_next:
 
 /* ── Many peers on one loopback link ─────────────────────────────────── */
 
-/* A hand-set wall clock, so the OPEN cadence window a test lands in is a
- * choice and never the second the box happens to be in. */
+/* A hand-set clock for OPEN cadence and the send-queue timestamps taken
+ * while exercising it. Advance both hands with each test step. */
 static int64_t g_stream_test_wall_s;
 
 static int64_t stream_test_now_wall_ms(void *self)
@@ -444,7 +444,7 @@ static int64_t stream_test_now_wall_ms(void *self)
 static int64_t stream_test_now_monotonic_ns(void *self)
 {
     (void)self;
-    return clock_default()->now_monotonic_ns(clock_default()->self);
+    return g_stream_test_wall_s * 1000000000LL;
 }
 
 static const clock_iface_t g_stream_test_clock = {

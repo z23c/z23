@@ -47,11 +47,10 @@ static bool buf_append(uint8_t **buf, size_t *len, size_t *cap,
 /* ── record sealing (ESTABLISHED) ─────────────────────────────────── */
 
 static bool reserve_sealed_output(uint8_t **out, size_t used, size_t *cap,
-                                  size_t plain_len)
+                                  size_t plain_len, size_t max_payload)
 {
-    const size_t overhead = SESSION_FRAME_MAX_WIRE - SESSION_MAX_PAYLOAD;
-    size_t records = plain_len / SESSION_MAX_PAYLOAD +
-                     (plain_len % SESSION_MAX_PAYLOAD != 0);
+    const size_t overhead = SESSION_RECORD_OVERHEAD;
+    size_t records = plain_len / max_payload + (plain_len % max_payload != 0);
     if (plain_len > SIZE_MAX - used ||
         records > (SIZE_MAX - used - plain_len) / overhead)
         return false;
@@ -66,18 +65,19 @@ static bool reserve_sealed_output(uint8_t **out, size_t used, size_t *cap,
     return true;
 }
 
-/* Split `buf` into SESSION_MAX_PAYLOAD-byte DATA records; append each sealed
+/* Split `buf` at the current transmit limit and append each sealed DATA
  * wire frame to (*out,*out_len,*out_cap). Caller holds t->lock. */
 static bool seal_locked(struct noise_transport *t, const uint8_t *buf, size_t total,
                         uint8_t **out, size_t *out_len, size_t *out_cap)
 {
-    if (!reserve_sealed_output(out, *out_len, out_cap, total))
+    size_t max_payload = t->rec.tx_max_payload;
+    if (!reserve_sealed_output(out, *out_len, out_cap, total, max_payload))
         return false;
     size_t off = 0;
     while (off < total) {
         size_t chunk = total - off;
-        if (chunk > SESSION_MAX_PAYLOAD)
-            chunk = SESSION_MAX_PAYLOAD;
+        if (chunk > max_payload)
+            chunk = max_payload;
         size_t flen = 0;
         if (!session_transport_encrypt(&t->rec, SESSION_CH_DATA,
                                        buf + off, chunk, *out + *out_len,
@@ -196,6 +196,8 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
     if (!t)
         LOG_NULL("net", "noise_transport_begin: calloc failed");
     zcl_mutex_init(&t->lock);
+    t->acc = t->legacy_acc;
+    t->acc_cap = sizeof(t->legacy_acc);
     t->is_initiator = is_initiator;
     t->connection_serial = atomic_fetch_add(&g_connection_serial, 1);
     if (!t->connection_serial)
@@ -326,12 +328,12 @@ noise_transport_feed_key_sent_locked(struct noise_transport *t,
     return STEP_CONSUMED;
 }
 
-/* refill acc from `in`, bounded by SESSION_FRAME_MAX_WIRE */
+/* Refill acc from `in`, bounded by the current accumulator capacity. */
 static void refill_acc_from_input(struct noise_transport *t,
                                   const uint8_t *in, size_t n,
                                   size_t *in_off)
 {
-    size_t space = SESSION_FRAME_MAX_WIRE - t->acc_len;
+    size_t space = t->acc_cap - t->acc_len;
     if (space && *in_off < n) {
         size_t take = n - *in_off;
         if (take > space)
@@ -409,7 +411,8 @@ feed_established_step_locked(struct noise_transport *t,
                ((size_t)t->acc[1] << 8) |
                ((size_t)t->acc[2] << 16);
     size_t frame = SESSION_FRAME_LEN_BYTES + L;
-    if (L == 0 || frame > SESSION_FRAME_MAX_WIRE)
+    if (L <= SESSION_TAG_LEN || frame > t->acc_cap ||
+        frame > t->rec.rx_max_payload + SESSION_RECORD_OVERHEAD)
         return STEP_FAIL;
     if (t->acc_len < frame)
         return STEP_NEEDMORE;
@@ -486,7 +489,7 @@ bool noise_transport_feed(struct noise_transport *t,
         if (in_off >= n)
             break;                 /* remainder buffered; wait for next recv */
         /* input still available yet the pending unit needs more than acc can
-         * hold (acc is full) — a frame larger than SESSION_FRAME_MAX_WIRE. */
+         * hold (acc is full). */
         ok = false;
         break;
     }
@@ -509,6 +512,62 @@ bool noise_transport_feed(struct noise_transport *t,
 }
 
 /* ── helpers ──────────────────────────────────────────────────────── */
+
+uint16_t noise_transport_offer_records(struct noise_transport *t)
+{
+    zcl_mutex_lock(&t->lock);
+    uint16_t payload = 0;
+    if (t->state == NOISE_ESTABLISHED && !t->record_offer &&
+        t->rec.tx_max_payload == SESSION_MAX_PAYLOAD) {
+        payload = SESSION_LARGE_MAX_PAYLOAD;
+        t->record_offer = payload;
+    }
+    zcl_mutex_unlock(&t->lock);
+    return payload;
+}
+
+void noise_transport_cancel_record_offer(struct noise_transport *t)
+{
+    zcl_mutex_lock(&t->lock);
+    t->record_offer = 0;
+    zcl_mutex_unlock(&t->lock);
+}
+
+static bool arm_record_receive_locked(struct noise_transport *t, uint16_t payload)
+{
+    if (t->rec.rx_max_payload != SESSION_MAX_PAYLOAD)
+        return false;
+    size_t cap = payload + SESSION_RECORD_OVERHEAD;
+    uint8_t *acc = zcl_malloc(cap, "noise_transport.large_acc");
+    if (!acc)
+        return false;
+    memcpy(acc, t->legacy_acc, t->acc_len);
+    memory_cleanse(t->legacy_acc, sizeof(t->legacy_acc));
+    t->acc = acc;
+    t->acc_cap = cap;
+    t->rec.rx_max_payload = payload;
+    return true;
+}
+
+bool noise_transport_accept_record_control(struct noise_transport *t,
+                                            bool ack, uint16_t payload)
+{
+    if (payload <= SESSION_MAX_PAYLOAD || payload > SESSION_LARGE_MAX_PAYLOAD)
+        return false;
+    zcl_mutex_lock(&t->lock);
+    bool accepted = false;
+    if (t->state == NOISE_ESTABLISHED) {
+        if (!ack) {
+            accepted = arm_record_receive_locked(t, payload);
+        } else if (payload == t->record_offer) {
+            t->rec.tx_max_payload = payload;
+            t->record_offer = 0;
+            accepted = true;
+        }
+    }
+    zcl_mutex_unlock(&t->lock);
+    return accepted;
+}
 
 bool noise_transport_is_plaintext_magic(const uint8_t *first, size_t n,
                                      const unsigned char magic[4])
@@ -558,7 +617,9 @@ void noise_transport_free(struct noise_transport *t)
     noise_hs_cleanse(&t->hs);
     memory_cleanse(t->peer_static, sizeof(t->peer_static));
     memory_cleanse(t->transcript_hash, sizeof(t->transcript_hash));
-    memory_cleanse(t->acc, sizeof(t->acc));
+    memory_cleanse(t->acc, t->acc_cap);
+    if (t->acc != t->legacy_acc)
+        free(t->acc);
     if (t->pending) {
         memory_cleanse(t->pending, t->pending_cap);
         free(t->pending);

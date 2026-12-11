@@ -1024,12 +1024,17 @@ void p2p_node_write_message_data(struct p2p_node *node,
 static void p2p_node_enqueue_segment(struct p2p_node *node, struct send_segment *seg)
 {
     bool was_empty = node->send_head == NULL;
-    if (was_empty)
+    seg->enqueued_ns = platform_time_monotonic_ns();
+    if (was_empty) {
         node->send_head = seg;
-    else
+        node->drain_sample_start_ns = seg->enqueued_ns;
+        node->drain_sample_bytes = 0;
+    } else {
         node->send_tail->next = seg;
+    }
     node->send_tail = seg;
     node->send_size += seg->size;
+    p2p_node_update_bulk_congestion_locked(node, seg->enqueued_ns);
     struct connman *owner = node->owner;
     if (was_empty && !node->disconnect && node->socket != ZCL_INVALID_SOCKET) {
         if (owner && g_peer_bw_active)

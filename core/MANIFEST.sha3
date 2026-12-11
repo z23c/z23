@@ -38,7 +38,7 @@
 #       pair — the sealed core's identity, mirrored into
 #       hotswap/core_seal_root.h. FROZEN: SECTION/TREE are additive and
 #       do not enter this preimage.
-08382d8e74b16858ba1d641c2a404da84f53127b14f2caca4d5dce7299b86c22  core/UNSEAL.md
+154bf8b1ad8d12aa8c903fda392f76f21afdfda179336ba2106fa62e733c2777  core/UNSEAL.md
 9c50543b26384a36ac3d5755a9c705b58b2fe65defda25173494719856d27906  core/chainparams/include/chain/chainparams.h
 f849d770312c24ab809040ea132bc4ea68276118aca67368042e82c9d2067c1f  core/chainparams/include/chain/chainparamsbase.h
 584409e892797a057fd32df1d30ab041852ac243254494b215c81504daeda944  core/chainparams/include/chain/checkpoints.h
@@ -233,15 +233,15 @@ f9f9bb0d117facfde5e44b1981e8b3dabe0c932259a71fd314cafa9a3cc77e86  core/modules/n
 98c17baf675b2904678aee6f874c0982cbb77e7aed31843177ebf0a3cdcf2f60  core/modules/net/include/net/https_frontdoor.h
 0e91f969a9f56d509aabc6b1830f16e270cab47366a1c2329bd039df46e3278e  core/modules/net/include/net/https_server.h
 6e5efe27ca45c3359e560ad446180968ce2f3ce11f1cb2e604353dbddead85da  core/modules/net/include/net/msg_bounds_guard.h
-45755634f584df5f3edf0f594056cf66fe2001717f235b57af0810084df72c2a  core/modules/net/include/net/msg_internal.h
+47123f97c0af3fcca07539869c7586129d496981ec4d6253ea26440d544ebeb4  core/modules/net/include/net/msg_internal.h
 027985f35a52e0cda68868d3c0b14710adba4b1c8b198c9333823e10d1c74070  core/modules/net/include/net/msgprocessor.h
 3397bba1d30edd0937edd5af059060bb55a5dbbe94d125574033a022b9697d96  core/modules/net/include/net/nat.h
-1abc511b99e8f2358a471c9b2f44b324012bbf1320ab1d800399f9da87cbf3f4  core/modules/net/include/net/net.h
+c8e0df0e2b695d6aa1e0cd9bd12b36179cfe95d7cfd668cb888792a3e7216f7b  core/modules/net/include/net/net.h
 54322b16af885cab142958eda6b431b52baf4ac85f74d74acad8f050e623d4d4  core/modules/net/include/net/net_fault.h
 0617b70c71dede043ba0ae38b15f894d26e8b1d352388b9d8c2b08bb9748f314  core/modules/net/include/net/net_runtime_port.h
 eaff35bfcfb838619095d0a03c917aba2146fa3ace88f8401217bfc6ece9cb88  core/modules/net/include/net/netaddr.h
 e8b054254fd5fbe6d6d5dd079ff276113ca655fbae68824fead968a04c4f857a  core/modules/net/include/net/netbase.h
-1f2d919f7061b90a67fd4a3b649ed3a57764f130432b74c3deaac8ecb35bb2b5  core/modules/net/include/net/noise_transport.h
+093042b0ded044b6095245c2809fe90a2a7b714a8b0ffdb07563a01039ea4d8f  core/modules/net/include/net/noise_transport.h
 d15b2657d2e65e9ae8faf4487468964c46cd213e0b4e17f25750eff5d769fa1b  core/modules/net/include/net/onion_discovery.h
 40d95e3fa5bd023845626c470ad7642aab0f0ae8799f3fff4778d3301b74fac6  core/modules/net/include/net/onion_peer_merge.h
 2298a2e6b2bf191b51c3b29724fcaa7fd588753b48684b633791f1fd2893983a  core/modules/net/include/net/onion_ratelimit.h
@@ -262,7 +262,7 @@ f0fc0cde1989721d775a0295155fc6d3534fd5ab5f8c8f290d9156cfea8e04ac  core/modules/n
 21e6f4cccb5706c037b2d6bd2e6d402f4b0906373d41f922aa5d434ffda0aebd  core/modules/net/include/net/peer_strategy.h
 bcf7c7a2eafd20c1c4094e0ffb2b61ed4c054d3a3c9c9e000389670a02bf377e  core/modules/net/include/net/peer_strategy_worker.h
 6cbeadd00fa85438862e65bd7bbc1cdcd0a211a422f5c51494afd225f26309f9  core/modules/net/include/net/port_policy.h
-a9ee20d5c28b3ee04d44489a775328889813461182a87882f77ea73c048254a0  core/modules/net/include/net/protocol.h
+b5d3208e417605c68c7171b34f8c78032f7ca477cbad94fb498955065d0ab5e3  core/modules/net/include/net/protocol.h
 af11243f095c1ae7873597af0614b72061992728bad6cd95468430f994bafc8b  core/modules/net/include/net/puzzle.h
 74fd6cc1b2014aa61a2a2a5d730f0cb7e43e8a8ddb74f7d9cded22b0148bb31a  core/modules/net/include/net/rom_fetch.h
 cb76ced3d670d0376d6d5ff163787b4dbf0d2aa052a6e39e46277b1991806821  core/modules/net/include/net/rom_journal.h
@@ -306,7 +306,7 @@ a0272a0232bda18d3a3dc573f77a94eb682cb8533dba9f408317f122ff823c45  core/modules/n
 5a033aa72f41fe7773b7d3b31afdb390a6e1a0dc7a56b7f0251e9c9055532d82  core/modules/net/src/connman_onion_dial_policy.c
 a86c4347dcbadc9c1d788ab8761b305fc8e814680762b1d553b12a14cb0ba5ca  core/modules/net/src/connman_onion_seeds.c
 33d83f789ee359c72e9a8e149e372db8277e1d7ca3df0cb8254014b63dc67641  core/modules/net/src/connman_outbound_health.c
-26c5b416be755fe43fc169a3239ee2931ec1b88bea9f5e22a11a2372501a8557  core/modules/net/src/connman_reactor.c
+94ea6dfc292beb80627d306e9db9747887e53c64b118ace91583ebde7392e86a  core/modules/net/src/connman_reactor.c
 48191d3e4ba72751aa6507377121fe78dd8a68919a28a36acc45e29d90de072a  core/modules/net/src/connman_zcl23_dial.c
 6e60519fc6df22701568abfeb7f2f26e90ac0d66193ad1e15326c67b87e2ec1d  core/modules/net/src/dandelion.c
 c91a125c37898bf16f8acde3f3e2d881a70b0f2e825bad89939457cda490d923  core/modules/net/src/directory_influence_port.c
@@ -361,8 +361,8 @@ dacde9b5ea81e97d4ddceb1be04bdeb1a1f30c31709d36b443fc805ed63e31a4  core/modules/n
 13bdea685af60017ad7695e9e48e40b058616f6b3eaeae43224888e8804cfd89  core/modules/net/src/msg_headers_internal.h
 475c0a20faab22313182d382b97086e29f744d27cbdc76671c1e60002badb970  core/modules/net/src/msg_headers_range_parallel.c
 9b30c2a7787bab44609fc071c7c315edce625e140e95d3bcd6dda733ab53e16c  core/modules/net/src/msg_tx.c
-ba7b745b55299220bff271171e31310d6e8ace17fc783e503f60eb5b1946e608  core/modules/net/src/msg_version.c
-4f3071a95f86c954fa9d7183d62f56eb030cbf571a0c17ca99c81edce1602cf5  core/modules/net/src/msgprocessor.c
+9d8559e66abfcb6bd647248059101242e3bc93521717ef6fe92af10fb8c497a6  core/modules/net/src/msg_version.c
+f7bf0a9803edbc93366ed5331160c03e197d984ba5b2e4e4e0e075d19289ed46  core/modules/net/src/msgprocessor.c
 85b455fe384d5e775a39f33f6a840b292e4ebfbfb8d6dc86270d0db6fccc77e6  core/modules/net/src/msgprocessor_block_swarm_abandon.c
 48dac31e65956752c5dbbb65782c3cdc4b7208e0e0e9ba83c2be3911eb59be3c  core/modules/net/src/msgprocessor_handshake.c
 8e48a69aec1bc898ff8c7cc6553cb3c29af5bd0b3518852ea618d0ad51152e9a  core/modules/net/src/msgprocessor_internal.h
@@ -379,15 +379,15 @@ eab19dbccc5d618d72ad15e02418e6f561cb485ec5a3cb5c6dee379363afae3f  core/modules/n
 1763c9d081d44366a571fab052c7190f5d26c59ba01c1b52a5a05d4b1e939837  core/modules/net/src/msgprocessor_zcode_swarm.c
 67c55f2757301ec5b2739d9dc95f09ea5a6376367b8d891edc56e217fcdb2c45  core/modules/net/src/nat.c
 ef5c1c5ba3ca9648050712dce778581d3998cf6c8bbf3a43d291498f505feba8  core/modules/net/src/nat_route_dump.c
-f551ab4d5da7db26b143952991a112bc09b49d09e7f9b3cc116b95c30d79e132  core/modules/net/src/net.c
+f50d22383aaba0c293e4b7930400c0bb5a60c7471d48c99b0a241ae5a70104b1  core/modules/net/src/net.c
 65cd246463821c706514a27ef1d37ae7b4e9f689eaf7059ad96f705164d9ae4d  core/modules/net/src/net_ban_db.c
 740689e7ac0c8d39cebabc2c42df3311928dd40dd2072f3162d847239046531f  core/modules/net/src/net_fault.c
-bb04cb16b69e9c5d053d1a8f98a2caf489f0c5d358e927475d70a22e19b981df  core/modules/net/src/net_internal.h
+e6fc80ed134ddc99128ed000df1a0effe77dbec64c598a3b2f0c16946d24abae  core/modules/net/src/net_internal.h
 c111af2e7a0fadf41ce54a6a7879c3194d5471605109b9682e9591b7ae7f03c9  core/modules/net/src/net_listen.c
 6a951069331715c462efcf82d8879166549fdbccebe8a03ed698649eed4ba144  core/modules/net/src/net_runtime_port.c
 ab972a18ba8e597764cc6740cfd831c1ffb895c4d51b176a2a401320e60250e2  core/modules/net/src/netaddr.c
 fb1e203e682f1bdbddef63e7c56cd9fca67724d6c5870687451a90a4f73137af  core/modules/net/src/netbase.c
-8296613b0a0ef84014ef8433148747ae52be8f8bc2774a680c9724d81dbdf8eb  core/modules/net/src/noise_transport.c
+3822b71edbcc0fe141172bc69dc7b687005fb3c2022a5257bf527a2888c9556d  core/modules/net/src/noise_transport.c
 6b6ffcff892ed5585ce6654a41cc8d02b90a40e939155a34a8097a8e584cc091  core/modules/net/src/noise_upgrade.c
 7b64e6341b1ca67f8858c00a43747d77967dd7dc5baf839272eb34cb32edea0e  core/modules/net/src/onion_directory.c
 a7b04dbd768b744d9b8300b94387548d4958f63c8c439112966fe45c29e98abe  core/modules/net/src/onion_endpoint.c
@@ -433,7 +433,7 @@ ea7f4f05680093efb7911fe3c375d652c490b08d77b69f83b3a12dc0ceef8d83  core/modules/n
 d0cadf7715ab92c1c9c32da83a15995762699eaf4f2754f199ebc4c4abe3714d  core/modules/net/src/rom_seed_report.c
 0e745d30f2d9eb62612e29c348706c64a357232fb9cae3facf686a8cb7120873  core/modules/net/src/rom_seed_throttle.c
 3e40b174a662bf91d6e1682930a96e28513727055d2fb45c927473a8e9f8066a  core/modules/net/src/site_routes.c
-0aaccbfa3000166c3b4c0360ec796c289faae8f3308b983a2772b528f3c4b6f0  core/modules/net/src/socket_send.c
+ee45dbd2535fd99f04dde6c5661cc26a12dbdb88e6687b9fab6b4e68d8f6ff45  core/modules/net/src/socket_send.c
 77257e91880a79a0c495e0ba1fd047313aac2226a98405fcc7acb0e92fac7dfc  core/modules/net/src/socket_send.c.capabilities.def
 4822c500dbeefc03952b6f1d33b40312f10b9e46467178aeaba8dcd5feeba6ba  core/modules/net/src/state_offer.c
 88801f12dcf67aebf5e43fbe6408920cac422c8379de46031ca5a7c64bfd964e  core/modules/net/src/state_offer_relay.c
@@ -451,9 +451,9 @@ e8f6eecde45ccf22b446239c3a202ec383dbb311887adf2878991af9372f0053  core/modules/n
 4a8bcd852239aa7bc6fb57c00f268845147634c1f45fbe01bfb767cb90961004  core/modules/net/src/zdir_selection.c
 471ece444488b1411f02939f3f4f2e1ae36390fe136929f554b791ce0c724ee1  core/modules/net/src/zmsg.c
 09eee149667a0ef776e07cbe52a5fa44baa8cfb00099c8a63f8e5a735baca7c8  core/modules/noise/include/noise/noise_handshake.h
-3422a1788afb53900fe5021ac90d9cdac47f8e46c6e5f3a9c2212d6c0c712abc  core/modules/noise/include/noise/session_transport.h
+c6c0df13b715634ed84a60cd3eef357e89fa42c2eb4877d913d6471c3d811fc9  core/modules/noise/include/noise/session_transport.h
 edc0552b28f92e34602a6fc287846ef86d43e8abf714a5ce4aa5494f7d29b523  core/modules/noise/src/noise_handshake.c
-ab606f813e3b9f3c7c0ea671f675a3fd05884bd9f4368d4c6f4d89507094b9c2  core/modules/noise/src/session_transport.c
+7727e0cae82d1e3bfe7e1a32dd33f3480375957fd2f7f48c92f1d3ec31e71528  core/modules/noise/src/session_transport.c
 60fb84dbb4a85eab9a0ada4f4f36e7bab310f632f96ffec21e87ac0fab828ddc  core/modules/policy/include/policy/anchor_finality.h
 3d52ab3b8079bf796f2a82e1768dc7d22e62ba1511775be17953065018eadf39  core/modules/policy/include/policy/fees.h
 a2d883b2861e648c0f5dc5bc04dece5f92527ba582ed0d0ce7e8dfc5d0cc9a8c  core/modules/policy/src/anchor_finality.c
@@ -630,7 +630,7 @@ e84a4566fb4a01985ccbec9a4d3136a278422e1efe4f00cb8d0cf01480531064  core/params/in
 5ed0e4562789e7ea0bd9ff1238a27172669074b3d26201195aafffe1f863558e  core/params/module.cfg
 4d62b9a9b8824925e2f7efebca536ff924a96c7464067472cb07b9dd57e356dc  core/params/src/params.c
 9907071da9b95e13d236ac70fe8fa95612c7873ff9a88102d988c83ba8492b89  core/params/src/upgrades.c
-SECTION  592  4  ba3e3e1833cc09b5a0a991b6948e75cac07e7027526962babd93f448db42b711  core
+SECTION  592  4  2a78841e7e6dfca46fc26552cc8173b81943e8755116d0acd5ed52ac908b1dee  core
 SECTION  12  16  d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9  core/chainparams
 SECTION  6  24  499af18db2d9e93d98d5226e893798ab87c5439800c009ffe7d4667c7c7ba44b  core/chainparams/include
 SECTION  6  30  411011054a43fd314f25c8e8ecc6959934a184a61cb067d60886594a76fc79b8  core/chainparams/include/chain
@@ -644,7 +644,7 @@ SECTION  10  9  51fe41fc29fa6da1a712188063bc25322c21557200fad354209cd054d5cb2ce7
 SECTION  5  17  3d74828940990b6914192791641041d1ad63de1b84d7693d2533f1c9b29a7edd  core/math/include
 SECTION  5  22  13bc29100524578193cb79036f24fe9e1d8538c0f45dcc4dd87956a25f4f2b38  core/math/include/core
 SECTION  5  13  b6203b36cb3dd3128ce5645e3cdfd52fb03f5c3fc6e7f7cb117a0ab1446dacc5  core/math/src
-SECTION  526  12  2e6d981ec2f3e43145c7776af3dc1541a1827a539f82124f60bf2a5cc80440b9  core/modules
+SECTION  526  12  b4595fd7681120d7bcbdfd8616197b9bb4b435a5be6cf1ae904655f4fd6c708d  core/modules
 SECTION  6  18  20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515  core/modules/bloom
 SECTION  3  26  7a098567b94e3d3fd1052926ea2ffc0f31a7ce8af8272230303cb9265abfb5b4  core/modules/bloom/include
 SECTION  3  32  c04a8ab82826feec2741f1227988f50a8b73bf6744c2c02462ddcc003a3eadfd  core/modules/bloom/include/bloom
@@ -674,14 +674,14 @@ SECTION  4  19  28020f35a1fc89c61345a401aaaeafac09a0fd8c59b28b0860ff1ae2331b4193
 SECTION  2  27  81e82305e0525b5d77a8532a519538cc4c174150a1faa38fb55b26c18839271d  core/modules/mining/include
 SECTION  2  34  b83813758d4a6dfa9da4b2e64d463cc78d0a0cc1da07a170cca30fc454996ba3  core/modules/mining/include/mining
 SECTION  2  23  8d6630f19af89a1b3ba4ffccc3f9b0f62cd838a7d7eca2a1f5a439d5cf6c5486  core/modules/mining/src
-SECTION  248  16  a666a6907127418a1823d9138b3e19a917d8867d8e1a18a11a942ef2b5fdf200  core/modules/net
-SECTION  83  24  598a23e61943f6e894912e7da90288caaa99e6e2d1ed2a2d0f29ca5af1a4258c  core/modules/net/include
-SECTION  83  28  b4914151ce090af66b16b94ee25a31685e71570c45f7e956c92abca6a8ed286a  core/modules/net/include/net
-SECTION  165  20  b6e471466cf1363dce32bb63791acf9e32989c5401227b623b8a16de238f2248  core/modules/net/src
-SECTION  4  18  f9113ed525c4545ffc2435889efdfae6871582f695880bf3c86aa59b2e45e4aa  core/modules/noise
-SECTION  2  26  16860aac9c404e0776da8428486239a495b1db9ffb73a493b691c8e6809e2a15  core/modules/noise/include
-SECTION  2  32  295267a9419109dd2e77f4e5a4477e4fe1f3c16e1d65c33eeb99d4e5d0588185  core/modules/noise/include/noise
-SECTION  2  22  03749fa5be59d4479862873a2513e066707eeff14bbbf6d61eb40e45633ab09b  core/modules/noise/src
+SECTION  248  16  b01a35759bbd6ce300cfd0159df74a0928c1f48f41d25211669969d14dc8e8dc  core/modules/net
+SECTION  83  24  467c40ba2258dbe5c98897f7a589d66d98902e12ce6fa3797aafd7dbc197d01f  core/modules/net/include
+SECTION  83  28  c60816ec8f88a0e74c35eae96bca33704870f80180cdcd2de661a613dff6f20b  core/modules/net/include/net
+SECTION  165  20  3c48efa8c9a85158cdf837562df7142af8381a4a9d8743a78d570e5870ebccf1  core/modules/net/src
+SECTION  4  18  26da55ab06bf1644b74ac650cf7ca5005f005e3b1080d7a43edf17e7ab9e33bd  core/modules/noise
+SECTION  2  26  cbb12a4cac8d7ebe74bb2443bab39690709ee4e36e71e2d304849a2afd425dd6  core/modules/noise/include
+SECTION  2  32  8c7072ec63b26af8715d571d51e0aa4a4088646b2788952f3925d28177fc9d47  core/modules/noise/include/noise
+SECTION  2  22  2bde04afae0de29caa1fcf44a612c7c3d60ea7f69fe6904c2f4a6859b82b11b7  core/modules/noise/src
 SECTION  4  19  a90d4961722929d702b0b510f8f6423972a6eea9c5387ac54a9238fbb2de9adf  core/modules/policy
 SECTION  2  27  5a6bee138a60997003977f0554a65e50b0d60fd61f784745c7d2803abd70627d  core/modules/policy/include
 SECTION  2  34  07f78ba6f0e71688f6e8730c9fb8e8000c3d3273f52454595fdeb2ea117be781  core/modules/policy/include/policy
@@ -710,5 +710,5 @@ SECTION  7  11  9b023bcd18300a51052f45e69609bb741b2832e3ce6e6a02fd21a12ea94647c0
 SECTION  4  19  e07dc0f2326862830b48105e02648f8d76dfeee9a859b7c56679c461e2cca7f1  core/params/include
 SECTION  4  29  5680a2f2d804163e77f94854ee18838480d785b74b297265f2f8a77db9d02242  core/params/include/consensus
 SECTION  2  15  8fdd673c41b8758e48c6fb225c15d7bbdf79f6816066a1d0c793d4bee2c5f6b1  core/params/src
-TREE  62073f5b3cafc74014849d0461b0798bdac30c74e7153ad4de34cac609ab93a7
-ROOT  b3b775075d3e9d01b09544cb51e060038436bda221f44de045d83e4965888a47
+TREE  6af024f6b3622cd61d15f905da220af3e488229fb8e89bedadca72e8b0d822f2
+ROOT  a9d44ad8f742bbacda0a1da08fb6852e951f09361c2c54a879c4c3b3627ca1e6

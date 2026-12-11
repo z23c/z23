@@ -77,7 +77,12 @@ void session_transport_init(struct session_transport *t,
     memset(t, 0, sizeof(*t));
     memcpy(t->send_key, send_key, 32);
     memcpy(t->recv_key, recv_key, 32);
+    t->tx_max_payload = SESSION_MAX_PAYLOAD;
+    t->rx_max_payload = SESSION_MAX_PAYLOAD;
 }
+
+static_assert(SESSION_LARGE_MAX_WIRE - SESSION_FRAME_LEN_BYTES <= 65535,
+              "record ciphertext must fit Noise's message limit");
 
 bool session_transport_encrypt(struct session_transport *t,
                                enum session_channel channel,
@@ -86,8 +91,8 @@ bool session_transport_encrypt(struct session_transport *t,
 {
     if (!t || !out || !out_len || (len && !plaintext))
         LOG_FAIL("session", "encrypt: null arg");
-    if (len > SESSION_MAX_PAYLOAD)
-        LOG_FAIL("session", "encrypt: payload %zu exceeds max %d", len, SESSION_MAX_PAYLOAD);
+    if (len > t->tx_max_payload || len > SESSION_LARGE_MAX_PAYLOAD)
+        LOG_FAIL("session", "encrypt: payload %zu exceeds record limit", len);
 
     /* Rekey the send direction before this frame if a threshold is crossed. */
     if (t->send_n >= SESSION_REKEY_FRAME_LIMIT ||
@@ -134,7 +139,8 @@ static bool session_transport_open_inner(struct session_transport *t,
     if ((size_t)SESSION_FRAME_LEN_BYTES + wire_len > in_len)
         LOG_FAIL("session", "decrypt: declared length %u exceeds buffer %zu", wire_len, in_len);
     size_t inner_len = wire_len - SESSION_TAG_LEN;
-    if (inner_len < 1 || inner_len > SESSION_FRAME_MAX_PLAINTEXT)
+    if (inner_len < 1 || inner_len - 1 > t->rx_max_payload ||
+        inner_len - 1 > SESSION_LARGE_MAX_PAYLOAD)
         LOG_FAIL("session", "decrypt: inner length %zu out of range", inner_len);
 
     /* Rekey the recv direction in lockstep with the sender (same thresholds). */
@@ -163,7 +169,7 @@ bool session_transport_decrypt(struct session_transport *t,
                                uint8_t *out, size_t *out_len)
 {
     if (!t || !in || !out || !out_len) LOG_FAIL("session", "decrypt: null arg");
-    uint8_t inner[SESSION_FRAME_MAX_PLAINTEXT];
+    uint8_t inner[SESSION_LARGE_MAX_PAYLOAD + 1];
     size_t inner_len;
     if (!session_transport_open_inner(t, in, in_len, inner, &inner_len))
         return false;

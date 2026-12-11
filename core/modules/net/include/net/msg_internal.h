@@ -46,6 +46,8 @@ bool msg_version_plaintext_link_refused(const struct net_manager *nm,
 bool process_version(struct msg_processor *mp, struct p2p_node *node,
                      struct byte_stream *s);
 bool process_verack(struct msg_processor *mp, struct p2p_node *node);
+bool process_noiserec(struct msg_processor *mp, struct p2p_node *node,
+                       struct byte_stream *s);
 bool process_sendheaders(struct msg_processor *mp, struct p2p_node *node);
 
 /* msg_headers.c — header sync messages */

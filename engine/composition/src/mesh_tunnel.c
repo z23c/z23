@@ -398,10 +398,12 @@ void mesh_tunnel_end(struct mesh_stream *st, enum mesh_tunnel_refusal why)
                       (const uint8_t *)token, strlen(token));
 }
 
-/* Spend at most one chunk of the available credit per ready socket. */
 static void tunnel_drain_socket(struct mesh_stream *st,
                                 struct mesh_tunnel_session *s)
 {
+    s->bulk_send_paused = mesh_stream_bulk_send_congested_locked(st);
+    if (s->bulk_send_paused)
+        return;
     uint32_t take = st->send_credit < MESH_TUNNEL_CHUNK
                         ? st->send_credit : MESH_TUNNEL_CHUNK;
     uint8_t buf[MESH_TUNNEL_CHUNK];
@@ -904,9 +906,14 @@ static void tunnel_accept_ready(struct mesh_tcp_poll_set *set)
 
 /* The tunnel mutex serializes publishing fd/index pairs with retirement.
  * The stream visitor serializes interests with DATA, WINDOW and close. */
+struct tunnel_poll_context {
+    struct mesh_tcp_poll_set *set;
+    bool bulk_paused;
+};
+
 static bool tunnel_poll_stream(struct mesh_stream *st, void *ctx)
 {
-    struct mesh_tcp_poll_set *set = ctx;
+    struct tunnel_poll_context *poll = ctx;
     struct mesh_tunnel_session *s = st->service_state;
     if (!s || st->ended)
         return true;
@@ -915,15 +922,20 @@ static bool tunnel_poll_stream(struct mesh_stream *st, void *ctx)
     if (!s->read_hangup && (s->connecting || s->prefix_off < s->prefix_len ||
                            s->pending_len > 0))
         events |= PLATFORM_SOCKET_POLL_WRITE;
-    if (!s->connecting && st->send_credit)
-        events |= PLATFORM_SOCKET_POLL_READ;
     if (st->send_credit == 0)
         mesh_stream_arm_credit_wake(st, 1u);
+    else if (!s->connecting) {
+        if (s->bulk_send_paused)
+            s->bulk_send_paused = mesh_stream_bulk_send_congested_locked(st);
+        if (s->bulk_send_paused)
+            poll->bulk_paused = true;
+        else
+            events |= PLATFORM_SOCKET_POLL_READ;
+    }
     atomic_store_explicit(&g_tun_credit_service, st->service, memory_order_relaxed);
-    /* Omitting fully backpressured sockets also suppresses repeated HUP
-     * readiness until a WINDOW arrives. */
+    /* Omit fully backpressured sockets to suppress repeated HUP readiness. */
     if (events)
-        s->poll_index = mesh_tcp_poll_add(set, s->sock, events);
+        s->poll_index = mesh_tcp_poll_add(poll->set, s->sock, events);
     return true;
 }
 
@@ -939,8 +951,13 @@ static int64_t tunnel_poll_snapshot(struct mesh_tcp_poll_set *set)
      * the same socket through both the live and detached paths. */
     int64_t deadline_ms = mesh_tunnel_snapshot_drains(set);
     mesh_tunnel_unlock();
-    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_poll_stream, set);
-    return deadline_ms;
+    struct tunnel_poll_context poll = {.set = set};
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_poll_stream, &poll);
+    if (!poll.bulk_paused)
+        return deadline_ms;
+    /* Retry queue drain without a stream callback from reactor locks. */
+    int64_t retry_ms = platform_time_monotonic_ms() + 1;
+    return deadline_ms < 0 || retry_ms < deadline_ms ? retry_ms : deadline_ms;
 }
 
 static bool tunnel_dispatch_stream(struct mesh_stream *st, void *ctx)

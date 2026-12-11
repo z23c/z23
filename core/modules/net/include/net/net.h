@@ -184,6 +184,7 @@ struct send_segment {
     uint8_t *data;
     size_t size;
     struct send_segment *next;
+    uint64_t enqueued_ns;
 };
 
 /* Free a send_segment AND release its bytes from the process-wide send
@@ -298,6 +299,9 @@ struct p2p_node {
     struct send_segment *send_tail;
     size_t send_size;
     size_t send_offset;
+    uint64_t drain_sample_start_ns, drain_sample_bytes, drain_rate_Bps;
+    size_t bulk_hi_bytes, bulk_lo_bytes;
+    bool bulk_send_paused;
     uint64_t send_bytes;
     zcl_mutex_t cs_send;
 
@@ -597,6 +601,8 @@ struct p2p_node {
      * node; freed in p2p_node_free. Opaque here — only core/modules/net/src/noise_transport.c
      * and the two seams (net.c write, connman.c recv) touch its fields. */
     struct noise_transport *transport;
+    bool noise_large_records_advertised; /* local version queued by message handler */
+    bool noise_large_records_peer;       /* peer advertised during pre-handshake version */
     /* Grant belongs to this exact authenticated Noise transport. Read the
      * lease and transport serial under cs_recv or cs_send. Publish the lease
      * and detach a live transport with both held, cs_recv first. The bandwidth
@@ -860,6 +866,11 @@ void p2p_node_clear_recv_messages(struct p2p_node *node);
 void socket_send_data(struct p2p_node *node);
 /* Caller holds cs_send. Returns actual bytes written, up to budget. */
 size_t socket_send_data_budget(struct p2p_node *node, size_t budget);
+
+/* Userspace send queue observations. Bulk producers check before reading
+ * more data. Control and interactive sends use the ordinary send path. */
+bool p2p_node_bulk_send_congested(struct p2p_node *node);
+uint64_t p2p_node_send_sojourn_ns(struct p2p_node *node);
 
 /* Returns NULL or a node with a +1 CALLER-owned ref. The caller MUST release
  * that ref under cs_nodes after it is done deref'ing the node (symmetric-ref

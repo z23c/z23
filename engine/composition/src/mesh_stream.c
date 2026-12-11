@@ -426,6 +426,16 @@ static struct p2p_node *stream_bound_peer_locked(
 
 /* ── Stream verbs (lane lock held by the caller) ─────────────────────── */
 
+bool mesh_stream_bulk_send_congested_locked(const struct mesh_stream *st)
+{
+    struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
+    if (!peer)
+        return false;
+    bool congested = p2p_node_bulk_send_congested(peer);
+    p2p_node_release(peer);
+    return congested;
+}
+
 bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
                       size_t payload_len)
 {

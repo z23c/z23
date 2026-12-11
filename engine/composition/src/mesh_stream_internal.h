@@ -70,6 +70,9 @@ bool mesh_stream_wake_on_credit_locked(struct mesh_stream *st);
 /* Notify the tunnel socket worker on its stream service's credit edge. */
 void mesh_tunnel_credit_ready_locked(const struct mesh_stream *st);
 
+/* Observe the bound peer before a bulk producer takes ownership of bytes. */
+bool mesh_stream_bulk_send_congested_locked(const struct mesh_stream *st);
+
 /* Record sender credit-arrival to next-send delay once a woken stream sends. */
 void mesh_stream_note_credit_send_locked(struct mesh_stream *st);
 
