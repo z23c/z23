@@ -56,6 +56,7 @@
  * loop must come back for the rest rather than be held inside one poll by a
  * peer that sends faster than the loop runs. */
 #define GAMELINK_POLL_BUDGET 256u
+static_assert(GAMELINK_IO_BATCH <= ZCL_SOCKET_BATCH_MAX);
 
 const char *gamelink_status_label(enum gamelink_status status)
 {
@@ -137,21 +138,6 @@ static int gamelink_sendto(intptr_t sock, const void *data, size_t size,
 #endif
 }
 
-static int gamelink_recvfrom(intptr_t sock, void *data, size_t size,
-                             struct sockaddr_in *from)
-{
-    int amount = size > INT32_MAX ? INT32_MAX : (int)size;
-#if defined(_WIN32)
-    int from_size = (int)sizeof *from;
-    return recvfrom((platform_socket_t)sock, (char *)data, amount, 0,
-                    (struct sockaddr *)from, &from_size);
-#else
-    socklen_t from_size = (socklen_t)sizeof *from;
-    return (int)recvfrom((platform_socket_t)sock, data, (size_t)amount, 0,
-                         (struct sockaddr *)from, &from_size);
-#endif
-}
-
 /* "ip:port", IPv4 only. Loopback and the fleet's own clearnet endpoints are
  * what this carries; an unparseable string is refused by name rather than
  * silently becoming a wildcard bind. */
@@ -194,8 +180,109 @@ static void gamelink_fill_sockaddr(const uint8_t addr[4], uint16_t port,
     memcpy(&out->sin_addr.s_addr, addr, 4);
 }
 
+static bool udp_message_too_large(int error)
+{
+#ifdef _WIN32
+    return error == WSAEMSGSIZE;
+#else
+    return error == EMSGSIZE;
+#endif
+}
+
+static int udp_send_one(void *ctx, const uint8_t addr[4], uint16_t port,
+                        const void *data, size_t size)
+{
+    struct sockaddr_in peer;
+    gamelink_fill_sockaddr(addr, port, &peer);
+    int sent = gamelink_sendto(*(const intptr_t *)ctx, data, size,
+                              (const struct sockaddr *)&peer, sizeof peer);
+    return sent < 0 && udp_message_too_large(platform_socket_last_error())
+        ? GAMELINK_NET_EMSGSIZE : sent;
+}
+
+static struct gamelink_batch_result udp_send_many(void *ctx, const uint8_t addr[4],
+    uint16_t port, const struct gamelink_payload *datagrams, size_t count)
+{
+    if (count > GAMELINK_IO_BATCH)
+        return (struct gamelink_batch_result){0};
+    struct sockaddr_in peer;
+    gamelink_fill_sockaddr(addr, port, &peer);
+    zcl_iovec_ro iov[GAMELINK_IO_BATCH];
+    zcl_socket_send_datagram msgs[GAMELINK_IO_BATCH];
+    for (size_t i = 0; i < count; ++i) {
+        iov[i] = (zcl_iovec_ro){datagrams[i].data, datagrams[i].len};
+        msgs[i] = (zcl_socket_send_datagram){.iov = &iov[i], .iov_count = 1};
+        memcpy(&msgs[i].endpoint.address, &peer, sizeof peer);
+        msgs[i].endpoint.len = sizeof peer;
+    }
+    platform_socket_t socket = (platform_socket_t)*(const intptr_t *)ctx;
+    zcl_sock_io_result result = zcl_sock_sendmmsg(socket, msgs, count);
+    if (result.status == ZCL_SOCK_SHORT_BATCH && result.native_error == 0 &&
+        result.count > 0 && result.count < count) {
+        /* Linux loses errno after a successful prefix. Try the first unsent
+         * datagram once, using the same sealed bytes and packet number. */
+        zcl_sock_io_result next = zcl_sock_sendmmsg(socket, &msgs[result.count], 1);
+        result.count += next.count;
+        result.native_error = next.native_error;
+    }
+    return (struct gamelink_batch_result){
+        .count = result.count, .too_large = udp_message_too_large(result.native_error),
+    };
+}
+
+static size_t udp_recv_many(void *ctx, struct gamelink_rx_datagram *datagrams,
+                            size_t count)
+{
+    if (count > GAMELINK_IO_BATCH)
+        return 0;
+    zcl_iovec_rw iov[GAMELINK_IO_BATCH];
+    zcl_socket_recv_datagram msgs[GAMELINK_IO_BATCH];
+    for (size_t i = 0; i < count; ++i) {
+        iov[i] = (zcl_iovec_rw){datagrams[i].data, sizeof datagrams[i].data};
+        msgs[i] = (zcl_socket_recv_datagram){.iov = &iov[i], .iov_count = 1};
+    }
+    zcl_sock_io_result result = zcl_sock_recvmmsg(
+        (platform_socket_t)*(const intptr_t *)ctx, msgs, count);
+    for (size_t i = 0; i < result.count; ++i) {
+        struct gamelink_rx_datagram *d = &datagrams[i];
+        struct sockaddr_in from;
+        memcpy(&from, &msgs[i].endpoint.address, sizeof from);
+        d->malformed = msgs[i].result.status != ZCL_SOCK_OK ||
+            msgs[i].endpoint.len != sizeof from || from.sin_family != AF_INET;
+        d->len = msgs[i].result.bytes;
+        d->port = ntohs(from.sin_port);
+        memcpy(d->addr, &from.sin_addr.s_addr, sizeof d->addr);
+    }
+    return result.count;
+}
+
+static int udp_recv_one(void *ctx, void *data, size_t cap, uint8_t addr[4],
+                        uint16_t *port)
+{
+    struct gamelink_rx_datagram d;
+    if (!udp_recv_many(ctx, &d, 1) || d.malformed || d.len > cap)
+        return 0;
+    memcpy(data, d.data, d.len);
+    memcpy(addr, d.addr, sizeof d.addr);
+    *port = d.port;
+    return (int)d.len;
+}
+
+static const struct gamelink_batch_ops udp_batch_ops = {
+    .send = udp_send_many, .recv = udp_recv_many,
+};
+
+struct gamelink_ops gamelink_udp_ops(intptr_t *socket)
+{
+    if (!socket)
+        return (struct gamelink_ops){0};
+    return (struct gamelink_ops){
+        .send = udp_send_one, .recv = udp_recv_one, .ctx = socket, .batch = &udp_batch_ops,
+    };
+}
+
 /* One datagram out, through the seam when the session has one. */
-static int gamelink_xmit(const struct gamelink *link, const void *data,
+static int gamelink_xmit(struct gamelink *link, const void *data,
                          size_t size)
 {
     if (netbase_onlynet_onion())
@@ -203,18 +290,14 @@ static int gamelink_xmit(const struct gamelink *link, const void *data,
     if (link->ops.send)
         return link->ops.send(link->ops.ctx, link->peer_addr, link->peer_port,
                               data, size);
-    struct sockaddr_in peer;
-    gamelink_fill_sockaddr(link->peer_addr, link->peer_port, &peer);
-    return gamelink_sendto(link->socket, data, size,
-                           (const struct sockaddr *)&peer, sizeof peer);
+    return udp_send_one(&link->socket, link->peer_addr, link->peer_port,
+                        data, size);
 }
 
 /* One datagram in, with its source as a sockaddr_in. */
 static int gamelink_recv_one(const struct gamelink *link, void *data,
                              size_t size, struct sockaddr_in *from)
 {
-    if (!link->ops.recv)
-        return gamelink_recvfrom(link->socket, data, size, from);
     uint8_t addr[4];
     uint16_t port = 0;
     int amount = link->ops.recv(link->ops.ctx, data, size, addr, &port);
@@ -480,9 +563,9 @@ static void gamelink_bucket_refill(struct gamelink *link, int64_t now,
     }
 }
 
-static bool gamelink_bucket_take(struct gamelink *link, size_t wire_bytes)
+static bool gamelink_bucket_take(struct gamelink *link, size_t wire_bytes,
+                                  int64_t now)
 {
-    int64_t now = gamelink_now_ns(link);
     int64_t elapsed = now - link->bucket_last_ns;
     if (elapsed > 0)
         gamelink_bucket_refill(link, now, elapsed);
@@ -568,7 +651,7 @@ static enum gamelink_status gamelink_send_check(struct gamelink *link, size_t le
     /* Leave the last number unused so advancing the frontier cannot wrap. */
     if (link->send_seq == UINT64_MAX)
         return GAMELINK_NONCE_EXHAUSTED;
-    if (charge && !gamelink_bucket_take(link, overhead + len))
+    if (charge && !gamelink_bucket_take(link, overhead + len, gamelink_now_ns(link)))
         return GAMELINK_RATE;
     return GAMELINK_OK;
 }
@@ -593,6 +676,19 @@ static bool gamelink_seal_packet(const struct gamelink *link,
                                datagram_len);
 }
 
+static void gamelink_commit_send(struct gamelink *link,
+    const struct gamelink_v2_header *packet, size_t len, int64_t sent_at)
+{
+    if (gamelink_is_v2(link))
+        link->sent_frontier = packet->seq + 1;
+    else
+        link->send_seq++;
+    link->stats.sent++;
+    link->stats.sent_bytes += len;
+    if (gamelink_is_v2(link) && link->config.on_sent)
+        gamelink_v2_observe(link->config.on_sent, link->config.user, packet, len, sent_at);
+}
+
 static enum gamelink_status gamelink_handoff(struct gamelink *link,
                                               const struct gamelink_v2_header *packet,
                                               const uint8_t *datagram,
@@ -609,15 +705,20 @@ static enum gamelink_status gamelink_handoff(struct gamelink *link,
         return GAMELINK_SEND_FAILED;
     if (out_seq)
         *out_seq = packet->seq;
-    if (v2)
-        link->sent_frontier = packet->seq + 1;
-    else
-        link->send_seq++;
-    link->stats.sent++;
-    link->stats.sent_bytes += datagram_len;
-    if (observer)
-        gamelink_v2_observe(observer, link->config.user, packet, datagram_len, sent_at);
+    gamelink_commit_send(link, packet, datagram_len, sent_at);
     return GAMELINK_OK;
+}
+
+static struct gamelink_v2_header gamelink_outgoing_header(const struct gamelink *link,
+                                                            uint8_t flags)
+{
+    struct gamelink_v2_header header = {
+        .session_id = link->session_id, .seq = link->send_seq,
+        .key_epoch = link->config.key_epoch, .flags = flags,
+    };
+    if (gamelink_is_v2(link))
+        header.ack_count = gamelink_v2_ack_ranges(link, header.ack_ranges);
+    return header;
 }
 
 static enum gamelink_status gamelink_send_impl(struct gamelink *link, uint8_t flags,
@@ -633,14 +734,7 @@ static enum gamelink_status gamelink_send_impl(struct gamelink *link, uint8_t fl
     if (!gamelink_is_live(link))
         return GAMELINK_CLOSED;
     bool v2 = gamelink_is_v2(link);
-    struct gamelink_v2_header header_v2 = {
-        .session_id = link->session_id,
-        .seq = link->send_seq,
-        .key_epoch = link->config.key_epoch,
-        .flags = flags,
-    };
-    if (v2)
-        header_v2.ack_count = gamelink_v2_ack_ranges(link, header_v2.ack_ranges);
+    struct gamelink_v2_header header_v2 = gamelink_outgoing_header(link, flags);
     size_t overhead = v2 ? gamelink_wire_v2_overhead(header_v2.ack_count)
                          : GAMELINK_HEADER_BYTES + GAMELINK_TAG_BYTES;
     size_t ceiling = v2 ? link->config.udp_ceiling : GAMELINK_MAX_DATAGRAM;
@@ -688,6 +782,86 @@ enum gamelink_status gamelink_send(struct gamelink *link,
                                    uint64_t *out_seq)
 {
     return gamelink_send_flagged(link, 0, payload, len, out_seq);
+}
+
+bool gamelink_prepare_v2(struct gamelink *link, const uint8_t *payload,
+    size_t len, int64_t now, struct gamelink_prepared *packet)
+{
+    if (!gamelink_is_live(link) || !gamelink_is_v2(link) || (!payload && len))
+        return false;
+    packet->header = gamelink_outgoing_header(link, 0);
+    size_t overhead = gamelink_wire_v2_overhead(packet->header.ack_count);
+    if (gamelink_send_check(link, len, link->config.udp_ceiling,
+                           overhead, false) != GAMELINK_OK ||
+        !gamelink_bucket_take(link, overhead + len, now))
+        return false;
+    if (!gamelink_seal_packet(link, &packet->header, payload, len,
+                              packet->data, &packet->len)) {
+        link->bucket_bytes += (int64_t)(overhead + len);
+        return false;
+    }
+    link->send_seq++;
+    return true;
+}
+
+struct gamelink_batch_result gamelink_flush_v2(struct gamelink *link,
+    const struct gamelink_ops *net, const struct gamelink_prepared *packets,
+    size_t count,
+    void (*before_commit)(void *ctx, size_t index), void *ctx)
+{
+    struct gamelink_batch_result result = {0};
+    if (!count)
+        return result;
+    struct gamelink_payload datagrams[GAMELINK_IO_BATCH];
+    for (size_t i = 0; i < count; ++i)
+        datagrams[i] = (struct gamelink_payload){packets[i].data, packets[i].len};
+    int64_t sent_at = link->config.on_sent ? gamelink_now_ns(link) : 0;
+    if (net && !netbase_onlynet_onion())
+        result = net->batch->send(net->ctx, link->peer_addr, link->peer_port,
+                                  datagrams, count);
+    if (result.count > count)
+        result.count = count;
+    for (size_t i = 0; i < result.count; ++i) {
+        if (before_commit)
+            before_commit(ctx, i);
+        gamelink_commit_send(link, &packets[i].header, packets[i].len, sent_at);
+    }
+    for (size_t i = result.count; i < count; ++i)
+        link->bucket_bytes += (int64_t)packets[i].len;
+    return result;
+}
+
+static size_t gamelink_send_serial(struct gamelink *link,
+                                   const struct gamelink_payload *payloads, size_t count)
+{
+    size_t sent = 0;
+    while (sent < count && gamelink_send(link, payloads[sent].data,
+                                        payloads[sent].len, NULL) == GAMELINK_OK)
+        ++sent;
+    return sent;
+}
+
+size_t gamelink_send_batch(struct gamelink *link,
+                          const struct gamelink_payload *payloads, size_t count)
+{
+    if (!link || !payloads || !count || count > GAMELINK_IO_BATCH)
+        return 0;
+    if (netbase_onlynet_onion()) {
+        gamelink_close(link);
+        return 0;
+    }
+    if (!gamelink_is_live(link))
+        return 0;
+    struct gamelink_ops net = link->ops.send ? link->ops : gamelink_udp_ops(&link->socket);
+    if (!gamelink_is_v2(link) || !net.batch || !net.batch->send)
+        return gamelink_send_serial(link, payloads, count);
+    struct gamelink_prepared packets[GAMELINK_IO_BATCH];
+    int64_t now = gamelink_now_ns(link);
+    size_t prepared = 0;
+    while (prepared < count && gamelink_prepare_v2(link, payloads[prepared].data,
+            payloads[prepared].len, now, &packets[prepared]))
+        ++prepared;
+    return gamelink_flush_v2(link, &net, packets, prepared, NULL, NULL).count;
 }
 
 enum gamelink_status gamelink_ping(struct gamelink *link)
@@ -932,6 +1106,43 @@ static size_t gamelink_accept_one(struct gamelink *link, const uint8_t *buffer,
     return 1;
 }
 
+static size_t gamelink_poll_batch(struct gamelink *link, const struct gamelink_ops *net,
+                                  gamelink_recv_fn cb, void *user)
+{
+    struct gamelink_rx_datagram burst[GAMELINK_IO_BATCH];
+    size_t delivered = 0;
+    for (size_t remaining = GAMELINK_POLL_BUDGET; remaining;) {
+        size_t limit = remaining < GAMELINK_IO_BATCH ? remaining : GAMELINK_IO_BATCH;
+        if (netbase_onlynet_onion()) {
+            gamelink_close(link);
+            break;
+        }
+        size_t count = net->batch->recv(net->ctx, burst, limit);
+        if (count > limit)
+            break;
+        for (size_t i = 0; i < count; ++i) {
+            if (netbase_onlynet_onion()) {
+                gamelink_close(link);
+                return delivered;
+            }
+            const struct gamelink_rx_datagram *d = &burst[i];
+            if (d->malformed || d->len > sizeof d->data) {
+                link->stats.dropped_malformed++;
+                continue;
+            }
+            struct sockaddr_in from;
+            gamelink_fill_sockaddr(d->addr, d->port, &from);
+            delivered += gamelink_accept_one(link, d->data, d->len, &from, cb, user);
+            if (!gamelink_is_live(link))
+                return delivered;
+        }
+        if (count < limit)
+            break;
+        remaining -= count;
+    }
+    return delivered;
+}
+
 size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user)
 {
     if (!link)
@@ -942,6 +1153,9 @@ size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user)
     }
     if (!gamelink_is_live(link))
         return 0;
+    struct gamelink_ops net = link->ops.recv ? link->ops : gamelink_udp_ops(&link->socket);
+    if (net.batch && net.batch->recv)
+        return gamelink_poll_batch(link, &net, cb, user);
     size_t delivered = 0;
     for (size_t i = 0; i < GAMELINK_POLL_BUDGET; i++) {
         if (netbase_onlynet_onion()) {

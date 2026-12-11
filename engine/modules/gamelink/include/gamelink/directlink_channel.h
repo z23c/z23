@@ -50,7 +50,7 @@
 #include <stdint.h>
 
 /* Recovery seams can report a datagram rejected as too large explicitly. */
-#define DIRECTLINK_CHANNEL_NET_EMSGSIZE (-2)
+#define DIRECTLINK_CHANNEL_NET_EMSGSIZE GAMELINK_NET_EMSGSIZE
 #define DIRECTLINK_CHANNEL_SECRET_BYTES 32u
 #define DIRECTLINK_CHANNEL_HANDSHAKE_MIN 32u
 #define DIRECTLINK_CHANNEL_HANDSHAKE_MAX 128u

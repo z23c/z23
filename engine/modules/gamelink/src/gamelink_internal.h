@@ -102,6 +102,22 @@ bool gamelink_accept_reconstructed(struct gamelink *link,
     size_t *payload_len, bool (*validate)(const void *, const uint8_t *, size_t),
     const void *context);
 
+struct gamelink_prepared {
+    struct gamelink_v2_header header;
+    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    size_t len;
+};
+
+/* V2 only. Preparation reserves byte credit and spends the nonce. Flush
+ * commits the kernel's successful prefix and refunds unsent byte credit.
+ * A NULL transport cancels the prepared batch. */
+bool gamelink_prepare_v2(struct gamelink *link, const uint8_t *payload,
+    size_t len, int64_t now, struct gamelink_prepared *packet);
+struct gamelink_batch_result gamelink_flush_v2(struct gamelink *link,
+    const struct gamelink_ops *net, const struct gamelink_prepared *packets,
+    size_t count,
+    void (*before_commit)(void *ctx, size_t index), void *ctx);
+
 /* Monotonic nanoseconds from the session's injected clock. */
 int64_t gamelink_now_ns(const struct gamelink *link);
 

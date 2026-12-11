@@ -828,6 +828,24 @@ static int gl_case_v2_socket(void)
         ASSERT_EQ(b.stats.recv_bytes, (uint64_t)GAMELINK_V2_UDP_CEILING);
         ASSERT_EQ(b.peer_port, a.local_port);
         ASSERT_EQ(gamelink_max_payload(&b), max - GAMELINK_V2_ACK_RANGE_BYTES);
+
+        uint8_t burst_data[16][512] = {0};
+        struct gamelink_payload burst[16];
+        for (size_t i = 0; i < 16u; ++i) {
+            burst_data[i][0] = (uint8_t)i;
+            burst[i] = (struct gamelink_payload){burst_data[i], sizeof burst_data[i]};
+        }
+        ASSERT_EQ(gamelink_send_batch(&a, burst, 16), 16u);
+        gl_sink_reset();
+        ASSERT_EQ(gamelink_poll(&b, gl_on_datagram, &g_sink), 16u);
+        for (size_t i = 0; i < 16u; ++i) {
+            ASSERT_EQ(g_sink.seq[i], i + 1u);
+            ASSERT_EQ(g_sink.first_byte[i], (uint8_t)i);
+            ASSERT_EQ(g_sink.len[i], sizeof burst_data[i]);
+        }
+        ASSERT_EQ(a.stats.sent, 17u);
+        ASSERT_EQ(a.stats.sent_bytes, b.stats.recv_bytes);
+        ASSERT_EQ(b.stats.dropped_auth, 0u);
         gamelink_close(&b);
         ASSERT_EQ(gamelink_open_config(&b, g_material, sizeof g_material, false,
                                         "127.0.0.1:0", NULL, &g_clock, &config),
@@ -837,6 +855,31 @@ static int gl_case_v2_socket(void)
     } TEST_END;
     gamelink_close(&a);
     gamelink_close(&b);
+    return failures;
+}
+
+static int gl_case_udp_short_batch(void)
+{
+    int failures = 0;
+    g_relay.socket = -1;
+    TEST_CASE("gamelink UDP: report EMSGSIZE after a successful batch prefix") {
+        ASSERT(gl_relay_open());
+        struct gamelink_ops net = gamelink_udp_ops(&g_relay.socket);
+        static const uint8_t oversized[65536];
+        const uint8_t first = 17, last = 23, loopback[] = {127, 0, 0, 1};
+        const struct gamelink_payload datagrams[] = {
+            {&first, 1}, {oversized, sizeof oversized}, {&last, 1},
+        };
+        struct gamelink_batch_result result = net.batch->send(
+            net.ctx, loopback, g_relay.port, datagrams, 3);
+        ASSERT_EQ(result.count, 1u);
+        ASSERT(result.too_large);
+        struct gamelink_rx_datagram received[3];
+        ASSERT_EQ(net.batch->recv(net.ctx, received, 3), 1u);
+        ASSERT_EQ(received[0].len, 1u);
+        ASSERT_EQ(received[0].data[0], first);
+    } TEST_END;
+    gl_relay_close();
     return failures;
 }
 
@@ -850,6 +893,7 @@ struct gl_budget_endpoint {
     struct directlink_addr addr;
     struct gl_budget_datagram queue[8];
     unsigned head, count;
+    size_t batch_cap, attempted;
 };
 
 static int gl_budget_send(void *ctx, const uint8_t addr[4], uint16_t port,
@@ -879,6 +923,23 @@ static int gl_budget_recv(void *ctx, void *bytes, size_t cap, uint8_t addr[4], u
     return (int)d->len;
 }
 
+static struct gamelink_batch_result gl_budget_batch_send(void *ctx, const uint8_t addr[4],
+    uint16_t port, const struct gamelink_payload *datagrams, size_t count)
+{
+    struct gl_budget_endpoint *end = ctx;
+    end->attempted = count;
+    struct gamelink_batch_result result = {0};
+    while (result.count < count && result.count < end->batch_cap) {
+        const struct gamelink_payload *d = &datagrams[result.count];
+        if (gl_budget_send(ctx, addr, port, d->data, d->len) != (int)d->len)
+            break;
+        result.count++;
+    }
+    return result;
+}
+
+static const struct gamelink_batch_ops gl_budget_batch = {.send = gl_budget_batch_send};
+
 static enum directlink_channel_status gl_open_budgeted(struct directlink_channel *ch,
     struct gl_budget_endpoint *end, const struct directlink_addr *peer,
     bool initiator, uint64_t peer_id, uint64_t epoch)
@@ -888,7 +949,7 @@ static enum directlink_channel_status gl_open_budgeted(struct directlink_channel
         .recovery = {.enabled = true, .key_epoch = epoch},
         .secrets = {.scope = DIRECTLINK_SCOPE_INTER_FLEET, .handshake = secret,
                     .handshake_len = sizeof secret, .attempt = {0xbd}},
-        .initiator = initiator, .net = {gl_budget_send, gl_budget_recv, end},
+        .initiator = initiator, .net = {.send = gl_budget_send, .recv = gl_budget_recv, .ctx = end},
         .clock = &g_clock, .keepalive_ms = 1000,
     };
     boot_mesh_buffer_budget_bind_gamelink(&cfg.recovery, peer_id);
@@ -1026,6 +1087,85 @@ static int gl_case_budget_epoch(void)
     return failures;
 }
 
+static int gl_case_partial_batch(void)
+{
+    int failures = 0;
+    struct directlink_channel ch[2] = {0};
+    struct boot_mesh_buffer_budget_ref *ref = NULL;
+    TEST_CASE("gamelink: a short batch and EAGAIN commit only the successful prefix") {
+        struct gl_budget_endpoint end[2] = {
+            {.addr = {.family = DIRECTLINK_V4, .ip = {45, 41, 83, 14}, .port = 5000}},
+            {.addr = {.family = DIRECTLINK_V4, .ip = {45, 41, 83, 15}, .port = 5000}},
+        };
+        end[0].peer = &end[1];
+        end[1].peer = &end[0];
+        g_ticks.ns = 0;
+        boot_mesh_buffer_budget_start();
+        ref = boot_mesh_buffer_budget_acquire();
+        ASSERT(ref);
+        struct mesh_buffer_budget *budget = boot_mesh_buffer_budget_ptr(ref);
+        for (size_t i = 0; i < 2; ++i)
+            ASSERT_EQ(gl_open_budgeted(&ch[i], &end[i], &end[1 - i].addr,
+                i == 0, 281u + i, 3), DIRECTLINK_CHANNEL_OK);
+        gl_budget_step(ch, 45);
+        ASSERT_EQ(ch[0].state, DIRECTLINK_CHANNEL_OPEN);
+        ASSERT_EQ(ch[1].state, DIRECTLINK_CHANNEL_OPEN);
+        ch[0].net.batch = &gl_budget_batch;
+
+        uint8_t data[128] = {0x4a};
+        for (size_t i = 0; i < 3; ++i)
+            ASSERT_EQ(directlink_channel_send(&ch[0], data, sizeof data), DIRECTLINK_CHANNEL_OK);
+        uint64_t next_pn = ch[0].link.send_seq;
+        uint64_t before_sent = ch[0].link.stats.sent;
+        uint64_t before_wire = ch[0].link.stats.sent_bytes;
+        end[0].batch_cap = 1;
+        (void)directlink_channel_poll(&ch[0], NULL, NULL);
+        ASSERT_EQ(end[0].attempted, 3u);
+        ASSERT_EQ(end[1].count, 1u);
+        uint64_t committed_wire = ch[0].link.stats.sent_bytes - before_wire;
+        ASSERT_EQ(committed_wire, end[1].queue[end[1].head].len);
+        ASSERT_EQ(ch[0].link.sent_frontier, next_pn + 1u);
+        ASSERT_EQ(ch[0].link.send_seq, next_pn + 3u);
+        struct mesh_buffer_budget_stats stats;
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 2u * sizeof data + committed_wire);
+
+        int64_t byte_credit = ch[0].link.bucket_bytes;
+        end[0].batch_cap = 0;
+        (void)directlink_channel_poll(&ch[0], NULL, NULL);
+        ASSERT_EQ(end[0].attempted, 2u);
+        ASSERT_EQ(ch[0].link.bucket_bytes, byte_credit);
+        ASSERT_EQ(ch[0].link.stats.sent, before_sent + 1u);
+        ASSERT_EQ(ch[0].link.sent_frontier, next_pn + 1u);
+        ASSERT_EQ(ch[0].link.send_seq, next_pn + 5u);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 2u * sizeof data + committed_wire);
+
+        end[0].batch_cap = GAMELINK_IO_BATCH;
+        (void)directlink_channel_poll(&ch[0], NULL, NULL);
+        ASSERT_EQ(end[1].count, 3u);
+        ASSERT_EQ(ch[0].link.sent_frontier, next_pn + 7u);
+        ASSERT_EQ(ch[0].link.stats.sent, before_sent + 3u);
+        ASSERT_EQ(directlink_channel_poll(&ch[1], NULL, NULL), 3u);
+        ASSERT_EQ(ch[1].link.recv_highest, next_pn + 6u);
+        ASSERT_EQ(ch[1].link.stats.dropped_auth, 0u);
+        gl_budget_step(ch, 12);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        directlink_channel_close(&ch[0]);
+        directlink_channel_close(&ch[1]);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 0u);
+        ASSERT_EQ(stats.active_leases, 0u);
+    } TEST_END;
+    directlink_channel_close(&ch[0]);
+    directlink_channel_close(&ch[1]);
+    boot_mesh_buffer_budget_release(&ref);
+    if (!boot_mesh_buffer_budget_stop())
+        ++failures;
+    return failures;
+}
+
 int test_gamelink(void)
 {
     gl_fill_material(g_material, 0x11);
@@ -1045,5 +1185,7 @@ int test_gamelink(void)
     failures += gl_case_v2_wire();
     failures += gl_case_v2_socket();
     failures += gl_case_budget_epoch();
+    failures += gl_case_partial_batch();
+    failures += gl_case_udp_short_batch();
     return failures;
 }

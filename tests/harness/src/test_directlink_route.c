@@ -729,8 +729,8 @@ static bool route_live_open(struct route_live *live, struct gamelink *a,
     live->clock = (clock_iface_t){.now_monotonic_ns = route_ticks_ns,
                                   .now_wall_ms = route_ticks_wall,
                                   .self = &live->ticks};
-    ops_a = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_a};
-    ops_b = (struct gamelink_ops){route_loop_send, route_loop_recv, &live->end_b};
+    ops_a = (struct gamelink_ops){.send = route_loop_send, .recv = route_loop_recv, .ctx = &live->end_a};
+    ops_b = (struct gamelink_ops){.send = route_loop_send, .recv = route_loop_recv, .ctx = &live->end_b};
     if (gamelink_open_ops(a, material, sizeof material, true, addr_b, 2, &ops_a,
                           &live->clock) != GAMELINK_OK)
         return false;

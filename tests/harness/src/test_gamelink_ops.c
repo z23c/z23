@@ -150,7 +150,7 @@ static int glo_case_reflection(void)
         (void)ns_add_public(&net, ns_ip4(45, 10, 100, 2, 5000), 5);
         struct glo_mirror m = {.end = {.net = &net, .node = na},
                                .self = {45, 10, 100, 1}, .self_port = 5000};
-        struct gamelink_ops ops = {glo_mirror_send, glo_mirror_recv, &m};
+        struct gamelink_ops ops = {.send = glo_mirror_send, .recv = glo_mirror_recv, .ctx = &m};
         clock_iface_t clock = simnet_clock(&net);
         const uint8_t peer[4] = {45, 10, 100, 2};
         struct gamelink a;
@@ -299,7 +299,7 @@ static enum gamelink_status glo_v2_open(struct gamelink *link,
                                          uint16_t window, const clock_iface_t *clock)
 {
     const uint8_t old_peer[4] = {127, 0, 0, 1};
-    const struct gamelink_ops ops = {glo_v2_send, glo_v2_recv, end};
+    const struct gamelink_ops ops = {.send = glo_v2_send, .recv = glo_v2_recv, .ctx = end};
     const struct gamelink_config config = {
         .profile = GAMELINK_PROFILE_SHAKE256_V2,
         .key_epoch = epoch,
@@ -495,7 +495,7 @@ static int glo_case_v2_refusals(void)
         struct gamelink a, b, legacy;
         ASSERT_EQ(glo_v2_open(&a, &ea, true, k_material, 11, 0, NULL), GAMELINK_OK);
         ASSERT_EQ(glo_v2_open(&b, &eb, false, k_material, 11, 0, NULL), GAMELINK_OK);
-        const struct gamelink_ops ops = {glo_v2_send, glo_v2_recv, &ea};
+        const struct gamelink_ops ops = {.send = glo_v2_send, .recv = glo_v2_recv, .ctx = &ea};
         const uint8_t peer[4] = {127, 0, 0, 1};
         ASSERT_EQ(gamelink_open_ops(&legacy, k_material, sizeof k_material, true,
                                     peer, 5000, &ops, NULL), GAMELINK_OK);

@@ -156,6 +156,33 @@ struct gamelink_stats {
 
 /* ── The datagram seam ───────────────────────────────────────────────── */
 
+#define GAMELINK_IO_BATCH 16u
+#define GAMELINK_NET_EMSGSIZE (-2)
+
+struct gamelink_payload {
+    const uint8_t *data;
+    size_t len;
+};
+
+struct gamelink_rx_datagram {
+    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    size_t len;
+    uint8_t addr[4];
+    uint16_t port;
+    bool malformed; /* truncated payload or invalid source endpoint */
+};
+
+struct gamelink_batch_result {
+    size_t count; /* committed prefix, even when the next datagram fails */
+    bool too_large; /* first uncommitted slot failed with EMSGSIZE */
+};
+
+struct gamelink_batch_ops {
+    struct gamelink_batch_result (*send)(void *ctx, const uint8_t addr[4],
+        uint16_t port, const struct gamelink_payload *datagrams, size_t count);
+    size_t (*recv)(void *ctx, struct gamelink_rx_datagram *datagrams, size_t count);
+};
+
 /* Where a session sends and receives datagrams. A session opened with
  * gamelink_open uses its own non-blocking UDP socket; a session opened with
  * gamelink_open_ops uses this table, so it can run over a caller-owned socket
@@ -170,7 +197,13 @@ struct gamelink_ops {
     int (*recv)(void *ctx, void *data, size_t cap, uint8_t addr[4],
                 uint16_t *port);
     void *ctx;
+    /* Optional synchronous I/O for up to GAMELINK_IO_BATCH datagrams. */
+    const struct gamelink_batch_ops *batch;
 };
+
+/* A seam borrowing a nonblocking IPv4 UDP socket and its handle storage.
+ * The caller retains ownership of both. */
+struct gamelink_ops gamelink_udp_ops(intptr_t *socket);
 
 /* ── A session ───────────────────────────────────────────────────────── */
 
@@ -311,10 +344,17 @@ enum gamelink_status gamelink_send(struct gamelink *link,
                                    const uint8_t *payload, size_t len,
                                    uint64_t *out_seq);
 
-/* Drain everything the socket holds right now, delivering each accepted
+/* Send a prefix of up to GAMELINK_IO_BATCH payloads. Retry from the returned
+ * count. V2 spends a fresh nonce for each sealed attempt, and only committed
+ * datagrams consume byte credit. V1 and single-datagram seams send serially. */
+size_t gamelink_send_batch(struct gamelink *link,
+                          const struct gamelink_payload *payloads, size_t count);
+
+/* Drain a bounded burst, delivering each accepted
  * datagram to `cb`. Control frames (ping/pong) are answered and measured
  * here and are never delivered. Returns the number of datagrams delivered;
- * `cb` may be NULL to drain and count without delivering. */
+ * `cb` may be NULL to drain and count without delivering. A callback may
+ * close the session but must not reenter poll. */
 typedef void (*gamelink_recv_fn)(void *user, uint64_t seq,
                                  const uint8_t *payload, size_t len);
 size_t gamelink_poll(struct gamelink *link, gamelink_recv_fn cb, void *user);

@@ -11,7 +11,7 @@
 #include "gamelink/directlink_channel.h"
 #include "config/boot_mesh_buffer_budget.h"
 #include "services/mesh_buffer_budget.h"
-#include "../../../engine/modules/gamelink/src/gamelink_internal.h"
+#include "../../../engine/modules/gamelink/src/directlink_channel_internal.h"
 #include "net/netbase.h"
 #include "test/directlink_simnet.h"
 
@@ -49,6 +49,10 @@ struct recovery_pipe {
     struct directlink_addr remote;
 };
 
+struct batch_limit {
+    size_t cap, attempted;
+};
+
 struct tap {
     struct simnet_end end;
     enum tap_mode mode;
@@ -61,6 +65,7 @@ struct tap {
     unsigned drop_application;
     uint16_t min_wire, max_wire;
     struct recovery_pipe *pipe;
+    struct batch_limit *batch_limit;
 };
 
 static bool pipe_send(struct recovery_pipe *peer, int64_t arrival_ms,
@@ -140,6 +145,46 @@ static int tap_recv(void *ctx, void *data, size_t cap, uint8_t addr[4],
     }
     return simnet_recv(&t->end, data, cap, addr, port);
 }
+
+static struct gamelink_batch_result tap_send_batch(void *ctx, const uint8_t addr[4],
+    uint16_t port, const struct gamelink_payload *datagrams, size_t count)
+{
+    struct tap *t = ctx;
+    if (t->batch_limit) {
+        t->batch_limit->attempted = count;
+        if (count > t->batch_limit->cap)
+            count = t->batch_limit->cap;
+    }
+    struct gamelink_batch_result result = {0};
+    for (; result.count < count; ++result.count) {
+        const struct gamelink_payload *d = &datagrams[result.count];
+        int n = tap_send(ctx, addr, port, d->data, d->len);
+        if (n != (int)d->len) {
+            result.too_large = n == DIRECTLINK_CHANNEL_NET_EMSGSIZE;
+            break;
+        }
+    }
+    return result;
+}
+
+static size_t tap_recv_batch(void *ctx, struct gamelink_rx_datagram *datagrams,
+                              size_t count)
+{
+    size_t received = 0;
+    for (; received < count; ++received) {
+        struct gamelink_rx_datagram *d = &datagrams[received];
+        int n = tap_recv(ctx, d->data, sizeof d->data, d->addr, &d->port);
+        if (n <= 0)
+            break;
+        d->len = (size_t)n;
+        d->malformed = false;
+    }
+    return received;
+}
+
+static const struct gamelink_batch_ops tap_batch_ops = {
+    .send = tap_send_batch, .recv = tap_recv_batch,
+};
 
 static void tap_flush_reversed(struct tap *t)
 {
@@ -240,7 +285,7 @@ static struct directlink_channel_config make_cfg(struct world *w, int who,
     cfg.initiator = who == 0;
     cfg.remote[0] = w->reflex[1 - who];
     cfg.remote_count = 1;
-    cfg.net = (struct gamelink_ops){tap_send, tap_recv, &w->tap[who]};
+    cfg.net = (struct gamelink_ops){.send = tap_send, .recv = tap_recv, .ctx = &w->tap[who]};
     cfg.clock = &w->clock;
     cfg.keepalive_ms = w->keepalive_ms;
     return cfg;
@@ -787,7 +832,7 @@ static int dlc_case_overreporting_seam(void)
         int calls = 0;
         struct directlink_channel_config cfg =
             make_cfg(&w, 0, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
-        cfg.net = (struct gamelink_ops){over_send, over_recv, &calls};
+        cfg.net = (struct gamelink_ops){.send = over_send, .recv = over_recv, .ctx = &calls};
         ASSERT_EQ(directlink_channel_open_at(&w.ch[0], &cfg, &w.host[1]), DIRECTLINK_CHANNEL_OK);
         ASSERT_EQ((int)directlink_channel_poll(&w.ch[0], sink_collect, &w.sink[0]), 0);
         ASSERT_EQ(w.ch[0].stats.dropped_early, (uint32_t)1);
@@ -840,7 +885,7 @@ static int dlc_case_onion_only_and_consent(void)
         directlink_policy_default(&policy);
         struct directlink_channel_config cfg =
             make_cfg(&w, 0, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
-        cfg.net = (struct gamelink_ops){dlc_count_send, dlc_count_recv, &sent};
+        cfg.net = (struct gamelink_ops){.send = dlc_count_send, .recv = dlc_count_recv, .ctx = &sent};
         cfg.policy = &policy;
         cfg.peer = &peer;
         ASSERT_EQ(directlink_channel_open(&w.ch[0], &cfg),
@@ -855,7 +900,7 @@ static int dlc_case_onion_only_and_consent(void)
             DIRECTLINK_SETTING_DIRECT_ALLOWED;
         netbase_set_onlynet_onion(true);
         cfg = make_cfg(&w, 0, DIRECTLINK_SCOPE_INTRA_FLEET, 0x22);
-        cfg.net = (struct gamelink_ops){dlc_count_send, dlc_count_recv, &sent};
+        cfg.net = (struct gamelink_ops){.send = dlc_count_send, .recv = dlc_count_recv, .ctx = &sent};
         cfg.policy = &policy;
         cfg.peer = &peer;
         ASSERT_EQ(directlink_channel_open_at(&w.ch[0], &cfg, &w.host[1]),
@@ -1240,6 +1285,72 @@ static int dlc_case_channel_pmtu_shrink(void)
     return failures;
 }
 
+static int dlc_case_batch_pmtu(void)
+{
+    int failures = 0;
+    static struct world w;
+    static struct recovery_pipe pipe[2];
+    struct boot_mesh_buffer_budget_ref *ref = NULL;
+    TEST_CASE("channel v2: a short UDP batch commits its prefix and immediately lowers PMTU") {
+        boot_mesh_buffer_budget_start();
+        ref = boot_mesh_buffer_budget_acquire();
+        ASSERT(ref);
+        struct mesh_buffer_budget *budget = boot_mesh_buffer_budget_ptr(ref);
+        ASSERT(open_recovery_world_budget(&w, pipe, 0x28, GAMELINK_FEC_NONE, 2600));
+        struct directlink_channel *ch = &w.ch[0];
+        struct directlink_recovery *r = ch->recovery;
+        ch->net.batch = &tap_batch_ops;
+        r->pmtu.base = 900;
+        r->pmtu.limit = r->pmtu.ceiling;
+        directlink_sync_pmtu(ch);
+        w.tap[0].max_wire = r->pmtu.base;
+        const uint8_t small[128] = {0x11}, large[950] = {0x22};
+        ASSERT_EQ(directlink_channel_send(ch, small, sizeof small), DIRECTLINK_CHANNEL_OK);
+        ASSERT_EQ(directlink_channel_send(ch, large, sizeof large), DIRECTLINK_CHANNEL_OK);
+        ASSERT_EQ(directlink_channel_send(ch, small, sizeof small), DIRECTLINK_CHANNEL_OK);
+        size_t overhead = CHANNEL_DATA_HEADER + directlink_recovery_overhead(ch);
+        uint64_t pn = ch->link.send_seq, sent = ch->link.stats.sent;
+        size_t flight = r->packet.in_flight;
+        unsigned queued_wire = pipe[1].count;
+        ch->link.bucket_bytes = (int64_t)ch->link.burst_bytes;
+        ch->link.bucket_last_ns = gamelink_now_ns(&ch->link);
+
+        directlink_send_delivery_batch(ch);
+        size_t committed = overhead + sizeof small;
+        ASSERT_EQ(pipe[1].count, queued_wire + 1u);
+        ASSERT_EQ(ch->link.stats.sent, sent + 1u);
+        ASSERT_EQ(ch->link.sent_frontier, pn + 1u);
+        ASSERT_EQ(ch->link.send_seq, pn + 3u);
+        ASSERT_EQ(r->packet.in_flight, flight + committed);
+        ASSERT_EQ(ch->link.bucket_bytes, (int64_t)(ch->link.burst_bytes - committed));
+        ASSERT_EQ(r->pmtu.upper, overhead + sizeof large - 1u);
+        ASSERT_EQ(r->pmtu.limit, r->pmtu.base);
+        ASSERT_EQ(r->packet.mtu, r->pmtu.limit);
+        ASSERT_EQ(ch->stats.dropped_mtu, 1u);
+        struct mesh_buffer_budget_stats stats;
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, sizeof small + committed);
+
+        directlink_send_delivery_batch(ch);
+        ASSERT_EQ(ch->link.sent_frontier, pn + 4u);
+        run_for(&w, 200);
+        ASSERT_EQ(w.sink[1].count, 2u);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        directlink_channel_close(&w.ch[0]);
+        directlink_channel_close(&w.ch[1]);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 0u);
+        ASSERT_EQ(stats.active_leases, 0u);
+    } TEST_END;
+    for (size_t i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    boot_mesh_buffer_budget_release(&ref);
+    if (!boot_mesh_buffer_budget_stop())
+        failures++;
+    return failures;
+}
+
 static int dlc_case_channel_piggyback_rtt(void)
 {
     int failures = 0;
@@ -1272,7 +1383,7 @@ static int dlc_case_channel_piggyback_rtt(void)
     return failures;
 }
 
-static int dlc_case_recovery_channel(void)
+static int dlc_case_recovery_channel(bool batch)
 {
     int failures = 0;
     static struct world w;
@@ -1283,7 +1394,10 @@ static int dlc_case_recovery_channel(void)
         ref = boot_mesh_buffer_budget_acquire();
         ASSERT(ref != NULL);
         struct mesh_buffer_budget *budget = boot_mesh_buffer_budget_ptr(ref);
-        ASSERT(open_recovery_world_budget(&w, pipe, 0x22, GAMELINK_FEC_XOR_4_1, 2200));
+        ASSERT(open_recovery_world_budget(&w, pipe, batch ? 0x27 : 0x22, GAMELINK_FEC_XOR_4_1, 2200));
+        if (batch)
+            for (size_t i = 0; i < 2; ++i)
+                w.ch[i].net.batch = &tap_batch_ops;
         uint8_t msg[100] = {0x42};
         int64_t now_us = w.net.now_ms * 1000;
         ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
@@ -1377,6 +1491,135 @@ static int dlc_case_recovery_channel(void)
         ASSERT_EQ(received_fec.bulk_reserved_bytes, 0u);
         ASSERT_EQ(received_fec.interactive_reserved_bytes, 0u);
         ASSERT_EQ(received_fec.active_leases, 0u);
+    } TEST_END;
+    for (size_t i = 0; i < 2; i++)
+        directlink_channel_close(&w.ch[i]);
+    boot_mesh_buffer_budget_release(&ref);
+    if (!boot_mesh_buffer_budget_stop())
+        failures++;
+    return failures;
+}
+
+static uint64_t pacing_work(size_t bytes, uint64_t rate)
+{
+    return (bytes * UINT64_C(1000000) + rate - 1u) / rate;
+}
+
+static int dlc_case_mixed_fec_batch_retry(void)
+{
+    int failures = 0;
+    static struct world w;
+    static struct recovery_pipe pipe[2];
+    struct boot_mesh_buffer_budget_ref *ref = NULL;
+    TEST_CASE("channel v2: mixed source and parity batches recover loss after prefix and EAGAIN") {
+        boot_mesh_buffer_budget_start();
+        ref = boot_mesh_buffer_budget_acquire();
+        ASSERT(ref);
+        struct mesh_buffer_budget *budget = boot_mesh_buffer_budget_ptr(ref);
+        ASSERT(open_recovery_world_budget(&w, pipe, 0x29, GAMELINK_FEC_XOR_4_1, 2700));
+        struct directlink_channel *ch = &w.ch[0];
+        struct directlink_recovery *r = ch->recovery;
+        struct batch_limit limit = {.cap = GAMELINK_PACING_BURST};
+        w.tap[0].batch_limit = &limit;
+        ch->net.batch = &tap_batch_ops;
+        gamelink_fec_observe(&r->fec_policy, true);
+        ASSERT_EQ(pipe[1].count, 0u);
+        w.tap[0].drop_application = 1;
+        uint8_t msg[100] = {0};
+        for (uint8_t i = 0; i < 4; ++i) {
+            msg[sizeof msg - 1u] = i;
+            ASSERT_EQ(directlink_channel_enqueue(ch, msg, sizeof msg,
+                DIRECTLINK_ONE_SHOT, w.net.now_ms * 1000 + 1000000, true), DIRECTLINK_CHANNEL_OK);
+            if (i == 1) {
+                directlink_send_delivery_batch(ch);
+                ASSERT_EQ(limit.attempted, 2u);
+            }
+        }
+        ASSERT_EQ(pipe[1].count, 1u);
+        ASSERT(r->tx);
+        ASSERT_EQ(r->tx->next, 2u);
+        if (directlink_now_us(ch) < r->packet.departure_us)
+            ns_advance(&w.net, (int64_t)(r->packet.departure_us / 1000u + 1u));
+        uint64_t now = directlink_now_us(ch), pn = ch->link.send_seq;
+        ASSERT(now >= r->packet.departure_us);
+        ch->link.bucket_bytes = (int64_t)ch->link.burst_bytes;
+        ch->link.bucket_last_ns = gamelink_now_ns(&ch->link);
+        uint64_t rate = gamelink_recovery_rate(&r->packet);
+        uint64_t parity_before = ch->stats.fec_wire_bytes;
+        size_t flight = r->packet.in_flight;
+        struct mesh_buffer_budget_stats before, stats;
+        ASSERT(mesh_buffer_budget_stats(budget, &before).ok);
+
+        limit.cap = 1;
+        directlink_send_delivery_batch(ch);
+        ASSERT_EQ(limit.attempted, 3u); /* two sources and parity */
+        ASSERT_EQ(pipe[1].count, 2u);
+        ASSERT_EQ(r->tx->next, 3u);
+        ASSERT_EQ(ch->link.send_seq, pn + 3u);
+        ASSERT_EQ(ch->link.sent_frontier, pn + 1u);
+        ASSERT_EQ(ch->stats.fec_wire_bytes, parity_before);
+        size_t prefix = pipe[1].queue[(pipe[1].head + 1u) % RECOVERY_PIPE_SLOTS].len;
+        uint64_t departure = now + pacing_work(prefix, rate);
+        int64_t credit = (int64_t)(ch->link.burst_bytes - prefix);
+        ASSERT_EQ(r->packet.departure_us, departure);
+        ASSERT_EQ(r->packet.burst, 1u);
+        ASSERT_EQ(r->packet.in_flight, flight + prefix);
+        ASSERT_EQ(ch->link.bucket_bytes, credit);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        size_t reserved = before.bulk_reserved_bytes - sizeof msg + prefix;
+        ASSERT_EQ(stats.bulk_reserved_bytes, reserved);
+        size_t leases = stats.active_leases;
+
+        limit.cap = 0; /* EAGAIN before the first datagram */
+        directlink_send_delivery_batch(ch);
+        ASSERT_EQ(limit.attempted, 2u); /* one source and parity */
+        ASSERT_EQ(pipe[1].count, 2u);
+        ASSERT_EQ(r->tx->next, 3u);
+        ASSERT_EQ(ch->link.send_seq, pn + 5u);
+        ASSERT_EQ(ch->link.sent_frontier, pn + 1u);
+        ASSERT_EQ(r->packet.departure_us, departure);
+        ASSERT_EQ(r->packet.burst, 1u);
+        ASSERT_EQ(r->packet.in_flight, flight + prefix);
+        ASSERT_EQ(ch->link.bucket_bytes, credit);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, reserved);
+        ASSERT_EQ(stats.active_leases, leases);
+
+        limit.cap = GAMELINK_PACING_BURST;
+        directlink_send_delivery_batch(ch);
+        ASSERT_EQ(limit.attempted, 2u);
+        ASSERT_EQ(pipe[1].count, 4u);
+        ASSERT(!r->tx);
+        ASSERT_EQ(ch->link.sent_frontier, pn + 7u);
+        ASSERT_EQ(ch->link.send_seq, pn + 7u);
+        for (unsigned i = 0; i < 2; ++i) {
+            const struct recovery_datagram *d =
+                &pipe[1].queue[(pipe[1].head + 2u + i) % RECOVERY_PIPE_SLOTS];
+            struct gamelink_v2_header header;
+            ASSERT(gamelink_wire_v2_parse_header(d->bytes, d->len, &header));
+            ASSERT_EQ(header.seq, pn + 5u + i);
+            departure += pacing_work(d->len, rate);
+            flight += d->len;
+            credit -= (int64_t)d->len;
+        }
+        ASSERT_EQ(r->packet.departure_us, departure);
+        ASSERT_EQ(r->packet.burst, GAMELINK_PACING_BURST);
+        ASSERT_EQ(r->packet.in_flight, flight + prefix);
+        ASSERT_EQ(ch->link.bucket_bytes, credit);
+        ASSERT(ch->stats.fec_wire_bytes > parity_before);
+        run_for(&w, 400);
+        ASSERT_EQ(w.sink[1].count, 4u);
+        ASSERT_EQ(w.sink[1].order[3], 0u); /* recovered dropped first source */
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 1u);
+        ASSERT_EQ(w.ch[1].link.stats.dropped_auth, 0u);
+        ASSERT_EQ(r->packet.in_flight, 0u);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        directlink_channel_close(&w.ch[0]);
+        directlink_channel_close(&w.ch[1]);
+        ASSERT(mesh_buffer_budget_stats(budget, &stats).ok);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 0u);
+        ASSERT_EQ(stats.active_leases, 0u);
     } TEST_END;
     for (size_t i = 0; i < 2; i++)
         directlink_channel_close(&w.ch[i]);
@@ -1513,8 +1756,11 @@ int test_directlink_channel(void)
     failures += dlc_case_recovery_pacing();
     failures += dlc_case_recovery_pmtu();
     failures += dlc_case_channel_pmtu_shrink();
+    failures += dlc_case_batch_pmtu();
     failures += dlc_case_channel_piggyback_rtt();
-    failures += dlc_case_recovery_channel();
+    failures += dlc_case_recovery_channel(false);
+    failures += dlc_case_recovery_channel(true);
+    failures += dlc_case_mixed_fec_batch_retry();
     failures += dlc_case_recovery_budget();
     failures += dlc_case_rx_fec_budget();
     return failures;
