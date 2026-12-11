@@ -272,10 +272,12 @@ static int sia_digest_cache_order(void)
     int failures = 0;
     struct digest_row *saved_rows = g_rows;
     size_t saved_count = g_row_count, saved_cap = g_row_cap;
-    int saved_sorted = g_rows_sorted, saved_dirty = g_cache_dirty;
+    size_t saved_loaded = g_loaded_count;
+    int saved_dirty = g_cache_dirty;
     g_rows = NULL;
     g_row_count = g_row_cap = 0;
-    g_rows_sorted = g_cache_dirty = 0;
+    g_loaded_count = 0;
+    g_cache_dirty = 0;
     TEST("digest cache keeps mixed append sorted and replaces a duplicate") {
         struct stat snapshot = {0};
         uint8_t first[32] = {1}, replacement[32] = {2};
@@ -289,13 +291,36 @@ static int sia_digest_cache_order(void)
         ASSERT(middle != NULL);
         ASSERT(memcmp(middle->digest, replacement, sizeof(replacement)) == 0);
         ASSERT(cache_find("c.c") != NULL);
+        /* Model a warm cache. Insert before, between and after loaded keys,
+         * growing through multiple allocations. Then revisit both ranges. */
+        g_loaded_count = g_row_count;
+        for (int i = 0; i < 160; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "b%03d.c", i);
+            cache_remember(name, &snapshot, first);
+            ASSERT(cache_find(name) != NULL);
+            ASSERT(cache_find("c.c") != NULL);
+        }
+        cache_remember("z.c", &snapshot, first);
+        cache_remember("0.c", &snapshot, first);
+        cache_remember("a.c", &snapshot, replacement);
+        cache_remember("b079.c", &snapshot, replacement);
+        ASSERT_EQ(g_row_count, 165);
+        const char *keys[] = {"a.c", "b079.c", "b.c"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            struct digest_row *hit = cache_find(keys[i]);
+            ASSERT(hit != NULL);
+            ASSERT(memcmp(hit->digest, replacement, sizeof(replacement)) == 0);
+        }
+        ASSERT(cache_find("0.c") != NULL && cache_find("z.c") != NULL);
+        ASSERT(cache_find("absent.c") == NULL);
         PASS();
     } _test_next:;
     for (size_t i = 0; i < g_row_count; i++) free(g_rows[i].path);
     free(g_rows);
     g_rows = saved_rows;
     g_row_count = saved_count; g_row_cap = saved_cap;
-    g_rows_sorted = saved_sorted; g_cache_dirty = saved_dirty;
+    g_loaded_count = saved_loaded; g_cache_dirty = saved_dirty;
     return failures;
 }
 
@@ -313,7 +338,8 @@ static int sia_digest_cache_concurrent(void)
         sia_racing = 1; cache_save(); sia_racing = 0;
         ASSERT(sia_a_whole); ASSERT_EQ(sia_child_status, 0);
         ASSERT(sia_cache_whole(g_cache_path, &sia_row_b));
-        g_rows = &sia_row_b; g_row_count = 0; g_row_cap = 1; g_cache_ready = 0;
+        g_rows = &sia_row_b; g_row_count = g_loaded_count = 0;
+        g_row_cap = 1; g_cache_ready = 0;
         loaded = true; sia_row_b.path = NULL; cache_load();
         ASSERT_EQ(g_row_count, 1);
         struct stat snapshot; row_apply(&snapshot, &sia_row_b);
@@ -326,7 +352,8 @@ static int sia_digest_cache_concurrent(void)
     close(sia_ready[0]); close(sia_ready[1]); close(sia_resume[0]); close(sia_resume[1]);
     if (loaded) cache_release_path(sia_row_b.path);
     sia_row_b.path = "b.c";
-    g_rows = NULL; g_row_count = 0; g_row_cap = 0; g_cache_ready = 0; g_cache_path[0] = '\0';
+    g_rows = NULL; g_row_count = g_loaded_count = g_row_cap = 0;
+    g_cache_ready = g_cache_dirty = 0; g_cache_path[0] = '\0';
     if (work[0]) test_rm_rf_recursive(work);
     return failures;
 }

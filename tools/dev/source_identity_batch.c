@@ -162,7 +162,9 @@ struct digest_row {
 static struct digest_row *g_rows;
 static size_t g_row_count;
 static size_t g_row_cap;
-static int g_rows_sorted;
+/* The loaded inventory and this pass's additions are independently sorted.
+ * Keep the boundary as an index so growing the buffer cannot invalidate it. */
+static size_t g_loaded_count;
 static int g_cache_dirty;
 
 static void row_apply(struct stat *st, const struct digest_row *row)
@@ -250,6 +252,7 @@ static void cache_discard(void)
     for (size_t i = 0; i < g_row_count; i++)
         cache_release_path(g_rows[i].path);
     g_row_count = 0;
+    g_loaded_count = 0;
     fprintf(stderr, "source-identity-batch: incomplete digest cache discarded\n");
 }
 
@@ -310,16 +313,20 @@ static void cache_load(void)
     if (status < 0) cache_discard();
     if (g_row_count > 1)
         qsort(g_rows, g_row_count, sizeof(*g_rows), row_cmp);
-    g_rows_sorted = 1;
+    g_loaded_count = g_row_count;
 }
 
 static struct digest_row *cache_find(const char *path)
 {
-    if (!g_rows_sorted || g_row_count == 0)
+    if (g_row_count == 0)
         return nullptr;
-    struct digest_row key;
-    key.path = (char *)path;
-    return bsearch(&key, g_rows, g_row_count, sizeof(*g_rows), row_cmp);
+    struct digest_row key = {.path = (char *)path};
+    struct digest_row *hit = bsearch(&key, g_rows, g_loaded_count,
+                                     sizeof(*g_rows), row_cmp);
+    if (hit || g_row_count == g_loaded_count)
+        return hit;
+    return bsearch(&key, g_rows + g_loaded_count, g_row_count - g_loaded_count,
+                   sizeof(*g_rows), row_cmp);
 }
 
 static void cache_remember(const char *path, const struct stat *st,
@@ -354,11 +361,11 @@ static void cache_remember(const char *path, const struct stat *st,
     if (row.path == nullptr)
         return;
     g_rows[g_row_count++] = row;
-    /* The source inventory arrives in byte order. An append preserves the
-     * lookup order unless it precedes the previous last row. */
-    if (g_row_count > 1 && row_cmp(&g_rows[g_row_count - 2], &row) > 0)
-        qsort(g_rows, g_row_count, sizeof(*g_rows), row_cmp);
-    g_rows_sorted = 1;
+    /* New paths arrive in byte order even when interleaved with old paths.
+     * The standalone hash command also accepts arbitrary input order. */
+    size_t added = g_row_count - g_loaded_count;
+    if (added > 1 && row_cmp(&g_rows[g_row_count - 2], &row) > 0)
+        qsort(g_rows + g_loaded_count, added, sizeof(*g_rows), row_cmp);
     g_cache_dirty = 1;
 }
 
@@ -390,7 +397,7 @@ static void cache_save(void)
         return;
     if (g_row_count > 1)
         qsort(g_rows, g_row_count, sizeof(*g_rows), row_cmp);
-    g_rows_sorted = 1;
+    g_loaded_count = g_row_count;
     char tmp[4200];
     int n = snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", g_cache_path);
     if (n <= 0 || (size_t)n >= sizeof tmp)
