@@ -9,20 +9,15 @@
 # on this host and broke every dev/test link with
 # `collect2: fatal error: cannot find 'ld'`; re-probing cannot go stale.
 #
-# It probes with the compiler that will link. The Makefile passes its own CC
-# (the real compiler word, without the compile-cache wrapper); a process that
-# only inherits an environment keeps CC from it. A Clang driver takes lld
-# only: it rejects -fuse-ld=mold outright, and its LTO objects link with
-# nothing but lld.
+# The probe uses the default dev/test -Og and the Makefile's unwrapped CC
+# (or CC from the environment). Clang only probes lld because it rejects
+# -fuse-ld=mold and needs lld for its LTO objects.
 
 set -euo pipefail
 
-# Prove the selection with compilers whose only behaviour is which -fuse-ld
-# they accept. A copy of this exact file runs under the temporary root, so the
-# probes write there and no host linker or compiler is consulted. Each row is
-# label | CC | expected output; each fake compiler accepts the -fuse-ld
-# values named after it, so the first Clang would also link through mold: a
-# driver the Clang branch missed shows up as mold, its first accepted value.
+# Run the selector in a temporary root with compilers that check -Og and
+# -fuse-ld. Clang fixtures that also accept mold catch missed Clang detection.
+# Each row is label | CC | expected output.
 if [[ "${1:-}" == --selftest ]]; then
     work="$(mktemp -d "${TMPDIR:-/tmp}/zcl-dev-linker-select.XXXXXX")"
     trap 'rm -rf -- "$work"' EXIT
@@ -31,10 +26,14 @@ if [[ "${1:-}" == --selftest ]]; then
     chmod +x "$work/tools/dev/dev-linker-select.sh"
     for spec in clang:mold,lld clang-23:mold,lld aarch64-linux-gnu-clang:mold,lld clang-none:none gcc-both:mold,lld gcc-lld:lld gcc-gold:gold cc:lld; do
         pats="-fuse-ld=${spec#*:}"
-        printf '%s\n' '#!/usr/bin/env bash' 'for argument in "$@"; do' \
+        printf '%s\n' '#!/bin/sh' 'case " $* " in *" -Og "*) ;; *) exit 1;; esac' \
+            'for argument in "$@"; do' \
             "    case \"\$argument\" in ${pats//,/|-fuse-ld=}) exit 0;; esac" 'done' 'exit 1' \
             > "$work/bin/${spec%%:*}"
     done
+    printf '%s\n' '#!/bin/sh' \
+        'case " $* " in *" -Og "*) exit 1;; *" -fuse-ld=lld "*) exit 0;; esac' 'exit 1' \
+        > "$work/bin/clang-darwin"
     chmod +x "$work/bin/"*
     while IFS='|' read -r label cc expected; do
         if [ -n "$cc" ]; then export CC="$cc"; else unset CC; fi
@@ -52,6 +51,7 @@ env and a cache wrapper select the compiler|env ccache $work/bin/clang|-fuse-ld=
 a versioned Clang driver takes lld|$work/bin/clang-23|-fuse-ld=lld
 a triple-prefixed Clang driver takes lld|$work/bin/aarch64-linux-gnu-clang|-fuse-ld=lld
 Clang with no lld selects nothing|$work/bin/clang-none|
+Clang with lld that rejects -Og selects nothing|$work/bin/clang-darwin|
 gcc takes mold first|$work/bin/gcc-both|-fuse-ld=mold
 gcc falls back to lld|$work/bin/gcc-lld|-fuse-ld=lld
 gcc falls back to threaded gold|$work/bin/gcc-gold|-fuse-ld=gold -Wl,--threads -Wl,--thread-count=9
@@ -82,7 +82,7 @@ probe_fuse_ld()
     local ld="$1"
     local out="$ROOT/build/.ld-probe-$ld"
     mkdir -p "$ROOT/build" || return 1
-    if "$CC" -fuse-ld="$ld" -x c - -o "$out" <<< 'int main(void){return 0;}' >/dev/null 2>&1; then
+    if "$CC" -Og -fuse-ld="$ld" -x c - -o "$out" <<< 'int main(void){return 0;}' >/dev/null 2>&1; then
         rm -f "$out"
         return 0
     fi
