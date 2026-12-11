@@ -58,7 +58,7 @@ struct mesh_tun_stats {
     uint64_t outbound_refused;
     uint64_t bytes_in;
     uint64_t bytes_out;
-    uint64_t tun_tx_packets;      /* Packets sent from TUN to the mesh. */
+    uint64_t tun_tx_packets;      /* Packets accepted from TUN for sending. */
     uint64_t tun_rx_packets;      /* Complete packets written to TUN. */
     uint64_t tun_rx_drops_eagain; /* TUN receive queue would block. */
     uint64_t tun_rx_drops_error;  /* Short writes or other write failures. */
@@ -117,9 +117,20 @@ void mesh_tun_set_socks5_only(const char *reason_opt);
 void mesh_tun_close_device(void);
 
 /* Validate and forward one outbound L3 packet over the "ip" mesh_stream
- * to the owning paired peer in `table`. */
+ * to the owning paired peer in `table`. OK also covers a packet buffered
+ * for version negotiation. */
 enum mesh_overlay_packet_verdict mesh_tun_send_packet(
     const uint8_t *pkt, size_t len, const struct mesh_overlay_table *table);
+
+struct mesh_tun_packet {
+    const uint8_t *data;
+    size_t len;
+};
+
+/* Forward packets in order, coalescing consecutive packets for one peer.
+ * Returns the count sent or buffered for version negotiation. */
+size_t mesh_tun_send_batch(const struct mesh_tun_packet *packets, size_t count,
+                           const struct mesh_overlay_table *table);
 
 void mesh_tun_set_inbound_sink(mesh_tun_inbound_sink_fn fn, void *ctx);
 void mesh_tun_get_stats(struct mesh_tun_stats *out);

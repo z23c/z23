@@ -50,7 +50,6 @@ struct zcl_in6_ifreq {
 #endif
 
 #define TUN_DEV_TAG "net.mesh_tun_dev"
-#define MESH_TUN_READS_PER_BATCH 64u
 #define MESH_TUN_IPV4_PREFIX_LEN 10u
 #define MESH_TUN_IPV6_PREFIX_LEN 32u
 #define MESH_TUN_MIN_MTU 1280u
@@ -714,6 +713,7 @@ void mesh_tun_close_device(void)
 
 void mesh_tun_step(void)
 {
+    mesh_tun_flush_fallback();
     if (!atomic_load(&g_dev_reader_faulted))
         return;
     dev_lifecycle_lock();
@@ -888,13 +888,18 @@ static enum mesh_tun_mode dev_apply_l3_locked(
                               reason_cap);
 }
 
-static bool mesh_tun_on_dev_packet(const uint8_t *pkt, size_t len,
-                                   struct mesh_overlay_table *table,
-                                   bool first_packet)
+struct tun_read_batch {
+    uint8_t data[MESH_TUN_READS_PER_BATCH][MESH_OVERLAY_MTU + 1u];
+    struct mesh_tun_packet packets[MESH_TUN_READS_PER_BATCH];
+};
+
+static size_t dev_send_batch(const struct tun_read_batch *batch, size_t count)
 {
-    if (first_packet)
-        (void)mesh_vpn_load_tun_table(table);
-    return mesh_tun_send_packet(pkt, len, table) == MESH_OVERLAY_PKT_OK;
+    if (count == 0)
+        return 0;
+    struct mesh_overlay_table table;
+    (void)mesh_vpn_load_tun_table(&table);
+    return mesh_tun_send_batch(batch->packets, count, &table);
 }
 
 static void dev_account_batch(size_t packets, size_t sent)
@@ -911,15 +916,15 @@ static void dev_account_batch(size_t packets, size_t sent)
 
 static enum mesh_tun_status dev_port_read_batch(const struct mesh_tun_device_port *port)
 {
-    struct mesh_overlay_table table;
-    size_t packets = 0, sent = 0;
-    bool first_packet = true;
+    struct tun_read_batch batch;
+    size_t packets = 0, valid_reads = 0;
     enum mesh_tun_status status = MESH_TUN_OK;
     while (packets < MESH_TUN_READS_PER_BATCH &&
            !atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
-        uint8_t pkt[MESH_OVERLAY_MTU + 1u];
+        uint8_t *pkt = batch.data[valid_reads];
         size_t length = 0;
-        status = port->read_packet(port->self, pkt, sizeof(pkt), &length);
+        status = port->read_packet(port->self, pkt, sizeof(batch.data[0]),
+                                   &length);
         if (status == MESH_TUN_AGAIN || status == MESH_TUN_STOPPED)
             break;
         packets++;
@@ -927,13 +932,11 @@ static enum mesh_tun_status dev_port_read_batch(const struct mesh_tun_device_por
             continue;
         if (status != MESH_TUN_OK)
             break;
-        if (length <= sizeof(pkt)) {
-            sent += mesh_tun_on_dev_packet(pkt, length, &table, first_packet);
-            first_packet = false;
-        }
+        if (length <= sizeof(batch.data[0]))
+            batch.packets[valid_reads++] = (struct mesh_tun_packet){pkt, length};
     }
     if (packets)
-        dev_account_batch(packets, sent);
+        dev_account_batch(packets, dev_send_batch(&batch, valid_reads));
     if (status == MESH_TUN_BAD_FRAME)
         return MESH_TUN_OK;
     return status;
@@ -986,23 +989,22 @@ static bool dev_would_block(int error)
 /* Return an errno on a terminal read failure; EOF is treated as EIO. */
 static int dev_read_batch(int fd)
 {
-    struct mesh_overlay_table table;
+    struct tun_read_batch batch;
     size_t packets = 0;
-    size_t sent = 0;
     int error = 0;
     while (packets < MESH_TUN_READS_PER_BATCH &&
            !atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
-        uint8_t pkt[MESH_OVERLAY_MTU + 1u];
-        ssize_t n = read(fd, pkt, sizeof(pkt));
+        uint8_t *pkt = batch.data[packets];
+        ssize_t n = read(fd, pkt, sizeof(batch.data[0]));
         if (n <= 0) {
             error = n == 0 ? EIO : errno;
             break;
         }
-        sent += mesh_tun_on_dev_packet(pkt, (size_t)n, &table, packets == 0);
+        batch.packets[packets] = (struct mesh_tun_packet){pkt, (size_t)n};
         packets++;
     }
     if (packets)
-        dev_account_batch(packets, sent);
+        dev_account_batch(packets, dev_send_batch(&batch, packets));
     if (packets == MESH_TUN_READS_PER_BATCH)
         (void)sched_yield();
     return dev_would_block(error) || error == EINTR ? 0 : error;

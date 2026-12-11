@@ -12,10 +12,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define MESH_TUN_READS_PER_BATCH 64u
+
 void mesh_tun_dev_write(const uint8_t *pkt, size_t len);
 void mesh_tun_dev_snapshot(struct mesh_tun_stats *out);
-/* Reclaim a faulted reader outside the VPN and stream locks. */
+/* Retry refused ZIP2 opens and reclaim a faulted reader outside the VPN
+ * state lock and the stream lane lock. */
 void mesh_tun_step(void);
+void mesh_tun_flush_fallback(void);
 void mesh_vpn_request_tick(void);
 bool mesh_vpn_load_tun_table(struct mesh_overlay_table *out);
 
