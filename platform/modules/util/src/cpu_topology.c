@@ -32,14 +32,11 @@
 #include "json/json.h"
 #include "platform/logical_cpu.h"
 #include "util/log_macros.h"
-#include "platform/logical_cpu.h"
-#include "util/safe_alloc.h"
 
-
-#include <limits.h>
 #include <errno.h>
-#include <pthread.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stddef.h>
 #if !defined(_WIN32)
 #include <sched.h>
 #include <sys/stat.h>
@@ -79,6 +76,7 @@ struct cpu_topology_state {
     int     performance_level_count;
     struct cpu_topology_performance_level
         performance_levels[CPU_TOPOLOGY_MAX_PERFORMANCE_LEVELS];
+    struct cpu_topology_windows_summary windows;
     char    source[24]; /* "sysfs" | "darwin_sysctl" | "windows" | "fallback" */
 };
 
@@ -366,6 +364,25 @@ static bool scan_darwin(struct cpu_topology_state *st)
 #endif
 
 #if defined(_WIN32)
+/* Win32 relationship values that older MinGW headers do not name. */
+enum {
+    WINDOWS_RELATION_PROCESSOR_DIE = 5,
+    WINDOWS_RELATION_NUMA_NODE_EX = 6,
+    WINDOWS_RELATION_PROCESSOR_MODULE = 7,
+};
+
+_Static_assert(offsetof(PROCESSOR_RELATIONSHIP, Flags) == 0 &&
+               offsetof(PROCESSOR_RELATIONSHIP, GroupCount) == 22,
+               "Win32 processor relationship prefix changed");
+_Static_assert(offsetof(CACHE_RELATIONSHIP, GroupMask) == 32 &&
+               offsetof(NUMA_NODE_RELATIONSHIP, GroupMask) == 24,
+               "Win32 affinity mask offsets changed");
+
+struct windows_core_classes {
+    BYTE highest;
+    int highest_count;
+};
+
 static int windows_group_cpu_id(WORD group, BYTE bit)
 {
     uint64_t id = bit;
@@ -385,14 +402,29 @@ static int windows_mask_count(KAFFINITY mask)
 }
 
 static void windows_note_core(struct cpu_topology_state *st,
-                              SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *record)
+                              struct windows_core_classes *classes,
+                              const PROCESSOR_RELATIONSHIP *core,
+                              const BYTE *masks)
 {
     st->physical_cores++;
     int siblings = 0;
-    for (WORD i = 0; i < record->Processor.GroupCount; i++)
-        siblings += windows_mask_count(
-            record->Processor.GroupMask[i].Mask);
+    for (WORD i = 0; i < core->GroupCount; i++) {
+        GROUP_AFFINITY mask;
+        memcpy(&mask, masks + i * sizeof(mask), sizeof(mask));
+        siblings += windows_mask_count(mask.Mask);
+    }
     if (siblings > st->smt_width) st->smt_width = siblings;
+
+    /* The Windows PROCESSOR_RELATIONSHIP ABI puts Flags at byte 0 and
+     * EfficiencyClass at byte 1 (Reserved[0] in older MinGW headers). */
+    const uint8_t *raw = (const uint8_t *)core;
+    uint8_t eff_class = raw[1];
+    if (eff_class > classes->highest) {
+        classes->highest = eff_class;
+        classes->highest_count = 0;
+    }
+    if (eff_class == classes->highest)
+        classes->highest_count++;
 }
 
 static void windows_fill_domain_cpus(struct cpu_topology_state *st,
@@ -410,37 +442,162 @@ static void windows_fill_domain_cpus(struct cpu_topology_state *st,
     }
 }
 
-static void windows_add_l3_domain(struct cpu_topology_state *st,
-                                  SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *record)
+static void windows_note_cache(struct cpu_topology_state *st,
+                               const CACHE_RELATIONSHIP *cache,
+                               const BYTE *masks, WORD groups)
 {
+    if (cache->Level == 2 && cache->CacheSize > st->windows.l2_bytes)
+        st->windows.l2_bytes = cache->CacheSize;
+    if (cache->Level != 3) return;
+    if (cache->CacheSize > st->windows.l3_bytes)
+        st->windows.l3_bytes = cache->CacheSize;
+    if (st->domain_count == CPU_TOPOLOGY_MAX_DOMAINS) return;
+
     struct cpu_topology_domain *domain = &st->domains[st->domain_count];
     domain->id = st->domain_count;
-    domain->l3_size_bytes = record->Cache.CacheSize;
-    windows_fill_domain_cpus(st, domain, record->Cache.GroupMask);
+    domain->l3_size_bytes = cache->CacheSize;
+    for (WORD i = 0; i < groups; i++) {
+        GROUP_AFFINITY mask;
+        memcpy(&mask, masks + i * sizeof(mask), sizeof(mask));
+        windows_fill_domain_cpus(st, domain, mask);
+    }
     st->domain_count++;
 }
 
-static void windows_walk_records(struct cpu_topology_state *st,
-                                 SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *records,
-                                 DWORD bytes)
+static bool windows_counted_payload_fits(size_t size, size_t prefix,
+                                         WORD count, size_t item_size)
 {
-    BYTE *cursor = (BYTE *)records;
-    BYTE *end = cursor + bytes;
-    while (cursor < end) {
-        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *record =
-            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)cursor;
-        if (record->Size == 0 || cursor + record->Size > end)
-            break;
-        if (record->Relationship == RelationProcessorCore) {
-            windows_note_core(st, record);
-        } else if (record->Relationship == RelationCache &&
-                   record->Cache.Level == 3 &&
-                   st->domain_count < CPU_TOPOLOGY_MAX_DOMAINS) {
-            windows_add_l3_domain(st, record);
-        }
-        cursor += record->Size;
-    }
+    /* Bound by division before any count-by-size multiplication. */
+    return size >= prefix && count > 0 && count <= (size - prefix) / item_size;
 }
+
+static bool windows_read_processor(struct cpu_topology_state *st,
+                                   struct windows_core_classes *classes,
+                                   const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row,
+                                   const BYTE *bytes)
+{
+    size_t masks = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor.GroupMask);
+    if (row->Size < masks ||
+        !windows_counted_payload_fits(row->Size, masks, row->Processor.GroupCount,
+                                     sizeof(GROUP_AFFINITY))) return false;
+    if (row->Relationship == RelationProcessorCore)
+        windows_note_core(st, classes, &row->Processor, bytes + masks);
+    return true;
+}
+
+static WORD windows_affinity_count(const BYTE *masks)
+{
+    /* GroupCount occupies the last WORD of the legacy reserved bytes. */
+    WORD count;
+    memcpy(&count, masks - sizeof(count), sizeof(count));
+    return count;
+}
+
+static bool windows_read_cache(struct cpu_topology_state *st,
+                               const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row,
+                               const BYTE *bytes)
+{
+    size_t masks = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache.GroupMask);
+    if (row->Size < masks) return false;
+    WORD count = windows_affinity_count(bytes + masks);
+    if (count == 0) count = 1; /* Legacy records carry a single mask. */
+    if (!windows_counted_payload_fits(row->Size, masks, count,
+                                     sizeof(GROUP_AFFINITY))) return false;
+    windows_note_cache(st, &row->Cache, bytes + masks, count);
+    return true;
+}
+
+static bool windows_read_numa(struct cpu_topology_state *st,
+                              const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row,
+                              const BYTE *bytes)
+{
+    size_t masks = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, NumaNode.GroupMask);
+    if (row->Size < masks) return false;
+    WORD count = windows_affinity_count(bytes + masks);
+    if (count == 0 && row->Relationship == RelationNumaNode) count = 1;
+    if (!windows_counted_payload_fits(row->Size, masks, count,
+                                     sizeof(GROUP_AFFINITY))) return false;
+    st->windows.numa_nodes++;
+    return true;
+}
+
+static bool windows_read_groups(struct cpu_topology_state *st,
+                                const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row)
+{
+    size_t info = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Group.GroupInfo);
+    if (row->Size < info) return false;
+    WORD active = row->Group.ActiveGroupCount;
+    if (active > row->Group.MaximumGroupCount ||
+        !windows_counted_payload_fits(row->Size, info, active,
+                                     sizeof(PROCESSOR_GROUP_INFO))) return false;
+    st->windows.processor_groups = active;
+    return true;
+}
+
+static bool windows_read_relationship(struct cpu_topology_state *st,
+                                      struct windows_core_classes *classes,
+                                      const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row,
+                                      const BYTE *bytes)
+{
+    switch ((int)row->Relationship) {
+    case RelationProcessorCore:
+    case RelationProcessorPackage:
+    case WINDOWS_RELATION_PROCESSOR_DIE:
+    case WINDOWS_RELATION_PROCESSOR_MODULE:
+        return windows_read_processor(st, classes, row, bytes);
+    case RelationCache:
+        return windows_read_cache(st, row, bytes);
+    case RelationNumaNode:
+    case WINDOWS_RELATION_NUMA_NODE_EX:
+        return windows_read_numa(st, row, bytes);
+    case RelationGroup:
+        return windows_read_groups(st, row);
+    }
+    return false;
+}
+
+static bool windows_read_record(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *row,
+                                const BYTE *cursor, size_t remaining)
+{
+    size_t header = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    if (remaining < header ||
+        (uintptr_t)cursor % alignof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) != 0)
+        return false;
+    memcpy(row, cursor, header);
+    if (row->Size < header || row->Size > remaining) return false;
+    size_t copied = row->Size < sizeof(*row) ? row->Size : sizeof(*row);
+    memcpy((BYTE *)row + header, cursor + header, copied - header);
+    return true;
+}
+
+static bool windows_parse_records(struct cpu_topology_state *st,
+                                  const void *records, size_t bytes)
+{
+    struct windows_core_classes classes = {0};
+    const BYTE *cursor = records;
+    while (bytes > 0) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX row;
+        if (!windows_read_record(&row, cursor, bytes) ||
+            !windows_read_relationship(st, &classes, &row, cursor)) return false;
+        cursor += row.Size;
+        bytes -= row.Size;
+    }
+    st->windows.p_core_count = classes.highest_count;
+    st->windows.e_core_count = st->physical_cores - classes.highest_count;
+    st->windows.has_hybrid_cores = st->windows.e_core_count > 0;
+    return st->physical_cores > 0 && st->windows.processor_groups > 0;
+}
+
+#ifdef ZCL_TESTING
+bool cpu_topology_parse_windows_ex_buffer_for_testing(
+    const void *records, size_t bytes, struct cpu_topology_windows_summary *out)
+{
+    struct cpu_topology_state st = {0};
+    if (!records || !out || !windows_parse_records(&st, records, bytes)) return false;
+    *out = st.windows;
+    return true;
+}
+#endif
 
 static void windows_assign_orphan_cpus(struct cpu_topology_state *st)
 {
@@ -473,17 +630,13 @@ static bool scan_windows(struct cpu_topology_state *st)
     if (st->logical_cpus > CPU_TOPOLOGY_MAX_CPUS)
         st->logical_cpus = CPU_TOPOLOGY_MAX_CPUS;
 
-    windows_walk_records(st, records, bytes);
+    bool scanned = windows_parse_records(st, records, bytes);
     free(records);
+    if (!scanned) return false;
 
-    if (st->physical_cores <= 0)
-        st->physical_cores = st->logical_cpus;
     if (st->physical_cores > st->logical_cpus)
         st->physical_cores = st->logical_cpus;
-    if (st->domain_count == 0) {
-        fill_fallback(st);
-        return true;
-    }
+    if (st->domain_count == 0) st->domain_count = 1;
     windows_assign_orphan_cpus(st);
     snprintf(st->source, sizeof(st->source), "windows");
     st->valid = true;
@@ -804,6 +957,14 @@ const char *cpu_topology_source(void)
     return g_state.source;
 }
 
+bool cpu_topology_windows_summary(struct cpu_topology_windows_summary *out)
+{
+    if (!out || !cpu_topology_init() || g_state.windows.processor_groups == 0)
+        return false;
+    *out = g_state.windows;
+    return true;
+}
+
 int cpu_topology_performance_levels(void)
 {
     cpu_topology_init();
@@ -877,6 +1038,17 @@ bool cpu_topology_dump_state_json(struct json_value *out, const char *key)
     json_push_kv_int(out, "l3_domains", g_state.domain_count);
     json_push_kv_int(out, "performance_level_count",
                      g_state.performance_level_count);
+
+    const struct cpu_topology_windows_summary *windows = &g_state.windows;
+    if (windows->processor_groups > 0) {
+        json_push_kv_int(out, "numa_nodes", windows->numa_nodes);
+        json_push_kv_int(out, "processor_groups", windows->processor_groups);
+        json_push_kv_int(out, "l2_bytes", windows->l2_bytes);
+        json_push_kv_int(out, "l3_bytes", windows->l3_bytes);
+        json_push_kv_int(out, "p_core_count", windows->p_core_count);
+        json_push_kv_int(out, "e_core_count", windows->e_core_count);
+        json_push_kv_bool(out, "has_hybrid_cores", windows->has_hybrid_cores);
+    }
 
     int largest = 0;
     for (int i = 1; i < g_state.domain_count; i++) {

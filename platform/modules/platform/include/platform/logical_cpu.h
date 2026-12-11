@@ -8,15 +8,24 @@
 
 /* Count online logical processors.
  *
- * On Windows this spans every processor group when the build's API floor
- * allows it (_WIN32_WINNT >= 0x0601); at this project's actual 0x0600 floor
- * it reports the calling thread's group only, which undercounts above 64
- * logical processors rather than over-reporting. Callers size worker pools
- * from this, so the error direction is the safe one.
+ * On Windows this spans every processor group. If the all-groups query
+ * fails, GetSystemInfo reports the calling thread's group only. Callers
+ * size worker pools from this count, so a fallback can shrink the pool.
  *
  * The result is always in [1, UINT32_MAX]; unavailable or invalid host data
  * deterministically falls back to one. */
 uint32_t platform_logical_cpu_count(void);
+
+/* Opt the calling thread or process into HighQoS on Windows. Returns false
+ * with GetLastError() set if Windows cannot apply the policy. Both are
+ * successful no-ops on other platforms. Prefer thread scope for workers. */
+bool platform_thread_set_high_qos(void);
+bool platform_process_set_high_qos(void);
+
+/* Restrict the calling thread to one Windows group-relative CPU. Returns
+ * false with GetLastError() set on refusal, or false with errno == ENOTSUP
+ * on other platforms, where group-relative CPU numbering is unavailable. */
+bool platform_thread_pin_group_cpu(uint16_t group, uint8_t cpu_in_group);
 
 /* Parse a cgroup v2 cpu.max line "<quota> <period>" into whole CPUs
  * (ceil(quota / period), at least 1). True and *cpus_out set only for a

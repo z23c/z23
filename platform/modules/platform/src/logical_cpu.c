@@ -16,6 +16,7 @@
 #include "platform/os_proc.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,8 +43,85 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <string.h>
 
+/* Power-throttling ABI constants and layout from the Windows SDK. Older
+ * MinGW SDKs omit some of these declarations, and older Windows releases
+ * may lack the exports or reject the information classes at runtime. */
+enum {
+    WINDOWS_THREAD_POWER_THROTTLING = 3,
+    WINDOWS_PROCESS_POWER_THROTTLING = 4,
+    WINDOWS_POWER_THROTTLING_VERSION = 1,
+    WINDOWS_POWER_THROTTLING_EXECUTION_SPEED = 1,
+};
+
+static bool windows_set_high_qos(const char *name, HANDLE target,
+                                 unsigned int info_class)
+{
+    typedef BOOL (WINAPI *set_information_fn)(HANDLE, unsigned int, LPVOID, DWORD);
+    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel) return false;
+    FARPROC symbol = GetProcAddress(kernel, name);
+    if (!symbol) return false;
+
+    set_information_fn set_information;
+    static_assert(sizeof(set_information) == sizeof(symbol),
+                  "Windows function pointer representations must match");
+    memcpy(&set_information, &symbol, sizeof(set_information));
+    struct {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } state = {WINDOWS_POWER_THROTTLING_VERSION,
+               WINDOWS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    return set_information(target, info_class, &state, sizeof(state)) != 0;
+}
+#endif
+
+bool platform_thread_set_high_qos(void)
+{
+#if defined(_WIN32)
+    return windows_set_high_qos("SetThreadInformation", GetCurrentThread(),
+                                WINDOWS_THREAD_POWER_THROTTLING);
+#else
+    return true;
+#endif
+}
+
+bool platform_process_set_high_qos(void)
+{
+#if defined(_WIN32)
+    return windows_set_high_qos("SetProcessInformation", GetCurrentProcess(),
+                                WINDOWS_PROCESS_POWER_THROTTLING);
+#else
+    return true;
+#endif
+}
+
+bool platform_thread_pin_group_cpu(uint16_t group, uint8_t cpu_in_group)
+{
+#if defined(_WIN32)
+    if (group >= GetActiveProcessorGroupCount() ||
+        cpu_in_group >= sizeof(KAFFINITY) * CHAR_BIT) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    DWORD active = GetActiveProcessorCount(group);
+    if (active == 0 || (DWORD)cpu_in_group >= active) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    GROUP_AFFINITY affinity = {.Mask = (KAFFINITY)1 << cpu_in_group,
+                               .Group = group};
+    return SetThreadGroupAffinity(GetCurrentThread(), &affinity, NULL) != 0;
+#else
+    (void)group;
+    (void)cpu_in_group;
+    errno = ENOTSUP;
+    return false;
+#endif
+}
+
+#if defined(_WIN32)
 uint32_t platform_logical_cpu_count(void)
 {
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0601
@@ -71,7 +149,6 @@ uint32_t platform_logical_cpu_count(void)
 
 #else
 
-#include <limits.h>
 #include <unistd.h>
 
 uint32_t platform_logical_cpu_count(void)

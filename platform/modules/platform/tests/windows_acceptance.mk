@@ -29,6 +29,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	consensus_state_install_runtime_refusal \
 	consensus_state_publication_cas_refusal \
 	contrib_v3_windows \
+	cpu_topology \
 	database_lifetime \
 	datadir_privacy \
 	dev_agent_claim \
@@ -332,6 +333,18 @@ ZCL_WINDOWS_ACCEPTANCE_contrib_v3_windows_FLAGS := \
 ZCL_WINDOWS_ACCEPTANCE_contrib_v3_windows_LIBS := \
 	-Wl,--gc-sections -Wl,--exclude-all-symbols \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+
+ZCL_WINDOWS_ACCEPTANCE_cpu_topology_SOURCES := \
+	platform/modules/platform/tests/cpu_topology_windows_acceptance.c \
+	platform/modules/util/src/cpu_topology.c \
+	platform/modules/platform/src/logical_cpu.c \
+	platform/modules/platform/src/os_proc_mem.c \
+	platform/modules/json/src/json.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_cpu_topology_FLAGS := -DZCL_TESTING
+ZCL_WINDOWS_ACCEPTANCE_cpu_topology_LIBS := -lpsapi $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 
 ZCL_WINDOWS_ACCEPTANCE_database_lifetime_SOURCES := \
 	platform/modules/platform/tests/database_lifetime_windows_acceptance.c \

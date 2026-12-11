@@ -1793,6 +1793,8 @@ ZCL_CAPABILITY_SYMBOL("SetInformationJobObject", CAP_PRIVILEGE,
     "Changes the authority and resource limits of attached processes.")
 ZCL_CAPABILITY_SYMBOL("SetSecurityInfo", CAP_PRIVILEGE,
     "Changes ownership or access control on a kernel object.")
+ZCL_CAPABILITY_SYMBOL("SetThreadGroupAffinity", CAP_PRIVILEGE,
+    "Changes a thread's processor-group affinity.")
 ZCL_CAPABILITY_SYMBOL("SetThreadPriority", CAP_PRIVILEGE,
     "Can request scheduler authority beyond the default class.")
 

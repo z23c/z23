@@ -2,9 +2,8 @@
  *
  * CPU topology organ: discovers the machine's real CPU topology (physical
  * cores, SMT siblings, L3 cache domains / CCDs) from the native host
- * authority (/sys on Linux; sysctl on Darwin) so worker pools can be sized
- * by physical reality instead of a bare
- * sysconf(_SC_NPROCESSORS_ONLN) core count. Pure, allocation-free after
+ * authority (/sys on Linux, sysctl on Darwin, Win32 on Windows) so worker
+ * pools can be sized by physical topology. Pure, allocation-free after
  * init; degrades gracefully (sysconf fallback) when /sys is unreadable
  * (containers) — see docs/DEFENSIVE_CODING.md + CLAUDE.md "Adding state
  * introspection" for the conventions this module follows.
@@ -22,6 +21,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Static registry capacity. 1024 logical cpus / 64 L3 domains is generous
@@ -54,6 +54,20 @@ struct cpu_topology_performance_level {
     int64_t l2_size_bytes; /* 0 when the host does not publish it */
 };
 
+/* Windows host details. Cache sizes describe the largest L2 serving an
+ * individual core (which can be shared) and the largest L3 cache domain.
+ * Zero denotes a level the host did not report. The highest EfficiencyClass
+ * counts as P-cores, and cores below it count as E-cores. */
+struct cpu_topology_windows_summary {
+    int numa_nodes;
+    int processor_groups;
+    int64_t l2_bytes;
+    int64_t l3_bytes;
+    int p_core_count;
+    int e_core_count;
+    bool has_hybrid_cores;
+};
+
 /* ── Lifecycle ─────────────────────────────────────────────────────── */
 
 /* Idempotent, thread-safe. Safe to call from multiple threads or multiple
@@ -77,6 +91,11 @@ void cpu_topology_set_sysfs_root_for_testing(const char *root);
  * re-scans (honoring a fresh cpu_topology_set_sysfs_root_for_testing()
  * override). Production never calls this. */
 void cpu_topology_reset_for_testing(void);
+#if defined(_WIN32)
+/* Exercise the Windows record parser without replacing cached host topology. */
+bool cpu_topology_parse_windows_ex_buffer_for_testing(
+    const void *records, size_t bytes, struct cpu_topology_windows_summary *out);
+#endif
 #endif
 
 /* ── Queries (pure; no allocation; O(1) or O(domains)) ───────────────── */
@@ -112,11 +131,13 @@ int cpu_topology_largest_l3_domain_cpus(int *out, int cap);
  * `out` unwritten if `idx` is out of range. */
 bool cpu_topology_domain_at(int idx, struct cpu_topology_domain *out);
 
-/* "sysfs" once a real /sys topology was parsed, "darwin_sysctl" once the
- * Darwin host authority was observed, or "fallback" once only
- * sysconf(_SC_NPROCESSORS_ONLN) was available. Calls cpu_topology_init() if
- * not yet initialized. */
+/* "sysfs", "darwin_sysctl", or "windows" for a native topology scan, or
+ * "fallback" for the online CPU count alone. Initializes on first use. */
 const char *cpu_topology_source(void);
+
+/* Copy the cached Windows summary. Returns false and leaves out unwritten
+ * when a Windows topology scan is unavailable or out is NULL. */
+bool cpu_topology_windows_summary(struct cpu_topology_windows_summary *out);
 
 /* Host-published scheduler performance levels. Zero means unavailable, not
  * homogeneous. `at` fails without modifying `out` for an invalid index. */
