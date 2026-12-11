@@ -1790,16 +1790,22 @@ ZCL_CAPABILITY_SYMBOL("BCryptGenRandom", CAP_RANDOM,
 /* ---- WINDOWS COFF CAP_CLOCK ---- */
 ZCL_CAPABILITY_SYMBOL("CreateTimerQueueTimer", CAP_CLOCK,
     "Schedules a callback against an elapsed interval.")
+ZCL_CAPABILITY_SYMBOL("CreateWaitableTimerExW", CAP_CLOCK,
+    "Creates a kernel timer with optional high resolution.")
 ZCL_CAPABILITY_SYMBOL("CreateWaitableTimerW", CAP_CLOCK, "Creates a kernel timer.")
 ZCL_CAPABILITY_SYMBOL("GetQueuedCompletionStatusEx", CAP_CLOCK,
     "Dequeues I/O completions with an elapsed-time limit.")
 ZCL_CAPABILITY_SYMBOL("GetProcessTimes", CAP_CLOCK, "Reports process CPU time.")
 ZCL_CAPABILITY_SYMBOL("GetTickCount64", CAP_CLOCK, "Reads the Windows monotonic uptime clock.")
 ZCL_CAPABILITY_SYMBOL("GetSystemTimeAsFileTime", CAP_CLOCK, "Reads wall time.")
+ZCL_CAPABILITY_SYMBOL("GetSystemTimePreciseAsFileTime", CAP_CLOCK,
+    "Reads precise UTC wall time.")
 ZCL_CAPABILITY_SYMBOL("GetSystemTimes", CAP_CLOCK, "Reports host idle, kernel and user CPU time.")
 ZCL_CAPABILITY_SYMBOL("GetThreadTimes", CAP_CLOCK, "Reports thread CPU time.")
 ZCL_CAPABILITY_SYMBOL("MsgWaitForMultipleObjects", CAP_CLOCK,
     "Its timeout makes the result depend on elapsed time.")
+ZCL_CAPABILITY_SYMBOL("QueryPerformanceCounter", CAP_CLOCK,
+    "Reads the Windows high-resolution monotonic counter.")
 ZCL_CAPABILITY_SYMBOL("QueryPerformanceFrequency", CAP_CLOCK,
     "Defines the scale used for monotonic time measurements.")
 ZCL_CAPABILITY_SYMBOL("SetWaitableTimer", CAP_CLOCK, "Arms a kernel timer.")

@@ -1,9 +1,7 @@
 # Copyright 2026 Rhett Creighton - Apache License 2.0
 # Canonical strict-C23 Windows acceptance catalog.
 
-# MinGW supplies both pthread and the clock_gettime entry points used by the
-# product-selected shared clock implementation from libwinpthread. This is
-# also the provider the full Windows node links through top-level LIBS.
+# MinGW supplies pthread entry points for acceptance programs that need them.
 ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB := -l:libwinpthread.a
 ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC := core/modules/crypto/src/curve25519.c
 
@@ -24,6 +22,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	build_fabric_worker_refusal \
 	bundle_exporter_refusal \
 	cli_render_env \
+	clock_win \
 	codeindex_freshness \
 	consensus_bundle_marker \
 	consensus_export_fd_io_refusal \
@@ -245,6 +244,9 @@ ZCL_WINDOWS_ACCEPTANCE_cli_render_env_SOURCES := \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_cli_render_env_FLAGS := -Itools
+ZCL_WINDOWS_ACCEPTANCE_clock_win_SOURCES := \
+	platform/modules/platform/tests/clock_windows_acceptance.c \
+	platform/modules/platform/src/clock.c
 ZCL_WINDOWS_ACCEPTANCE_consensus_bundle_marker_SOURCES := \
 	tests/harness/src/consensus_bundle_marker_windows_acceptance.c \
 	engine/composition/src/boot_consensus_bundle_marker.c \

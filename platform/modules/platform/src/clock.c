@@ -14,11 +14,104 @@
 
 #if defined(_WIN32)
 #include "platform/time_compat.h"
+#include <limits.h>
 #include <windows.h>
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
+#endif
 
 void platform_sleep_ms(int ms)
 {
-    if (ms > 0) Sleep((DWORD)ms);
+    if (ms <= 0)
+        return;
+
+    static_assert(INT_MAX <= INT64_MAX / 10000LL,
+                  "A Win32 int sleep interval must fit in 100 ns units");
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (timer != NULL) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)ms * 10000LL;
+        bool slept = SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) &&
+                     WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
+        if (CloseHandle(timer) && slept)
+            return;
+    }
+    Sleep((DWORD)ms);
+}
+
+static _Atomic int64_t g_qpc_freq;
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_qpc_freq(PINIT_ONCE once, PVOID arg, PVOID *context)
+{
+    (void)once;
+    (void)arg;
+    (void)context;
+    LARGE_INTEGER frequency;
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        fprintf(stderr, // obs-ok:platform-primitive
+            "[platform] %s:%d %s(): Cannot read the Windows performance counter frequency.\n",
+            __FILE__, __LINE__, __func__);
+        return FALSE;
+    }
+    atomic_store_explicit(&g_qpc_freq, frequency.QuadPart, memory_order_relaxed);
+    return TRUE;
+}
+
+/* ticks < freq, and freq is a positive int64_t. Doubling or adding two
+ * reduced remainders fits in uint64_t even if ticks * scale would overflow. */
+static uint64_t qpc_fraction(uint64_t ticks, uint64_t freq, uint64_t scale)
+{
+    if (ticks <= UINT64_MAX / scale)
+        return ticks * scale / freq;
+
+    uint64_t quotient = 0, remainder = 0;
+    for (uint64_t bit = UINT64_C(1) << 63; bit != 0; bit >>= 1) {
+        remainder *= 2;
+        quotient *= 2;
+        if (remainder >= freq) {
+            remainder -= freq;
+            ++quotient;
+        }
+        if ((scale & bit) != 0) {
+            remainder += ticks;
+            if (remainder >= freq) {
+                remainder -= freq;
+                ++quotient;
+            }
+        }
+    }
+    return quotient;
+}
+
+static int64_t qpc_scaled_time(uint64_t ticks, uint64_t freq, uint64_t scale)
+{
+    uint64_t seconds = ticks / freq;
+    if (seconds > INT64_MAX / scale)
+        return INT64_MAX;
+    uint64_t time = seconds * scale + qpc_fraction(ticks % freq, freq, scale);
+    return time > INT64_MAX ? INT64_MAX : (int64_t)time;
+}
+
+static int64_t qpc_now(uint64_t scale)
+{
+    int64_t freq = atomic_load_explicit(&g_qpc_freq, memory_order_relaxed);
+    if (freq == 0) {
+        if (!InitOnceExecuteOnce(&g_qpc_once, init_qpc_freq, NULL, NULL))
+            return 0;
+        freq = atomic_load_explicit(&g_qpc_freq, memory_order_relaxed);
+    }
+
+    LARGE_INTEGER ticks;
+    if (!QueryPerformanceCounter(&ticks) || ticks.QuadPart < 0) {
+        fprintf(stderr, // obs-ok:platform-primitive
+            "[platform] %s:%d %s(): Cannot read elapsed time from the Windows performance counter.\n",
+            __FILE__, __LINE__, __func__);
+        return 0;
+    }
+    return qpc_scaled_time((uint64_t)ticks.QuadPart, (uint64_t)freq, scale);
 }
 #endif
 
@@ -27,6 +120,9 @@ void platform_sleep_ms(int ms)
 static int64_t real_now_monotonic_ns(void *self)
 {
     (void)self;
+#if defined(_WIN32)
+    return qpc_now(1000000000ULL);
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         /* clock_gettime can only fail with EINVAL (bad clock id) or
@@ -39,11 +135,19 @@ static int64_t real_now_monotonic_ns(void *self)
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
 static int64_t real_now_wall_ms(void *self)
 {
     (void)self;
+#if defined(_WIN32)
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t ticks = (uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+    const uint64_t unix_epoch = 116444736000000000ULL;
+    return ticks < unix_epoch ? 0 : (int64_t)((ticks - unix_epoch) / 10000ULL);
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         int e = errno;
@@ -53,6 +157,7 @@ static int64_t real_now_wall_ms(void *self)
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)ts.tv_nsec / 1000000LL;
+#endif
 }
 
 static const clock_iface_t g_real_iface = {
@@ -108,6 +213,9 @@ int64_t clock_now_wall_ms(void)
 
 int64_t clock_now_monotonic_raw_us(void)
 {
+#if defined(_WIN32)
+    return qpc_now(1000000ULL);
+#else
     struct timespec ts;
 #if defined(CLOCK_MONOTONIC_RAW)
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0)
@@ -126,8 +234,10 @@ int64_t clock_now_monotonic_raw_us(void)
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000000LL + (int64_t)ts.tv_nsec / 1000LL;
+#endif
 }
 
+#if !defined(_WIN32)
 /* Milliseconds on `id`; false when the clock cannot be read. */
 static bool clock_read_ms(clockid_t id, int64_t *ms)
 {
@@ -137,9 +247,14 @@ static bool clock_read_ms(clockid_t id, int64_t *ms)
     *ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)ts.tv_nsec / 1000000LL;
     return true;
 }
+#endif
 
 int64_t clock_now_boottime_ms(void)
 {
+#if defined(_WIN32)
+    /* Windows QPC counts time spent in standby and hibernation. */
+    return qpc_now(1000ULL);
+#else
     int64_t ms = 0;
 #if defined(CLOCK_BOOTTIME)
     if (clock_read_ms(CLOCK_BOOTTIME, &ms))
@@ -152,6 +267,7 @@ int64_t clock_now_boottime_ms(void)
         "[platform] %s:%d %s(): Cannot read time since startup; check system clock support (errno=%d).\n",
         __FILE__, __LINE__, __func__, e);
     return 0;
+#endif
 }
 
 int64_t clock_thread_cpu_ns(void)
