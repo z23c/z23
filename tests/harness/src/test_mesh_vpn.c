@@ -14,6 +14,7 @@
 #include "base/safe_alloc.h"
 #include "config/boot_internal.h"
 #include "config/boot_mesh_drop.h"
+#include "config/boot_mesh_route.h"
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_terminal.h"
 #include "config/mesh_distcc.h"
@@ -59,6 +60,7 @@
 
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -899,6 +901,68 @@ static int run_vpn_peer_transport_tests(void)
     return failures;
 }
 
+static bool vpn_test_rpc(struct rpc_table *tbl, const char *method,
+                         const char *arg_json, struct json_value *out);
+
+static bool vpn_test_peer_row(const struct json_value *row, const char *pairing_id,
+                              const char *transport, const char *rtt_state,
+                              int64_t rtt_us, bool relay_candidate)
+{
+    const struct json_value *rtt = json_get(row, "rtt_us");
+    return strcmp(json_get_str(json_get(row, "pairing_id")), pairing_id) == 0 &&
+           strcmp(json_get_str(json_get(row, "transport")), transport) == 0 &&
+           strcmp(json_get_str(json_get(row, "rtt_state")), rtt_state) == 0 &&
+           json_get_bool(json_get(row, "rtt_fresh")) == (strcmp(rtt_state, "fresh") == 0) &&
+           json_get_bool(json_get(row, "relay_candidate")) == relay_candidate &&
+           rtt && (rtt_us < 0 ? rtt->type == JSON_NULL
+                             : rtt->type == JSON_INT && json_get_int(rtt) == rtt_us);
+}
+
+static bool vpn_test_peer_status(const char *pairing_id, const char *transport,
+                                 const char *rtt_state, int64_t rtt_us,
+                                 bool relay_candidate)
+{
+    struct rpc_table rpc;
+    struct json_value result;
+    json_init(&result);
+    rpc_table_init(&rpc);
+    mesh_vpn_register_rpc(&rpc);
+    bool match = false;
+    if (vpn_test_rpc(&rpc, "mesh_vpn_status", "{}", &result)) {
+        const struct json_value *peers = json_get(&result, "peers");
+        for (size_t i = 0; i < json_size(peers); i++) {
+            if (vpn_test_peer_row(json_at(peers, i), pairing_id, transport,
+                                  rtt_state, rtt_us, relay_candidate)) {
+                match = true;
+                break;
+            }
+        }
+    }
+    json_free(&result);
+    return match;
+}
+
+static int run_vpn_peer_rtt_tests(const char *pairing_id, struct p2p_node *peer)
+{
+    int failures = 0;
+    TEST("mesh vpn peer status uses generation-bound RTT with a freshness window") {
+        struct noise_transport_snapshot session;
+        mesh_vpn_test_time_ms(10000);
+        ASSERT(vpn_test_peer_status(pairing_id, "direct", "unknown", -1, false));
+        ASSERT(p2p_node_noise_snapshot(peer, &session));
+        mesh_ping_test_observe(&session, MESH_PING_TRANSPORT_DIRECT_TCP, 10000000, 0);
+        ASSERT(vpn_test_peer_status(pairing_id, "direct", "fresh", 0, false));
+        mesh_vpn_test_time_ms(25001);
+        ASSERT(vpn_test_peer_status(pairing_id, "direct", "stale", 0, false));
+        session.connection_generation++;
+        mesh_ping_test_observe(&session, MESH_PING_TRANSPORT_DIRECT_TCP, 25001000, 17);
+        ASSERT(vpn_test_peer_status(pairing_id, "direct", "unknown", -1, false));
+        PASS();
+    } _test_next:;
+    mesh_vpn_test_time_ms(0);
+    return failures;
+}
+
 static int run_vpn_privacy_transport_tests(void)
 {
     int failures = 0;
@@ -984,6 +1048,9 @@ static int run_vpn_privacy_transport_tests(void)
         ASSERT_STR_EQ(mesh_vpn_peer_transport(f.resp_noise_pub, &connected),
                       "direct");
         ASSERT(connected);
+        ASSERT(vpn_test_peer_status(f.term_peer.pairing.pairing_id,
+                                     "tor", "unknown", -1, false));
+        failures += run_vpn_peer_rtt_tests(responder_pairing_id, a);
 
         /* Open a clearnet "ip" stream BEFORE flipping onlynet=onion. */
         struct mesh_overlay_ip ip_peer, ip_resp;
@@ -1009,6 +1076,8 @@ static int run_vpn_privacy_transport_tests(void)
         ASSERT_STR_EQ(mesh_vpn_peer_transport(f.resp_noise_pub, &connected),
                       "offline");
         ASSERT(!connected);
+        ASSERT(vpn_test_peer_status(responder_pairing_id,
+                                     "offline", "unknown", -1, false));
         /* Inbound Tor onion-ingress peer remains reachable as "tor". */
         ASSERT_STR_EQ(
             mesh_vpn_peer_transport(f.term_peer.noise_pub, &connected), "tor");
@@ -1135,11 +1204,15 @@ static int run_scored_session_recovery_test(struct net_manager *nm,
         ASSERT(binding.established);
         boot_mesh_session_test_time(1005);
         atomic_store(&onion->disconnect, true);
+        const char *reason;
+        bool inspected = boot_mesh_route_status(nm, target, 1005, &selected,
+                                                 &direct, &reason);
         enum boot_mesh_session_result can_open =
             boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
                                      &selected, &direct, false);
         bool can_lookup = boot_mesh_select_preferred_session(nm, target, &selected, &direct);
         atomic_store(&onion->disconnect, false);
+        ASSERT(!inspected);
         ASSERT_EQ(can_open, BOOT_MESH_SESSION_UNAVAILABLE);
         ASSERT(can_lookup && direct);
         boot_mesh_session_test_time(1010);
@@ -1185,6 +1258,13 @@ static int run_scored_session_rtt_test(struct net_manager *nm, const uint8_t tar
         ASSERT(direct);
         mesh_ping_test_observe(&tcp, MESH_PING_TRANSPORT_DIRECT_TCP, 21011000, 100000);
         boot_mesh_session_test_time(21011);
+        const char *reason;
+        ASSERT(boot_mesh_route_status(nm, target, 21011, &selected, &direct, &reason));
+        ASSERT(!direct);
+        ASSERT_EQ(selected.connection_serial, onion.connection_serial);
+        uint64_t serial, generation, rtt_us;
+        boot_mesh_session_test_direct(target, &serial, &generation, &rtt_us);
+        ASSERT(rtt_us != 100000);
         ASSERT_EQ(boot_mesh_select_session(nm, target, MESH_PAIRING_CAP_STATUS_READ,
                                            &selected, &direct, false), BOOT_MESH_SESSION_OK);
         ASSERT(!direct);
@@ -1666,6 +1746,84 @@ static int run_tun_readiness_tests(void)
         PASS();
     } _test_next:;
 
+    mesh_tun_test_reset();
+    if (pair[0] >= 0)
+        (void)close(pair[0]);
+    if (pair[1] >= 0)
+        (void)close(pair[1]);
+    return failures;
+}
+
+static pthread_mutex_t tun_shutdown_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tun_shutdown_changed = PTHREAD_COND_INITIALIZER;
+static bool tun_shutdown_reader_waiting;
+static bool tun_shutdown_closing;
+
+static void tun_shutdown_before_table_load(void)
+{
+    pthread_mutex_lock(&tun_shutdown_mu);
+    tun_shutdown_reader_waiting = true;
+    pthread_cond_signal(&tun_shutdown_changed);
+    while (!tun_shutdown_closing)
+        pthread_cond_wait(&tun_shutdown_changed, &tun_shutdown_mu);
+    pthread_mutex_unlock(&tun_shutdown_mu);
+}
+
+static bool tun_shutdown_wait_for_reader(void)
+{
+    struct timespec deadline;
+    if (timespec_get(&deadline, TIME_UTC) != TIME_UTC)
+        return false;
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&tun_shutdown_mu);
+    int error = 0;
+    while (!tun_shutdown_reader_waiting && error == 0)
+        error = pthread_cond_timedwait(&tun_shutdown_changed, &tun_shutdown_mu,
+                                       &deadline);
+    bool ready = tun_shutdown_reader_waiting;
+    pthread_mutex_unlock(&tun_shutdown_mu);
+    return ready;
+}
+
+static void tun_shutdown_before_close(void)
+{
+    pthread_mutex_lock(&tun_shutdown_mu);
+    tun_shutdown_closing = true;
+    pthread_cond_signal(&tun_shutdown_changed);
+    pthread_mutex_unlock(&tun_shutdown_mu);
+}
+
+static int run_vpn_tun_shutdown_test(void)
+{
+    int failures = 0;
+    int pair[2] = {-1, -1};
+    mesh_tun_test_reset();
+    tun_shutdown_reader_waiting = false;
+    tun_shutdown_closing = false;
+    mesh_vpn_test_tun_shutdown_hooks(tun_shutdown_before_table_load,
+                                     tun_shutdown_before_close);
+
+    TEST("VPN down joins a TUN reader that needs the VPN lock for an in-flight packet") {
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+                             0, pair), 0);
+        ASSERT(mesh_tun_test_attach_fd(pair[0], NULL));
+        int device_fd = pair[0];
+        pair[0] = -1;
+        ASSERT(tun_queue_packets(pair[1], 1));
+        ASSERT(tun_shutdown_wait_for_reader());
+
+        struct mesh_vpn_status status;
+        mesh_vpn_down(&status);
+        ASSERT_EQ(status.tun.mode, MESH_TUN_MODE_OFF);
+        ASSERT_EQ(status.tun.tun_pump_batches, UINT64_C(1));
+        ASSERT_EQ(status.tun.tun_tx_drops, UINT64_C(1));
+        ASSERT_EQ(fcntl(device_fd, F_GETFD), -1);
+        ASSERT_EQ(errno, EBADF);
+        PASS();
+    } _test_next:;
+
+    mesh_vpn_down(NULL);
+    mesh_vpn_test_tun_shutdown_hooks(NULL, NULL);
     mesh_tun_test_reset();
     if (pair[0] >= 0)
         (void)close(pair[0]);
@@ -2367,11 +2525,11 @@ static int run_vpn_relay_splice_tests(void)
     return failures;
 }
 
-static platform_socket_t rtun_test_listen(uint16_t *port_out)
+static platform_socket_t vpn_test_bind_loopback(int type, uint16_t *port_out)
 {
     *port_out = 0;
     platform_socket_t ls =
-        platform_socket_open(AF_INET, SOCK_STREAM, 0, true, true);
+        platform_socket_open(AF_INET, type, 0, true, true);
     if (ls == PLATFORM_SOCKET_INVALID)
         return PLATFORM_SOCKET_INVALID;
     struct sockaddr_in a;
@@ -2380,7 +2538,7 @@ static platform_socket_t rtun_test_listen(uint16_t *port_out)
     a.sin_addr.s_addr = htonl(0x7f000001u);
     a.sin_port = 0;
     if (platform_socket_bind(ls, (struct sockaddr *)&a, sizeof(a)) != 0 ||
-        platform_socket_listen(ls, 4) != 0) {
+        (type == SOCK_STREAM && platform_socket_listen(ls, 4) != 0)) {
         (void)platform_socket_close(ls);
         return PLATFORM_SOCKET_INVALID;
     }
@@ -2394,6 +2552,273 @@ static platform_socket_t rtun_test_listen(uint16_t *port_out)
     }
     *port_out = ntohs(got.sin_port);
     return ls;
+}
+
+static platform_socket_t rtun_test_listen(uint16_t *port_out)
+{
+    return vpn_test_bind_loopback(SOCK_STREAM, port_out);
+}
+
+static bool vpn_test_retry_json(const char *method, const char *args,
+                                const char *component, const char *reason)
+{
+    struct rpc_table rpc;
+    struct json_value result;
+    json_init(&result);
+    rpc_table_init(&rpc);
+    mesh_vpn_register_rpc(&rpc);
+    bool ok = vpn_test_rpc(&rpc, method, args, &result) &&
+              strcmp(json_get_str(json_get(&result, "startup_failed_component")),
+                     component) == 0 &&
+              strstr(json_get_str(json_get(&result, "startup_error")), reason) &&
+              json_get_bool(json_get(&result, "retry_pending")) &&
+              json_get_int(json_get(&result, "retry_attempts")) == 0 &&
+              json_get_int(json_get(&result, "next_retry_ms")) == 1000 &&
+              json_get_bool(json_get(&result, "ok")) == (strcmp(method, "mesh_vpn_status") == 0);
+    json_free(&result);
+    return ok;
+}
+
+static int run_vpn_listener_retry_test(int type, bool cancel)
+{
+    int failures = 0;
+    uint16_t port = 0;
+    platform_socket_t blocker = PLATFORM_SOCKET_INVALID;
+    TEST("mesh vpn startup reports occupied SOCKS5/DNS and retries or cancels") {
+        blocker = vpn_test_bind_loopback(type, &port);
+        ASSERT(blocker != PLATFORM_SOCKET_INVALID && port != 0);
+        const char *component = type == SOCK_STREAM ? "socks5" : "dns";
+        const char *reason = type == SOCK_STREAM ? "SOCKS5" : "DNS";
+        char args[48];
+        (void)snprintf(args, sizeof(args), "{\"%s_port\":%u}", component, (unsigned)port);
+        mesh_vpn_test_time_ms(10000);
+        ASSERT(vpn_test_retry_json("mesh_vpn_up", args, component, reason));
+        ASSERT(vpn_test_retry_json("mesh_vpn_status", "{}", component, reason));
+        mesh_vpn_test_time_ms(10999);
+        mesh_vpn_test_tick();
+        struct mesh_vpn_status status;
+        mesh_vpn_status(&status);
+        ASSERT(!status.socks5.running && !status.dns.running);
+        ASSERT_EQ(status.retry_attempts, 0);
+        ASSERT_EQ(status.next_retry_ms, 1);
+        if (cancel)
+            mesh_vpn_down(NULL);
+        (void)platform_socket_close(blocker);
+        blocker = PLATFORM_SOCKET_INVALID;
+        mesh_vpn_test_time_ms(11000);
+        mesh_vpn_test_tick();
+        mesh_vpn_test_time_ms(100000);
+        mesh_vpn_test_tick();
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.socks5.running, !cancel);
+        ASSERT_EQ(status.dns.running, !cancel);
+        if (!cancel)
+            ASSERT_EQ(type == SOCK_STREAM ? status.socks5.bound_port : status.dns.bound_port, port);
+        ASSERT_EQ(status.startup_failed_component, MESH_VPN_STARTUP_NONE);
+        ASSERT_STR_EQ(status.startup_error, "");
+        ASSERT(!status.retry_pending);
+        ASSERT_EQ(status.retry_attempts, 0);
+        ASSERT_EQ(status.next_retry_ms, 0);
+        PASS();
+    } _test_next:;
+    mesh_vpn_down(NULL);
+    mesh_vpn_test_time_ms(0);
+    if (blocker != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(blocker);
+    return failures;
+}
+
+static bool vpn_tun_ready;
+static struct tun_mock_if vpn_retry_tun_if;
+
+static enum mesh_tun_mode vpn_test_tun(const char *ifname,
+                                        const struct mesh_overlay_ip *local_ip,
+                                        char *reason, size_t cap)
+{
+    (void)local_ip;
+    if (strcmp(ifname, "z23retry0") != 0) {
+        (void)snprintf(reason, cap, "wrong interface");
+        return MESH_TUN_MODE_SOCKS5_ONLY;
+    }
+    struct mesh_overlay_ip fixture_ip;
+    const uint8_t key[32] = {0x42};
+    if (!mesh_overlay_derive_ip(key, &fixture_ip))
+        return MESH_TUN_MODE_SOCKS5_ONLY;
+    const struct mesh_tun_test_if_ops ops = {
+        .check_v4_conflict = mock_check_v4_conflict,
+        .check_v6_conflict = mock_check_v6_conflict,
+        .configure_v4 = mock_cfg_v4,
+        .configure_v6 = mock_cfg_v6,
+        .set_up = mock_set_up,
+        .set_down = mock_set_down,
+        .ctx = &vpn_retry_tun_if,
+    };
+    vpn_retry_tun_if.v4_err = vpn_tun_ready ? 0 : EIO;
+    return mesh_tun_test_configure_active(ifname, &fixture_ip, &ops, NULL, 0,
+                                          reason, cap);
+}
+
+static int run_vpn_tun_retry_test(void)
+{
+    int failures = 0;
+    TEST("mesh vpn retries requested TUN with capped backoff and retains listener ports") {
+        vpn_tun_ready = false;
+        mesh_vpn_test_tun_start(vpn_test_tun);
+        uint64_t now = 10000;
+        mesh_vpn_test_time_ms(now);
+        ASSERT(vpn_test_retry_json("mesh_vpn_up",
+                                   "{\"tun\":true,\"ifname\":\"z23retry0\"}",
+                                   "tun", "TUN interface configuration failed"));
+        struct mesh_vpn_status initial, status;
+        mesh_vpn_status(&initial);
+        ASSERT(initial.socks5.running && initial.dns.running);
+        static const uint32_t delays[] = {1000, 2000, 4000, 8000, 15000, 30000, 30000};
+        for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+            mesh_vpn_status(&status);
+            ASSERT_EQ(status.startup_failed_component, MESH_VPN_STARTUP_TUN);
+            ASSERT_EQ(status.retry_attempts, i);
+            ASSERT_EQ(status.next_retry_ms, delays[i]);
+            now += delays[i];
+            mesh_vpn_test_time_ms(now);
+            mesh_vpn_test_tick();
+        }
+        vpn_tun_ready = true;
+        mesh_vpn_test_time_ms(now + 30000);
+        mesh_vpn_test_tick();
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.startup_failed_component, MESH_VPN_STARTUP_NONE);
+        ASSERT_STR_EQ(status.startup_error, "");
+        ASSERT(!status.retry_pending);
+        ASSERT_EQ(status.retry_attempts, 0);
+        ASSERT_EQ(status.next_retry_ms, 0);
+        ASSERT_EQ(status.socks5.bound_port, initial.socks5.bound_port);
+        ASSERT_EQ(status.dns.bound_port, initial.dns.bound_port);
+        ASSERT_EQ(status.tun.mode, MESH_TUN_MODE_ACTIVE);
+        ASSERT_STR_EQ(status.tun.ifname, "z23retry0");
+        PASS();
+    } _test_next:;
+    mesh_vpn_down(NULL);
+    mesh_vpn_test_tun_start(NULL);
+    mesh_vpn_test_time_ms(0);
+    return failures;
+}
+
+static int run_vpn_ifname_rejection_test(void)
+{
+    int failures = 0;
+    TEST("mesh VPN rejects an interface name that leaves no room for the terminator") {
+        char ifname[MESH_TUN_IFNAME_MAX + 1u];
+        memset(ifname, 'x', sizeof(ifname) - 1u);
+        ifname[sizeof(ifname) - 1u] = '\0';
+        mesh_vpn_test_tun_start(vpn_test_tun);
+        mesh_vpn_test_time_ms(10000);
+
+        struct mesh_vpn_status status;
+        ASSERT(!mesh_vpn_up(0, true, ifname, &status));
+        ASSERT_EQ(status.startup_failed_component, MESH_VPN_STARTUP_TUN);
+        ASSERT(strstr(status.startup_error, "interface name is too long") != NULL);
+        ASSERT(!status.retry_pending);
+        ASSERT(!status.socks5.running && !status.dns.running);
+
+        mesh_vpn_test_time_ms(100000);
+        mesh_vpn_test_tick();
+        mesh_vpn_status(&status);
+        ASSERT(!status.retry_pending);
+        ASSERT_EQ(status.retry_attempts, 0);
+        ASSERT_EQ(status.next_retry_ms, 0);
+        ASSERT(!status.socks5.running && !status.dns.running);
+        ASSERT_EQ(status.tun.mode, MESH_TUN_MODE_OFF);
+        PASS();
+    } _test_next:;
+    mesh_vpn_down(NULL);
+    mesh_vpn_test_tun_start(NULL);
+    mesh_vpn_test_time_ms(0);
+    return failures;
+}
+
+static int run_vpn_ifname_pending_retry_test(void)
+{
+    int failures = 0;
+    uint16_t port = 0;
+    platform_socket_t blocker = PLATFORM_SOCKET_INVALID;
+    TEST("mesh VPN rejects an oversized interface name and preserves a pending retry") {
+        blocker = vpn_test_bind_loopback(SOCK_STREAM, &port);
+        ASSERT(blocker != PLATFORM_SOCKET_INVALID && port != 0);
+        mesh_vpn_test_time_ms(10000);
+        struct mesh_vpn_status before, rejected, after;
+        ASSERT(!mesh_vpn_up(port, false, NULL, &before));
+        mesh_vpn_test_time_ms(11000);
+        mesh_vpn_test_tick();
+        mesh_vpn_status(&before);
+        ASSERT(before.retry_pending);
+        ASSERT_EQ(before.retry_attempts, 1);
+        ASSERT_EQ(before.next_retry_ms, 2000);
+        ASSERT_EQ(before.startup_failed_component, MESH_VPN_STARTUP_SOCKS5);
+
+        ASSERT(!mesh_vpn_up(0, true, "1234567890123456", &rejected));
+        ASSERT_EQ(rejected.startup_failed_component, MESH_VPN_STARTUP_TUN);
+        ASSERT(strstr(rejected.startup_error, "interface name is too long") != NULL);
+        ASSERT(rejected.retry_pending);
+        ASSERT_EQ(rejected.retry_attempts, before.retry_attempts);
+        ASSERT_EQ(rejected.next_retry_ms, before.next_retry_ms);
+
+        mesh_vpn_status(&after);
+        ASSERT(after.retry_pending);
+        ASSERT_EQ(after.retry_attempts, before.retry_attempts);
+        ASSERT_EQ(after.next_retry_ms, before.next_retry_ms);
+        ASSERT_EQ(after.startup_failed_component, before.startup_failed_component);
+        ASSERT_STR_EQ(after.startup_error, before.startup_error);
+        (void)platform_socket_close(blocker);
+        blocker = PLATFORM_SOCKET_INVALID;
+        mesh_vpn_test_time_ms(13000);
+        mesh_vpn_test_tick();
+        mesh_vpn_status(&after);
+        ASSERT(after.socks5.running && after.dns.running);
+        ASSERT_EQ(after.socks5.bound_port, port);
+        ASSERT(!after.retry_pending);
+        PASS();
+    } _test_next:;
+    mesh_vpn_down(NULL);
+    mesh_vpn_test_time_ms(0);
+    if (blocker != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(blocker);
+    return failures;
+}
+
+static int run_vpn_autostart_retry_test(void)
+{
+    int failures = 0;
+    struct boot_svc_ctx svc = {0};
+    platform_socket_t blocker = PLATFORM_SOCKET_INVALID;
+    uint16_t port = 0;
+    TEST("mesh vpn auto-start retains its requested bind port across failure") {
+        blocker = vpn_test_bind_loopback(SOCK_STREAM, &port);
+        ASSERT(blocker != PLATFORM_SOCKET_INVALID);
+        char flag[32];
+        (void)snprintf(flag, sizeof(flag), "-meshvpn-port=%u", (unsigned)port);
+        const char *args[] = {"z23", "-meshvpn=1", flag};
+        ParseParameters(3, args);
+        mesh_vpn_test_time_ms(1000);
+        mesh_vpn_wire(&svc);
+        ASSERT(vpn_test_retry_json("mesh_vpn_status", "{}", "socks5", "SOCKS5"));
+        (void)platform_socket_close(blocker);
+        blocker = PLATFORM_SOCKET_INVALID;
+        mesh_vpn_test_time_ms(2000);
+        mesh_vpn_test_tick();
+        struct mesh_vpn_status status;
+        mesh_vpn_status(&status);
+        ASSERT_EQ(status.socks5.bound_port, port);
+        ASSERT(status.dns.running);
+        ASSERT(!status.retry_pending);
+        PASS();
+    } _test_next:;
+    mesh_vpn_shutdown();
+    mesh_vpn_test_time_ms(0);
+    const char *empty_args[] = {"z23"};
+    ParseParameters(1, empty_args);
+    if (blocker != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(blocker);
+    return failures;
 }
 
 static bool rtun_test_make_pair(platform_socket_t *client_out,
@@ -2691,12 +3116,11 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
 
         mesh_stream_test_bind(&svc);
         mesh_stream_test_reset();
-        mesh_relay_test_bind(&svc);
         mesh_relay_test_reset();
+        mesh_vpn_wire(&svc);
         mesh_tunnel_test_bind(&svc);
         mesh_tunnel_test_reset();
         mesh_tunnel_relay_test_bind(&svc);
-        mesh_ping_test_bind(&svc);
         mesh_ping_test_reset();
         ASSERT(mesh_distcc_test_bind(&svc));
 
@@ -2770,11 +3194,17 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
          * alongside "ZTUN" when A has no direct/Tor session to B. */
         nm.num_nodes = 2;
         mesh_relay_test_clear_local_pubkey();
+        mesh_ping_test_reset();
+        ASSERT(vpn_test_peer_status(f.status_peer.pairing.pairing_id,
+                                     "offline", "unknown", -1, true));
         uint32_t ping_tok = 0;
         enum mesh_stream_refusal ping_ref = MESH_STREAM_REFUSED_UNAVAILABLE;
         uint64_t handled_before = mesh_ping_handled_total();
+        mesh_ping_test_time_us(10000000);
+        mesh_vpn_test_time_ms(10001);
         ASSERT(mesh_ping_start(f.status_peer.noise_pub, &ping_tok, &ping_ref));
         ASSERT(ping_tok != 0 && ping_ref == MESH_STREAM_OK);
+        mesh_ping_test_time_us(10001000);
         nm.num_nodes = 4;
         mesh_relay_test_set_local_pubkey(f.resp_noise_pub);
         rtun_test_pump(a_ini, qa, f.res_term, r_from_a, qra, f.term_peer.ini,
@@ -2786,6 +3216,19 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
         ASSERT(ping_res.ok);
         ASSERT_EQ(ping_res.refusal, MESH_STREAM_OK);
         ASSERT(mesh_ping_handled_total() == handled_before + 1u);
+        nm.num_nodes = 2;
+        mesh_relay_test_clear_local_pubkey();
+        ASSERT(vpn_test_peer_status(f.status_peer.pairing.pairing_id,
+                                     "relayed", "fresh", ping_res.rtt_us, true));
+        mesh_vpn_test_time_ms(25002);
+        ASSERT(vpn_test_peer_status(f.status_peer.pairing.pairing_id,
+                                     "offline", "stale", ping_res.rtt_us, true));
+        nm.num_nodes = 0;
+        ASSERT(vpn_test_peer_status(f.status_peer.pairing.pairing_id,
+                                     "offline", "stale", ping_res.rtt_us, false));
+        nm.num_nodes = 4;
+        mesh_vpn_test_time_ms(0);
+        mesh_ping_test_time_us(0);
 
         /* Shared "rel" magic demux: "Z23C" distcc coexists with "ZTUN"+"ZPNG",
          * discovers relay-only target B via mesh_relay_has_relay_peer(),
@@ -2874,13 +3317,14 @@ static int run_vpn_tunnel_relay_fallback_tests(void)
     rtun_test_close_sock(&echo_ls);
     mesh_relay_test_clear_local_pubkey();
     mesh_distcc_shutdown();
+    mesh_vpn_test_time_ms(0);
+    mesh_ping_test_time_us(0);
     mesh_ping_test_reset();
-    mesh_ping_test_bind(NULL);
     mesh_tunnel_relay_test_reset();
     mesh_tunnel_test_reset();
     mesh_tunnel_test_bind(NULL);
     mesh_relay_test_reset();
-    mesh_relay_test_bind(NULL);
+    mesh_vpn_shutdown();
     mesh_stream_test_reset();
     mesh_stream_test_bind(NULL);
     app_runtime_set_current(NULL);
@@ -2910,6 +3354,7 @@ int test_mesh_vpn(void)
 #ifdef __linux__
     failures += run_tun_write_accounting_tests();
     failures += run_tun_readiness_tests();
+    failures += run_vpn_tun_shutdown_test();
 #endif
     failures += run_vpn_peer_transport_tests();
     failures += run_vpn_privacy_transport_tests();
@@ -2917,6 +3362,13 @@ int test_mesh_vpn(void)
     failures += run_vpn_distcc_calibration_json_test();
     failures += run_vpn_alias_and_tunnel_resolve_tests();
     failures += run_vpn_autostart_arg_tests();
+    failures += run_vpn_autostart_retry_test();
+    failures += run_vpn_listener_retry_test(SOCK_STREAM, false);
+    failures += run_vpn_listener_retry_test(SOCK_DGRAM, false);
+    failures += run_vpn_listener_retry_test(SOCK_STREAM, true);
+    failures += run_vpn_tun_retry_test();
+    failures += run_vpn_ifname_rejection_test();
+    failures += run_vpn_ifname_pending_retry_test();
     failures += run_vpn_relay_splice_tests();
     failures += run_vpn_tunnel_relay_fallback_tests();
     printf("=== mesh_vpn: %d failures ===\n", failures);

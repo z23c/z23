@@ -12,6 +12,7 @@ struct boot_svc_ctx;
 struct connman;
 struct db_mesh_pairing;
 struct net_address;
+struct net_manager;
 struct noise_transport_snapshot;
 struct p2p_node;
 
@@ -51,6 +52,16 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
     struct noise_transport_snapshot *session_out);
 
 void boot_mesh_route_reset(void);
+
+/* Inspect the route for a new STATUS_READ stream using a copy of the
+ * tracker. On success, session_out describes the selected Noise session. */
+bool boot_mesh_route_status(struct net_manager *nm, const uint8_t peer_noise[32],
+                            uint64_t now_ms,
+                            struct noise_transport_snapshot *session_out,
+                            bool *direct_out, const char **reason_out);
+
+/* Run the existing relay candidate lookup with read-only session scoring. */
+bool boot_mesh_relay_candidate_status(const uint8_t peer_noise[32]);
 
 #ifdef ZCL_TESTING
 void boot_mesh_route_test_lookup(const uint8_t master[32], const struct net_address *endpoint, bool ambiguous);

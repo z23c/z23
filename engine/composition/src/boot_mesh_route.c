@@ -9,6 +9,7 @@
 #include "config/boot_zcode_dht_reachability.h"
 #include "config/db_service.h"
 #include "config/mesh_ping.h"
+#include "config/mesh_relay.h"
 #include "gamelink/directlink_route.h"
 #include "models/mesh_pairing.h"
 #include "net/connman.h"
@@ -25,6 +26,19 @@
 #include <string.h>
 
 #define ROUTE_BACKOFF_BASE_MS UINT64_C(1000)
+
+/* The relay picker calls the shared session selector synchronously. Status
+ * can use that picker without its probes advancing production route state. */
+static _Thread_local bool g_inspect_relay_candidate;
+
+bool boot_mesh_relay_candidate_status(const uint8_t peer_noise[32])
+{
+    bool prior = g_inspect_relay_candidate;
+    g_inspect_relay_candidate = true;
+    bool available = mesh_relay_has_relay_peer(peer_noise);
+    g_inspect_relay_candidate = prior;
+    return available;
+}
 
 struct mesh_route_slot {
     bool used;
@@ -416,6 +430,17 @@ enum boot_mesh_session_result boot_mesh_select_onion_session(
     return mesh_select_onion_session(nm, peer_noise, session_out, netbase_onlynet_onion());
 }
 
+static void mesh_session_tracker_init(struct directlink_route_tracker *tracker,
+                                      const uint8_t peer_noise[32])
+{
+    struct directlink_route_config config;
+    directlink_route_config_default(&config);
+    config.compare_transport_rtt = true;
+    /* Selectors run on demand. Idle time is independent of network changes. */
+    config.sleep_jump_ms = 0;
+    directlink_route_tracker_init(tracker, &config, peer_noise);
+}
+
 /* Call only with g_route_lock held. Prefer empty entries, then evict the
  * least recently evaluated peer. OPEN feedback never creates an entry. */
 static struct mesh_session_route *mesh_session_route_locked(
@@ -432,13 +457,8 @@ static struct mesh_session_route *mesh_session_route_locked(
     }
     if (!create)
         return NULL;
-    struct directlink_route_config config;
-    directlink_route_config_default(&config);
-    config.compare_transport_rtt = true;
-    /* Selectors run on demand. Idle time is independent of network changes. */
-    config.sleep_jump_ms = 0;
     *oldest = (struct mesh_session_route){0};
-    directlink_route_tracker_init(&oldest->tracker, &config, peer_noise);
+    mesh_session_tracker_init(&oldest->tracker, peer_noise);
     return oldest;
 }
 
@@ -507,10 +527,23 @@ static struct directlink_route_sample mesh_session_sample(
     return sample;
 }
 
+static void mesh_refresh_session_samples(struct directlink_route_tracker *tracker,
+                                         const struct directlink_route_sample *tcp,
+                                         const struct directlink_route_sample *onion)
+{
+    const enum directlink_transport direct = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+    const struct directlink_route_candidate *candidate = &tracker->candidates[direct];
+    if (!tcp->available && candidate->sample.available &&
+        candidate->consecutive_failures == 0)
+        directlink_route_record_failure(tracker, direct, tcp->observed_at_ms);
+    directlink_route_refresh_sample(tracker, direct, tcp);
+    directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_ONION, onion);
+}
+
 static bool mesh_score_sessions(
     const uint8_t peer_noise[32], const struct noise_transport_snapshot *tcp,
     const struct noise_transport_snapshot *onion, uint64_t now, uint64_t capture_order,
-    enum directlink_transport *selected)
+    struct directlink_route_decision *decision, bool inspect)
 {
     struct directlink_route_sample tcp_sample =
         mesh_session_sample(peer_noise, tcp, MESH_PING_TRANSPORT_DIRECT_TCP, now);
@@ -523,44 +556,48 @@ static bool mesh_score_sessions(
     memcpy(peer.identity, peer_noise, 32);
 
     route_lock();
-    if (capture_order <= g_session_reset_order) {
+    if (!inspect && capture_order <= g_session_reset_order) {
         zcl_mutex_unlock(&g_route_lock);
         return false;
     }
-    struct mesh_session_route *entry = mesh_session_route_locked(peer_noise, true);
-    struct directlink_route_tracker *tracker = &entry->tracker;
+    struct mesh_session_route *entry = mesh_session_route_locked(peer_noise, !inspect);
     struct directlink_route_tracker local_tracker;
+    struct directlink_route_tracker *tracker = &local_tracker;
+    if (!entry)
+        mesh_session_tracker_init(tracker, peer_noise);
+    else if (inspect)
+        local_tracker = entry->tracker;
+    else
+        tracker = &entry->tracker;
     /* A capture already in flight during a tracker update can still route
      * using its own sessions and the current hold and cooldown state. */
-    if (capture_order <= entry->capture_order || now < tracker->last_eval_ms) {
+    bool superseded = !inspect && (capture_order <= entry->capture_order ||
+                                   now < tracker->last_eval_ms);
+    if (superseded) {
         local_tracker = *tracker;
         tracker = &local_tracker;
-        if (now < tracker->last_eval_ms)
-            now = tracker->last_eval_ms;
-        tcp_sample.observed_at_ms = now;
-        onion_sample.observed_at_ms = now;
+    }
+    if (now < tracker->last_eval_ms)
+        now = tracker->last_eval_ms;
+    tcp_sample.observed_at_ms = now;
+    onion_sample.observed_at_ms = now;
+    if (superseded) {
         tracker->candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP].sample = tcp_sample;
         tracker->candidates[DIRECTLINK_TRANSPORT_ONION].sample = onion_sample;
     } else {
-        entry->capture_order = mesh_session_next_order();
-        const struct directlink_route_candidate *candidate =
-            &tracker->candidates[DIRECTLINK_TRANSPORT_DIRECT_TCP];
-        if (!tcp_sample.available && candidate->sample.available &&
-            candidate->consecutive_failures == 0)
-            directlink_route_record_failure(tracker, DIRECTLINK_TRANSPORT_DIRECT_TCP, now);
-        entry->direct = (struct mesh_session_identity){
-            .serial = tcp->connection_serial,
-            .generation = tcp->connection_generation,
-        };
-        directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_DIRECT_TCP, &tcp_sample);
-        directlink_route_refresh_sample(tracker, DIRECTLINK_TRANSPORT_ONION, &onion_sample);
+        if (!inspect) {
+            entry->capture_order = mesh_session_next_order();
+            entry->direct = (struct mesh_session_identity){
+                .serial = tcp->connection_serial,
+                .generation = tcp->connection_generation,
+            };
+        }
+        mesh_refresh_session_samples(tracker, &tcp_sample, &onion_sample);
     }
     /* Only established sessions are candidates. Relay selection belongs to
      * the caller's relay service, which does not provide a target snapshot. */
-    struct directlink_route_decision decision =
-        directlink_route_select(tracker, &policy, &peer, now);
+    *decision = directlink_route_select(tracker, &policy, &peer, now);
     zcl_mutex_unlock(&g_route_lock);
-    *selected = decision.selected;
     return true;
 }
 
@@ -570,14 +607,15 @@ static enum boot_mesh_session_result mesh_select_captured_session(
     struct noise_transport_snapshot *session_out, bool *direct_out,
     bool allow_degraded_tcp)
 {
-    enum directlink_transport selected;
-    if (!mesh_score_sessions(peer_noise, tcp, onion, mesh_session_now_ms(), order, &selected))
+    struct directlink_route_decision decision;
+    if (!mesh_score_sessions(peer_noise, tcp, onion, mesh_session_now_ms(), order,
+                             &decision, g_inspect_relay_candidate))
         return BOOT_MESH_SESSION_UNAVAILABLE;
-    if (selected == DIRECTLINK_TRANSPORT_ONION) {
+    if (decision.selected == DIRECTLINK_TRANSPORT_ONION) {
         *session_out = *onion;
         return BOOT_MESH_SESSION_OK;
     }
-    bool use_tcp = selected == DIRECTLINK_TRANSPORT_DIRECT_TCP ||
+    bool use_tcp = decision.selected == DIRECTLINK_TRANSPORT_DIRECT_TCP ||
                    (allow_degraded_tcp && tcp->established && !onion->established);
     if (!use_tcp)
         return tcp->established || onion->established ? BOOT_MESH_SESSION_UNAVAILABLE
@@ -619,7 +657,7 @@ enum boot_mesh_session_result boot_mesh_select_session(
         return BOOT_MESH_SESSION_NOT_CONNECTED;
 
     /* Also order captures within one clock tick, including missing sessions. */
-    uint64_t order = mesh_session_next_order();
+    uint64_t order = g_inspect_relay_candidate ? 0 : mesh_session_next_order();
     struct noise_transport_snapshot tcp = {0}, onion = {0};
     mesh_select_transport_session(nm, peer_noise, true, &tcp);
     mesh_select_transport_session(nm, peer_noise, false, &onion);
@@ -630,6 +668,37 @@ enum boot_mesh_session_result boot_mesh_select_session(
     if (direct_out)
         *direct_out = false;
     return boot_mesh_select_onion_session(nm, peer_noise, required_cap, session_out);
+}
+
+bool boot_mesh_route_status(struct net_manager *nm, const uint8_t peer_noise[32],
+                            uint64_t now_ms,
+                            struct noise_transport_snapshot *session_out,
+                            bool *direct_out, const char **reason_out)
+{
+    *direct_out = false;
+    *reason_out = "no_session";
+    if (!nm)
+        return false;
+    if (!boot_mesh_new_session_admitted(peer_noise, MESH_PAIRING_CAP_STATUS_READ)) {
+        *reason_out = "admission_refused";
+        return false;
+    }
+    struct noise_transport_snapshot tcp = {0}, onion = {0};
+    mesh_select_transport_session(nm, peer_noise, false, &onion);
+    if (!netbase_onlynet_onion())
+        mesh_select_transport_session(nm, peer_noise, true, &tcp);
+    if (netbase_onlynet_onion()) {
+        *reason_out = directlink_route_reason_label(DIRECTLINK_ROUTE_POLICY_ONION_ONLY);
+        *session_out = onion;
+        return onion.established;
+    }
+    struct directlink_route_decision decision;
+    (void)mesh_score_sessions(peer_noise, &tcp, &onion, now_ms, 0, &decision, true);
+    *reason_out = directlink_route_reason_label(decision.reason);
+    *direct_out = decision.selected == DIRECTLINK_TRANSPORT_DIRECT_TCP;
+    *session_out = *direct_out ? tcp : onion;
+    return (*direct_out || decision.selected == DIRECTLINK_TRANSPORT_ONION) &&
+           session_out->established;
 }
 
 void boot_mesh_record_session_open(const struct noise_transport_snapshot *session,

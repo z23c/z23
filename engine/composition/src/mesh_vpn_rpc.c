@@ -44,6 +44,59 @@ static void vpn_push_ux_hints(struct json_value *out,
     json_push_kv_str(out, "dns_split_hint", dns_hint);
 }
 
+static void vpn_push_startup_status(struct json_value *out,
+                                    const struct mesh_vpn_status *st)
+{
+    static const char *const components[] = {
+        [MESH_VPN_STARTUP_NONE] = "none",
+        [MESH_VPN_STARTUP_SOCKS5] = "socks5",
+        [MESH_VPN_STARTUP_DNS] = "dns",
+        [MESH_VPN_STARTUP_TUN] = "tun",
+    };
+    json_push_kv_str(out, "startup_failed_component", components[st->startup_failed_component]);
+    json_push_kv_str(out, "startup_error", st->startup_error);
+    json_push_kv_bool(out, "retry_pending", st->retry_pending);
+    json_push_kv_int(out, "retry_attempts", st->retry_attempts);
+    json_push_kv_int(out, "next_retry_ms", (int64_t)st->next_retry_ms);
+}
+
+static bool vpn_push_peer_status(struct json_value *peers,
+                                 const struct mesh_overlay_entry *entry,
+                                 uint16_t mtu)
+{
+    struct mesh_vpn_peer_status status;
+    mesh_vpn_get_peer_status(entry->noise_pubkey, &status);
+    char pid_hex[65], v4[16], v6[40];
+    zcl_hex_encode(entry->pairing_id, 32, pid_hex);
+    (void)mesh_overlay_format_ipv4(entry->ip.ipv4, v4, sizeof(v4));
+    (void)mesh_overlay_format_ipv6(entry->ip.ipv6, v6, sizeof(v6));
+    struct json_value row, rtt, relay_peer;
+    json_init(&row);
+    json_init(&rtt);
+    json_init(&relay_peer);
+    json_set_object(&row);
+    json_set_null(&rtt);
+    json_set_null(&relay_peer);
+    if (strcmp(status.rtt_state, "unknown") != 0)
+        json_set_int(&rtt, (int64_t)status.rtt_us);
+    json_push_kv_str(&row, "pairing_id", pid_hex);
+    json_push_kv_str(&row, "alias", entry->alias);
+    json_push_kv_str(&row, "ipv4", v4);
+    json_push_kv_str(&row, "ipv6", v6);
+    json_push_kv_bool(&row, "connected", status.connected);
+    json_push_kv_str(&row, "transport", status.transport);
+    json_push_kv_int(&row, "mtu", mtu);
+    json_push_kv_str(&row, "route_reason", status.route_reason);
+    json_push_kv(&row, "rtt_us", &rtt);
+    json_push_kv_bool(&row, "rtt_fresh", strcmp(status.rtt_state, "fresh") == 0);
+    json_push_kv_str(&row, "rtt_state", status.rtt_state);
+    json_push_kv_bool(&row, "relay_candidate", status.relay_candidate);
+    json_push_kv(&row, "relay_peer", &relay_peer);
+    json_push_back(peers, &row);
+    json_free(&row);
+    return status.connected;
+}
+
 static void vpn_push_status_json(struct json_value *out,
                                  const struct mesh_vpn_status *st,
                                  const struct mesh_overlay_table *table)
@@ -71,6 +124,7 @@ static void vpn_push_status_json(struct json_value *out,
     json_push_kv_int(out, "dns_port", (int64_t)st->dns.bound_port);
     json_push_kv_bool(out, "names_load_ok", st->names_load_ok);
     json_push_kv_str(out, "names_load_error", st->names_load_error);
+    vpn_push_startup_status(out, st);
     vpn_push_ux_hints(out, st);
     json_push_kv_int(out, "dns_queries", (int64_t)st->dns.queries_total);
     json_push_kv_int(out, "dns_answered", (int64_t)st->dns.answered_total);
@@ -151,30 +205,9 @@ static void vpn_push_status_json(struct json_value *out,
     if (table) {
         uint16_t effective_mtu =
             st->tun.mtu ? st->tun.mtu : (uint16_t)MESH_OVERLAY_MTU;
-        for (size_t i = 0; i < table->count; i++) {
-            const struct mesh_overlay_entry *e = &table->entries[i];
-            char pid_hex[65], pv4[16], pv6[40];
-            zcl_hex_encode(e->pairing_id, 32, pid_hex);
-            (void)mesh_overlay_format_ipv4(e->ip.ipv4, pv4, sizeof(pv4));
-            (void)mesh_overlay_format_ipv6(e->ip.ipv6, pv6, sizeof(pv6));
-            bool connected = false;
-            const char *transport =
-                mesh_vpn_peer_transport(e->noise_pubkey, &connected);
-            if (connected)
-                peers_connected++;
-            struct json_value row;
-            json_init(&row);
-            json_set_object(&row);
-            json_push_kv_str(&row, "pairing_id", pid_hex);
-            json_push_kv_str(&row, "alias", e->alias);
-            json_push_kv_str(&row, "ipv4", pv4);
-            json_push_kv_str(&row, "ipv6", pv6);
-            json_push_kv_bool(&row, "connected", connected);
-            json_push_kv_str(&row, "transport", transport);
-            json_push_kv_int(&row, "mtu", (int64_t)effective_mtu);
-            json_push_back(&peers, &row);
-            json_free(&row);
-        }
+        for (size_t i = 0; i < table->count; i++)
+            peers_connected += vpn_push_peer_status(&peers, &table->entries[i],
+                                                    effective_mtu);
     }
     json_push_kv_int(out, "peers_total", (int64_t)peers_total);
     json_push_kv_int(out, "peers_connected", (int64_t)peers_connected);
@@ -285,14 +318,16 @@ static bool rpc_mesh_vpn_up(const struct json_value *params, bool help,
     const struct json_value *tval = in ? json_get(in, "tun") : NULL;
     bool want_tun = (tval && tval->type == JSON_BOOL && json_get_bool(tval));
     const char *ifname = boot_rpc_input_str(in, "ifname");
-    bool ok = mesh_vpn_up_ex(port, dns_port, want_tun, ifname, NULL);
     struct mesh_vpn_status st;
     struct mesh_overlay_table table;
-    mesh_vpn_status_with_table(&st, &table);
+    (void)mesh_vpn_load_overlay_table(&table);
+    bool ok = mesh_vpn_up_ex(port, dns_port, want_tun, ifname, &st);
     json_set_object(result);
     json_push_kv_bool(result, "ok", ok);
     if (!ok)
-        json_push_kv_str(result, "refusal", "vpn_bind_failed");
+        json_push_kv_str(result, "refusal",
+                         st.startup_failed_component == MESH_VPN_STARTUP_TUN
+                             ? "vpn_tun_failed" : "vpn_bind_failed");
     vpn_push_status_json(result, &st, &table);
     return true;
 }

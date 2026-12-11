@@ -23,6 +23,13 @@ struct rpc_table;
 
 #define MESH_VPN_NAMES_FILE "mesh_names"
 
+enum mesh_vpn_startup_component {
+    MESH_VPN_STARTUP_NONE,
+    MESH_VPN_STARTUP_SOCKS5,
+    MESH_VPN_STARTUP_DNS,
+    MESH_VPN_STARTUP_TUN,
+};
+
 struct mesh_vpn_status {
     bool has_local_ip;
     struct mesh_overlay_ip local_ip;
@@ -30,6 +37,11 @@ struct mesh_vpn_status {
     struct mesh_dns_stats dns;
     bool names_load_ok;
     char names_load_error[ZCL_RESULT_MSG_MAX];
+    enum mesh_vpn_startup_component startup_failed_component;
+    char startup_error[MESH_TUN_REASON_MAX];
+    bool retry_pending;
+    unsigned retry_attempts;
+    uint64_t next_retry_ms; /* remaining delay, zero when no retry is scheduled */
     struct mesh_tun_stats tun;
     struct mesh_relay_stats relay;
     struct mesh_distcc_ipc_stats distcc;
@@ -50,14 +62,16 @@ bool mesh_vpn_load_overlay_table(struct mesh_overlay_table *out);
 /* Start loopback SOCKS5 overlay proxy on 127.0.0.1:<socks5_port> (0=auto),
  * loopback MagicDNS UDP responder on 127.0.0.1:<dns_port> (0=auto), and
  * optionally open Linux /dev/net/tun if want_tun is true (degrading
- * gracefully to socks5_only when unprivileged). */
+ * gracefully to socks5_only when unprivileged). Temporary startup failures
+ * are retried by the supervisor. An ifname that does not fit in
+ * MESH_TUN_IFNAME_MAX bytes including the terminator is rejected immediately. */
 bool mesh_vpn_up_ex(uint16_t socks5_port, uint16_t dns_port, bool want_tun,
                     const char *ifname_opt, struct mesh_vpn_status *out);
 
 bool mesh_vpn_up(uint16_t socks5_port, bool want_tun, const char *ifname_opt,
                  struct mesh_vpn_status *out);
 
-/* Stop loopback SOCKS5 overlay proxy and close any open TUN device. */
+/* Cancel startup retries, stop both listeners and close any open TUN device. */
 void mesh_vpn_down(struct mesh_vpn_status *out);
 
 /* Snapshot current local overlay IP, SOCKS5 state, TUN state, and stats. */
@@ -67,8 +81,19 @@ void mesh_vpn_status(struct mesh_vpn_status *out);
 void mesh_vpn_status_with_table(struct mesh_vpn_status *out,
                                 struct mesh_overlay_table *table);
 
-/* Read-only transport classification for one paired Noise static identity:
- * "direct", "tor", or "offline". Never dials or mutates session state. */
+struct mesh_vpn_peer_status {
+    const char *transport;
+    const char *route_reason;
+    const char *rtt_state;
+    uint64_t rtt_us;
+    bool connected; /* established peer session */
+    bool relay_candidate;
+};
+
+void mesh_vpn_get_peer_status(const uint8_t peer_noise[32],
+                              struct mesh_vpn_peer_status *out);
+
+/* Transport classification for one paired Noise static identity. */
 const char *mesh_vpn_peer_transport(const uint8_t peer_noise[32],
                                     bool *connected_out);
 
@@ -95,5 +120,19 @@ const char *mesh_vpn_alias_for_hex(const struct mesh_overlay_table *table,
 /* Register node RPCs: mesh_ping, mesh_vpn_up, mesh_vpn_down, mesh_vpn_status,
  * mesh_vpn_name. */
 void mesh_vpn_register_rpc(struct rpc_table *table);
+
+#ifdef ZCL_TESTING
+typedef enum mesh_tun_mode (*mesh_vpn_test_tun_start_fn)(
+    const char *ifname, const struct mesh_overlay_ip *local_ip,
+    char *reason, size_t reason_cap);
+void mesh_vpn_test_tun_start(mesh_vpn_test_tun_start_fn start);
+#ifdef __linux__
+/* Install before attaching the test reader. Clear after joining it. */
+void mesh_vpn_test_tun_shutdown_hooks(void (*before_table_load)(void),
+                                      void (*before_close)(void));
+#endif
+void mesh_vpn_test_time_ms(uint64_t now);
+void mesh_vpn_test_tick(void);
+#endif
 
 #endif /* ZCL_CONFIG_MESH_VPN_H */

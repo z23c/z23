@@ -867,6 +867,7 @@ AGENT_IMPACT_RULE("engine/composition/src/boot_mesh_status.c|engine/composition/
 AGENT_IMPACT_RULE("tests/harness/src/test_mesh_status_begin.c", "mesh_status_begin make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/mesh_status_owner_cases.c|tests/harness/src/test_mesh_machines.c", "mesh_machines make_lint_gates")
 AGENT_IMPACT_RULE("engine/composition/src/boot_mesh_route.c|engine/composition/include/config/boot_mesh_route.h|engine/composition/src/boot_zcode_dht_reachability.c|engine/composition/include/config/boot_zcode_dht_reachability.h|tests/harness/src/test_mesh_route.c", "mesh_route mesh_status_wire connman_addnode_fallback make_lint_gates")
+AGENT_IMPACT_RULE("engine/composition/src/boot_mesh_route.c|engine/composition/include/config/boot_mesh_route.h", "mesh_vpn directlink_route")
 AGENT_IMPACT_RULE("engine/composition/src/boot_mesh_pairing.c|engine/composition/src/boot_mesh_pairing_rpc.c|engine/composition/include/config/boot_mesh_pairing.h|engine/composition/src/boot_frontend_services.c|tests/harness/src/test_mesh_pairing.c|tests/harness/src/test_mesh_pairing_rerun.c|engine/services/src/mesh_pairing_service.c|engine/models/src/mesh_pairing.c", "mesh_pairing mesh_pairing_list mesh_status_wire command_registry_catalog native_api_contract make_lint_gates")
 /* Fleet view (ops mesh machines): pure projection + bounded live fan-out
  * over the status lane, plus the method-scoped RPC watchdog extension that
