@@ -944,7 +944,7 @@ static bool z_sendmany_finish_tx(struct wallet_rpc_context *ctx,
      * to disk BEFORE broadcast — abort the send on flush failure so we never
      * relay a tx whose RAM-only change key isn't durable (see rpc_sendtoaddress). */
     if (ctx->wallet_db) {
-        struct zcl_result fr = wallet_sqlite_flush_r(ctx->wallet_db, ctx->wallet);
+        struct zcl_result fr = wallet_flush_from_context(ctx);
         if (!fr.ok) {
             transaction_free(&wtx->tx);
             json_set_str(result, "Cannot persist change key before broadcast — send aborted");

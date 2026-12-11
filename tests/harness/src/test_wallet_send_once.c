@@ -25,18 +25,24 @@
 #include "controllers/wallet_shielded_controller.h"
 #include "core/uint256.h"
 #include "core/utiltime.h"
+#include "jobs/reducer_frontier.h"
 #include "json/json.h"
 #include "keys/key.h"
 #include "keys/pubkey.h"
 #include "kernel/command_registry.h"
 #include "models/database.h"
 #include "models/wallet_send_once.h"
+#include "models/wallet_tx.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
 #include "script/sighashtype.h"
 #include "script/standard.h"
+#include "services/wallet_private_relay.h"
+#include "storage/coins_kv.h"
+#include "storage/progress_store.h"
 #include "util/safe_alloc.h"
 #include "validation/main_state.h"
+#include "validation/chainstate.h"
 #include "validation/sighash.h"
 #include "validation/txmempool.h"
 #include "wallet/wallet.h"
@@ -1325,6 +1331,196 @@ static int case_durable_batch(void)
     return failures;
 }
 
+static bool open_send_batch(struct node_db *ndb, void *coin)
+{
+    if (!node_db_begin(ndb))
+        return false;
+    ndb->sync_in_batch = true;
+    return db_wallet_utxo_save(ndb, coin);
+}
+
+static int reject_send_commit(void *opaque)
+{
+    int *attempt = opaque;
+    *attempt = db_service_is_worker_thread(app_runtime_db_service()) ? 1 : 0;
+    return 1;
+}
+
+static bool reload_change(const char *path, const struct transaction *tx)
+{
+    struct tx_destination change;
+    if (tx->num_vout != 2 ||
+        !script_extract_destination(&tx->vout[1].script_pub_key, &change) ||
+        change.type != DEST_KEY_ID ||
+        !memcmp(change.id.key.id.data, g_rf->kid.id.data, 20))
+        return false;
+    sqlite3 *db = NULL;
+    struct wallet_sqlite ws = {0};
+    struct wallet *w = zcl_calloc(1, sizeof(*w), "wso_reload");
+    if (!w)
+        return false;
+    wallet_init(w);
+    bool ok = sqlite3_open(path, &db) == SQLITE_OK &&
+              wallet_sqlite_open_r(&ws, db).ok;
+    if (ok) {
+        ok = wallet_sqlite_read_keys_r(&ws, w).ok &&
+             wallet_sqlite_read_keypool_r(&ws, w).ok &&
+             keystore_have_key(&w->keystore, &change.id.key) && w->key_pool_size == 0;
+        wallet_sqlite_close(&ws);
+    }
+    sqlite3_close(db);
+    wallet_free(w);
+    free(w);
+    return ok;
+}
+
+/* Give the isolated spend guard a consistent applied frontier and fund
+ * the same outpoint in both the admission cache and the wallet model. */
+static bool fund_transparent_send(struct real_fix *rf, struct block_index *tip,
+                                  struct db_wallet_utxo *coin, struct json_value *params)
+{
+    struct wallet_tx funding;
+    sqlite3 *progress = progress_store_db();
+    if (!coins_kv_ensure_schema(progress) ||
+        sqlite3_exec(progress, "BEGIN", NULL, NULL, NULL) != SQLITE_OK ||
+        !coins_kv_set_applied_height_in_tx(progress, reducer_frontier_provable_tip_cached() + 1) ||
+        sqlite3_exec(progress, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    if (!active_chain_install_tip_slot(&rf->ms.chain_active, tip) ||
+        !rf_make_tx(rf, &funding))
+        return false;
+    *coin = (struct db_wallet_utxo){
+        .value = RF_UTXO_VALUE, .height = 1,
+        .script = rf->spk.data, .script_len = rf->spk.size,
+    };
+    memcpy(coin->txid, funding.tx.vin[0].prevout.hash.data, sizeof(coin->txid));
+    transaction_free(&funding.tx);
+    memcpy(coin->address_hash, rf->kid.id.data, sizeof(coin->address_hash));
+    struct tx_destination dest = { .type = DEST_KEY_ID, .id.key = rf->kid };
+    char addr[128], body[384];
+    if (!wallet_encode_destination(&dest, addr, sizeof(addr)) ||
+        !keystore_add_key(&g_wallet->keystore, &rf->key) ||
+        !wallet_top_up_key_pool(g_wallet, 2) ||
+        !wallet_flush_from_context(wallet_rpc_context_current()).ok ||
+        !db_wallet_utxo_save(g_ndb, coin))
+        return false;
+    wallet_key_pool_mark_persisted_through(g_wallet,
+        wallet_key_pool_generation_ceiling(g_wallet));
+    snprintf(body, sizeof(body),
+             "[\"%s\",[{\"address\":\"%s\",\"amount\":1}]]", addr, addr);
+    return json_read(params, body, strlen(body));
+}
+
+enum send_service { SEND_WORKER, SEND_PENDING, SEND_NULL, SEND_STOPPED };
+
+static bool send_batch_pending(struct db_service *svc, struct fixture *fx,
+                               struct db_wallet_utxo *coin)
+{
+    return db_service_run_write(svc, open_send_batch, coin) &&
+           fx->ndb.sync_in_batch && !sqlite3_get_autocommit(fx->ndb.db);
+}
+
+static int check_rejected_send(struct fixture *fx, struct json_value *params, bool worker)
+{
+    int failures = 0;
+    struct json_value result = {0};
+    struct wpr_status relay;
+    wpr_status_snapshot(wpr_global(), &relay);
+    size_t before = relay.num_entries;
+    int attempt = -1;
+    sqlite3_commit_hook(fx->ndb.db, reject_send_commit, &attempt);
+    bool sent = rpc_z_sendmany_checkpoint(params, false, &result);
+    sqlite3_commit_hook(fx->ndb.db, NULL, NULL);
+    wpr_status_snapshot(wpr_global(), &relay);
+    WSO_CHECK("commit refusal aborts before admission and relay",
+              !sent && json_get_str(&result) &&
+              strstr(json_get_str(&result), "Cannot persist change key") &&
+              tx_mempool_size(&g_rf->pool) == 0 && g_wallet->num_wallet_tx == 0 &&
+              relay.num_entries == before);
+    WSO_CHECK("commit was attempted on the expected thread", attempt == worker);
+    WSO_CHECK("rejected commit leaves no open batch",
+              !fx->ndb.sync_in_batch && sqlite3_get_autocommit(fx->ndb.db));
+    json_free(&result);
+    return failures;
+}
+
+static int check_transparent_sends(struct db_service *svc, struct fixture *fx,
+                                   struct db_wallet_utxo *coin, struct json_value *params,
+                                   enum send_service mode)
+{
+    bool worker = mode == SEND_WORKER || mode == SEND_PENDING;
+    if (mode == SEND_PENDING && !send_batch_pending(svc, fx, coin))
+        return 1;
+    int failures = check_rejected_send(fx, params, worker);
+    struct json_value result = {0};
+    bool ready = !worker || send_batch_pending(svc, fx, coin);
+    WSO_CHECK("worker sync batch open before retry when applicable", ready);
+    bool sent = ready && rpc_z_sendmany_checkpoint(params, false, &result);
+    WSO_CHECK("transparent send commits before admission",
+              sent && !fx->ndb.sync_in_batch && sqlite3_get_autocommit(fx->ndb.db) &&
+              tx_mempool_size(&g_rf->pool) == 1 && g_wallet->num_wallet_tx == 1);
+    if (sent && g_wallet->num_wallet_tx == 1) {
+        const struct transaction *tx = &g_wallet->map_wallet[0].tx;
+        WSO_CHECK("independent reload retains change and retires the used pool keys",
+                  reload_change(fx->path, tx));
+        WSO_CHECK("successful send recorded for relay",
+                  wpr_entry_state(wpr_global(), &tx->hash, NULL, NULL));
+        wpr_forget(wpr_global(), &tx->hash);
+    }
+    json_free(&result);
+    return failures;
+}
+
+/* Exercise the unkeyed transparent RPC, including its pre-admission flush. */
+static int case_transparent_batch(enum send_service mode)
+{
+    int failures = 0;
+    struct fixture fx;
+    struct real_fix *rf = &g_rfix;
+    struct block_index tip = { .nHeight = 500000 };
+    struct json_value params = {0};
+    struct db_service svc;
+    struct app_runtime_context rt = { .db_service = mode == SEND_NULL ? NULL : &svc };
+    reset_counters();
+    if (!fx_open(&fx, "transparent", true))
+        return 1;
+    if (!rf_open(rf, &fx)) {
+        fx_close(&fx, true);
+        return 1;
+    }
+    struct db_wallet_utxo coin;
+    if (progress_store_db() || !progress_store_open(fx.dir)) {
+        rf_close(rf);
+        fx_close(&fx, true);
+        return 1;
+    }
+    if (!fund_transparent_send(rf, &tip, &coin, &params)) {
+        failures++;
+        goto done;
+    }
+    db_service_init(&svc);
+    app_runtime_set_current(&rt);
+    WSO_CHECK("an unstarted service permits an inline wallet flush",
+              wallet_flush_from_context(wallet_rpc_context_current()).ok);
+    if (mode != SEND_NULL &&
+        (!db_service_attach(&svc, &fx.ndb) || !db_service_start_test_worker(&svc))) {
+        failures++;
+    } else {
+        if (mode == SEND_STOPPED)
+            db_service_stop(&svc);
+        failures += check_transparent_sends(&svc, &fx, &coin, &params, mode);
+        if (db_service_is_started(&svc))
+            db_service_stop(&svc);
+    }
+    app_runtime_set_current(NULL);
+done:
+    progress_store_close();
+    json_free(&params);
+    rf_close(rf);
+    fx_close(&fx, true);
+    return failures;
+}
+
 static int case_unreadable_record(void)
 {
     int failures = 0;
@@ -1797,6 +1993,10 @@ int test_wallet_send_once(void)
     failures += case_fee_after_commit();
     failures += case_old_node();
     failures += case_durable_batch();
+    failures += case_transparent_batch(SEND_WORKER);
+    failures += case_transparent_batch(SEND_PENDING);
+    failures += case_transparent_batch(SEND_NULL);
+    failures += case_transparent_batch(SEND_STOPPED);
     failures += case_unreadable_record();
     failures += case_one_transaction_per_key();
     failures += case_record_privacy();
