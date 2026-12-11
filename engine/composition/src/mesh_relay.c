@@ -45,8 +45,8 @@ struct relay_splice_slot {
     enum mesh_stream_refusal close_reason;
     int64_t drain_deadline_ms;
     uint32_t gen;
-    uint8_t a_pub[32];
-    uint8_t b_pub[32];
+    struct relay_grants grants;
+    struct mesh_stream *leg_a, *leg_b;
     struct mesh_receive_ring a_to_b, b_to_a;
     struct mesh_receive_ring a_drain, b_drain;
     struct mesh_receive_credit credit_a, credit_b;
@@ -56,12 +56,11 @@ struct relay_splice_slot {
 struct relay_dial_job {
     size_t idx;
     uint32_t gen;
-    uint8_t a_pub[32];
-    uint8_t b_pub[32];
+    struct relay_grants grants;
 };
 
 struct relay_tick_plan {
-    uint8_t chunk[MESH_RELAY_DATA_MAX];
+    uint8_t *chunk;
     size_t send_n;
     bool should_close;
     bool graceful;
@@ -74,7 +73,7 @@ static struct boot_svc_ctx *g_relay_svc;
 static bool g_relay_registered;
 static struct relay_splice_slot g_splices[MESH_RELAY_MAX_SESSIONS];
 static struct mesh_relay_stats g_stats;
-static uint32_t g_next_gen = 1u;
+static uint32_t g_splice_gen[MESH_RELAY_MAX_SESSIONS];
 static bool g_need_tick;
 
 #ifdef ZCL_TESTING
@@ -119,29 +118,18 @@ static void relay_record_refused(void)
 
 void *relay_make_tag(enum relay_role role, size_t idx, uint32_t gen)
 {
-    uint32_t tag = ((gen & 0xfffffu) << 12) | (((uint32_t)idx & 0xffu) << 4) |
-                   ((uint32_t)role & 0xfu);
-    return (void *)(uintptr_t)tag;
+    uintptr_t tag = ((uintptr_t)gen << 8) | (idx << 4) | (uintptr_t)role;
+    return (void *)tag;
 }
 
 enum relay_role relay_parse_tag(void *ptr, size_t *idx_out, uint32_t *gen_out)
 {
-    uint32_t tag = (uint32_t)(uintptr_t)ptr;
+    uintptr_t tag = (uintptr_t)ptr;
     if (idx_out)
-        *idx_out = (size_t)((tag >> 4) & 0xffu);
+        *idx_out = (size_t)((tag >> 4) & 0xfu);
     if (gen_out)
-        *gen_out = (tag >> 12) & 0xfffffu;
+        *gen_out = (uint32_t)(tag >> 8);
     return (enum relay_role)(tag & 0xfu);
-}
-
-static uint32_t relay_alloc_gen_locked(void)
-{
-    uint32_t g = g_next_gen++ & 0xfffffu;
-    if (g == 0) {
-        g = 1u;
-        g_next_gen = 2u;
-    }
-    return g;
 }
 
 bool relay_local_pubkey(uint8_t out[32])
@@ -164,24 +152,105 @@ bool relay_local_pubkey(uint8_t out[32])
     return true;
 }
 
-bool relay_peer_has_tunnel_cap(const uint8_t peer_pub[32])
+static const struct mesh_stream_service relay_service;
+
+/* Keep the OPEN grant even after a clean FIN. The stream cache checks the
+ * original id, generation, capability, clock and both SQLite write paths. */
+bool relay_pin_grant(struct stream_data_authority *grant,
+                     const uint8_t peer[32], bool outbound)
 {
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open)
+    struct mesh_stream hop = {.local_initiator = outbound};
+    memcpy(hop.peer_static, peer, sizeof(hop.peer_static));
+    struct db_mesh_pairing row;
+    if (!mesh_stream_feature_pairing(&hop, &relay_service,
+                                     (int64_t)platform_time_wall_time_t(), &row))
         return false;
-    int64_t now = (int64_t)platform_time_wall_time_t();
-    return db_mesh_pairing_noise_allows(ndb, peer_pub, now,
-                                        MESH_PAIRING_CAP_TUNNEL);
+    mesh_stream_record_feature(&hop, &row, false);
+    mesh_stream_build_data_authority(&hop, &relay_service, grant);
+    grant->ended = NULL; /* Only used for pairing checks, never for I/O. */
+    return true;
 }
 
-bool relay_peer_is_paired(const uint8_t peer_pub[32])
+/* Plain relay authorization may see several live rows for one Noise key.
+ * Pin an eligible row in the model's stable order. The DELIVER hop keeps
+ * its unique-TUNNEL requirement. Extended windows use the stream lookup. */
+static bool relay_select_tunnel(struct node_db *ndb, const uint8_t peer[32],
+                                struct stream_data_authority *hop, bool require_unique)
 {
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open)
+    struct db_mesh_pairing rows[MESH_OVERLAY_TABLE_MAX + 1];
+    int count = db_mesh_pairing_list_after_checked(ndb, rows, MESH_OVERLAY_TABLE_MAX + 1, 0);
+    if (count < 0 || count > MESH_OVERLAY_TABLE_MAX)
         return false;
     int64_t now = (int64_t)platform_time_wall_time_t();
-    return db_mesh_pairing_noise_allows(ndb, peer_pub, now,
-                                        MESH_PAIRING_CAP_STATUS_READ);
+    const struct db_mesh_pairing *tunnel = NULL;
+    int live = 0;
+    for (int i = 0; i < count; i++) {
+        const struct db_mesh_pairing *row = &rows[i];
+        if (memcmp(peer, row->peer_noise_pubkey, 32) || row->revoked_at || row->expires_at <= now)
+            continue;
+        live++;
+        if (!mesh_pairing_allows(row, MESH_PAIRING_CAP_TUNNEL, now))
+            continue;
+        if (tunnel && require_unique)
+            return false;
+        if (!tunnel)
+            tunnel = row;
+    }
+    if (live < 2 || !tunnel)
+        return false;
+    /* No stream feature service for this pin. Recheck by exact row id. */
+    *hop = (struct stream_data_authority){.db = ndb->db,
+        .feature_pairing_generation = tunnel->revocation_generation};
+    memcpy(hop->peer_static, peer, 32);
+    memcpy(hop->feature_pairing_id, tunnel->pairing_id, sizeof(hop->feature_pairing_id));
+    return true;
+}
+
+/* The primary lookup sees committed state only outside a transaction.
+ * Fail closed on a pinned snapshot, including an active read cursor. */
+static bool relay_plain_tunnel(struct stream_data_authority *hop, const uint8_t *peer,
+                               bool require_unique)
+{
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open || !ndb->db)
+        return false;
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    uint64_t epoch = mesh_pairing_mutation_epoch();
+    bool ok = epoch && sqlite3_get_autocommit(ndb->db) &&
+              sqlite3_txn_state(ndb->db, "main") == SQLITE_TXN_NONE;
+    if (ok && peer) {
+        ok = relay_select_tunnel(ndb, peer, hop, require_unique);
+    } else if (ok) {
+        struct db_mesh_pairing row;
+        ok = ndb->db == hop->db && db_mesh_pairing_find(ndb, hop->feature_pairing_id, &row) &&
+             row.revocation_generation == hop->feature_pairing_generation &&
+             memcmp(row.peer_noise_pubkey, hop->peer_static, 32) == 0 &&
+             mesh_pairing_allows(&row, MESH_PAIRING_CAP_TUNNEL, (int64_t)platform_time_wall_time_t());
+    }
+    ok = ok && epoch == mesh_pairing_mutation_epoch();
+    sqlite3_mutex_leave(lock);
+    return ok;
+}
+
+bool relay_pin_plain_tunnel(struct stream_data_authority *grant,
+                            const uint8_t peer[32], bool require_unique)
+{
+    return relay_plain_tunnel(grant, peer, require_unique);
+}
+
+bool relay_grant_current(struct stream_data_authority *grant)
+{
+    return grant->service ? mesh_stream_data_pairing_current(grant)
+                          : relay_plain_tunnel(grant, NULL, false);
+}
+
+static bool relay_grants_current(struct relay_grants *grants)
+{
+    uint64_t epoch = mesh_pairing_mutation_epoch();
+    return epoch && grants && relay_grant_current(&grants->hop) &&
+           (!grants->other.db || relay_grant_current(&grants->other)) &&
+           epoch == mesh_pairing_mutation_epoch();
 }
 
 bool relay_pick_relay_peer(const uint8_t target_pub[32], uint8_t relay_out[32])
@@ -265,7 +334,7 @@ static struct relay_splice_slot *relay_find_splice_locked(size_t idx,
 static size_t relay_find_free_splice_locked(void)
 {
     for (size_t i = 0; i < MESH_RELAY_MAX_SESSIONS; i++) {
-        if (g_splices[i].state == SPLICE_FREE)
+        if (g_splices[i].state == SPLICE_FREE && g_splice_gen[i] < RELAY_GEN_MAX)
             return i;
     }
     return MESH_RELAY_MAX_SESSIONS;
@@ -303,8 +372,9 @@ enum mesh_stream_refusal relay_open_stream(
 
 static enum mesh_stream_refusal relay_validate_splice_open(
     const struct mesh_stream *st, const uint8_t *payload, size_t len,
-    uint8_t target_pub[32])
+    struct relay_grants *grants)
 {
+    uint8_t target_pub[32];
     if (mesh_relay_decode_open(payload, len, target_pub) != MESH_RELAY_OK ||
         mesh_relay_check_pair(st->peer_static, target_pub) != MESH_RELAY_OK ||
         st->recv_credit > MESH_RELAY_BUF_CAP)
@@ -317,7 +387,11 @@ static enum mesh_stream_refusal relay_validate_splice_open(
     /* Outbound target B must be actively paired with this relay (STATUS_READ
      * covers asymmetric pair-join rows); B enforces MESH_PAIRING_CAP_TUNNEL
      * inbound on both this relay and origin A. */
-    if (!relay_peer_is_paired(target_pub))
+    if (!relay_pin_grant(&grants->hop, st->peer_static, false) &&
+        (st->negotiated_features ||
+         !relay_pin_plain_tunnel(&grants->hop, st->peer_static, false)))
+        return MESH_STREAM_REFUSED_PEER_UNPAIRED;
+    if (!relay_pin_grant(&grants->other, target_pub, true))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     return MESH_STREAM_OK;
 }
@@ -326,9 +400,9 @@ static enum mesh_stream_refusal relay_accept_splice(struct mesh_stream *st,
                                                     const uint8_t *payload,
                                                     size_t len)
 {
-    uint8_t target_pub[32];
+    struct relay_grants grants;
     enum mesh_stream_refusal vr =
-        relay_validate_splice_open(st, payload, len, target_pub);
+        relay_validate_splice_open(st, payload, len, &grants);
     if (vr != MESH_STREAM_OK) {
         relay_record_refused();
         return vr;
@@ -347,7 +421,7 @@ static enum mesh_stream_refusal relay_accept_splice(struct mesh_stream *st,
     if (!mesh_receive_ring_reserve(&s->a_to_b, st->peer_static,
                                    MESH_BUFFER_TIER_PAIRED, st->recv_credit,
                                    st->recv_credit) ||
-        !mesh_receive_ring_reserve(&s->b_to_a, target_pub,
+        !mesh_receive_ring_reserve(&s->b_to_a, grants.other.peer_static,
                                    MESH_BUFFER_TIER_PAIRED, MESH_RELAY_WINDOW,
                                    MESH_RELAY_WINDOW)) {
         mesh_receive_ring_clear(&s->a_to_b);
@@ -358,9 +432,9 @@ static enum mesh_stream_refusal relay_accept_splice(struct mesh_stream *st,
     }
     s->state = SPLICE_DIALING_B;
     s->a_live = true;
-    s->gen = relay_alloc_gen_locked();
-    memcpy(s->a_pub, st->peer_static, 32);
-    memcpy(s->b_pub, target_pub, 32);
+    s->gen = ++g_splice_gen[idx];
+    s->grants = grants;
+    s->leg_a = st;
     s->credit_a.target = st->recv_credit;
     s->credit_b.target = MESH_RELAY_WINDOW;
     g_stats.sessions_opened++;
@@ -401,7 +475,11 @@ static void relay_splice_on_data(struct mesh_stream *st, enum relay_role role,
         struct mesh_receive_ring *dst =
             role == RELAY_ROLE_SPLICE_A ? &s->a_to_b : &s->b_to_a;
         if (mesh_receive_ring_append(dst, payload, len)) {
-            relay_mark_need_tick_locked();
+            const struct mesh_stream *out =
+                role == RELAY_ROLE_SPLICE_A ? s->leg_b : s->leg_a;
+            /* A stalled destination already has a one-shot WINDOW wake. */
+            if (!out || !out->credit_wake_min)
+                relay_mark_need_tick_locked();
         } else {
             overflow = true;
             s->closing = true;
@@ -413,25 +491,71 @@ static void relay_splice_on_data(struct mesh_stream *st, enum relay_role role,
         mesh_stream_close(st, MESH_STREAM_REFUSED_CREDIT_EXCEEDED, NULL, 0);
 }
 
-/* The stream primitive revalidates negotiated hops. Legacy hops also
- * revalidate the authority they used at OPEN before relaying any bytes. */
+/* on_local_open runs under the stream lock before B is visible to DATA.
+ * Both pointers are retired by close/release under that same lock. */
+static void relay_on_local_open(struct mesh_stream *st)
+{
+    size_t idx;
+    uint32_t gen;
+    if (relay_parse_tag(st->service_state, &idx, &gen) != RELAY_ROLE_SPLICE_B)
+        return;
+    relay_lock();
+    struct relay_splice_slot *s = relay_find_splice_locked(idx, gen);
+    if (s)
+        s->leg_b = st;
+    bool cancel = !s || s->closing;
+    relay_unlock();
+    if (cancel)
+        mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
+}
+
+static bool relay_splice_current(size_t idx, uint32_t gen)
+{
+    /* The stream lane pins a live slot. While the worker can still copy
+     * grants for its dial job, refresh a private snapshot instead. */
+    struct relay_grants snapshot;
+    relay_lock();
+    struct relay_splice_slot *s = relay_find_splice_locked(idx, gen);
+    struct relay_grants *grants = s ? &s->grants : NULL;
+    if (s && s->state == SPLICE_DIALING_B) {
+        snapshot = s->grants;
+        grants = &snapshot;
+    }
+    relay_unlock();
+    return relay_grants_current(grants);
+}
+
 static bool relay_pairing_current(struct mesh_stream *st, enum relay_role role,
                                   size_t idx, uint32_t gen)
 {
-    /* An unbound stream has no local relay leg or pairing to revalidate. */
-    if (role == RELAY_ROLE_NONE || st->negotiated_features)
+    if (role == RELAY_ROLE_NONE)
         return true;
-    bool current;
-    if (role == RELAY_ROLE_CLIENT)
-        current = !relay_ep_uses_pairing(idx, gen) ||
-                  relay_peer_is_paired(st->peer_static);
-    else if (role == RELAY_ROLE_SPLICE_B)
-        current = relay_peer_is_paired(st->peer_static);
-    else
-        current = relay_peer_has_tunnel_cap(st->peer_static);
+    bool current = role == RELAY_ROLE_SPLICE_A || role == RELAY_ROLE_SPLICE_B
+        ? relay_splice_current(idx, gen) : relay_ep_pairing_current(idx, gen);
     if (!current)
         mesh_stream_close(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
     return current;
+}
+
+/* g_stream_lock -> g_relay_lock (snapshot only), then release relay
+ * before DB access. DATA takes g_stream_lock -> peer cs_send -> db_mutex.
+ * Sending in a pairing callback would invert cs_send and db_mutex. The
+ * sender checks only its own negotiated grant, with no second-grant hook.
+ * Reject in-process mutations spanning our checks (zero means a writer is
+ * active; the mutation epoch is process-local). Cross-process DB writes
+ * and withdrawals after this fence, including during queue wait, can race. */
+bool relay_forward_current(struct mesh_stream *st, enum relay_role role,
+                           size_t idx, uint32_t gen)
+{
+    if (role == RELAY_ROLE_NONE)
+        return true;
+    uint64_t epoch = mesh_pairing_mutation_epoch();
+    if (!relay_pairing_current(st, role, idx, gen))
+        return false;
+    if (epoch && epoch == mesh_pairing_mutation_epoch())
+        return true;
+    mesh_stream_close(st, MESH_STREAM_REFUSED_PEER_UNPAIRED, NULL, 0);
+    return false;
 }
 
 static void relay_on_data(struct mesh_stream *st, const uint8_t *payload,
@@ -443,7 +567,7 @@ static void relay_on_data(struct mesh_stream *st, const uint8_t *payload,
     size_t idx = 0;
     uint32_t gen = 0;
     enum relay_role role = relay_parse_tag(st->service_state, &idx, &gen);
-    if (!relay_pairing_current(st, role, idx, gen))
+    if (!relay_forward_current(st, role, idx, gen))
         return;
     if (role == RELAY_ROLE_SPLICE_A || role == RELAY_ROLE_SPLICE_B)
         relay_splice_on_data(st, role, idx, gen, payload, len);
@@ -487,7 +611,9 @@ static void relay_splice_tick_prepare_locked(struct relay_splice_slot *s,
     }
     if (plan->graceful && src_len > 0 && send_credit > 0) {
         plan->send_n = relay_bound_send_n(mesh_receive_ring_span(src), send_credit);
-        memcpy(plan->chunk, src->data + src->offset, plan->send_n);
+        /* mesh_stream_send is synchronous under the lane lock. Only
+         * stream callbacks consume, grow, move or release a live ring. */
+        plan->chunk = src->data + src->offset;
     }
     if (s->closing && (!plan->graceful || src_len == plan->send_n)) {
         plan->should_close = true;
@@ -559,6 +685,10 @@ static bool relay_splice_tick_one(struct mesh_stream *st, enum relay_role role,
             g_test_forward(role == RELAY_ROLE_SPLICE_B, plan.chunk, plan.send_n,
                            g_test_forward_ctx);
 #endif
+        if (!relay_forward_current(st, role, idx, gen)) {
+            *closed_out = true;
+            return false;
+        }
         if (mesh_stream_send(st, plan.chunk, plan.send_n)) {
             sent_ok = true;
             relay_lock();
@@ -608,7 +738,7 @@ static void relay_on_tick(struct mesh_stream *st, int64_t now_unix, void *ctx)
     size_t idx = 0;
     uint32_t gen = 0;
     enum relay_role role = relay_parse_tag(st->service_state, &idx, &gen);
-    if (!relay_pairing_current(st, role, idx, gen))
+    if (!relay_forward_current(st, role, idx, gen))
         return;
     if (role == RELAY_ROLE_SPLICE_A || role == RELAY_ROLE_SPLICE_B)
         relay_splice_tick(st, role, idx, gen);
@@ -637,8 +767,10 @@ static void relay_splice_mark_leg_closed_locked(struct relay_splice_slot *s,
         mesh_receive_ring_clear(ring);
     }
     if (role == RELAY_ROLE_SPLICE_A) {
+        s->leg_a = NULL;
         s->a_live = false;
     } else {
+        s->leg_b = NULL;
         s->b_live = false;
         s->b_closed = true;
     }
@@ -659,17 +791,24 @@ static void relay_on_close(struct mesh_stream *st,
     if (role == RELAY_ROLE_SPLICE_A || role == RELAY_ROLE_SPLICE_B) {
         relay_lock();
         struct relay_splice_slot *s = relay_find_splice_locked(idx, gen);
+        struct mesh_stream *other = NULL;
         if (s) {
             if (!s->closing || !relay_splice_is_graceful(reason)) {
                 s->closing = true;
                 s->close_reason = reason;
             }
             relay_splice_mark_leg_closed_locked(s, role);
-            relay_mark_need_tick_locked();
+            if (reason == MESH_STREAM_REFUSED_PEER_UNPAIRED)
+                other = s->leg_a ? s->leg_a : s->leg_b;
+            else
+                relay_mark_need_tick_locked();
             relay_splice_try_reclaim_locked(s);
         }
         relay_unlock();
+        st->service_state = NULL;
         mesh_stream_release(st);
+        if (other)
+            mesh_stream_close(other, reason, NULL, 0);
         return;
     }
     if (role == RELAY_ROLE_DELIVERED || role == RELAY_ROLE_CLIENT)
@@ -688,6 +827,9 @@ static void relay_on_release(struct mesh_stream *st, void *ctx)
         relay_lock();
         struct relay_splice_slot *s = relay_find_splice_locked(idx, gen);
         if (s) {
+            s->closing = true;
+            s->close_reason = MESH_STREAM_ENDED_SESSION_LOST;
+            relay_mark_need_tick_locked();
             relay_splice_mark_leg_closed_locked(s, role);
             relay_splice_try_reclaim_locked(s);
         }
@@ -709,8 +851,7 @@ static size_t relay_collect_dial_jobs(struct relay_dial_job *jobs)
             s->dial_in_progress = true;
             jobs[n_jobs].idx = i;
             jobs[n_jobs].gen = s->gen;
-            memcpy(jobs[n_jobs].a_pub, s->a_pub, 32);
-            memcpy(jobs[n_jobs].b_pub, s->b_pub, 32);
+            jobs[n_jobs].grants = s->grants;
             n_jobs++;
         }
     }
@@ -719,19 +860,19 @@ static size_t relay_collect_dial_jobs(struct relay_dial_job *jobs)
 }
 
 static enum mesh_stream_refusal relay_run_dial_job(
-    const struct relay_dial_job *job)
+    struct relay_dial_job *job)
 {
     /* Match relay_validate_splice_open: outbound target B needs an active
      * pairing (STATUS_READ covers asymmetric pair-join rows); B enforces
      * MESH_PAIRING_CAP_TUNNEL inbound on both this relay and origin A. */
-    if (!relay_peer_is_paired(job->b_pub))
+    if (!relay_grants_current(&job->grants))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     uint8_t wire[MESH_RELAY_OPEN_LEN];
-    if (mesh_relay_encode_deliver(job->a_pub, wire) != MESH_RELAY_OK)
+    if (mesh_relay_encode_deliver(job->grants.hop.peer_static, wire) != MESH_RELAY_OK)
         return MESH_STREAM_REFUSED_MALFORMED;
     void *tag_b = relay_make_tag(RELAY_ROLE_SPLICE_B, job->idx, job->gen);
     uint64_t b_sid = 0;
-    return relay_open_stream(job->b_pub, wire, tag_b, &b_sid);
+    return relay_open_stream(job->grants.other.peer_static, wire, tag_b, &b_sid);
 }
 
 static void relay_finish_dial_job(const struct relay_dial_job *job,
@@ -791,6 +932,21 @@ void mesh_relay_get_stats(struct mesh_relay_stats *out)
     relay_unlock();
 }
 
+static const struct mesh_stream_service relay_service = {
+    .name = MESH_RELAY_SERVICE_NAME,
+    .required_pairing_capability = MESH_PAIRING_CAP_TUNNEL,
+    .owner_key_pairing_capability = MESH_PAIRING_CAP_TUNNEL,
+    .outbound_pairing_capability = MESH_PAIRING_CAP_STATUS_READ,
+    .on_local_open = relay_on_local_open,
+    .on_open = relay_on_open,
+    .on_data = relay_on_data,
+    .on_close = relay_on_close,
+    .on_tick = relay_on_tick,
+    .on_release = relay_on_release,
+    .allow_extended_window = true,
+    .ctx = NULL,
+};
+
 void mesh_relay_wire(struct boot_svc_ctx *svc)
 {
     relay_lock();
@@ -803,20 +959,7 @@ void mesh_relay_wire(struct boot_svc_ctx *svc)
         LOG_ERROR(RELAY_TAG, "receive buffer budget could not be started");
         return;
     }
-    const struct mesh_stream_service desc = {
-        .name = MESH_RELAY_SERVICE_NAME,
-        .required_pairing_capability = MESH_PAIRING_CAP_TUNNEL,
-        .owner_key_pairing_capability = MESH_PAIRING_CAP_TUNNEL,
-        .outbound_pairing_capability = MESH_PAIRING_CAP_STATUS_READ,
-        .on_open = relay_on_open,
-        .on_data = relay_on_data,
-        .on_close = relay_on_close,
-        .on_tick = relay_on_tick,
-        .on_release = relay_on_release,
-        .allow_extended_window = true,
-        .ctx = NULL,
-    };
-    if (mesh_stream_service_register(&desc)) {
+    if (mesh_stream_service_register(&relay_service)) {
         relay_lock();
         g_relay_registered = true;
         relay_unlock();

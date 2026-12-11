@@ -16,6 +16,7 @@
 
 #include "config/mesh_relay.h"
 #include "mesh_receive_ring.h"
+#include "mesh_stream_internal.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,6 +24,10 @@
 
 #define RELAY_TAG "net.mesh_relay"
 #define RELAY_ENDPOINTS_MAX MESH_RELAY_MAX_SESSIONS
+/* Four role bits and four slot bits leave 24 generation bits on 32-bit
+ * hosts. Public uint32_t handles limit wider hosts to 28. */
+static_assert(MESH_RELAY_MAX_SESSIONS == 16u);
+#define RELAY_GEN_MAX (UINTPTR_MAX == UINT32_MAX ? UINT32_MAX >> 8 : UINT32_MAX >> 4)
 
 enum relay_role {
     RELAY_ROLE_NONE = 0,
@@ -39,8 +44,16 @@ void relay_unlock(void);
 void *relay_make_tag(enum relay_role role, size_t idx, uint32_t gen);
 enum relay_role relay_parse_tag(void *ptr, size_t *idx_out, uint32_t *gen_out);
 bool relay_local_pubkey(uint8_t out[32]);
-bool relay_peer_has_tunnel_cap(const uint8_t peer_pub[32]);
-bool relay_peer_is_paired(const uint8_t peer_pub[32]);
+struct relay_grants {
+    struct stream_data_authority hop, other;
+};
+bool relay_pin_grant(struct stream_data_authority *grant,
+                     const uint8_t peer[32], bool outbound);
+bool relay_pin_plain_tunnel(struct stream_data_authority *grant,
+                            const uint8_t peer[32], bool require_unique);
+bool relay_grant_current(struct stream_data_authority *grant);
+bool relay_forward_current(struct mesh_stream *st, enum relay_role role,
+                           size_t idx, uint32_t gen);
 bool relay_pick_relay_peer(const uint8_t target_pub[32], uint8_t relay_out[32]);
 enum mesh_stream_refusal relay_open_stream(
     const uint8_t peer_static[32], const uint8_t open_wire[MESH_RELAY_OPEN_LEN],
@@ -64,7 +77,7 @@ void relay_ep_on_close(struct mesh_stream *st, size_t idx, uint32_t gen,
                        enum mesh_stream_refusal reason);
 void relay_ep_on_release(size_t idx, uint32_t gen);
 void relay_ep_reset_locked(void);
-bool relay_ep_uses_pairing(size_t idx, uint32_t gen);
+bool relay_ep_pairing_current(size_t idx, uint32_t gen);
 void mesh_relay_endpoint_shutdown(uint32_t handle);
 
 #endif /* ZCL_CONFIG_MESH_RELAY_INTERNAL_H */
