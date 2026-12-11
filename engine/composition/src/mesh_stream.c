@@ -665,7 +665,7 @@ static enum mesh_stream_refusal stream_open_args_refusal(
     return MESH_STREAM_OK;
 }
 
-/* The lowest id of our own parity that is free for an open on this
+/* The lowest id of our own parity and traffic class that is free on this
  * session. An id names a stream on ONE session — a frame is routed by
  * session and id together — so a verdict lingering on another session to
  * the same peer holds nothing here. A live stream keeps its id toward
@@ -682,12 +682,12 @@ static enum mesh_stream_refusal stream_open_args_refusal(
  * take the id of a verdict it would have to evict to make room. Lane
  * lock held. */
 static bool stream_pick_local_id_locked(
-    uint64_t parity, const struct noise_transport_snapshot *snap,
+    uint64_t first_id, const struct noise_transport_snapshot *snap,
     uint64_t *id_out)
 {
     *id_out = 0;
     for (size_t step = 0; step < MESH_STREAM_TABLE_MAX; step++) {
-        uint64_t candidate = parity + 2u * (uint64_t)step;
+        uint64_t candidate = first_id + 2u * (uint64_t)step;
         bool taken = false;
         for (size_t i = 0; i < MESH_STREAM_TABLE_MAX && !taken; i++) {
             const struct mesh_stream *st = &g_streams[i];
@@ -741,7 +741,7 @@ static enum mesh_stream_refusal stream_local_slot(
         return MESH_STREAM_REFUSED_CAP;
     *slot = stream_pick_slot_locked();
     if (!*slot) return MESH_STREAM_REFUSED_CAP;
-    if (!stream_pick_local_id_locked(stream_local_parity(peer), snap, id))
+    if (!stream_pick_local_id_locked(stream_first_local_id(stream_local_parity(peer), service), snap, id))
         return MESH_STREAM_REFUSED_ID_IN_USE;
     return MESH_STREAM_OK;
 }

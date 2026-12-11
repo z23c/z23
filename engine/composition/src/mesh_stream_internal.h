@@ -51,6 +51,16 @@ void mesh_stream_record_feature(struct mesh_stream *st,
                                 bool awaiting_ack);
 void mesh_stream_clear_features(struct mesh_stream *st);
 
+static inline uint64_t stream_first_local_id(uint64_t parity,
+                                             const struct mesh_stream_service *service)
+{
+    if (service->priority == MESH_STREAM_PRIO_INTERACTIVE)
+        return parity | MESH_STREAM_ID_INTERACTIVE;
+    if (service->allow_extended_window)
+        return parity | MESH_STREAM_ID_BULK_CONTROL;
+    return parity;
+}
+
 static inline bool mesh_stream_same_session(
     const struct noise_transport_snapshot *now,
     const struct noise_transport_snapshot *expected)

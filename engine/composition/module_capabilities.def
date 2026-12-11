@@ -975,6 +975,7 @@ ZCL_MODULE_CAPABILITY("core/modules/net/src/net_ban_db.c", CAP_FS_READ|CAP_FS_WR
 ZCL_MODULE_CAPABILITY("core/modules/net/src/net_listen.c", CAP_NETWORK|CAP_FS_WRITE, "binds and accepts on the node's inbound p2p listening socket")
 ZCL_MODULE_CAPABILITY("core/modules/net/src/netbase.c", CAP_NETWORK|CAP_FS_WRITE, "resolves and connects to peer addresses, the shared dialing primitives every other net/ caller rides")
 ZCL_MODULE_CAPABILITY("core/modules/net/src/noise_transport.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("core/modules/net/src/p2p_message.c", CAP_FS_WRITE, "The receive priority queue's checked allocation reports failures to stderr.")
 ZCL_MODULE_CAPABILITY("core/modules/net/src/onion_directory.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("core/modules/net/src/onion_seed_race.c", CAP_FS_WRITE|CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("core/modules/net/src/onion_service.c", CAP_CLOCK|CAP_FS_WRITE|CAP_FS_READ, "")

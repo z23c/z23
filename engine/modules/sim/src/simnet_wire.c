@@ -678,7 +678,7 @@ simnet_wire_pump_one_chunk(struct simnet_wire *wire, struct wire_peer *peer,
 {
     struct p2p_node *node = peer->node;
     zcl_mutex_lock(&node->cs_recv);
-    size_t queued = node->recv_msg_count;
+    size_t queued = p2p_node_recv_queue_count(node);
     if (queued >= MAX_RECV_MESSAGES) {
         event_emitf(EV_BACKPRESSURE_REJECT, (uint32_t)node->id,
                     "cmd=wire reason=recv_queue_full");
@@ -975,7 +975,7 @@ static uint64_t simnet_wire_progress_signature(const struct simnet_wire *wire)
     for (size_t i = 0; i < wire->peer_count; i++) {
         const struct p2p_node *node = wire->peers[i].node;
         if (node) {
-            h ^= (uint64_t)node->recv_msg_count << (21u + (i % 7u));
+            h ^= (uint64_t)p2p_node_recv_queue_count(node) << (21u + (i % 7u));
             h ^= (uint64_t)node->send_size << (29u + (i % 3u));
             h ^= node->disconnect ? (0xfeed0001ULL + i) : 0;
         }
@@ -1041,8 +1041,7 @@ static bool simnet_wire_idle(const struct simnet_wire *wire)
             continue;
         if (node->send_size > 0)
             return false;
-        if (node->recv_msg_count > 0 &&
-            net_message_complete(p2p_node_recv_message_at(node, 0)))
+        if (p2p_node_recv_ready(node))
             return false;
     }
     if (simnet_wire_scenario_partitions_pending(wire))

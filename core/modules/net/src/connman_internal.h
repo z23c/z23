@@ -155,8 +155,8 @@ void *thread_open_connections(void *arg);
 /* ── Socket-reactor steps (connman_reactor.c) ─────────────────────────────
  * The per-iteration pieces of thread_socket_handler in connman.c. Every
  * LOG_* call stays in the thread function; these return the status it
- * logs from. The dispatch, stats and unlink steps run with cs_nodes held
- * by the caller, exactly as the inline blocks did. */
+ * logs from. Stats and unlink run with cs_nodes held by the caller.
+ * Dispatch takes its own short peer snapshot before doing I/O. */
 
 /* Recv-size cap that leaves room for the queue's remaining slots. */
 size_t connman_recv_cap_for_queue(size_t queued, size_t base_cap);
@@ -164,6 +164,7 @@ size_t connman_recv_cap_for_queue(size_t queued, size_t base_cap);
 struct connman_reactor_node_fd {
     zcl_socket_t fd;
     size_t node_idx;
+    int64_t node_id;
 };
 
 /* Fill REACTOR_MAX_FDS + 1 slots with listeners, connected peers and the

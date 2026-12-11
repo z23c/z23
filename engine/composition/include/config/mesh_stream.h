@@ -53,6 +53,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "net/protocol.h"
 
 struct boot_svc_ctx;
 struct msg_processor;
@@ -61,14 +62,6 @@ struct noise_transport_snapshot;
 struct mesh_stream_drr;
 struct mesh_stream_service;
 
-#define MESH_STREAM_FRAME_PREFIX "ZSTRM"
-#define MESH_STREAM_FRAME_PREFIX_LEN 5u
-#define MESH_STREAM_KIND_OPEN 0x01u
-#define MESH_STREAM_KIND_DATA 0x02u
-#define MESH_STREAM_KIND_WINDOW 0x03u
-#define MESH_STREAM_KIND_CLOSE 0x04u
-#define MESH_STREAM_KIND_FEATURE_OFFER 0x05u
-#define MESH_STREAM_KIND_FEATURE_ACK 0x06u
 #define MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M (UINT32_C(1) << 0)
 
 /* Service names are short, printable, and fixed-bound so an OPEN frame

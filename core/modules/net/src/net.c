@@ -418,6 +418,7 @@ void p2p_node_free(struct p2p_node *node)
     zcl_mutex_lock(&node->cs_recv);
     p2p_node_clear_recv_messages(node);
     free(node->recv_msgs);
+    free(node->recv_prio);
     node->recv_msgs = NULL;
     zcl_mutex_unlock(&node->cs_recv);
 
@@ -505,36 +506,6 @@ void p2p_log_peer_close(const struct p2p_node *node, const char *event,
               (unsigned long long)node->endpoint_generation);
 }
 
-void p2p_node_clear_recv_messages(struct p2p_node *node)
-{
-    for (size_t i = 0; i < node->recv_msg_count; i++)
-        net_message_free(p2p_node_recv_message_at(node, i));
-    node->recv_msg_head = 0;
-    node->recv_msg_count = 0;
-}
-
-bool p2p_node_pop_complete_message(struct p2p_node *node,
-                                   struct net_message *msg)
-{
-    zcl_mutex_lock(&node->cs_recv);
-    if (node->recv_msg_count == 0 ||
-        !net_message_complete(p2p_node_recv_message_at(node, 0))) {
-        zcl_mutex_unlock(&node->cs_recv);
-        return false;
-    }
-
-    bool was_full = node->recv_msg_count >= MAX_RECV_MESSAGES;
-    *msg = *p2p_node_recv_message_at(node, 0);
-    node->recv_msg_count--;
-    node->recv_msg_head++;
-    if (!node->recv_msg_count || node->recv_msg_head == node->recv_msg_cap)
-        node->recv_msg_head = 0;
-    zcl_mutex_unlock(&node->cs_recv);
-    if (was_full)
-        connman_wake_socket_handler(node->owner);
-    return true;
-}
-
 static bool p2p_node_grow_recv_queue(struct p2p_node *node)
 {
     size_t new_cap = node->recv_msg_cap ? node->recv_msg_cap * 2 : 16;
@@ -605,8 +576,8 @@ bool p2p_node_receive_bytes(struct p2p_node *node, const char *data,
         struct net_message *msg = node->recv_msg_count
             ? p2p_node_recv_message_at(node, node->recv_msg_count - 1) : NULL;
         if (!msg || net_message_complete(msg)) {
-            if (node->recv_msg_count >= MAX_RECV_MESSAGES)
-                LOG_FAIL("net", "recv queue full: count=%zu max=%d", node->recv_msg_count, MAX_RECV_MESSAGES);
+            if (p2p_node_recv_queue_count(node) >= MAX_RECV_MESSAGES)
+                LOG_FAIL("net", "recv queue full: count=%zu max=%d", p2p_node_recv_queue_count(node), MAX_RECV_MESSAGES);
             if (node->recv_msg_count == node->recv_msg_cap &&
                 !p2p_node_grow_recv_queue(node))
                 return false;
@@ -645,6 +616,8 @@ bool p2p_node_receive_bytes(struct p2p_node *node, const char *data,
 
         if (net_message_complete(msg)) {
             msg->time_usec = GetTimeMicros();
+            if (!p2p_node_prioritize_received(node, msg))
+                LOG_FAIL("net", "could not grow recv_prio: count=%zu", node->recv_prio_count);
         }
     }
     return true;

@@ -12,6 +12,20 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* zpkgswm ZSTRM header: five prefix bytes, one kind, one LE64 stream ID.
+ * Class bits are part of the opaque ID (legacy peers echo it unchanged).
+ * Bit zero still identifies the endpoint that opened the stream. */
+#define MESH_STREAM_FRAME_PREFIX "ZSTRM"
+#define MESH_STREAM_FRAME_PREFIX_LEN 5u
+#define MESH_STREAM_KIND_OPEN 0x01u
+#define MESH_STREAM_KIND_DATA 0x02u
+#define MESH_STREAM_KIND_WINDOW 0x03u
+#define MESH_STREAM_KIND_CLOSE 0x04u
+#define MESH_STREAM_KIND_FEATURE_OFFER 0x05u
+#define MESH_STREAM_KIND_FEATURE_ACK 0x06u
+#define MESH_STREAM_ID_INTERACTIVE (UINT64_C(1) << 32)
+#define MESH_STREAM_ID_BULK_CONTROL (UINT64_C(1) << 33)
+
 #define MESSAGE_START_SIZE 4
 #define COMMAND_SIZE 12
 #define MAX_SIZE 0x02000000

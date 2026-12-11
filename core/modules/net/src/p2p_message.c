@@ -5,8 +5,194 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "net/p2p_message.h"
+#include "net_internal.h"
+#include "net/connman.h"
+#include "base/serialize_le.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
+#include <stdlib.h>
 #include <string.h>
+
+/* Priority classification is only a queue decision. The normal checksum,
+ * Noise session, and stream admission checks still run at dispatch. */
+static uint8_t recv_stream_kind(const struct net_message *msg, uint64_t *id)
+{
+    const size_t prefix = MESH_STREAM_FRAME_PREFIX_LEN;
+    if (!net_message_complete(msg) || msg->data_pos < prefix + 9u ||
+        strncmp(msg->hdr.pchCommand, "zpkgswm", COMMAND_SIZE) != 0 ||
+        memcmp(msg->recv_data, MESH_STREAM_FRAME_PREFIX, prefix) != 0)
+        return 0;
+    *id = zcl_read_u64_le(msg->recv_data + prefix + 1u);
+    return msg->recv_data[prefix];
+}
+
+static bool recv_bulk_control(uint8_t kind)
+{
+    return kind == MESH_STREAM_KIND_OPEN || kind == MESH_STREAM_KIND_WINDOW ||
+           kind == MESH_STREAM_KIND_FEATURE_OFFER || kind == MESH_STREAM_KIND_FEATURE_ACK;
+}
+
+static bool recv_is_handshake_command(const struct net_message *msg)
+{
+    const char *cmd = msg->hdr.pchCommand;
+    return strncmp(cmd, "version", COMMAND_SIZE) == 0 ||
+           strncmp(cmd, "verack", COMMAND_SIZE) == 0 ||
+           strncmp(cmd, "noiserec", COMMAND_SIZE) == 0;
+}
+
+static bool recv_should_prioritize(const struct p2p_node *node,
+                                   const struct net_message *msg)
+{
+    if (strncmp(msg->hdr.pchCommand, "ping", COMMAND_SIZE) == 0 ||
+        strncmp(msg->hdr.pchCommand, "pong", COMMAND_SIZE) == 0)
+        return true;
+
+    uint64_t id = 0;
+    uint8_t kind = recv_stream_kind(msg, &id);
+    bool is_interactive = (id & MESH_STREAM_ID_INTERACTIVE) != 0;
+    bool is_bulk_ctrl = (id & MESH_STREAM_ID_BULK_CONTROL) != 0 && recv_bulk_control(kind);
+    if (!is_interactive && !is_bulk_ctrl)
+        return false;
+
+    /* Keep frames in stream order. A bulk-control WINDOW can pass DATA. */
+    for (size_t i = 0; i + 1 < node->recv_msg_count; i++) {
+        uint64_t earlier_id = 0;
+        uint8_t earlier = recv_stream_kind(p2p_node_recv_message_at(node, i),
+                                           &earlier_id);
+        if (earlier && earlier_id == id &&
+            !(is_bulk_ctrl && kind == MESH_STREAM_KIND_WINDOW &&
+              earlier == MESH_STREAM_KIND_DATA))
+            return false;
+    }
+    return true;
+}
+
+static struct net_message *recv_prio_at(const struct p2p_node *node, size_t index)
+{
+    size_t slot = node->recv_prio_head + index;
+    if (slot >= node->recv_prio_cap)
+        slot -= node->recv_prio_cap;
+    return &node->recv_prio[slot];
+}
+
+static bool recv_grow_prio(struct p2p_node *node)
+{
+    size_t cap = node->recv_prio_cap ? node->recv_prio_cap * 2 : 16;
+    if (cap > MAX_RECV_MESSAGES)
+        cap = MAX_RECV_MESSAGES;
+    struct net_message *messages = zcl_malloc(cap * sizeof(*messages), "recv_prio");
+    if (!messages)
+        return false;
+    for (size_t i = 0; i < node->recv_prio_count; i++)
+        messages[i] = *recv_prio_at(node, i);
+    free(node->recv_prio);
+    node->recv_prio = messages;
+    node->recv_prio_head = 0;
+    node->recv_prio_cap = cap;
+    return true;
+}
+
+static void recv_trim_prio(struct p2p_node *node)
+{
+    if (node->recv_prio_count == 0 && node->recv_prio_cap > 64) {
+        free(node->recv_prio);
+        node->recv_prio = NULL;
+        node->recv_prio_cap = 0;
+        node->recv_prio_head = 0;
+    }
+}
+
+bool p2p_node_prioritize_received(struct p2p_node *node, struct net_message *msg)
+{
+    /* Keep earlier handshake and transport negotiation in wire order. */
+    if (recv_is_handshake_command(msg)) {
+        node->recv_handshake_queued++;
+        return true;
+    }
+    if (node->state < PEER_HANDSHAKE_COMPLETE || node->recv_handshake_queued > 0)
+        return true;
+    if (!recv_should_prioritize(node, msg))
+        return true;
+    if (node->recv_prio_count == node->recv_prio_cap && !recv_grow_prio(node))
+        return false;
+    *recv_prio_at(node, node->recv_prio_count++) = *msg;
+    if (--node->recv_msg_count == 0)
+        node->recv_msg_head = 0;
+    return true;
+}
+
+void p2p_node_clear_recv_messages(struct p2p_node *node)
+{
+    for (size_t i = 0; i < node->recv_msg_count; i++)
+        net_message_free(p2p_node_recv_message_at(node, i));
+    for (size_t i = 0; i < node->recv_prio_count; i++)
+        net_message_free(recv_prio_at(node, i));
+    node->recv_msg_head = node->recv_msg_count = 0;
+    node->recv_handshake_queued = 0;
+    node->recv_prio_head = node->recv_prio_count = 0;
+    node->recv_prio_streak = 0;
+    recv_trim_prio(node);
+}
+
+/* A fairness turn can pass independent priority frames. A same-stream
+ * OPEN or feature must still precede its DATA. A WINDOW can commute
+ * with DATA but must stay before a later CLOSE. */
+static bool recv_bulk_unblocked(const struct p2p_node *node,
+                                const struct net_message *bulk)
+{
+    uint64_t id = 0;
+    uint8_t kind = recv_stream_kind(bulk, &id);
+    if (!(id & (MESH_STREAM_ID_BULK_CONTROL | MESH_STREAM_ID_INTERACTIVE)))
+        return true;
+    for (size_t i = 0; i < node->recv_prio_count; i++) {
+        uint64_t prio_id = 0;
+        uint8_t prio = recv_stream_kind(recv_prio_at(node, i), &prio_id);
+        bool is_bulk_ctrl = (id & MESH_STREAM_ID_BULK_CONTROL) != 0;
+        if (prio && prio_id == id &&
+            !(is_bulk_ctrl && prio == MESH_STREAM_KIND_WINDOW && kind == MESH_STREAM_KIND_DATA))
+            return false;
+    }
+    return true;
+}
+
+static void recv_pop_bulk(struct p2p_node *node, const struct net_message *msg)
+{
+    if (node->recv_handshake_queued > 0 && recv_is_handshake_command(msg))
+        node->recv_handshake_queued--;
+    if (!--node->recv_msg_count || ++node->recv_msg_head == node->recv_msg_cap)
+        node->recv_msg_head = 0;
+    node->recv_prio_streak = 0;
+}
+
+bool p2p_node_pop_complete_message(struct p2p_node *node, struct net_message *msg)
+{
+    enum { RECV_PRIORITY_BURST = 3 };
+    zcl_mutex_lock(&node->cs_recv);
+    const struct net_message *bulk = node->recv_msg_count
+        ? p2p_node_recv_message_at(node, 0) : NULL;
+    bool bulk_ready = bulk && net_message_complete(bulk);
+    bool was_full = p2p_node_recv_queue_count(node) >= MAX_RECV_MESSAGES;
+    if (node->recv_prio_count &&
+        (node->recv_prio_streak < RECV_PRIORITY_BURST ||
+         !bulk_ready || !recv_bulk_unblocked(node, bulk))) {
+        *msg = *recv_prio_at(node, 0);
+        if (!--node->recv_prio_count || ++node->recv_prio_head == node->recv_prio_cap)
+            node->recv_prio_head = 0;
+        recv_trim_prio(node);
+        if (node->recv_prio_streak < RECV_PRIORITY_BURST)
+            node->recv_prio_streak++;
+    } else if (bulk_ready) {
+        *msg = *bulk;
+        recv_pop_bulk(node, msg);
+    } else {
+        zcl_mutex_unlock(&node->cs_recv);
+        return false;
+    }
+    zcl_mutex_unlock(&node->cs_recv);
+    if (was_full)
+        connman_wake_socket_handler(node->owner);
+    return true;
+}
 
 bool version_message_serialize(const struct version_message *v,
                                struct byte_stream *s)

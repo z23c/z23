@@ -1394,12 +1394,10 @@ static void *thread_socket_handler(void *arg)
 
         connman_reactor_accept_ready(cm, pfds, listen_count);
 
-        /* Read/write on connected nodes — re-acquire lock and match by fd.
-         * Nodes may have changed since the poll snapshot, so validate. */
-        zcl_mutex_lock(&cm->manager.cs_nodes);
         connman_reactor_dispatch_ready(cm, pfds, npfds, node_fds, n_node_fds,
                                        listen_count);
-        /* Free deferred nodes (still under cs_nodes lock). refs
+        zcl_mutex_lock(&cm->manager.cs_nodes);
+        /* Free deferred nodes under cs_nodes. References
          * held by a parallel message-handler snapshot re-park the node
          * in deferred_free for the next cycle instead of being freed. */
         connman_run_deferred_free_sweep(cm);
@@ -1531,8 +1529,7 @@ static bool connman_message_cycle_process_peer(struct connman *cm,
     if (!cm->manager.signals.process_messages)
         return false;
     zcl_mutex_lock(&node->cs_recv);
-    bool ready = node->recv_msg_count > 0 &&
-                 net_message_complete(p2p_node_recv_message_at(node, 0));
+    bool ready = p2p_node_recv_ready(node);
     zcl_mutex_unlock(&node->cs_recv);
 
     if (!ready)

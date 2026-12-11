@@ -1951,6 +1951,7 @@ bool msg_process_messages(void *ctx, struct p2p_node *node)
     while (!p2p_node_processing_halted(node) &&
            processed < ZCL_MSG_PROCESS_MAX_PER_CYCLE) {
         struct net_message msg;
+        /* Recheck priority at each dequeue, with a bounded bulk turn. */
         if (!p2p_node_pop_complete_message(node, &msg))
             break;
         processed++;

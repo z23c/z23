@@ -1483,3 +1483,7 @@ later lane flips it HARD.
 - 2026-12-11T05:33:40Z — REASON: Wave 5 reactor-owned Noise priority dequeue and SIMD ChaCha20-Poly1305 with synchronized send ownership; preserve wire and checksums
   old ROOT: a9d44ad8f742bbacda0a1da08fb6852e951f09361c2c54a879c4c3b3627ca1e6
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T14:19:42Z — REASON: Owner-authorized Wave 6D: prioritize mesh receive lanes and batch reactor socket work for sub-millisecond interactive LAN latency under saturated bulk. Zero consensus predicate changes.
+  old ROOT: 95c2d5a87a01f2f01cd020a52509b38d617ce5f506236522d84a5421599dc838
+  by: owner unseal ritual (make core-unseal)

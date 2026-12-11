@@ -17,13 +17,23 @@
 
 #include <stdlib.h>
 
+enum {
+    SOCKET_SEND_BATCH_BYTES = 4 * 64 * 1024,
+    SOCKET_SEND_BATCH_FRAMES = 4,
+    SOCKET_SEND_IOVECS = 16,
+};
+
+static bool p2p_node_plain_pending_locked(const struct p2p_node *node)
+{
+    return (node->prio_plain.head || node->bulk_plain.head) &&
+           (!node->transport || node->transport->state == NOISE_ESTABLISHED);
+}
+
 /* Raw handshake flights go first. P2P frames wait for Noise establishment
  * (or legacy fallback) in the plaintext queues. Called by the reactor. */
 bool p2p_node_send_pending_locked(const struct p2p_node *node)
 {
-    return node->send_head ||
-           ((node->prio_plain.head || node->bulk_plain.head) &&
-            (!node->transport || node->transport->state == NOISE_ESTABLISHED));
+    return node->send_head || p2p_node_plain_pending_locked(node);
 }
 
 /* Hard ceiling on ONE peer's queued send bytes — the backstop under the
@@ -154,15 +164,6 @@ static bool p2p_node_seal_plain_locked(struct p2p_node *node,
     return true;
 }
 
-static bool p2p_node_stage_send_locked(struct p2p_node *node)
-{
-    if (node->send_head)
-        return true;
-    if (!p2p_node_send_pending_locked(node))
-        return false;
-    return p2p_node_seal_plain_locked(node, p2p_node_pop_plain_locked(node));
-}
-
 bool p2p_node_drain_plain_locked(struct p2p_node *node)
 {
     while (!node->disconnect) {
@@ -257,8 +258,8 @@ static void p2p_node_note_send_drain_locked(struct p2p_node *node, size_t sent)
 
 static void socket_consume_sent_segments(struct p2p_node *node, size_t sent)
 {
-    node->last_send = GetTime();
-    node->send_bytes += sent;
+    atomic_store_explicit(&node->last_send, GetTime(), memory_order_relaxed);
+    atomic_fetch_add_explicit(&node->send_bytes, sent, memory_order_relaxed);
     node->send_offset += sent;
     while (node->send_head && node->send_offset >= node->send_head->size) {
         struct send_segment *segment = node->send_head;
@@ -274,12 +275,12 @@ static void socket_consume_sent_segments(struct p2p_node *node, size_t sent)
 static size_t socket_send_segment_batch(struct p2p_node *node, size_t budget,
                                         size_t *offered)
 {
-    platform_socket_send_buffer buffers[16];
+    platform_socket_send_buffer buffers[SOCKET_SEND_IOVECS];
     size_t count = 0;
     size_t offset = node->send_offset;
     *offered = 0;
-    if (budget > 0x10000)
-        budget = 0x10000;
+    if (budget > SOCKET_SEND_BATCH_BYTES)
+        budget = SOCKET_SEND_BATCH_BYTES;
     for (struct send_segment *segment = node->send_head;
          segment && count < sizeof(buffers) / sizeof(buffers[0]) && *offered < budget;
          segment = segment->next) {
@@ -329,9 +330,36 @@ void socket_send_data(struct p2p_node *node)
     (void)socket_send_data_budget(node, SIZE_MAX);
 }
 
+/* Seal only what this turn can offer to the kernel. Already sealed frames
+ * retain their nonce order, and each new frame uses the priority dequeue. */
+static void socket_stage_send_batch_locked(struct p2p_node *node, size_t budget)
+{
+    size_t queued = 0, offset = node->send_offset;
+    unsigned int count = 0;
+    for (const struct send_segment *seg = node->send_head;
+         seg && count < SOCKET_SEND_IOVECS && queued < budget;
+         seg = seg->next, count++) {
+        queued += seg->size - offset;
+        offset = 0;
+    }
+    for (unsigned int i = 0; i < SOCKET_SEND_BATCH_FRAMES &&
+         count < SOCKET_SEND_IOVECS && queued < budget &&
+         p2p_node_plain_pending_locked(node); i++, count++) {
+        const struct send_segment *tail = node->send_tail;
+        struct send_segment *seg = p2p_node_pop_plain_locked(node);
+        if (!p2p_node_seal_plain_locked(node, seg) || node->send_tail == tail)
+            break;
+        queued += node->send_tail->size;
+    }
+}
+
 size_t socket_send_reactor_budget(struct p2p_node *node, size_t budget)
 {
-    if (!budget || !p2p_node_stage_send_locked(node))
+    if (!budget)
         return 0;
-    return socket_send_data_budget(node, budget);
+    /* Give other ready peers a turn even when this peer has a full burst. */
+    if (budget > SOCKET_SEND_BATCH_BYTES)
+        budget = SOCKET_SEND_BATCH_BYTES;
+    socket_stage_send_batch_locked(node, budget);
+    return node->disconnect ? 0 : socket_send_data_budget(node, budget);
 }

@@ -86,8 +86,9 @@ static void simnet_wire_monitor_track_memory(struct simnet_wire *wire)
         struct p2p_node *node = wire->peers[i].node;
         if (!node)
             continue;
-        if (node->recv_msg_count > m->max_recv_msg_count)
-            m->max_recv_msg_count = node->recv_msg_count;
+        size_t queued = p2p_node_recv_queue_count(node);
+        if (queued > m->max_recv_msg_count)
+            m->max_recv_msg_count = queued;
         if (node->send_size > m->max_send_size)
             m->max_send_size = node->send_size;
         if (node->inventory_to_send_count > m->max_inventory_to_send)
@@ -95,7 +96,7 @@ static void simnet_wire_monitor_track_memory(struct simnet_wire *wire)
         if (node->addr_to_send_count > m->max_addr_to_send)
             m->max_addr_to_send = node->addr_to_send_count;
 
-        if (node->recv_msg_count > MAX_RECV_MESSAGES) {
+        if (queued > MAX_RECV_MESSAGES) {
             m->recv_queue_bounded = false;
             simnet_wire_mark_monitor_failed(wire, "recv queue exceeded cap");
         }

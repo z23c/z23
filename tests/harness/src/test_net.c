@@ -2465,6 +2465,307 @@ static int test_net_recv_ring_wrap_and_teardown(void)
     return !ok;
 }
 
+struct recv_priority_case {
+    uint64_t id;
+    uint8_t kind, marker;
+};
+
+static bool recv_priority_append(struct p2p_node *node,
+                                 const struct recv_priority_case *frame)
+{
+    unsigned char wire[MSG_HEADER_SIZE + MESH_STREAM_FRAME_MAX] = {0};
+    size_t payload_size = frame->marker == 1 ? MESH_STREAM_FRAME_MAX
+                                              : MESH_STREAM_FRAME_PREFIX_LEN + 10;
+    size_t wire_size = MSG_HEADER_SIZE + payload_size;
+    char_frame(wire, char_magic, "zpkgswm", (uint32_t)payload_size);
+    uint8_t *payload = wire + MSG_HEADER_SIZE;
+    memcpy(payload, MESH_STREAM_FRAME_PREFIX, MESH_STREAM_FRAME_PREFIX_LEN);
+    payload[MESH_STREAM_FRAME_PREFIX_LEN] = frame->kind;
+    zcl_write_u64_le(payload + MESH_STREAM_FRAME_PREFIX_LEN + 1, frame->id);
+    payload[payload_size - 1] = frame->marker;
+    /* Classify at completion, even when the last byte arrives later. */
+    return char_recv(node, wire, wire_size - 1) &&
+           char_recv(node, wire + wire_size - 1, 1);
+}
+
+static bool recv_priority_pop_marker(struct p2p_node *node, uint8_t marker)
+{
+    struct net_message msg;
+    if (!p2p_node_pop_complete_message(node, &msg))
+        return false;
+    bool ok = msg.data_pos && msg.recv_data[msg.data_pos - 1] == marker;
+    net_message_free(&msg);
+    return ok;
+}
+
+static int test_net_recv_priority_order(void)
+{
+    const uint64_t bulk = MESH_STREAM_ID_BULK_CONTROL;
+    const uint64_t interactive = MESH_STREAM_ID_INTERACTIVE;
+    const struct recv_priority_case frames[] = {
+        {bulk, MESH_STREAM_KIND_DATA, 1},
+        {bulk, MESH_STREAM_KIND_DATA, 2},
+        {bulk, MESH_STREAM_KIND_WINDOW, 3},
+        {bulk, MESH_STREAM_KIND_CLOSE, 4},
+        {interactive, MESH_STREAM_KIND_OPEN, 5},
+        {interactive, MESH_STREAM_KIND_DATA, 6},
+        {interactive, MESH_STREAM_KIND_CLOSE, 7},
+        {bulk + 2, MESH_STREAM_KIND_OPEN, 8},
+        {bulk + 2, MESH_STREAM_KIND_FEATURE_OFFER, 9},
+        {bulk + 2, MESH_STREAM_KIND_DATA, 10},
+        {2, MESH_STREAM_KIND_OPEN, 11},
+        {2, MESH_STREAM_KIND_DATA, 12},
+        {2, MESH_STREAM_KIND_CLOSE, 13},
+    };
+    const uint8_t expected[] = {3, 5, 6, 1, 7, 8, 9, 2, 4, 10, 11, 12, 13};
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node != NULL;
+    if (ok)
+        node->state = PEER_HANDSHAKE_COMPLETE;
+    for (size_t i = 0; ok && i < sizeof(frames) / sizeof(frames[0]); i++)
+        ok = recv_priority_append(node, &frames[i]);
+    for (size_t i = 0; ok && i < sizeof(expected); i++)
+        ok = recv_priority_pop_marker(node, expected[i]);
+    ok = ok && p2p_node_recv_queue_count(node) == 0;
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: receive priority preserves stream order and bulk progress %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static bool recv_priority_pop_command(struct p2p_node *node, const char *command)
+{
+    struct net_message msg;
+    if (!p2p_node_pop_complete_message(node, &msg))
+        return false;
+    bool ok = strncmp(msg.hdr.pchCommand, command, COMMAND_SIZE) == 0;
+    net_message_free(&msg);
+    return ok;
+}
+
+static bool recv_priority_initial_handshake(struct p2p_node *node)
+{
+    uint8_t handshake[2 * MSG_HEADER_SIZE];
+    char_frame(handshake, char_magic, "version", 0);
+    char_frame(handshake + MSG_HEADER_SIZE, char_magic, "verack", 0);
+    if (!char_recv(node, handshake, sizeof(handshake)) ||
+        node->recv_handshake_queued != 2 ||
+        !recv_priority_pop_command(node, "version"))
+        return false;
+
+    node->state = PEER_HANDSHAKE_COMPLETE;
+    const struct recv_priority_case bulk = {
+        MESH_STREAM_ID_BULK_CONTROL, MESH_STREAM_KIND_DATA, 4
+    };
+    return node->recv_handshake_queued == 1 &&
+           recv_ring_append_byte(node, 1, false) &&
+           recv_priority_append(node, &bulk) &&
+           node->recv_prio_count == 0 &&
+           recv_priority_pop_command(node, "verack") &&
+           node->recv_handshake_queued == 0 &&
+           recv_ring_append_byte(node, 2, false) &&
+           node->recv_prio_count == 1 && node->recv_msg_count == 2 &&
+           recv_ring_pop_byte(node, 2) && recv_ring_pop_byte(node, 1) &&
+           recv_priority_pop_marker(node, bulk.marker);
+}
+
+static bool recv_priority_late_handshake(struct p2p_node *node)
+{
+    uint8_t noiserec[MSG_HEADER_SIZE];
+    char_frame(noiserec, char_magic, "noiserec", 0);
+    return recv_ring_append_byte(node, 3, false) &&
+           char_recv(node, noiserec, sizeof(noiserec)) &&
+           node->recv_handshake_queued == 1 &&
+           recv_ring_append_byte(node, 4, false) &&
+           node->recv_prio_count == 1 && node->recv_msg_count == 2 &&
+           recv_ring_pop_byte(node, 3) &&
+           recv_priority_pop_command(node, "noiserec") &&
+           node->recv_handshake_queued == 0 && recv_ring_pop_byte(node, 4);
+}
+
+static int test_net_recv_priority_backlog_activation(void)
+{
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node && recv_priority_initial_handshake(node) &&
+              recv_priority_late_handshake(node);
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: receive priority respects handshake order with queued bulk %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static int test_net_recv_priority_interactive_after_handshake(void)
+{
+    const uint64_t stream_id = MESH_STREAM_ID_INTERACTIVE;
+    const struct recv_priority_case open = {stream_id, MESH_STREAM_KIND_OPEN, 5};
+    const struct recv_priority_case data = {stream_id, MESH_STREAM_KIND_DATA, 6};
+    const struct recv_priority_case other = {stream_id + 2, MESH_STREAM_KIND_DATA, 7};
+    uint8_t noiserec[MSG_HEADER_SIZE];
+    char_frame(noiserec, char_magic, "noiserec", 0);
+
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    if (node)
+        node->state = PEER_HANDSHAKE_COMPLETE;
+    bool ok = node && char_recv(node, noiserec, sizeof(noiserec)) &&
+              node->recv_handshake_queued == 1 && recv_priority_append(node, &open) &&
+              node->recv_prio_count == 0 && recv_priority_pop_command(node, "noiserec") &&
+              node->recv_handshake_queued == 0 && recv_priority_append(node, &data) &&
+              recv_priority_append(node, &other) &&
+              recv_priority_pop_marker(node, other.marker) &&
+              recv_priority_pop_marker(node, open.marker) &&
+              recv_priority_pop_marker(node, data.marker) &&
+              p2p_node_recv_queue_count(node) == 0;
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: receive priority keeps interactive OPEN before DATA after handshake %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static bool recv_priority_trim_case(struct p2p_node *node, bool clear)
+{
+    const struct recv_priority_case frame = {
+        MESH_STREAM_ID_INTERACTIVE, MESH_STREAM_KIND_DATA, 2
+    };
+    node->state = PEER_HANDSHAKE_COMPLETE;
+    for (size_t i = 0; i < 65; i++)
+        if (!recv_priority_append(node, &frame))
+            return false;
+    if (node->recv_prio_count != 65 || node->recv_prio_cap <= 64)
+        return false;
+
+    if (clear) {
+        zcl_mutex_lock(&node->cs_recv);
+        p2p_node_clear_recv_messages(node);
+        zcl_mutex_unlock(&node->cs_recv);
+    } else {
+        for (size_t i = 0; i < 65; i++)
+            if (!recv_priority_pop_marker(node, frame.marker))
+                return false;
+    }
+    return !node->recv_prio && node->recv_prio_count == 0 &&
+           node->recv_prio_cap == 0 && node->recv_prio_head == 0;
+}
+
+static int test_net_recv_priority_trims_empty_ring(void)
+{
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node && recv_priority_trim_case(node, false) &&
+              recv_priority_trim_case(node, true);
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: oversized priority ring releases storage on drain and clear %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static bool recv_priority_index(struct p2p_node *node, unsigned produced)
+{
+    const struct recv_priority_case priority = {
+        produced % 2 ? MESH_STREAM_ID_INTERACTIVE : MESH_STREAM_ID_BULK_CONTROL,
+        produced % 2 ? MESH_STREAM_KIND_DATA : MESH_STREAM_KIND_WINDOW,
+        (uint8_t)(40 + produced)
+    };
+    return recv_priority_append(node, &priority);
+}
+
+static bool recv_priority_pop_burst(struct p2p_node *node, uint8_t first)
+{
+    for (unsigned i = 0; i < 3; i++)
+        if (!recv_priority_pop_marker(node, (uint8_t)(first + i)))
+            return false;
+    return true;
+}
+
+static bool recv_priority_interactive_fairness(struct p2p_node *node)
+{
+    const uint64_t stream_id = MESH_STREAM_ID_INTERACTIVE + 2;
+    const struct recv_priority_case open = {stream_id, MESH_STREAM_KIND_OPEN, 5};
+    const struct recv_priority_case data = {stream_id, MESH_STREAM_KIND_DATA, 6};
+    uint8_t noiserec[MSG_HEADER_SIZE];
+    char_frame(noiserec, char_magic, "noiserec", 0);
+
+    node->state = PEER_HANDSHAKE_COMPLETE;
+    /* Both bursts must already precede OPEN in the priority FIFO. */
+    for (unsigned i = 0; i < 6; i++)
+        if (!recv_priority_index(node, i))
+            return false;
+
+    return recv_priority_append(node, &open) &&
+           char_recv(node, noiserec, sizeof(noiserec)) &&
+           recv_priority_append(node, &data) &&
+           node->recv_prio_count == 7 && node->recv_msg_count == 2 &&
+           recv_priority_pop_burst(node, 40) &&
+           recv_priority_pop_command(node, "noiserec") &&
+           recv_priority_pop_burst(node, 43) &&
+           recv_priority_pop_marker(node, open.marker) &&
+           recv_priority_pop_marker(node, data.marker) &&
+           p2p_node_recv_queue_count(node) == 0;
+}
+
+static int test_net_recv_priority_interactive_fairness(void)
+{
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node && recv_priority_interactive_fairness(node);
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: receive fairness keeps priority interactive OPEN before bulk-lane DATA %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static bool recv_priority_replenished_burst(struct p2p_node *node,
+                                            unsigned *produced, unsigned *consumed)
+{
+    for (unsigned burst = 0; burst < 3; burst++) {
+        if (node->recv_prio_count != 6 ||
+            !recv_priority_pop_marker(node, (uint8_t)(40 + (*consumed)++)) ||
+            !recv_priority_index(node, (*produced)++))
+            return false;
+    }
+    return true;
+}
+
+static int test_net_recv_priority_replenished(void)
+{
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node != NULL;
+    if (ok)
+        node->state = PEER_HANDSHAKE_COMPLETE;
+    /* Four queued bulk frames must advance FIFO after exactly three
+     * priority frames, even while every priority pop replenishes the ring. */
+    for (uint8_t i = 0; ok && i < 4; i++) {
+        const struct recv_priority_case bulk = {
+            MESH_STREAM_ID_BULK_CONTROL, MESH_STREAM_KIND_DATA, (uint8_t)(20 + i)
+        };
+        ok = recv_priority_append(node, &bulk);
+    }
+    unsigned produced = 0, consumed = 0;
+    for (; ok && produced < 6; produced++)
+        ok = recv_priority_index(node, produced);
+    for (uint8_t bulk = 0; ok && bulk < 4; bulk++) {
+        ok = recv_priority_replenished_burst(node, &produced, &consumed);
+        ok = ok && node->recv_prio_count == 6 &&
+             recv_priority_pop_marker(node, (uint8_t)(20 + bulk));
+    }
+    while (ok && consumed < produced)
+        ok = recv_priority_pop_marker(node, (uint8_t)(40 + consumed++));
+    ok = ok && p2p_node_recv_queue_count(node) == 0;
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    printf("net: replenished receive priority has exact bounded bulk FIFO progress %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
 static void char_scoring_defaults(void)
 {
     unsetenv("ZCL_PEER_BAN_THRESHOLD");
@@ -8209,6 +8510,8 @@ static bool transport_pair_handshake(struct transport_wake_fixture *fx,
 enum {
     PRIORITY_TEST_DATA_SIZE = 32768,
     PRIORITY_TEST_DATA_COUNT = 32,
+    PRIORITY_TEST_BATCH = 4,
+    PRIORITY_TEST_CLOSE_AFTER = 6,
     PRIORITY_TEST_PING = -1,
     PRIORITY_TEST_CLOSE = -2,
 };
@@ -8224,7 +8527,7 @@ static size_t priority_test_payload(uint8_t payload[PRIORITY_TEST_DATA_SIZE],
     size_t off = MESH_STREAM_FRAME_PREFIX_LEN;
     payload[off++] = frame == PRIORITY_TEST_CLOSE ? MESH_STREAM_KIND_CLOSE
                                                  : MESH_STREAM_KIND_DATA;
-    zcl_write_u64_le(payload + off, frame < 2 ? 1 : 2);
+    zcl_write_u64_le(payload + off, frame < PRIORITY_TEST_CLOSE_AFTER ? 1 : 2);
     off += 8;
     if (frame == PRIORITY_TEST_CLOSE) {
         payload[off++] = MESH_STREAM_CLOSED_BY_SERVICE;
@@ -8250,7 +8553,7 @@ static bool priority_test_enqueue(struct transport_wake_fixture *fx, int frame)
         return p2p_node_end_message(node);
     if (frame == PRIORITY_TEST_CLOSE)
         return p2p_node_end_stream_close(node, 1);
-    return p2p_node_end_bulk_message(node, frame < 2 ? 1 : 2);
+    return p2p_node_end_bulk_message(node, frame < PRIORITY_TEST_CLOSE_AFTER ? 1 : 2);
 }
 
 static bool priority_test_read(struct transport_wake_fixture *fx,
@@ -8309,13 +8612,14 @@ static bool priority_test_wire(struct transport_wake_fixture *fx,
     struct byte_stream decoded;
     stream_init(&decoded, expected);
     size_t off = 0;
-    bool ok = priority_test_read(fx, remote, &decoded, expected) &&
-              priority_test_expect(fx, &decoded, &off, 0) &&
-              priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_PING) &&
-              priority_test_expect(fx, &decoded, &off, 1) &&
-              priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_CLOSE);
-    for (int i = 2; ok && i < PRIORITY_TEST_DATA_COUNT; i++)
-        ok = priority_test_expect(fx, &decoded, &off, i);
+    bool ok = priority_test_read(fx, remote, &decoded, expected);
+    for (int i = 0; ok && i < PRIORITY_TEST_DATA_COUNT; i++) {
+        if (i == PRIORITY_TEST_BATCH)
+            ok = priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_PING);
+        if (i == PRIORITY_TEST_CLOSE_AFTER)
+            ok = priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_CLOSE);
+        ok = ok && priority_test_expect(fx, &decoded, &off, i);
+    }
     stream_free(&decoded);
     return ok && off == expected;
 }
@@ -8350,20 +8654,20 @@ static bool priority_test_upgrade_records(struct transport_wake_fixture *fx,
 static bool priority_test_queue_control(struct transport_wake_fixture *fx,
                                         size_t record_limit)
 {
-    /* Poll 1 has the stale read-only set, poll 2 seals the first bulk
-     * message, and poll 3 parks the reactor before it can seal another. */
+    /* Poll 1 has the stale read-only set, poll 2 seals one bulk batch,
+     * and poll 3 parks the reactor before it can seal another. */
     int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_SETUP_US;
     while (atomic_load(&fx->pollsets) < 3 && platform_time_monotonic_us() < deadline)
         platform_sleep_ms(1); /* real-clock: bounded poll rendezvous */
     if (atomic_load(&fx->pollsets) != 3)
         return false;
     struct p2p_node *node = fx->peer;
+    const size_t records_per_frame = (PRIORITY_TEST_DATA_SIZE + MSG_HEADER_SIZE +
+                                      record_limit - 1) / record_limit;
     zcl_mutex_lock(&node->cs_send);
-    bool first_sealed = node->transport->send_frames ==
-                            (PRIORITY_TEST_DATA_SIZE + MSG_HEADER_SIZE +
-                             record_limit - 1) / record_limit &&
-                        node->bulk_plain.head &&
-                        (!node->send_head || node->send_head == node->send_tail);
+    bool first_sealed = node->transport->send_frames == PRIORITY_TEST_BATCH * records_per_frame &&
+                        node->bulk_plain.head && node->send_head &&
+                        node->send_head != node->send_tail;
     zcl_mutex_unlock(&node->cs_send);
     return first_sealed && priority_test_enqueue(fx, PRIORITY_TEST_CLOSE) &&
            priority_test_enqueue(fx, PRIORITY_TEST_PING);
@@ -8515,11 +8819,8 @@ static short transport_poll_peer_write(struct transport_wake_fixture *fx)
                                                 &count, &advertising,
                                                 &handshaked, &timeout);
     short events = sockets[0].events;
-    if (platform_socket_poll(sockets, total, 0) > 0) {
-        zcl_mutex_lock(&fx->cm.manager.cs_nodes);
+    if (platform_socket_poll(sockets, total, 0) > 0)
         connman_reactor_dispatch_ready(&fx->cm, sockets, total, peers, count, 0);
-        zcl_mutex_unlock(&fx->cm.manager.cs_nodes);
-    }
     return events & PLATFORM_SOCKET_POLL_WRITE;
 }
 
@@ -8544,11 +8845,9 @@ static bool transport_dispatch_stale_ready(struct transport_wake_fixture *fx)
         .fd = node->socket,
         .revents = PLATFORM_SOCKET_POLL_READ | PLATFORM_SOCKET_POLL_WRITE,
     };
-    struct connman_reactor_node_fd peer_fd = {.fd = node->socket};
+    struct connman_reactor_node_fd peer_fd = {.fd = node->socket, .node_id = node->id};
     uint64_t sent = node->send_bytes, received = node->recv_bytes;
-    zcl_mutex_lock(&fx->cm.manager.cs_nodes);
     connman_reactor_dispatch_ready(&fx->cm, &ready, 1, &peer_fd, 1, 0);
-    zcl_mutex_unlock(&fx->cm.manager.cs_nodes);
     return node->send_bytes == sent && node->recv_bytes == received;
 }
 
@@ -8769,6 +9068,12 @@ int test_net(void)
     failures += test_net_char_receive_bytes_queue_limit();
     failures += test_net_recv_ring_finish_at_limit();
     failures += test_net_recv_ring_wrap_and_teardown();
+    failures += test_net_recv_priority_order();
+    failures += test_net_recv_priority_backlog_activation();
+    failures += test_net_recv_priority_interactive_after_handshake();
+    failures += test_net_recv_priority_interactive_fairness();
+    failures += test_net_recv_priority_trims_empty_ring();
+    failures += test_net_recv_priority_replenished();
     failures += test_net_char_peer_misbehaving_noops();
     failures += test_net_char_peer_misbehaving_loopback_and_ingress();
     failures += test_net_char_peer_misbehaving_full_ban();

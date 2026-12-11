@@ -312,19 +312,23 @@ struct p2p_node {
     uint64_t drain_sample_start_ns, drain_sample_bytes, drain_rate_Bps;
     size_t bulk_hi_bytes, bulk_lo_bytes;
     bool bulk_send_paused;
-    uint64_t send_bytes;
+    _Atomic uint64_t send_bytes;
     zcl_mutex_t cs_send;
 
     struct net_message *recv_msgs;
     size_t recv_msg_head;
     size_t recv_msg_count;
     size_t recv_msg_cap;
-    uint64_t recv_bytes;
+    size_t recv_handshake_queued;
+    struct net_message *recv_prio;
+    size_t recv_prio_head, recv_prio_count, recv_prio_cap;
+    unsigned int recv_prio_streak;
+    _Atomic uint64_t recv_bytes;
     int recv_version;
     zcl_mutex_t cs_recv;
 
-    int64_t last_send;
-    int64_t last_recv;
+    _Atomic int64_t last_send;
+    _Atomic int64_t last_recv;
     /* Non-zero (wall-clock seconds) while a plaintext inbound link to a
      * NODE_NOISE_HYBRID peer is quarantined: received messages are left
      * unprocessed and nothing is relayed until the dialer upgrades to Noise or
@@ -872,6 +876,18 @@ static inline struct net_message *p2p_node_recv_message_at(
     if (slot >= node->recv_msg_cap)
         slot -= node->recv_msg_cap;
     return &node->recv_msgs[slot];
+}
+
+static inline size_t p2p_node_recv_queue_count(const struct p2p_node *node)
+{
+    return node->recv_msg_count + node->recv_prio_count;
+}
+
+static inline bool p2p_node_recv_ready(const struct p2p_node *node)
+{
+    return node->recv_prio_count ||
+           (node->recv_msg_count &&
+            net_message_complete(p2p_node_recv_message_at(node, 0)));
 }
 
 /* Release queued messages under cs_recv, retaining the descriptor allocation. */
