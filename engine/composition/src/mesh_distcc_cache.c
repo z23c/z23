@@ -349,8 +349,8 @@ void mesh_distcc_cache_set_dir(const char *dir)
 #endif
 }
 
-bool mesh_distcc_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
-                              size_t *wire_len_out)
+static bool mdc_cache_lookup(const uint8_t key[32], bool count_miss,
+                              uint8_t **wire_out, size_t *wire_len_out)
 {
     *wire_out = NULL;
     *wire_len_out = 0;
@@ -397,13 +397,28 @@ bool mesh_distcc_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
         }
     }
 
-    zcl_mutex_lock(&g_cache_mu);
-    g_misses++;
-    zcl_mutex_unlock(&g_cache_mu);
+    if (count_miss) {
+        zcl_mutex_lock(&g_cache_mu);
+        g_misses++;
+        zcl_mutex_unlock(&g_cache_mu);
+    }
 #else
     (void)key;
+    (void)count_miss;
 #endif
     return false;
+}
+
+bool mesh_distcc_cache_lookup(const uint8_t key[32], uint8_t **wire_out,
+                              size_t *wire_len_out)
+{
+    return mdc_cache_lookup(key, true, wire_out, wire_len_out);
+}
+
+bool mesh_distcc_cache_lookup_legacy(const uint8_t key[32], uint8_t **wire_out,
+                                     size_t *wire_len_out)
+{
+    return mdc_cache_lookup(key, false, wire_out, wire_len_out);
 }
 
 void mesh_distcc_cache_store(const uint8_t key[32], uint8_t *wire,

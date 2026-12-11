@@ -12,6 +12,17 @@
 #include <stdint.h>
 
 struct boot_svc_ctx;
+struct mesh_distcc_session;
+
+/* The origin stays fixed for the lifetime of the session. Direct ingress
+ * authenticates it with Noise. Relay ingress supplies a claimed origin. */
+struct mesh_distcc_session *mesh_distcc_server_session_new(const uint8_t origin[32]);
+const uint8_t *mesh_distcc_server_session_origin(const struct mesh_distcc_session *s);
+bool mesh_distcc_server_session_continued(const struct mesh_distcc_session *s);
+/* Caller holds the session mutex. */
+bool mesh_distcc_server_response_is_miss(const struct mesh_distcc_session *s);
+bool mesh_distcc_cache_lookup_legacy(const uint8_t key[32], uint8_t **wire_out,
+                                     size_t *wire_len_out);
 
 #define MESH_DISTCC_SERVICE_NAME "c23cc"
 #define MESH_DISTCC_MAX_INFLIGHT 32u
@@ -132,6 +143,17 @@ bool mesh_distcc_test_wait_idle(uint32_t timeout_ms);
 bool mesh_distcc_test_request_status(const uint8_t *wire, size_t wire_len,
                                       enum vcs_dist_wire_status *status_out,
                                       bool *dispatched_out);
+bool mesh_distcc_test_request(const uint8_t *wire, size_t wire_len,
+                               uint8_t **resp_out, size_t *resp_len_out,
+                               bool *dispatched_out);
+bool mesh_distcc_test_request_from(const uint8_t *wire, size_t wire_len,
+                                    const uint8_t origin[32], uint8_t **resp_out,
+                                    size_t *resp_len_out, bool *dispatched_out);
+/* Per-thread fixture transport. The returned response is owned by the client. */
+typedef bool (*mesh_distcc_test_exchange_fn)(const uint8_t *, size_t,
+                                             uint8_t **, size_t *, void *);
+void mesh_distcc_test_set_exchange(mesh_distcc_test_exchange_fn exchange,
+                                    void *ctx);
 void mesh_distcc_test_set_ipc_timeouts(uint32_t total_ms, uint32_t peer_ms);
 void mesh_distcc_test_set_busy_clock(int64_t now_ms);
 void mesh_distcc_test_record_busy_result(const uint8_t peer_pk[32],

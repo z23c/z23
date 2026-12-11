@@ -165,10 +165,11 @@ void mesh_distcc_relay_flush(struct mesh_distcc_session *s,
             continue;
         }
         s->relay_flushing = false;
+        zcl_cond_broadcast(&s->cv);
         if (close_when_done && sent >= len && !s->stream_gone &&
             !s->relay_close_sent) {
-            s->relay_close_sent = true;
-            send_close = true;
+            send_close = !mesh_distcc_server_response_is_miss(s);
+            s->relay_close_sent = send_close;
         }
         zcl_mutex_unlock(&s->mu);
         break;
@@ -186,7 +187,7 @@ static bool mdr_on_deliver(const uint8_t origin_pubkey[32],
     if (!mdr_origin_allows_compile(origin_pubkey))
         return false;
     struct mesh_distcc_session *s =
-        mesh_distcc_session_new(MESH_DISTCC_ROLE_SERVER, 1u);
+        mesh_distcc_server_session_new(origin_pubkey);
     if (!s)
         return false;
     s->relay_handle = handle;

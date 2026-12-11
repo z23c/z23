@@ -9,6 +9,7 @@
 #include "base/serialize_le.h"
 #include "config/boot_internal.h"
 #include "config/mesh_distcc.h"
+#include "crypto/sha256.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "platform/time_compat.h"
@@ -93,6 +94,33 @@ static int distcc_test_wire_req(void)
         enum vcs_dist_wire_status err = VCS_DIST_STATUS_OK;
         ASSERT(!vcs_dist_wire_req_peek_total(buf, sizeof(buf), &total, &err));
         ASSERT_EQ(err, VCS_DIST_STATUS_OVERSIZED);
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
+static int distcc_test_wire_incompressible(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc wire: an incompressible TU falls back to raw v2") {
+        const uint8_t tu[] = ";;;;\n";
+        struct vcs_dist_wire_req req = {
+            .preproc_bytes = tu, .preproc_len = sizeof(tu) - 1u,
+        };
+        uint8_t wire[VCS_DIST_WIRE_MESH_HDR_LEN + sizeof(tu) - 1u];
+        size_t len = 0;
+        struct vcs_dist_wire_mesh_req decoded;
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_ZLIB,
+                                            wire, sizeof(wire), &len));
+        ASSERT_EQ(len, sizeof(wire));
+        ASSERT(vcs_dist_wire_mesh_req_decode(wire, len, &decoded));
+        ASSERT_EQ(decoded.mode, VCS_DIST_REQ_RAW);
+        ASSERT_EQ(decoded.req.version, (uint32_t)VCS_DIST_WIRE_MESH_VERSION);
+        ASSERT_EQ(decoded.req.preproc_len, req.preproc_len);
+        ASSERT(memcmp(decoded.req.preproc_bytes, tu, req.preproc_len) == 0);
+        wire[len - 1u] ^= 1u;
+        ASSERT(!vcs_dist_wire_mesh_req_decode(wire, len, &decoded));
         PASS();
     }
 _test_next:
@@ -1014,6 +1042,250 @@ _test_next:
 }
 
 #if !defined(_WIN32)
+extern bool mesh_distcc_test_loopback_client(
+    const char *dir, const struct vcs_dist_wire_req *req, bool legacy,
+    struct mesh_distcc_remote_result *result);
+extern bool mesh_distcc_test_loopback_relay(
+    const char *dir, const uint8_t *probe, size_t probe_len,
+    const uint8_t *upload, size_t upload_len, uint8_t **reply, size_t *reply_len);
+
+struct distcc_v2_fixture {
+    size_t count;
+    size_t lengths[2];
+    uint32_t versions[2];
+};
+
+static bool distcc_v2_fixture_exchange(const uint8_t *wire, size_t len,
+                                        uint8_t **reply, size_t *reply_len,
+                                        void *ctx)
+{
+    struct distcc_v2_fixture *f = ctx;
+    if (f->count == 2u || len < VCS_DIST_WIRE_REQ_HDR_LEN)
+        return false;
+    f->lengths[f->count] = len;
+    f->versions[f->count++] = zcl_read_u32_le(wire + 8);
+    bool dispatched;
+    return mesh_distcc_test_request(wire, len, reply, reply_len, &dispatched);
+}
+
+static bool distcc_v2_worker_refused(const uint8_t *wire, size_t len)
+{
+    enum vcs_dist_wire_status status;
+    bool dispatched;
+    return mesh_distcc_test_request_status(wire, len, &status, &dispatched) &&
+           dispatched && status == VCS_DIST_STATUS_MALFORMED;
+}
+
+static bool distcc_v2_rejects_invalid_streams(uint8_t *wire, size_t len)
+{
+    struct mesh_distcc_worker_stats before, after;
+    mesh_distcc_worker_get_stats(&before);
+    uint32_t payload_len = zcl_read_u32_le(wire + 16);
+    uint32_t tu_len = zcl_read_u32_le(wire + 120);
+    /* Oversized declaration, output overflow, and short output. */
+    const uint32_t bad_lengths[] = {
+        VCS_DIST_WIRE_MAX_PREPROC + 1u, tu_len - 1u, tu_len + 1u,
+    };
+    for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
+        zcl_write_u32_le(wire + 120, bad_lengths[i]);
+        if (!distcc_v2_worker_refused(wire, len))
+            return false;
+    }
+    zcl_write_u32_le(wire + 120, tu_len);
+    /* Corrupt checksum, trailing bytes within the frame, wrong expanded digest. */
+    wire[len - 1u] ^= 1u;
+    if (!distcc_v2_worker_refused(wire, len))
+        return false;
+    wire[len - 1u] ^= 1u;
+    wire[len] = 0;
+    zcl_write_u32_le(wire + 16, payload_len + 1u);
+    if (!distcc_v2_worker_refused(wire, len + 1u))
+        return false;
+    zcl_write_u32_le(wire + 16, payload_len);
+    wire[84] ^= 1u;
+    if (!distcc_v2_worker_refused(wire, len))
+        return false;
+    mesh_distcc_worker_get_stats(&after);
+    return after.cache_hits == before.cache_hits &&
+           after.cache_misses == before.cache_misses;
+}
+
+static int distcc_test_v2_worker(void)
+{
+    int failures = 0;
+    char dir[256], cache_dir[320], admit_dir[320];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "v2");
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", dir);
+    snprintf(admit_dir, sizeof(admit_dir), "%s/admit", dir);
+    uint8_t *v1 = NULL, *hit = NULL;
+    struct mesh_distcc_remote_result result = {0};
+    TEST("mesh_distcc worker: raw and compressed cold parity, RAM and disk probes, invalid streams") {
+        static const uint8_t flags[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+        static const char source[] = "int distcc_v2_fixture(void) { return 23; }\n";
+        uint8_t tu[8192], wire[sizeof(tu) + 512u], probe[256];
+        memset(tu, ' ', sizeof(tu));
+        memcpy(tu, source, sizeof(source) - 1u);
+        tu[sizeof(tu) - 1u] = '\n';
+        struct vcs_dist_wire_req req = {
+            .flags_len = sizeof(flags) - 1u, .flags_bytes = flags,
+            .preproc_len = sizeof(tu), .preproc_bytes = tu,
+            .toolchain_fp = {0x42, 0x23},
+        };
+        mesh_distcc_test_set_toolchain_fp(req.toolchain_fp);
+        mesh_distcc_test_set_admit_policy(admit_dir, 1u);
+        size_t len = 0, v1_len = 0, hit_len = 0, probe_len = 0;
+        bool dispatched = false;
+        enum vcs_dist_wire_status status;
+        struct vcs_dist_wire_resp raw, cached;
+
+        ASSERT(vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &len));
+        ASSERT(mesh_distcc_test_request(wire, len, &v1, &v1_len, &dispatched));
+        ASSERT(dispatched && vcs_dist_wire_resp_decode(v1, v1_len, &raw));
+        ASSERT(raw.status == VCS_DIST_STATUS_OK && raw.obj_len && raw.elapsed_ms);
+
+        mesh_distcc_test_set_verifier_path(NULL);
+        mesh_distcc_test_set_cache_dir(cache_dir);
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_CACHE_PROBE,
+                                            probe, sizeof(probe), &probe_len));
+        ASSERT_EQ(probe_len, VCS_DIST_WIRE_MESH_HDR_LEN + req.flags_len);
+        ASSERT(probe_len < 500u && memcmp(probe, "Z23C", 4) == 0);
+        ASSERT(!vcs_dist_wire_req_peek_total(probe, probe_len, &len, &status));
+        ASSERT_EQ(status, VCS_DIST_STATUS_MALFORMED);
+        ASSERT(mesh_distcc_test_request_status(probe, probe_len, &status, &dispatched));
+        ASSERT(dispatched && status == VCS_DIST_STATUS_CACHE_MISS);
+
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_ZLIB,
+                                            wire, sizeof(wire), &len));
+        ASSERT(len < sizeof(tu) && zcl_read_u32_le(wire + 8) == VCS_DIST_WIRE_MESH_VERSION);
+        const uint8_t peer[32] = {0x23};
+        struct distcc_v2_fixture fixture = {0};
+        mesh_distcc_test_set_exchange(distcc_v2_fixture_exchange, &fixture);
+        ASSERT(mesh_distcc_compile_remote(peer, &req, 5000u, &result));
+        ASSERT_EQ(fixture.count, (size_t)2);
+        ASSERT_EQ(fixture.lengths[0], probe_len);
+        ASSERT_EQ(fixture.lengths[1], len);
+        ASSERT_EQ(fixture.versions[1], (uint32_t)VCS_DIST_WIRE_MESH_VERSION);
+        ASSERT(result.status == VCS_DIST_STATUS_OK && result.elapsed_ms);
+        ASSERT_EQ(result.obj_len, raw.obj_len);
+        ASSERT(memcmp(result.obj_bytes, raw.obj_bytes, raw.obj_len) == 0);
+        struct sha256_ctx sha;
+        uint8_t raw_sha256[32], compressed_sha256[32];
+        sha256_init(&sha);
+        sha256_write(&sha, raw.obj_bytes, raw.obj_len);
+        sha256_finalize(&sha, raw_sha256);
+        sha256_init(&sha);
+        sha256_write(&sha, result.obj_bytes, result.obj_len);
+        sha256_finalize(&sha, compressed_sha256);
+        ASSERT(memcmp(raw_sha256, compressed_sha256, sizeof(raw_sha256)) == 0);
+        mesh_distcc_remote_result_free(&result);
+
+        fixture = (struct distcc_v2_fixture){0};
+        ASSERT(mesh_distcc_compile_remote(peer, &req, 5000u, &result));
+        ASSERT_EQ(fixture.count, (size_t)1);
+        ASSERT_EQ(fixture.lengths[0], probe_len);
+        ASSERT(result.elapsed_ms == 0u && result.obj_len == raw.obj_len);
+        ASSERT(memcmp(result.obj_bytes, raw.obj_bytes, raw.obj_len) == 0);
+        mesh_distcc_remote_result_free(&result);
+
+        for (unsigned i = 0; i < 2u; i++) {
+            if (i == 1u)
+                mesh_distcc_test_clear_ram_cache();
+            ASSERT(mesh_distcc_test_request(probe, probe_len, &hit, &hit_len,
+                                              &dispatched));
+            ASSERT(dispatched && vcs_dist_wire_resp_decode(hit, hit_len, &cached));
+            ASSERT(cached.status == VCS_DIST_STATUS_OK && cached.elapsed_ms == 0u);
+            ASSERT_EQ(cached.obj_len, raw.obj_len);
+            ASSERT(memcmp(cached.obj_bytes, raw.obj_bytes, raw.obj_len) == 0);
+            free(hit);
+            hit = NULL;
+        }
+        const uint8_t other_origin[32] = {2};
+        ASSERT(mesh_distcc_test_request_from(probe, probe_len, other_origin,
+                                              &hit, &hit_len, &dispatched));
+        ASSERT(dispatched && vcs_dist_wire_resp_decode(hit, hit_len, &cached));
+        ASSERT(cached.status == VCS_DIST_STATUS_CACHE_MISS && cached.obj_len == 0);
+        free(hit);
+        hit = NULL;
+
+        ASSERT(distcc_v2_rejects_invalid_streams(wire, len));
+        PASS();
+    }
+_test_next:
+    free(v1);
+    free(hit);
+    mesh_distcc_remote_result_free(&result);
+    mesh_distcc_test_set_exchange(NULL, NULL);
+    mesh_distcc_test_set_cache_dir(NULL);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+    mesh_distcc_test_set_verifier_path(NULL);
+    mesh_distcc_test_clear_toolchain_fp();
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int distcc_test_v2_loopback(void)
+{
+    int failures = 0;
+    char direct_dir[256], legacy_dir[256], relay_dir[256];
+    test_make_tmpdir(direct_dir, sizeof(direct_dir), "mesh_distcc", "v2-direct");
+    test_make_tmpdir(legacy_dir, sizeof(legacy_dir), "mesh_distcc", "v2-legacy");
+    test_make_tmpdir(relay_dir, sizeof(relay_dir), "mesh_distcc", "v2-relay");
+    struct mesh_distcc_remote_result direct = {0}, legacy = {0};
+    uint8_t *reply = NULL;
+    TEST("mesh_distcc loopback: same-stream v2 miss, v1 fallback, and warm-cache relay miss") {
+        static const uint8_t flags[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
+        static const char source[] = "int distcc_loopback_tu(void) { return 23; }\n";
+        uint8_t tu[8192], upload[sizeof(tu) + 512u], probe[256];
+        memset(tu, ' ', sizeof(tu));
+        memcpy(tu, source, sizeof(source) - 1u);
+        tu[sizeof(tu) - 1u] = '\n';
+        struct vcs_dist_wire_req req = {
+            .flags_len = sizeof(flags) - 1u, .flags_bytes = flags,
+            .preproc_len = sizeof(tu), .preproc_bytes = tu,
+            .toolchain_fp = {0x42, 0x23},
+        };
+        mesh_distcc_test_set_toolchain_fp(req.toolchain_fp);
+        ASSERT(mesh_distcc_test_loopback_client(direct_dir, &req, false, &direct));
+        ASSERT(direct.transport_ok && direct.obj_len && direct.elapsed_ms);
+        ASSERT(mesh_distcc_test_loopback_client(legacy_dir, &req, true, &legacy));
+        ASSERT(legacy.transport_ok && legacy.elapsed_ms);
+        ASSERT_EQ(legacy.obj_len, direct.obj_len);
+        ASSERT(memcmp(legacy.obj_bytes, direct.obj_bytes, direct.obj_len) == 0);
+
+        size_t probe_len, upload_len, reply_len;
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_CACHE_PROBE,
+                                            probe, sizeof(probe), &probe_len));
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_ZLIB,
+                                            upload, sizeof(upload), &upload_len));
+        ASSERT(upload_len < sizeof(tu));
+        ASSERT(mesh_distcc_test_loopback_relay(relay_dir, probe, probe_len,
+                                             upload, upload_len, &reply, &reply_len));
+        struct vcs_dist_wire_resp relayed;
+        ASSERT(vcs_dist_wire_resp_decode(reply, reply_len, &relayed));
+        ASSERT_EQ(relayed.status, VCS_DIST_STATUS_OK);
+        ASSERT_EQ(relayed.obj_len, legacy.obj_len);
+        struct sha256_ctx sha;
+        uint8_t expected[32], actual[32];
+        sha256_init(&sha);
+        sha256_write(&sha, legacy.obj_bytes, legacy.obj_len);
+        sha256_finalize(&sha, expected);
+        sha256_init(&sha);
+        sha256_write(&sha, relayed.obj_bytes, relayed.obj_len);
+        sha256_finalize(&sha, actual);
+        ASSERT(memcmp(actual, expected, sizeof(actual)) == 0);
+        PASS();
+    }
+_test_next:
+    free(reply);
+    mesh_distcc_remote_result_free(&legacy);
+    mesh_distcc_remote_result_free(&direct);
+    mesh_distcc_test_clear_toolchain_fp();
+    test_rm_rf_recursive(relay_dir);
+    test_rm_rf_recursive(legacy_dir);
+    test_rm_rf_recursive(direct_dir);
+    return failures;
+}
+
 static int distcc_test_worker_validation(void)
 {
     int failures = 0;
@@ -1214,6 +1486,7 @@ int test_mesh_distcc(void)
     int failures = 0;
     printf("\n=== test_mesh_distcc ===\n");
     failures += distcc_test_wire_req();
+    failures += distcc_test_wire_incompressible();
     failures += distcc_test_wire_resp();
     failures += distcc_test_scheduler_and_quarantine();
     failures += distcc_test_heterogeneous_and_cache_hit();
@@ -1222,6 +1495,8 @@ int test_mesh_distcc(void)
     failures += distcc_test_busy_cooldown();
 #if !defined(_WIN32)
     failures += distcc_test_worker_validation();
+    failures += distcc_test_v2_worker();
+    failures += distcc_test_v2_loopback();
     failures += distcc_test_ipc_local_obs_wire();
     failures += distcc_test_zcc_verified_guard();
     failures += distcc_test_zcc_peer_close();

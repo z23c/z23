@@ -14,6 +14,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef ZCL_TESTING
+#include <stdatomic.h>
+void mesh_distcc_test_set_close_wait_flag(_Atomic bool *flag);
+#endif
+
 /* Keep each DATA frame well below both MESH_STREAM_PAYLOAD_MAX (65280) and
  * the loopback test harness ceiling MESH_LOOP_WIRE_MAX (16384). */
 #define MESH_DISTCC_CHUNK_MAX 12288u
@@ -50,7 +55,6 @@ struct mesh_distcc_session {
     bool client_done;
     bool cancelled;
     enum mesh_stream_refusal close_reason;
-    uint64_t stream_id;
     uint32_t relay_handle;
     bool relay_flushing;
     bool relay_flush_again;

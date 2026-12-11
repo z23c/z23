@@ -6,11 +6,13 @@
 #include "mesh_distcc_internal.h"
 
 #include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "platform/clock.h"
 #include "platform/host_admit.h"
 #include "platform/logical_cpu.h"
 #include "platform/os_proc.h"
 #include "platform/temp_directory.h"
+#include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "util/thread_registry.h"
 
@@ -77,11 +79,16 @@ void mesh_distcc_worker_cache_stats(uint64_t *hits_out, uint64_t *misses_out,
 }
 
 static enum vcs_dist_wire_status mdw_validate_req(
-    const struct mesh_distcc_session *s, struct vcs_dist_wire_req *req,
+    const struct mesh_distcc_session *s, struct vcs_dist_wire_mesh_req *mesh,
     uint8_t canonical_flags_sha3[32])
 {
-    if (!vcs_dist_wire_req_decode(s->in_buf, s->in_len, req))
+    if (!vcs_dist_wire_mesh_req_decode(s->in_buf, s->in_len, mesh))
         return VCS_DIST_STATUS_MALFORMED;
+    if (mesh_distcc_server_session_continued(s) &&
+        (mesh->mode == VCS_DIST_REQ_CACHE_PROBE ||
+         mesh->req.version != VCS_DIST_WIRE_MESH_VERSION))
+        return VCS_DIST_STATUS_MALFORMED;
+    const struct vcs_dist_wire_req *req = &mesh->req;
     uint8_t local_fp[32];
     if (!mesh_distcc_local_toolchain_fp(local_fp))
         return VCS_DIST_STATUS_CONFINEMENT_FAILED;
@@ -490,7 +497,20 @@ static bool mdw_run_spawn(const char *verifier, const char *unit_i,
     return ok;
 }
 
-static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
+static void mdw_origin_cache_key(const uint8_t origin[32],
+                                 const uint8_t legacy_key[32],
+                                 uint8_t out_key[32])
+{
+    static const uint8_t domain[] = "Z23C per-origin compile cache v2";
+    uint8_t input[sizeof(domain) + 64u];
+    memcpy(input, domain, sizeof(domain));
+    memcpy(input + sizeof(domain), origin, 32u);
+    memcpy(input + sizeof(domain) + 32u, legacy_key, 32u);
+    zcl_sha3_256(input, sizeof(input), out_key);
+}
+
+static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
+                             const uint8_t origin[32],
                              const uint8_t canonical_flags_sha3[32],
                              uint8_t **wire_out, size_t *wire_len_out)
 {
@@ -498,10 +518,31 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req,
         return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
                                               (const uint8_t *)"empty input",
                                               11u, wire_out, wire_len_out);
-    uint8_t cache_key[32];
-    bool have_key = mdw_compute_cache_key(req, canonical_flags_sha3, cache_key);
-    if (have_key && mesh_distcc_cache_lookup(cache_key, wire_out, wire_len_out))
+    uint8_t cache_key[32] = {0}, legacy_key[32];
+    bool have_key = mdw_compute_cache_key(req, canonical_flags_sha3, legacy_key);
+    bool v2 = req->version == VCS_DIST_WIRE_MESH_VERSION;
+    if (have_key) {
+        if (v2)
+            mdw_origin_cache_key(origin, legacy_key, cache_key);
+        else
+            memcpy(cache_key, legacy_key, sizeof(cache_key));
+        if (mesh_distcc_cache_lookup(cache_key, wire_out, wire_len_out))
+            return true;
+    }
+    if (probe)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_CACHE_MISS, 0, 0,
+                                              NULL, 0, wire_out, wire_len_out);
+    /* A full upload proved possession of the TU. It can reuse an older
+     * unscoped entry and seed the authenticated origin's next probe. */
+    if (v2 && have_key && mesh_distcc_cache_lookup_legacy(legacy_key, wire_out,
+                                                     wire_len_out)) {
+        uint8_t *copy = zcl_malloc(*wire_len_out, "mesh_distcc_legacy_cache");
+        if (copy) {
+            memcpy(copy, *wire_out, *wire_len_out);
+            mesh_distcc_cache_store(cache_key, copy, *wire_len_out);
+        }
         return true;
+    }
     char verifier[4096];
     if (!mdw_find_verifier(verifier))
         return mesh_distcc_encode_status_resp(
@@ -548,20 +589,33 @@ static void *mdw_thread_main(void *arg)
     zcl_mutex_unlock(&g_worker_mu);
 #endif
     struct mesh_distcc_session *s = arg;
-    struct vcs_dist_wire_req req;
+    struct vcs_dist_wire_mesh_req mesh;
+    uint8_t *tu = NULL;
     uint8_t *wire = NULL;
     size_t wire_len = 0;
     uint8_t canonical_flags_sha3[32];
     enum vcs_dist_wire_status status =
-        mdw_validate_req(s, &req, canonical_flags_sha3);
+        mdw_validate_req(s, &mesh, canonical_flags_sha3);
+    if (status == VCS_DIST_STATUS_OK && mesh.mode == VCS_DIST_REQ_ZLIB) {
+        tu = zcl_malloc(mesh.req.preproc_len, "mesh_distcc_inflated_tu");
+        if (!tu)
+            status = VCS_DIST_STATUS_INTERNAL_ERROR;
+        else if (!vcs_dist_wire_req_inflate(&mesh, tu, mesh.req.preproc_len))
+            status = VCS_DIST_STATUS_MALFORMED;
+        else
+            mesh.req.preproc_bytes = tu;
+    }
     if (status == VCS_DIST_STATUS_OK) {
-        (void)mdw_run_confined(&req, canonical_flags_sha3, &wire, &wire_len);
+        (void)mdw_run_confined(&mesh.req, mesh.mode == VCS_DIST_REQ_CACHE_PROBE,
+                               mesh_distcc_server_session_origin(s),
+                               canonical_flags_sha3, &wire, &wire_len);
     } else {
         const char *msg = vcs_dist_wire_status_string(status);
         (void)mesh_distcc_encode_status_resp(status, -1, 0,
                                              (const uint8_t *)msg, strlen(msg),
                                              &wire, &wire_len);
     }
+    free(tu);
 
     bool wake_stream = false;
     bool via_relay = false;
@@ -601,8 +655,8 @@ static void mdw_set_error_resp(struct mesh_distcc_session *s,
 {
     uint8_t *wire = NULL;
     size_t wire_len = 0;
-    if (!mesh_distcc_encode_status_resp(status, -1, 0,
-                                        (const uint8_t *)msg, strlen(msg),
+    if (!mesh_distcc_encode_status_resp(status, msg ? -1 : 0, 0,
+                                        (const uint8_t *)msg, msg ? strlen(msg) : 0,
                                         &wire, &wire_len))
         return;
     zcl_mutex_lock(&s->mu);
@@ -614,14 +668,35 @@ static void mdw_set_error_resp(struct mesh_distcc_session *s,
     zcl_mutex_unlock(&s->mu);
 }
 
+static bool mdw_reply_to_relay_probe(struct mesh_distcc_session *s)
+{
+    if (!s->relay_handle || s->in_len < VCS_DIST_WIRE_MESH_HDR_LEN ||
+        zcl_read_u32_le(s->in_buf + 8) != VCS_DIST_WIRE_MESH_VERSION ||
+        zcl_read_u32_le(s->in_buf + VCS_DIST_WIRE_REQ_HDR_LEN) !=
+            VCS_DIST_REQ_CACHE_PROBE)
+        return false;
+
+    /* The relay supplies the origin in its delivery header. A probe must
+     * never use that identity to look up an object. */
+    struct vcs_dist_wire_mesh_req mesh;
+    if (mesh_distcc_server_session_continued(s) ||
+        !vcs_dist_wire_mesh_req_decode(s->in_buf, s->in_len, &mesh))
+        mdw_set_error_resp(s, VCS_DIST_STATUS_MALFORMED, "malformed");
+    else
+        mdw_set_error_resp(s, VCS_DIST_STATUS_CACHE_MISS, NULL);
+    return true;
+}
+
 bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s)
 {
+    if (mdw_reply_to_relay_probe(s))
+        return false;
     mesh_distcc_worker_init();
 #if defined(_WIN32)
-    struct vcs_dist_wire_req req;
+    struct vcs_dist_wire_mesh_req mesh;
     uint8_t canonical_flags_sha3[32];
     enum vcs_dist_wire_status status =
-        mdw_validate_req(s, &req, canonical_flags_sha3);
+        mdw_validate_req(s, &mesh, canonical_flags_sha3);
     if (status == VCS_DIST_STATUS_OK)
         mdw_set_error_resp(s, VCS_DIST_STATUS_CONFINEMENT_FAILED, "unsupported host");
     else

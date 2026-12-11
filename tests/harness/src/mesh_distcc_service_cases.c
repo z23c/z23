@@ -7,6 +7,7 @@
 #include "../../../engine/composition/src/mesh_distcc_internal.h"
 #include "config/boot_internal.h"
 #include "config/mesh_distcc.h"
+#include "config/mesh_relay.h"
 #include "config/mesh_stream.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
@@ -22,9 +23,11 @@
 #include "platform/host_admit.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
+#include "util/thread_registry.h"
 #include "vcs/dist_compile_wire.h"
 
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,7 +54,8 @@ struct distcc_loop_env {
     bool open;
 };
 
-static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir)
+static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir,
+                              bool relay)
 {
     memset(e, 0, sizeof(*e));
     if (!mesh_term_fixture_open(&e->f, dir))
@@ -106,8 +110,13 @@ static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir)
                                 compile_owner.pairing_id) ||
         !db_mesh_pairing_insert(&e->f.ndb, &compile_owner))
         return false;
-    if (!mesh_term_pair_row(&e->f, &e->f.status_peer,
-                            MESH_PAIRING_CAP_STATUS_READ,
+    const uint64_t tunnel = MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL;
+    if (relay && !mesh_term_pair_row(&e->f, &e->f.term_peer, tunnel,
+                                    INT64_C(1), INT64_C(4102444800)))
+        return false;
+    uint64_t status_caps = relay ? tunnel | MESH_PAIRING_CAP_COMPILE :
+                                   MESH_PAIRING_CAP_STATUS_READ;
+    if (!mesh_term_pair_row(&e->f, &e->f.status_peer, status_caps,
                             INT64_C(1), INT64_C(4102444800)))
         return false;
     /* Also pair a shell-only peer (TERMINAL_EXEC without COMPILE) to verify
@@ -239,6 +248,254 @@ static bool distcc_send_wire_and_collect(struct distcc_loop_env *e,
 }
 
 #if !defined(_WIN32)
+struct distcc_loop_client {
+    const uint8_t *peer;
+    const struct vcs_dist_wire_req *req;
+    struct mesh_distcc_remote_result *result;
+    _Atomic bool done;
+    _Atomic bool waiting_close;
+    bool ok;
+};
+
+static void *distcc_loop_compile(void *arg)
+{
+    struct distcc_loop_client *client = arg;
+    mesh_distcc_test_set_close_wait_flag(&client->waiting_close);
+    client->ok = mesh_distcc_compile_remote(client->peer, client->req, 5000u,
+                                            client->result);
+    atomic_store(&client->done, true);
+    return NULL;
+}
+
+static bool distcc_loop_wait_for_close(const struct distcc_loop_client *client)
+{
+    while (!atomic_load(&client->waiting_close) && !atomic_load(&client->done))
+        platform_sleep_ms(1); /* real-clock: yield to the timed client wait */
+    return atomic_load(&client->waiting_close);
+}
+
+/* The old worker rejects v2 before dispatch using the v1 header parser.
+ * Send that reply on the actual inbound stream. Raw v1 goes through the
+ * ordinary service and confined worker. */
+static bool distcc_loop_legacy_refuse(struct mesh_stream *st, void *ctx)
+{
+    const uint64_t *id = ctx;
+    if (st->local_initiator || st->id != *id || st->ended)
+        return true;
+    if (st->bytes_sent) {
+        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+        mesh_stream_release(st);
+        return false;
+    }
+    struct vcs_dist_wire_resp resp = {
+        .status = VCS_DIST_STATUS_MALFORMED, .exit_code = -1,
+    };
+    uint8_t wire[VCS_DIST_WIRE_RESP_HDR_LEN];
+    size_t len;
+    if (vcs_dist_wire_resp_encode(&resp, wire, sizeof(wire), &len))
+        (void)mesh_stream_send(st, wire, len);
+    return false;
+}
+
+struct distcc_loop_trace {
+    unsigned opens;
+    unsigned requests;
+    bool legacy_waited;
+    uint64_t ids[2];
+    uint32_t versions[2];
+    enum vcs_dist_wire_req_mode modes[2];
+};
+
+static void distcc_loop_client_frames(struct distcc_loop_env *e, bool legacy,
+                                      const struct distcc_loop_client *client,
+                                      struct distcc_loop_trace *trace)
+{
+    const size_t data_hdr = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
+    for (;;) {
+        uint8_t frame[MESH_LOOP_WIRE_MAX];
+        bool more;
+        zcl_mutex_lock(&e->a->cs_send);
+        size_t len = mesh_loop_take(e->a, e->a_queue, e->f.res_term, frame,
+                                    sizeof(frame), &more);
+        zcl_mutex_unlock(&e->a->cs_send);
+        if (!more)
+            return;
+        uint8_t kind;
+        uint64_t id;
+        if (!mesh_stream_test_read_header(frame, len, &kind, &id))
+            continue;
+        if (kind == MESH_STREAM_KIND_OPEN)
+            trace->opens++;
+        struct vcs_dist_wire_mesh_req decoded;
+        if (kind == MESH_STREAM_KIND_DATA && len > data_hdr &&
+            vcs_dist_wire_mesh_req_decode(frame + data_hdr, len - data_hdr,
+                                         &decoded)) {
+            unsigned index = trace->requests++;
+            if (index < 2u) {
+                trace->ids[index] = id;
+                trace->versions[index] = decoded.req.version;
+                trace->modes[index] = decoded.mode;
+            }
+            size_t expected;
+            enum vcs_dist_wire_status status;
+            if (legacy && !vcs_dist_wire_req_peek_total(frame + data_hdr,
+                        len - data_hdr, &expected, &status) &&
+                status == VCS_DIST_STATUS_MALFORMED) {
+                mesh_stream_visit(MESH_DISTCC_SERVICE_NAME,
+                                  distcc_loop_legacy_refuse, &id);
+                size_t delivered = mesh_loop_pump(e->b, e->b_queue,
+                                                  e->f.term_peer.ini, &e->mp, e->a);
+                bool waiting_close = delivered == 1u && distcc_loop_wait_for_close(client);
+                /* An early local CLOSE or retry OPEN would be queued here. */
+                zcl_mutex_lock(&e->a->cs_send);
+                trace->legacy_waited = waiting_close && e->a->send_size == 0;
+                zcl_mutex_unlock(&e->a->cs_send);
+                mesh_stream_visit(MESH_DISTCC_SERVICE_NAME,
+                                  distcc_loop_legacy_refuse, &id);
+                continue;
+            }
+        }
+        (void)mesh_stream_frame(&e->mp, e->b, frame, len, &e->svc);
+    }
+}
+
+bool mesh_distcc_test_loopback_client(const char *dir,
+                                    const struct vcs_dist_wire_req *req,
+                                    bool legacy,
+                                    struct mesh_distcc_remote_result *result);
+
+bool mesh_distcc_test_loopback_client(const char *dir,
+                                    const struct vcs_dist_wire_req *req,
+                                    bool legacy,
+                                    struct mesh_distcc_remote_result *result)
+{
+    struct distcc_loop_env e;
+    struct distcc_loop_trace trace = {0};
+    bool ok = false;
+    if (distcc_loop_open(&e, dir, false)) {
+        mesh_distcc_test_set_admit_policy(dir, 1u);
+        struct distcc_loop_client client = {
+            .peer = e.f.resp_noise_pub, .req = req, .result = result,
+        };
+        pthread_t tid;
+        if (thread_registry_spawn("distcc_loop", distcc_loop_compile,
+                                  &client, &tid) == 0) {
+            while (!atomic_load(&client.done)) {
+                mesh_distcc_test_tick();
+                distcc_loop_client_frames(&e, legacy, &client, &trace);
+                mesh_loop_pump(e.b, e.b_queue, e.f.term_peer.ini, &e.mp, e.a);
+                platform_sleep_ms(1); /* real-clock: yield to client and worker */
+            }
+            (void)pthread_join(tid, NULL);
+            ok = client.ok;
+        }
+    }
+    distcc_loop_close(&e);
+    return ok && trace.requests == 2u &&
+           trace.versions[0] == VCS_DIST_WIRE_MESH_VERSION &&
+           trace.modes[0] == VCS_DIST_REQ_CACHE_PROBE &&
+           trace.opens == (legacy ? 2u : 1u) &&
+           trace.versions[1] == (legacy ? VCS_DIST_WIRE_VERSION :
+                                         VCS_DIST_WIRE_MESH_VERSION) &&
+           trace.modes[1] == (legacy ? VCS_DIST_REQ_RAW : VCS_DIST_REQ_ZLIB) &&
+           (legacy ? trace.legacy_waited : trace.ids[0] == trace.ids[1]);
+}
+
+struct distcc_relay_write {
+    uint64_t id;
+    const uint8_t *wire;
+    size_t len;
+    bool sent;
+};
+
+static bool distcc_loop_relay_send(struct mesh_stream *st, void *ctx)
+{
+    struct distcc_relay_write *write = ctx;
+    if (!st->local_initiator || st->id != write->id || st->ended)
+        return true;
+    write->sent = mesh_stream_send(st, write->wire, write->len);
+    return false;
+}
+
+static bool distcc_loop_relay_exchange(struct distcc_loop_env *e, uint64_t id,
+                                       const uint8_t *wire, size_t len,
+                                       uint8_t **reply, size_t *reply_len)
+{
+    struct distcc_relay_write write = { .id = id, .wire = wire, .len = len };
+    mesh_stream_visit(MESH_RELAY_SERVICE_NAME, distcc_loop_relay_send, &write);
+    if (!write.sent ||
+        mesh_loop_pump(e->a, e->a_queue, e->f.res_term, &e->mp, e->b) == 0 ||
+        !mesh_distcc_test_wait_idle(5000u))
+        return false;
+    (void)mesh_stream_test_pump_tick();
+    return distcc_collect_reply(e, reply, reply_len);
+}
+
+static bool distcc_loop_scope_has_object(const uint8_t origin[32],
+                                         const uint8_t *wire, size_t len,
+                                         bool probe)
+{
+    uint8_t *reply = NULL;
+    size_t reply_len = 0;
+    bool dispatched;
+    struct vcs_dist_wire_resp resp;
+    bool ok = mesh_distcc_test_request_from(wire, len, origin, &reply,
+                                            &reply_len, &dispatched) &&
+              dispatched && vcs_dist_wire_resp_decode(reply, reply_len, &resp) &&
+              resp.status == VCS_DIST_STATUS_OK && resp.obj_len &&
+              (!probe || resp.elapsed_ms == 0);
+    free(reply);
+    return ok;
+}
+
+bool mesh_distcc_test_loopback_relay(const char *dir,
+                                    const uint8_t *probe, size_t probe_len,
+                                    const uint8_t *upload, size_t upload_len,
+                                    uint8_t **reply, size_t *reply_len);
+
+bool mesh_distcc_test_loopback_relay(const char *dir,
+                                    const uint8_t *probe, size_t probe_len,
+                                    const uint8_t *upload, size_t upload_len,
+                                    uint8_t **reply, size_t *reply_len)
+{
+    struct distcc_loop_env e;
+    mesh_relay_test_reset();
+    bool ready = distcc_loop_open(&e, dir, true);
+    uint8_t *miss = NULL;
+    size_t miss_len = 0;
+    struct vcs_dist_wire_resp resp;
+    uint8_t deliver[MESH_RELAY_OPEN_LEN];
+    uint64_t id = 0;
+    const uint8_t *origin = e.f.status_peer.noise_pub;
+    if (!ready) {
+        distcc_loop_close(&e);
+        return false;
+    }
+    mesh_distcc_test_set_admit_policy(dir, 1u);
+    /* Seed this origin's scope and confirm that its direct probe hits. */
+    if (!distcc_loop_scope_has_object(origin, upload, upload_len, false) ||
+        !distcc_loop_scope_has_object(origin, probe, probe_len, true)) {
+        distcc_loop_close(&e);
+        return false;
+    }
+
+    mesh_relay_test_bind(&e.svc);
+    mesh_relay_test_set_local_pubkey(e.f.resp_noise_pub);
+    /* The connected relay has a different Noise key from the claimed origin. */
+    ready = mesh_relay_encode_deliver(origin, deliver) == MESH_RELAY_OK &&
+            mesh_stream_open(MESH_RELAY_SERVICE_NAME, e.f.resp_noise_pub,
+                             MESH_RELAY_WINDOW, deliver, sizeof(deliver),
+                             NULL, &id) == MESH_STREAM_OK &&
+            distcc_loop_relay_exchange(&e, id, probe, probe_len, &miss, &miss_len) &&
+            vcs_dist_wire_resp_decode(miss, miss_len, &resp) &&
+            resp.status == VCS_DIST_STATUS_CACHE_MISS && !resp.obj_len &&
+            distcc_loop_relay_exchange(&e, id, upload, upload_len, reply, reply_len);
+    mesh_relay_test_bind(NULL);
+    free(miss);
+    distcc_loop_close(&e);
+    return ready;
+}
+
 static bool distcc_read_file_all(const char *path, uint8_t **out, size_t *len)
 {
     struct stat st;
@@ -1169,7 +1426,7 @@ int mesh_distcc_test_service_cases(void)
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_distcc", "service");
     struct distcc_loop_env env;
-    if (!distcc_loop_open(&env, dir)) {
+    if (!distcc_loop_open(&env, dir, false)) {
         printf("  mesh_distcc: loopback fixture setup... FAIL\n");
         distcc_loop_close(&env);
         return 1;

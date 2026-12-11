@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: pure CAP_NONE raw v1 wire framing, earliest-completion offload
+ * purpose: distributed compile wire framing, earliest-completion offload
  * cost model, and peer+toolchain quarantine table for distributed C23
  * compilation over the "c23cc" mesh stream service and local IPC bridge. */
 #ifndef ZCL_VCS_DIST_COMPILE_WIRE_H
@@ -14,7 +14,9 @@
 enum {
     VCS_DIST_WIRE_MAGIC_LEN = 8u,
     VCS_DIST_WIRE_VERSION = 1u,
+    VCS_DIST_WIRE_MESH_VERSION = 2u,
     VCS_DIST_WIRE_REQ_HDR_LEN = 116u,
+    VCS_DIST_WIRE_MESH_HDR_LEN = 124u,
     VCS_DIST_WIRE_RESP_HDR_LEN = 200u,
     VCS_DIST_WIRE_MAX_FLAGS = VCS_DIST_FLAGS_TEXT_MAX,
     VCS_DIST_WIRE_MAX_PREPROC = 16u * 1024u * 1024u,
@@ -36,6 +38,13 @@ enum vcs_dist_wire_status {
     VCS_DIST_STATUS_HOST_BUSY = 6,
     VCS_DIST_STATUS_MALFORMED = 7,
     VCS_DIST_STATUS_INTERNAL_ERROR = 8,
+    VCS_DIST_STATUS_CACHE_MISS = 9,
+};
+
+enum vcs_dist_wire_req_mode {
+    VCS_DIST_REQ_RAW = 0u,
+    VCS_DIST_REQ_ZLIB = 1u << 0,
+    VCS_DIST_REQ_CACHE_PROBE = 1u << 1,
 };
 
 enum vcs_dist_confinement_bits {
@@ -48,8 +57,8 @@ enum vcs_dist_confinement_bits {
 
 const char *vcs_dist_wire_status_string(enum vcs_dist_wire_status status);
 
-/* Raw v1 compile request (uncompressed). During decode, flags_bytes and
- * preproc_bytes point directly into the caller's input buffer. */
+/* Compile request metadata. v1 decode borrows both byte arrays from the
+ * frame. A v2 probe or compressed frame leaves preproc_bytes NULL. */
 struct vcs_dist_wire_req {
     uint32_t version;
     uint32_t flags_len;
@@ -101,6 +110,32 @@ bool vcs_dist_wire_req_encode(const struct vcs_dist_wire_req *req,
                               uint8_t *out, size_t out_cap, size_t *out_len);
 bool vcs_dist_wire_req_decode(const uint8_t *buf, size_t len,
                               struct vcs_dist_wire_req *out);
+
+/* Mesh-only v2 requests keep the v1 magic and digest offsets. At offset 16
+ * v2 carries wire payload length. Offsets 116 and 120 carry mode and
+ * uncompressed TU length. Both versions use the v1 response envelope.
+ * Probe encoding needs header + flags space. Zlib encoding needs capacity
+ * for a raw v2 frame and emits it when compression would not shrink. */
+bool vcs_dist_wire_mesh_req_encode(const struct vcs_dist_wire_req *req,
+                                   enum vcs_dist_wire_req_mode mode,
+                                   uint8_t *out, size_t out_cap, size_t *out_len);
+bool vcs_dist_wire_mesh_req_peek_total(const uint8_t *buf, size_t len,
+                                       size_t *total_out,
+                                       enum vcs_dist_wire_status *err_out);
+
+/* Borrow frame metadata and the compressed bytes, if present. Zlib
+ * requests require successful inflate and digest verification before use. */
+struct vcs_dist_wire_mesh_req {
+    struct vcs_dist_wire_req req;
+    enum vcs_dist_wire_req_mode mode;
+    const uint8_t *compressed;
+    uint32_t compressed_len;
+};
+
+bool vcs_dist_wire_mesh_req_decode(const uint8_t *buf, size_t len,
+                                   struct vcs_dist_wire_mesh_req *out);
+bool vcs_dist_wire_req_inflate(const struct vcs_dist_wire_mesh_req *mesh,
+                               uint8_t *out, size_t out_cap);
 
 /* Encode/decode raw v1 response frames with identical fail-closed rules. */
 bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,

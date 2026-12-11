@@ -1,7 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: pure CAP_NONE raw v1 wire codec, earliest-completion offload
- * scheduler, and peer+toolchain quarantine table for distributed C23
- * compilation. No filesystem, network, clock, process, or heap reach. */
+ * purpose: distributed C23 wire codec, earliest-completion offload
+ * scheduler, and peer+toolchain quarantine table. */
 
 #include "vcs/dist_compile_wire.h"
 
@@ -10,6 +9,7 @@
 
 #include <limits.h>
 #include <string.h>
+#include <zlib.h>
 
 static const uint8_t k_req_magic[VCS_DIST_WIRE_MAGIC_LEN] = {
     'Z', '2', '3', 'C', 'C', '0', '1', '\0'
@@ -58,6 +58,7 @@ const char *vcs_dist_wire_status_string(enum vcs_dist_wire_status status)
         "host_busy",
         "malformed",
         "internal_error",
+        "cache_miss",
     };
     unsigned idx = (unsigned)status;
     return idx < (sizeof(k_names) / sizeof(k_names[0]))
@@ -139,6 +140,20 @@ static bool dw_payload_check(uint32_t version, uint32_t len1, const uint8_t *p1,
     return true;
 }
 
+static void dw_write_req_header(const struct vcs_dist_wire_req *req,
+                                 uint32_t version, uint32_t payload_len,
+                                 const uint8_t flags_sha3[32],
+                                 const uint8_t preproc_sha3[32], uint8_t *out)
+{
+    memcpy(out, k_req_magic, VCS_DIST_WIRE_MAGIC_LEN);
+    zcl_write_u32_le(out + 8, version);
+    zcl_write_u32_le(out + 12, req->flags_len);
+    zcl_write_u32_le(out + 16, payload_len);
+    memcpy(out + 20, req->toolchain_fp, 32);
+    memcpy(out + 52, flags_sha3, 32);
+    memcpy(out + 84, preproc_sha3, 32);
+}
+
 bool vcs_dist_wire_req_encode(const struct vcs_dist_wire_req *req,
                               uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -157,13 +172,7 @@ bool vcs_dist_wire_req_encode(const struct vcs_dist_wire_req *req,
         !dw_resolve_digest(req->preproc_bytes, req->preproc_len,
                            req->preproc_sha3, preproc_sha3))
         return false;
-    memcpy(out, k_req_magic, VCS_DIST_WIRE_MAGIC_LEN);
-    zcl_write_u32_le(out + 8, ver);
-    zcl_write_u32_le(out + 12, req->flags_len);
-    zcl_write_u32_le(out + 16, req->preproc_len);
-    memcpy(out + 20, req->toolchain_fp, 32);
-    memcpy(out + 52, flags_sha3, 32);
-    memcpy(out + 84, preproc_sha3, 32);
+    dw_write_req_header(req, ver, req->preproc_len, flags_sha3, preproc_sha3, out);
     size_t off = VCS_DIST_WIRE_REQ_HDR_LEN;
     if (req->flags_len) {
         memcpy(out + off, req->flags_bytes, req->flags_len);
@@ -199,6 +208,161 @@ bool vcs_dist_wire_req_decode(const uint8_t *buf, size_t len,
     out->flags_bytes = flags_len ? flags_p : NULL;
     out->preproc_bytes = preproc_len ? preproc_p : NULL;
     return true;
+}
+
+bool vcs_dist_wire_mesh_req_encode(const struct vcs_dist_wire_req *req,
+                                   enum vcs_dist_wire_req_mode mode,
+                                   uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (!req || !out || !out_len)
+        return false;
+    if (mode == VCS_DIST_REQ_RAW)
+        return vcs_dist_wire_req_encode(req, out, out_cap, out_len);
+    size_t raw_size = vcs_dist_wire_req_encoded_size(req->flags_len,
+                                                     req->preproc_len);
+    size_t prefix = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)req->flags_len;
+    uint32_t version;
+    if (!req->preproc_len ||
+        !dw_payload_check(req->version, req->flags_len, req->flags_bytes,
+                          req->preproc_len, req->preproc_bytes, raw_size,
+                          SIZE_MAX, &version))
+        return false;
+
+    uLongf payload_len = 0;
+    if (mode == VCS_DIST_REQ_ZLIB) {
+        if (out_cap < prefix + req->preproc_len)
+            return false;
+        payload_len = req->preproc_len - 1u;
+        if (compress2(out + prefix, &payload_len, req->preproc_bytes,
+                      req->preproc_len, Z_BEST_SPEED) != Z_OK) {
+            mode = VCS_DIST_REQ_RAW;
+            payload_len = req->preproc_len;
+            memcpy(out + prefix, req->preproc_bytes, payload_len);
+        }
+    } else if (mode != VCS_DIST_REQ_CACHE_PROBE || out_cap < prefix) {
+        return false;
+    }
+
+    uint8_t flags_sha3[32], preproc_sha3[32];
+    if (!dw_resolve_digest(req->flags_bytes, req->flags_len,
+                           req->flags_sha3, flags_sha3) ||
+        !dw_resolve_digest(req->preproc_bytes, req->preproc_len,
+                           req->preproc_sha3, preproc_sha3))
+        return false;
+
+    dw_write_req_header(req, VCS_DIST_WIRE_MESH_VERSION, (uint32_t)payload_len,
+                        flags_sha3, preproc_sha3, out);
+    zcl_write_u32_le(out + 116, mode);
+    zcl_write_u32_le(out + 120, req->preproc_len);
+    if (req->flags_len)
+        memcpy(out + VCS_DIST_WIRE_MESH_HDR_LEN, req->flags_bytes, req->flags_len);
+    *out_len = prefix + (size_t)payload_len;
+    return true;
+}
+
+bool vcs_dist_wire_mesh_req_peek_total(const uint8_t *buf, size_t len,
+                                       size_t *total_out,
+                                       enum vcs_dist_wire_status *err_out)
+{
+    if (!buf || len < VCS_DIST_WIRE_REQ_HDR_LEN ||
+        zcl_read_u32_le(buf + 8) != VCS_DIST_WIRE_MESH_VERSION)
+        return vcs_dist_wire_req_peek_total(buf, len, total_out, err_out);
+    if (err_out)
+        *err_out = VCS_DIST_STATUS_MALFORMED;
+    if (!total_out || memcmp(buf, k_req_magic, VCS_DIST_WIRE_MAGIC_LEN) != 0)
+        return false;
+
+    uint32_t flags_len = zcl_read_u32_le(buf + 12);
+    uint32_t payload_len = zcl_read_u32_le(buf + 16);
+    if (flags_len > VCS_DIST_WIRE_MAX_FLAGS ||
+        payload_len > VCS_DIST_WIRE_MAX_PREPROC) {
+        if (err_out)
+            *err_out = VCS_DIST_STATUS_OVERSIZED;
+        return false;
+    }
+    *total_out = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)flags_len + payload_len;
+    if (err_out)
+        *err_out = VCS_DIST_STATUS_OK;
+    return true;
+}
+
+static bool dw_decode_mesh_v2(const uint8_t *buf,
+                              struct vcs_dist_wire_mesh_req *out)
+{
+    uint32_t mode = zcl_read_u32_le(buf + 116);
+    uint32_t preproc_len = zcl_read_u32_le(buf + 120);
+    uint32_t flags_len = zcl_read_u32_le(buf + 12);
+    uint32_t payload_len = zcl_read_u32_le(buf + 16);
+    const uint8_t *flags = buf + VCS_DIST_WIRE_MESH_HDR_LEN;
+    if (!preproc_len || preproc_len > VCS_DIST_WIRE_MAX_PREPROC ||
+        !dw_verify_digest(flags, flags_len, buf + 52))
+        return false;
+    switch (mode) {
+    case VCS_DIST_REQ_RAW:
+        if (payload_len != preproc_len ||
+            !dw_verify_digest(flags + flags_len, payload_len, buf + 84))
+            return false;
+        out->req.preproc_bytes = flags + flags_len;
+        break;
+    case VCS_DIST_REQ_CACHE_PROBE:
+        if (payload_len || dw_all_zero(buf + 84, 32))
+            return false;
+        break;
+    case VCS_DIST_REQ_ZLIB:
+        if (!payload_len || payload_len >= preproc_len)
+            return false;
+        out->compressed = flags + flags_len;
+        out->compressed_len = payload_len;
+        break;
+    default:
+        return false;
+    }
+    out->mode = mode;
+    out->req.version = VCS_DIST_WIRE_MESH_VERSION;
+    out->req.flags_len = flags_len;
+    out->req.preproc_len = preproc_len;
+    memcpy(out->req.toolchain_fp, buf + 20, 32);
+    memcpy(out->req.flags_sha3, buf + 52, 32);
+    memcpy(out->req.preproc_sha3, buf + 84, 32);
+    out->req.flags_bytes = flags_len ? flags : NULL;
+    return true;
+}
+
+bool vcs_dist_wire_mesh_req_decode(const uint8_t *buf, size_t len,
+                                   struct vcs_dist_wire_mesh_req *out)
+{
+    size_t total = 0;
+    if (!out || !vcs_dist_wire_mesh_req_peek_total(buf, len, &total, NULL) ||
+        total != len)
+        return false;
+    *out = (struct vcs_dist_wire_mesh_req){0};
+    if (zcl_read_u32_le(buf + 8) == VCS_DIST_WIRE_VERSION)
+        return vcs_dist_wire_req_decode(buf, len, &out->req);
+    return dw_decode_mesh_v2(buf, out);
+}
+
+bool vcs_dist_wire_req_inflate(const struct vcs_dist_wire_mesh_req *mesh,
+                               uint8_t *out, size_t out_cap)
+{
+    if (!mesh || mesh->mode != VCS_DIST_REQ_ZLIB || !mesh->compressed ||
+        !out || !mesh->req.preproc_len ||
+        mesh->req.preproc_len > VCS_DIST_WIRE_MAX_PREPROC ||
+        mesh->req.preproc_len > out_cap ||
+        !mesh->compressed_len || mesh->compressed_len >= mesh->req.preproc_len)
+        return false;
+    z_stream z = {
+        .next_in = (z_const Bytef *)mesh->compressed,
+        .avail_in = mesh->compressed_len,
+        .next_out = out,
+        .avail_out = mesh->req.preproc_len,
+    };
+    if (inflateInit2(&z, MAX_WBITS) != Z_OK)
+        return false;
+    int rc = inflate(&z, Z_FINISH);
+    bool exact = rc == Z_STREAM_END && z.avail_in == 0 && z.avail_out == 0;
+    (void)inflateEnd(&z);
+    return exact && dw_verify_digest(out, mesh->req.preproc_len,
+                                     mesh->req.preproc_sha3);
 }
 
 bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,

@@ -18,6 +18,24 @@ static struct vcs_dist_quarantine_table g_quarantine;
 static zcl_mutex_t g_active_mu;
 static struct mesh_distcc_session *g_active_clients[MDC_ACTIVE_CAP];
 
+#ifdef ZCL_TESTING
+static _Thread_local mesh_distcc_test_exchange_fn g_test_exchange;
+static _Thread_local void *g_test_exchange_ctx;
+static _Thread_local _Atomic bool *g_test_close_wait_flag;
+
+void mesh_distcc_test_set_close_wait_flag(_Atomic bool *flag)
+{
+    g_test_close_wait_flag = flag;
+}
+
+void mesh_distcc_test_set_exchange(mesh_distcc_test_exchange_fn exchange,
+                                    void *ctx)
+{
+    g_test_exchange = exchange;
+    g_test_exchange_ctx = ctx;
+}
+#endif
+
 static void mdc_once_init(void)
 {
     zcl_mutex_init(&g_quarantine_mu);
@@ -113,10 +131,9 @@ void mesh_distcc_remote_result_free(struct mesh_distcc_remote_result *res)
     memset(res, 0, sizeof(*res));
 }
 
-static bool mdc_close_by_id_visit(struct mesh_stream *st, void *ctx)
+static bool mdc_close_session_visit(struct mesh_stream *st, void *ctx)
 {
-    const uint64_t *target = ctx;
-    if (st->local_initiator && st->id == *target && !st->ended) {
+    if (st->local_initiator && st->service_state == ctx && !st->ended) {
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return false;
     }
@@ -177,10 +194,8 @@ static bool mdc_unpack_response(struct mesh_distcc_session *s,
 }
 
 static bool mdc_wait_session(struct mesh_distcc_session *s,
-                             uint32_t timeout_ms, bool *cancelled_out)
+                             int64_t deadline_ms, bool *cancelled_out)
 {
-    uint32_t wait_limit = timeout_ms ? timeout_ms : 30000u;
-    int64_t deadline_ms = platform_time_monotonic_ms() + (int64_t)wait_limit;
     mdc_active_register(s);
     zcl_mutex_lock(&s->mu);
     while (!s->client_done && !s->cancelled && !mesh_distcc_ipc_is_stopping()) {
@@ -188,6 +203,12 @@ static bool mdc_wait_session(struct mesh_distcc_session *s,
         if (now_ms >= deadline_ms)
             break;
         uint32_t rem = (uint32_t)(deadline_ms - now_ms);
+#ifdef ZCL_TESTING
+        /* A fully parsed reply leaves client_done false only pending CLOSE. */
+        if (g_test_close_wait_flag && s->in_header_checked &&
+            s->in_len == s->in_expected)
+            atomic_store(g_test_close_wait_flag, true);
+#endif
         (void)mesh_distcc_cond_wait_ms(&s->cv, &s->mu, rem);
     }
     bool done = s->client_done;
@@ -199,13 +220,10 @@ static bool mdc_wait_session(struct mesh_distcc_session *s,
 }
 
 static enum mesh_stream_refusal mdc_open_with_relay_fallback(
-    const uint8_t peer_noise_static[32], struct mesh_distcc_session *s,
-    uint64_t *stream_id_out)
+    const uint8_t peer_noise_static[32], struct mesh_distcc_session *s)
 {
-    *stream_id_out = 0;
     enum mesh_stream_refusal opened = mesh_stream_open(
-        MESH_DISTCC_SERVICE_NAME, peer_noise_static, 0, NULL, 0, s,
-        stream_id_out);
+        MESH_DISTCC_SERVICE_NAME, peer_noise_static, 0, NULL, 0, s, NULL);
     if (opened == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED ||
         opened == MESH_STREAM_REFUSED_UNAVAILABLE) {
         if (mesh_distcc_relay_open_client(peer_noise_static, s) ==
@@ -223,6 +241,180 @@ static bool mdc_refuse_busy_peer(const uint8_t peer_pk[32], bool check_busy,
     out->status = VCS_DIST_STATUS_HOST_BUSY;
     snprintf(out->error, sizeof(out->error), "peer_busy_cooldown");
     return true;
+}
+
+static void mdc_close_session(struct mesh_distcc_session *s)
+{
+    if (s->relay_handle != 0)
+        mesh_distcc_relay_close_client(s);
+    else
+        mesh_stream_visit(MESH_DISTCC_SERVICE_NAME, mdc_close_session_visit, s);
+}
+
+static bool mdc_continue_session(struct mesh_distcc_session *s,
+                                 uint8_t *wire, size_t wire_len,
+                                 int64_t deadline_ms)
+{
+    zcl_mutex_lock(&s->mu);
+    int64_t remaining = deadline_ms - platform_time_monotonic_ms();
+    while (s->relay_flushing && remaining > 0) {
+        (void)mesh_distcc_cond_wait_ms(&s->cv, &s->mu, (uint32_t)remaining);
+        remaining = deadline_ms - platform_time_monotonic_ms();
+    }
+    bool ready = remaining > 0 && !s->stream_gone && !s->cancelled &&
+                 s->out_sent == s->out_len;
+    if (ready) {
+        free(s->out_buf);
+        s->out_buf = wire;
+        s->out_len = wire_len;
+        s->out_sent = 0;
+        s->in_len = 0;
+        s->in_expected = 0;
+        s->in_header_checked = false;
+        s->client_done = false;
+    }
+    zcl_mutex_unlock(&s->mu);
+    if (ready) {
+        if (s->relay_handle != 0)
+            mesh_distcc_relay_flush(s, false);
+        else
+            mesh_stream_request_tick();
+    }
+    return ready;
+}
+
+/* Takes ownership of the encoded request. On a failed continuation, the
+ * caller still owns the pending session and closes it. */
+static struct mesh_distcc_session *mdc_begin_exchange(
+    const uint8_t peer_noise_static[32], uint8_t *wire, size_t wire_len,
+    int64_t deadline_ms, struct mesh_distcc_session **pending,
+    struct mesh_distcc_remote_result *out)
+{
+    struct mesh_distcc_session *s = *pending;
+    if (s) {
+        if (!mdc_continue_session(s, wire, wire_len, deadline_ms)) {
+            free(wire);
+            snprintf(out->error, sizeof(out->error), "distcc_stream_closed");
+            return NULL;
+        }
+        *pending = NULL;
+        return s;
+    }
+
+    s = mesh_distcc_session_new(MESH_DISTCC_ROLE_CLIENT, 2u);
+    if (!s) {
+        free(wire);
+        snprintf(out->error, sizeof(out->error), "out_of_memory");
+        return NULL;
+    }
+    s->out_buf = wire;
+    s->out_len = wire_len;
+    enum mesh_stream_refusal opened =
+        mdc_open_with_relay_fallback(peer_noise_static, s);
+    if (opened != MESH_STREAM_OK) {
+        mesh_distcc_session_unref(s);
+        mesh_distcc_session_unref(s);
+        snprintf(out->error, sizeof(out->error), "%s",
+                 mesh_stream_refusal_string(opened));
+        return NULL;
+    }
+    return s;
+}
+
+#ifdef ZCL_TESTING
+static bool mdc_fixture_exchange(const uint8_t peer[32],
+                                  const uint8_t toolchain_fp[32],
+                                  uint8_t *wire, size_t wire_len, int64_t deadline_ms,
+                                  struct mesh_distcc_remote_result *out)
+{
+    struct mesh_distcc_session fixture = {0};
+    bool received = g_test_exchange(wire, wire_len, &fixture.in_buf,
+                                     &fixture.in_len, g_test_exchange_ctx);
+    bool ok = received && mdc_unpack_response(&fixture, peer, toolchain_fp, out);
+    free(fixture.in_buf);
+    free(wire);
+    if (platform_time_monotonic_ms() >= deadline_ms) {
+        mesh_distcc_remote_result_free(out);
+        snprintf(out->error, sizeof(out->error), "distcc_timeout");
+        return false;
+    }
+    return ok;
+}
+#endif
+
+static uint8_t *mdc_encode_request(const struct vcs_dist_wire_req *req,
+                                   enum vcs_dist_wire_req_mode mode, size_t wire_cap,
+                                   size_t *wire_len,
+                                   struct mesh_distcc_remote_result *out)
+{
+    uint8_t *wire = zcl_malloc(wire_cap, "mesh_distcc_req_wire");
+    if (!wire ||
+        !vcs_dist_wire_mesh_req_encode(req, mode, wire, wire_cap, wire_len)) {
+        free(wire);
+        snprintf(out->error, sizeof(out->error), "encode_failed");
+        return NULL;
+    }
+    return wire;
+}
+
+static bool mdc_exchange(const uint8_t peer_noise_static[32],
+                          const struct vcs_dist_wire_req *req,
+                          enum vcs_dist_wire_req_mode mode, size_t wire_cap,
+                          int64_t deadline_ms,
+                          struct mesh_distcc_session **pending,
+                          struct mesh_distcc_remote_result *out)
+{
+    if (mesh_distcc_ipc_is_stopping()) {
+        snprintf(out->error, sizeof(out->error), "distcc_cancelled");
+        return false;
+    }
+    if (platform_time_monotonic_ms() >= deadline_ms) {
+        snprintf(out->error, sizeof(out->error), "distcc_timeout");
+        return false;
+    }
+    size_t wire_len = 0;
+    uint8_t *wire = mdc_encode_request(req, mode, wire_cap, &wire_len, out);
+    if (!wire)
+        return false;
+    if (platform_time_monotonic_ms() >= deadline_ms) {
+        free(wire);
+        snprintf(out->error, sizeof(out->error), "distcc_timeout");
+        return false;
+    }
+#ifdef ZCL_TESTING
+    if (g_test_exchange)
+        return mdc_fixture_exchange(peer_noise_static, req->toolchain_fp,
+                                     wire, wire_len, deadline_ms, out);
+#endif
+    struct mesh_distcc_session *s =
+        mdc_begin_exchange(peer_noise_static, wire, wire_len, deadline_ms,
+                            pending, out);
+    if (!s)
+        return false;
+
+    bool cancelled = false;
+    bool done = mdc_wait_session(s, deadline_ms, &cancelled);
+    if (!done || cancelled || platform_time_monotonic_ms() >= deadline_ms) {
+        mdc_close_session(s);
+        snprintf(out->error, sizeof(out->error), "%s",
+                 cancelled ? "distcc_cancelled" : "distcc_timeout");
+        mesh_distcc_session_unref(s);
+        return false;
+    }
+    bool ok = mdc_unpack_response(s, peer_noise_static, req->toolchain_fp, out);
+    if (platform_time_monotonic_ms() >= deadline_ms) {
+        mesh_distcc_remote_result_free(out);
+        snprintf(out->error, sizeof(out->error), "distcc_timeout");
+        ok = false;
+    }
+    if (mode == VCS_DIST_REQ_CACHE_PROBE && out->transport_ok &&
+        out->status == VCS_DIST_STATUS_CACHE_MISS)
+        *pending = s;
+    else {
+        mdc_close_session(s);
+        mesh_distcc_session_unref(s);
+    }
+    return ok;
 }
 
 bool mesh_distcc_compile_remote_impl(
@@ -255,49 +447,33 @@ bool mesh_distcc_compile_remote_impl(
         snprintf(out->error, sizeof(out->error), "oversized");
         return false;
     }
-    uint8_t *wire = zcl_malloc(wire_cap, "mesh_distcc_req_wire");
-    size_t wire_len = 0;
-    if (!wire || !vcs_dist_wire_req_encode(req, wire, wire_cap, &wire_len)) {
-        free(wire);
-        snprintf(out->error, sizeof(out->error), "encode_failed");
-        return false;
-    }
-    struct mesh_distcc_session *s =
-        mesh_distcc_session_new(MESH_DISTCC_ROLE_CLIENT, 2u);
-    if (!s) {
-        free(wire);
-        snprintf(out->error, sizeof(out->error), "out_of_memory");
-        return false;
-    }
-    s->out_buf = wire;
-    s->out_len = wire_len;
 
-    uint64_t stream_id = 0;
-    enum mesh_stream_refusal opened =
-        mdc_open_with_relay_fallback(peer_noise_static, s, &stream_id);
-    if (opened != MESH_STREAM_OK) {
-        mesh_distcc_session_unref(s);
-        mesh_distcc_session_unref(s);
-        snprintf(out->error, sizeof(out->error), "%s",
-                 mesh_stream_refusal_string(opened));
-        return false;
+    int64_t deadline_ms = platform_time_monotonic_ms() +
+                          (int64_t)(timeout_ms ? timeout_ms : 30000u);
+    enum vcs_dist_wire_req_mode mode = VCS_DIST_REQ_RAW;
+    struct mesh_distcc_session *pending = NULL;
+    if (req->preproc_len) {
+        size_t probe_cap = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)req->flags_len;
+        if (mdc_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
+                          probe_cap, deadline_ms, &pending, out))
+            return true;
+        if (!out->transport_ok)
+            return false;
+        /* A v1 worker rejects the v2 header with MALFORMED. Only a
+         * decoded reply may trigger another upload on this peer. */
+        if (out->status == VCS_DIST_STATUS_CACHE_MISS) {
+            mode = VCS_DIST_REQ_ZLIB;
+            wire_cap += VCS_DIST_WIRE_MESH_HDR_LEN - VCS_DIST_WIRE_REQ_HDR_LEN;
+        } else if (out->status != VCS_DIST_STATUS_MALFORMED)
+            return false;
+        mesh_distcc_remote_result_free(out);
     }
-
-    bool cancelled = false;
-    bool done = mdc_wait_session(s, timeout_ms, &cancelled);
-    if (!done) {
-        if (s->relay_handle != 0)
-            mesh_distcc_relay_close_client(s);
-        else
-            mesh_stream_visit(MESH_DISTCC_SERVICE_NAME, mdc_close_by_id_visit,
-                              &stream_id);
-        snprintf(out->error, sizeof(out->error), "%s",
-                 cancelled ? "distcc_cancelled" : "distcc_timeout");
-        mesh_distcc_session_unref(s);
-        return false;
+    bool ok = mdc_exchange(peer_noise_static, req, mode, wire_cap,
+                            deadline_ms, &pending, out);
+    if (pending) {
+        mdc_close_session(pending);
+        mesh_distcc_session_unref(pending);
     }
-    bool ok = mdc_unpack_response(s, peer_noise_static, req->toolchain_fp, out);
-    mesh_distcc_session_unref(s);
     return ok;
 }
 
