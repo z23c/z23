@@ -50,7 +50,7 @@ void boot_mesh_buffer_budget_release(struct boot_mesh_buffer_budget_ref **pin)
         return;
 
     zcl_mutex_lock(&s_budget_lock);
-    struct mesh_buffer_budget_stats stats;
+    struct mesh_buffer_budget_stats stats = {0};
     if (ref->refs == 1 &&
         (!mesh_buffer_budget_stats(&ref->budget, &stats).ok || stats.active_leases)) {
         zcl_mutex_unlock(&s_budget_lock);

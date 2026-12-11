@@ -138,7 +138,7 @@ static bool dev_index_collect_hits(sqlite3 *db, sqlite3_stmt *st,
                                    struct dev_index_search_result *out,
                                    char *err, size_t err_cap)
 {
-    int rc;
+    int rc = 0;
     while (out->count < DEV_INDEX_SEARCH_MAX_HITS &&
           (rc = sqlite3_step(st)) == SQLITE_ROW) // raw-sql-ok:index-store
         dev_index_fill_hit(st, &out->hits[out->count++]);

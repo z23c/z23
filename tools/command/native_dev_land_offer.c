@@ -218,7 +218,7 @@ static bool dlr_json_read_file(const char *path, struct json_value *doc)
 {
     char raw[DLR_OFFER_MAX];
     size_t n = 0;
-    ssize_t got;
+    ssize_t got = 0;
     int fd = dlr_open_regular(path, O_RDONLY);
     bool ok = fd >= 0;
     while (ok && n < sizeof(raw) &&
