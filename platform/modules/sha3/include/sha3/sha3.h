@@ -61,4 +61,30 @@ bool zcl_shake256(const unsigned char *data, size_t len,
  * oracle for crypto-owned batched implementations. */
 void sha3_keccakf_scalar(uint64_t state[25]);
 
+/* Numeric Keccak lanes in x + 5*y order. Batch state spans must be
+ * disjoint. Keccak-p[1600,12] uses rounds 12 through 23. */
+void keccak_p1600_12(uint64_t state[25]);
+void keccak_p1600_24(uint64_t state[25]);
+void keccak_p1600_12_x2(uint64_t *const states[2]);
+void keccak_p1600_24_x2(uint64_t *const states[2]);
+void keccak_p1600_12_x4(uint64_t *const states[4]);
+void keccak_p1600_24_x4(uint64_t *const states[4]);
+void keccak_p1600_12_x8(uint64_t *const states[8]);
+void keccak_p1600_24_x8(uint64_t *const states[8]);
+
+/* Widest available SIMD kernel. The actual path is also width-dependent. */
+const char *keccak_simd_active_backend(void);
+
+/* Equal-length independent SHAKE256 jobs, with disjoint output spans.
+ * All inputs are consumed before output is written. NULL data or output
+ * entries are allowed for the corresponding zero length. */
+bool shake256_x2(const uint8_t *const data[2], size_t len, uint8_t *const output[2], size_t output_len);
+bool shake256_x4(const uint8_t *const data[4], size_t len, uint8_t *const output[4], size_t output_len);
+bool shake256_x8(const uint8_t *const data[8], size_t len, uint8_t *const output[8], size_t output_len);
+
+/* RFC 9861. Pass TURBOSHAKE_DEFAULT_DOMAIN for the default domain. */
+#define TURBOSHAKE_DEFAULT_DOMAIN 0x1fu
+bool turboshake256(uint8_t domain, const uint8_t *data, size_t len,
+    uint8_t *output, size_t output_len);
+
 #endif /* ZCL_SHA3_SHA3_H */

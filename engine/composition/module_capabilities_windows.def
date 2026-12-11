@@ -77,6 +77,7 @@ ZCL_MODULE_CAPABILITY("cognition/modules/codeindex/src/codeindex_merkle_snapshot
 ZCL_MODULE_CAPABILITY("cognition/modules/codeindex/src/codeindex_store.c", CAP_CLOCK|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("core/modules/core/src/utiltime.c", CAP_CLOCK, "")
 ZCL_MODULE_CAPABILITY("core/modules/crypto/src/keccak_x4.c", CAP_NONE, "")
+ZCL_MODULE_CAPABILITY("platform/modules/sha3/src/keccak_p1600_dispatch.c", CAP_NONE, "Windows dispatch delegates x86 feature probing to the x86 kernel translation unit.")
 ZCL_MODULE_CAPABILITY("core/modules/crypto/src/sha256.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("core/modules/crypto/src/sha512.c", CAP_NONE, "the Windows arm does not perform the Darwin read-only sysctl feature probe")
 ZCL_MODULE_CAPABILITY("platform/modules/encoding/src/utilstrencodings.c", CAP_NONE, "")

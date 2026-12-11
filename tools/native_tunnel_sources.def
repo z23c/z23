@@ -92,6 +92,8 @@ ZCL_TUNNEL_INTERNAL("platform/modules/platform/src/private_acl_internal.h","src/
 ZCL_TUNNEL_INTERNAL("platform/modules/platform/src/windows_path_internal.h","src/platform/modules/platform/src/windows_path_internal.h")
 ZCL_TUNNEL_HEADER("platform/modules/sha3/include/sha3/sha3.h","include/sha3/sha3.h")
 ZCL_TUNNEL_HEADER("platform/modules/sha3/include/sha3/shake_wrap.h","include/sha3/shake_wrap.h")
+ZCL_TUNNEL_INTERNAL("platform/modules/sha3/src/keccak_p1600_internal.h","src/platform/modules/sha3/src/keccak_p1600_internal.h")
+ZCL_TUNNEL_INTERNAL("platform/modules/sha3/src/shake_wrap_internal.h","src/platform/modules/sha3/src/shake_wrap_internal.h")
 ZCL_TUNNEL_HEADER("platform/modules/support/include/support/cleanse.h","include/support/cleanse.h")
 ZCL_TUNNEL_HEADER("platform/modules/util/include/util/blocker.h","include/util/blocker.h")
 ZCL_TUNNEL_HEADER("platform/modules/util/include/util/signal_handler.h","include/util/signal_handler.h")

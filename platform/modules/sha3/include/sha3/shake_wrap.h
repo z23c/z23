@@ -43,4 +43,20 @@ bool shake_wrap_open(struct shake_wrap_state *state,
     const uint8_t *ad, size_t ad_len, const uint8_t *ciphertext, size_t ciphertext_len,
     uint8_t *plaintext, size_t capacity);
 void shake_wrap_destroy(struct shake_wrap_state *state);
+
+/* Independent streams with equal AD and plaintext lengths. Match the state
+ * and job by index. Each job has an independent capacity. The full batch
+ * advances only after all state and I/O spans pass validation. */
+struct shake_wrap_seal_job {
+    const uint8_t *ad;
+    const uint8_t *plaintext;
+    uint8_t *ciphertext;
+    size_t capacity;
+};
+
+bool shake_wrap_seal_x4(struct shake_wrap_state *const states[4],
+    const struct shake_wrap_seal_job jobs[4], size_t ad_len, size_t plaintext_len);
+bool shake_wrap_seal_x8(struct shake_wrap_state *const states[8],
+    const struct shake_wrap_seal_job jobs[8], size_t ad_len, size_t plaintext_len);
+
 #endif

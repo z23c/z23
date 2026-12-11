@@ -1458,3 +1458,7 @@ later lane flips it HARD.
 - 2026-12-11T03:05:09Z — REASON: Owner-authorized networking data plane: quota-aware readiness, authenticated paired-session limits with revocation cutoff, quota-enforced inline empty-queue sends, and bounded direct ciphertext queue ownership. No consensus predicate changes.
   old ROOT: d54bc2875ca21a815c01ad5acd54a6fa5d2c3ffb95bb16bb6770eb5bc2a64983
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T04:37:12Z — REASON: Owner-authorized zcode-package.json sha3 dependency pin rederivation for SIMD Keccak-p[1600,{24,12}] + TurboSHAKE256-Wrap + datagram AEAD. Zero consensus or core C code changes.
+  old ROOT: d54bc2875ca21a815c01ad5acd54a6fa5d2c3ffb95bb16bb6770eb5bc2a64983
+  by: owner unseal ritual (make core-unseal)

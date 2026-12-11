@@ -7,6 +7,7 @@
  * by Markku-Juhani O. Saarinen <mjos@iki.fi> */
 
 #include "sha3/sha3.h"
+#include "keccak_p1600_internal.h"
 #include "base/serialize_le.h"
 #include <string.h>
 
@@ -89,41 +90,30 @@ static inline void keccak_round(const uint64_t a[restrict 25], uint64_t e[restri
     e[24] = b24 ^ (~b20 & b21);
 }
 
-void sha3_keccakf_scalar(uint64_t st[25])
+const uint64_t keccak_p1600_rc[24] = {
+    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+};
+
+void keccak_p1600_scalar(uint64_t st[25], unsigned first_round)
 {
-    static const uint64_t RNDC[24] = {
-        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
-    };
     uint64_t tmp[25];
 
-    for (int round = 0; round < 24; round += 2) {
-        keccak_round(st, tmp, RNDC[round]);
-        keccak_round(tmp, st, RNDC[round + 1]);
+    for (unsigned round = first_round; round < 24; round += 2) {
+        keccak_round(st, tmp, keccak_p1600_rc[round]);
+        keccak_round(tmp, st, keccak_p1600_rc[round + 1]);
     }
     sha3_wipe(tmp, sizeof(tmp));
 }
 
-/* There is ONE single-stream permutation, and it is the scalar one above.
- *
- * An AVX-512 single-stream Keccak-f used to live beside it behind a function
- * pointer and a default-off switch. It was measured at 0.70x the scalar path it
- * would have replaced (`make bench-simd`, Zen 4: 10047 ns vs 7012 ns for a 4 KiB
- * SHA3-256) and, being default-off, was reached by nothing but its own test. A
- * permutation that is both slower and unreachable is not an accelerator, so it
- * was deleted rather than carried; the function pointer went with it, and every
- * sha3_*_write/finalize now calls sha3_keccakf_scalar directly.
- *
- * The reason it lost is structural, not a tuning miss: a single Keccak state
- * spread across the lanes of one register makes pi a cross-lane gather, and the
- * gather costs more than the vector width saves. Batching INDEPENDENT streams
- * has no such gather and does win — that is sha3_256_x4 / sha3_512_x4 (2.2x /
- * 2.5x), sharing one permutation in keccak_x4_internal.h. If a future host
- * wants more SHA3 throughput, widen the batch there; do not resurrect this. */
+void sha3_keccakf_scalar(uint64_t st[25])
+{
+    keccak_p1600_scalar(st, 0);
+}
 
 void sha3_256_init(struct sha3_256_ctx *ctx)
 {

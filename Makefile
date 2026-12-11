@@ -5933,6 +5933,8 @@ $(BIN_DIR)/gate_receipt: $(GATE_RECEIPT_SRCS) tools/agent/gate_receipt.h
 # Independent package gates compile only the authoritative package trees and
 # their declared direct dependencies.  They never open a node datadir.
 ZCODE_PACKAGE_BASE_TEST_BIN := $(BIN_DIR)/zcode-package-base-test
+ZCODE_PACKAGE_SHA3_SRCS := $(wildcard platform/modules/sha3/src/*.c) platform/modules/base/src/cleanse.c
+ZCODE_PACKAGE_SHA3_HEADERS := $(wildcard platform/modules/sha3/src/*.h platform/modules/sha3/include/sha3/*.h)
 ZCODE_PACKAGE_SHA3_TEST_BIN := $(BIN_DIR)/zcode-package-sha3-test
 ZCODE_PACKAGE_MMB_TEST_BIN := $(BIN_DIR)/zcode-package-mmb-test
 ZCODE_PACKAGE_MLKEM_TEST_BIN := $(BIN_DIR)/zcode-package-mlkem-test
@@ -5959,10 +5961,10 @@ $(ZCODE_PACKAGE_BASE_TEST_BIN): platform/modules/base/tests/test_base.c \
 zcode-package-sha3-test: $(ZCODE_PACKAGE_SHA3_TEST_BIN)
 	@$(ZCODE_PACKAGE_SHA3_TEST_BIN)
 $(ZCODE_PACKAGE_SHA3_TEST_BIN): platform/modules/sha3/tests/test_sha3.c \
-		platform/modules/sha3/src/sha3.c
+		$(ZCODE_PACKAGE_SHA3_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
-	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $^
+	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $(filter %.c,$^)
 
 .PHONY: test-mmb
 test-mmb: $(ZCODE_PACKAGE_MMB_TEST_BIN)
@@ -6040,10 +6042,10 @@ $(ZCODE_PACKAGE_BASE_ASAN_BIN): platform/modules/base/tests/test_base.c \
 	    -Iplatform/modules/base/include -o $@ $^
 
 $(ZCODE_PACKAGE_SHA3_ASAN_BIN): platform/modules/sha3/tests/test_sha3.c \
-		platform/modules/sha3/src/sha3.c
+		$(ZCODE_PACKAGE_SHA3_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 $(ZCODE_PACKAGE_ASAN_FLAGS) -Wall -Wextra -Werror -pedantic \
-	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $^
+	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $(filter %.c,$^)
 
 $(ZCODE_PACKAGE_MLKEM_ASAN_BIN): platform/modules/mlkem/tests/test_mlkem.c \
 		$(wildcard platform/modules/mlkem/src/*.c) platform/modules/mlkem/src/mlkem_internal.h \

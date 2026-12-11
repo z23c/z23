@@ -13,5 +13,5 @@
       "semver": "0.1.0-dev.1"
     }
   ],
-  "capabilities": []
+  "capabilities": ["CAP_PRIVILEGE"]
 }
