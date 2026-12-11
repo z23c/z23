@@ -5,6 +5,7 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "net/net.h"
+#include "net/connman.h"
 #include "net/noise_transport.h"
 #include "net/net_fault.h"
 #include "net/onion_stream.h"
@@ -379,6 +380,7 @@ struct p2p_node *p2p_node_create(struct net_manager *nm, zcl_socket_t sock,
     if (!node) LOG_NULL("net", "calloc failed for p2p_node");
 
     node->socket = sock;
+    node->owner = nm->owner;
     node->addr = *addr;
     if (name && name[0]) {
         snprintf(node->addr_name, sizeof(node->addr_name), "%s", name);
@@ -1063,6 +1065,25 @@ void p2p_node_write_message_data(struct p2p_node *node,
         stream_write(&tls_msg_stream, data, len);
 }
 
+/* With cs_send held, enqueue and wake on the transition to pending output. */
+static void p2p_node_enqueue_segment(struct p2p_node *node, struct send_segment *seg)
+{
+    bool was_empty = node->send_head == NULL;
+    if (was_empty)
+        node->send_head = seg;
+    else
+        node->send_tail->next = seg;
+    node->send_tail = seg;
+    node->send_size += seg->size;
+    if (was_empty)
+        socket_send_data(node);
+    bool wake = was_empty && node->send_size > 0 && !node->disconnect;
+    struct connman *owner = node->owner;
+    zcl_mutex_unlock(&node->cs_send);
+    if (wake)
+        connman_wake_socket_handler(owner);
+}
+
 bool p2p_node_end_message(struct p2p_node *node)
 {
     if (!tls_msg_active) {
@@ -1163,20 +1184,7 @@ bool p2p_node_end_message(struct p2p_node *node)
         zcl_mutex_unlock(&node->cs_send);
         LOG_FAIL("net", "send_segment_create failed for node id=%d", (int)node->id);
     }
-
-    if (node->send_tail) {
-        node->send_tail->next = seg;
-        node->send_tail = seg;
-    } else {
-        node->send_head = seg;
-        node->send_tail = seg;
-    }
-    node->send_size += seg->size;
-
-    if (node->send_head == seg)
-        socket_send_data(node);
-
-    zcl_mutex_unlock(&node->cs_send);
+    p2p_node_enqueue_segment(node, seg);
     return true;
 }
 
@@ -1219,17 +1227,7 @@ void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
                  (int)node->id);
         return;
     }
-    if (node->send_tail) {
-        node->send_tail->next = seg;
-        node->send_tail = seg;
-    } else {
-        node->send_head = seg;
-        node->send_tail = seg;
-    }
-    node->send_size += seg->size;
-    if (node->send_head == seg)
-        socket_send_data(node);
-    zcl_mutex_unlock(&node->cs_send);
+    p2p_node_enqueue_segment(node, seg);
 }
 
 /* --- socket_send_data --- */
@@ -1396,6 +1394,8 @@ bool nm_add_node(struct net_manager *nm, struct p2p_node *node)
         nm->nodes_cap = newcap;
     }
     nm->nodes[nm->num_nodes++] = node;
+    /* A handshake can queue output before the peer is in the poll set. */
+    connman_wake_socket_handler(nm->owner);
     return true;
 }
 

@@ -226,11 +226,6 @@ static void *p25_socket_worker(void *arg)
             struct p2p_node *n = c->cm->manager.nodes[i];
             if (n->disconnect &&
                 c->cm->num_deferred_free < c->cm->deferred_free_cap) {
-                /* Match production thread_socket_handler's discipline:
-                 * drop recv_msg_count before parking for free so
-                 * p2p_node_free doesn't dereference the sentinel value
-                 * our mock uses to trigger process_messages. */
-                n->recv_msg_count = 0;
                 c->cm->manager.nodes[i] =
                     c->cm->manager.nodes[c->cm->manager.num_nodes - 1];
                 c->cm->manager.num_nodes--;
@@ -4864,6 +4859,14 @@ static int test_net_zcl_stress_tests(void)
     return failures;
 }
 
+static bool p25_queue_complete_message(struct connman *cm, struct p2p_node *node)
+{
+    struct msg_header header;
+    msg_header_init_full(&header, cm->manager.message_start, "verack", 0);
+    return p2p_node_receive_bytes(node, (const char *)&header, MSG_HEADER_SIZE,
+                                  cm->manager.message_start);
+}
+
 static int test_net_restore_baseline_so_later_tests_don(void)
 {
     int failures = 0;
@@ -4896,7 +4899,7 @@ static int test_net_restore_baseline_so_later_tests_don(void)
         ok = ok && n != NULL;
         if (n) {
             n->state = PEER_HANDSHAKE_COMPLETE;
-            n->recv_msg_count = 1;
+            ok = ok && p25_queue_complete_message(&cm, n);
             cm.manager.nodes[cm.manager.num_nodes++] = n;
         }
 
@@ -4904,8 +4907,6 @@ static int test_net_restore_baseline_so_later_tests_don(void)
         struct connman_message_cycle_stats stats;
         connman_get_message_cycle_stats(&cm, &stats);
 
-        if (n)
-            n->recv_msg_count = 0;
         connman_free(&cm);
 
         ok = ok && cycle && ctx.send_order == 1 &&
@@ -4966,9 +4967,7 @@ static int test_net_zcl_stress_tests_2(void)
             "p25_test_node_array");
         cm.manager.nodes_cap = (size_t)n_peers;
 
-        /* Bump recv_msg_count so process_messages actually fires on
-         * each iteration; without outbound sockets the normal
-         * recv-path would leave recv_msg_count at 0. */
+        /* Queue a complete message so process_messages fires on each pass. */
         struct net_address fake_addr;
         memset(&fake_addr, 0, sizeof(fake_addr));
         fake_addr.svc.port = 18033;
@@ -4980,7 +4979,11 @@ static int test_net_zcl_stress_tests_2(void)
                 &cm.manager, ZCL_INVALID_SOCKET,
                 &fake_addr, name, false);
             n->state = PEER_HANDSHAKE_COMPLETE;
-            n->recv_msg_count = 1;  /* make process_messages fire */
+            if (!p25_queue_complete_message(&cm, n)) {
+                p2p_node_free(n);
+                connman_free(&cm);
+                return failures + 1;
+            }
             cm.manager.nodes[cm.manager.num_nodes++] = n;
         }
 
@@ -4997,13 +5000,9 @@ static int test_net_zcl_stress_tests_2(void)
         pthread_join(t_msg,  NULL);
         pthread_join(t_sock, NULL);
 
-        /* Teardown: drop recv_msg_count so p2p_node_free doesn't chase
-         * invalid recv_msgs, then free any surviving nodes plus the
-         * nodes-array itself. The socket worker's final sweep already
-         * drained deferred_free. */
+        /* The socket worker's final sweep already drained deferred_free. */
         zcl_mutex_lock(&cm.manager.cs_nodes);
         for (size_t i = 0; i < cm.manager.num_nodes; i++) {
-            cm.manager.nodes[i]->recv_msg_count = 0;
             p2p_node_free(cm.manager.nodes[i]);
         }
         cm.manager.num_nodes = 0;
@@ -7381,10 +7380,389 @@ static int test_net_parallel_sync_and_swarm_fixture(void)
     return failures;
 }
 
+enum { WAKE_TEST_LIMIT_US = 20000, WAKE_TEST_SETUP_US = 1000000 };
+
+struct transport_wake_fixture {
+    struct connman cm;
+    zcl_socket_t remote;
+    struct p2p_node *peer;
+    _Atomic bool hold_scan;
+    _Atomic bool hold_poll;
+    _Atomic bool hold_wake;
+    _Atomic int64_t wake_calls;
+    _Atomic int64_t empty_scans;
+    _Atomic int64_t pollsets;
+    _Atomic int64_t rescanned_us;
+    _Atomic int64_t dispatched_us;
+    _Atomic int64_t message_exit_us;
+    _Atomic int64_t socket_exit_us;
+};
+
+static void transport_before_message_wait(struct connman *cm)
+{
+    struct transport_wake_fixture *fx = cm->manager.signals.ctx;
+    int64_t scan = atomic_fetch_add(&fx->empty_scans, 1);
+    if (scan == 1)
+        atomic_store(&fx->rescanned_us, platform_time_monotonic_us());
+    while (atomic_load(&fx->hold_scan))
+        platform_sleep_ms(1); /* real-clock: test rendezvous after the empty scan */
+}
+
+static void transport_before_socket_poll(struct connman *cm)
+{
+    struct transport_wake_fixture *fx = cm->manager.signals.ctx;
+    atomic_fetch_add(&fx->pollsets, 1);
+    while (atomic_load(&fx->hold_poll))
+        platform_sleep_ms(1); /* real-clock: test rendezvous with the stale poll set */
+}
+
+static void transport_before_socket_wake(struct connman *cm)
+{
+    struct transport_wake_fixture *fx = cm->manager.signals.ctx;
+    if (atomic_fetch_add(&fx->wake_calls, 1) == 0) {
+        while (atomic_load(&fx->hold_wake))
+            platform_sleep_ms(1); /* real-clock: suspend the first producer before send */
+    }
+}
+
+static void *transport_wake_worker(void *arg)
+{
+    connman_wake_socket_handler(arg);
+    return NULL;
+}
+
+static bool transport_process_message(void *ctx, struct p2p_node *node)
+{
+    struct transport_wake_fixture *fx = ctx;
+    zcl_mutex_lock(&node->cs_recv);
+    bool received = node->recv_msg_count == 1 &&
+                    net_message_complete(&node->recv_msgs[0]) &&
+                    memcmp(node->recv_msgs[0].hdr.pchCommand, "verack",
+                           sizeof("verack")) == 0;
+    for (size_t i = 0; i < node->recv_msg_count; i++)
+        net_message_free(&node->recv_msgs[i]);
+    node->recv_msg_count = 0;
+    zcl_mutex_unlock(&node->cs_recv);
+    if (received)
+        atomic_store(&fx->dispatched_us, platform_time_monotonic_us());
+    return received;
+}
+
+static void *transport_message_worker(void *arg)
+{
+    struct transport_wake_fixture *fx = arg;
+    connman_message_handler_for_test(&fx->cm);
+    atomic_store(&fx->message_exit_us, platform_time_monotonic_us());
+    return NULL;
+}
+
+static void *transport_socket_worker(void *arg)
+{
+    struct transport_wake_fixture *fx = arg;
+    connman_socket_handler_for_test(&fx->cm);
+    atomic_store(&fx->socket_exit_us, platform_time_monotonic_us());
+    return NULL;
+}
+
+static bool transport_wait_nonzero(const _Atomic int64_t *observed)
+{
+    int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_SETUP_US;
+    while (atomic_load(observed) == 0 && platform_time_monotonic_us() < deadline)
+        platform_sleep_ms(1); /* real-clock: bound fixture synchronization */
+    return atomic_load(observed) != 0;
+}
+
+static bool transport_was_prompt(int64_t begin_us, int64_t end_us)
+{
+    return end_us >= begin_us && end_us - begin_us < WAKE_TEST_LIMIT_US;
+}
+
+static const char *transport_verdict(bool passed)
+{
+    return passed ? "PASS" : "FAIL";
+}
+
+static bool transport_fixture_init(struct transport_wake_fixture *fx)
+{
+    struct node_signals signals = {
+        .ctx = fx, .process_messages = transport_process_message,
+    };
+    fx->remote = ZCL_INVALID_SOCKET;
+    connman_set_stop_for_test(false);
+    if (!connman_init(&fx->cm, chain_params_get(), &signals))
+        return false;
+    if (fx->cm.wake_fd[0] != ZCL_INVALID_SOCKET)
+        return true;
+    connman_free(&fx->cm);
+    return false;
+}
+
+static bool transport_fixture_connect(struct transport_wake_fixture *fx)
+{
+    zcl_socket_t pair[2];
+    if (!platform_socket_pair(pair))
+        return false;
+    fx->remote = pair[1];
+    struct net_address addr;
+    net_address_init(&addr);
+    struct net_manager *nm = &fx->cm.manager;
+    nm->nodes = zcl_calloc(1, sizeof(*nm->nodes), "transport_wake_peer");
+    if (nm->nodes && platform_socket_set_nonblocking(pair[0], true)) {
+        fx->peer = p2p_node_create(nm, pair[0], &addr, "transport-test", true);
+        if (fx->peer) {
+            fx->peer->state = PEER_HANDSHAKE_COMPLETE;
+            p2p_node_add_ref(fx->peer);
+            nm->nodes_cap = nm->num_nodes = 1;
+            nm->nodes[0] = fx->peer;
+            return true;
+        }
+    }
+    close_socket(&pair[0]);
+    return false;
+}
+
+static void transport_fixture_free(struct transport_wake_fixture *fx)
+{
+    if (fx->remote != ZCL_INVALID_SOCKET)
+        close_socket(&fx->remote);
+    connman_free(&fx->cm);
+    connman_set_stop_for_test(false);
+}
+
+static bool transport_wait_for_message_sleep(struct connman *cm, uint64_t previous)
+{
+    int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_SETUP_US;
+    while (atomic_load(&cm->message_idle_waits) <= previous &&
+           platform_time_monotonic_us() < deadline)
+        platform_sleep_ms(1); /* real-clock: observe the real worker entering its wait */
+    /* The counter is published under this mutex, which the waiter releases
+     * atomically upon entering the condition wait. */
+    zcl_mutex_lock(&cm->manager.msg_handler_mutex);
+    bool waiting = atomic_load(&cm->message_idle_waits) > previous;
+    zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
+    return waiting;
+}
+
+static int test_connman_wake_between_scan_and_wait(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    fx.cm.before_message_wait_for_test = transport_before_message_wait;
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    atomic_store(&fx.hold_scan, true);
+    atomic_store(&fx.hold_poll, true);
+    pthread_t socket_thread;
+    bool socket_started =
+        pthread_create(&socket_thread, NULL, transport_socket_worker, &fx) == 0;
+    pthread_t message;
+    bool started = pthread_create(&message, NULL, transport_message_worker, &fx) == 0;
+    bool ok = started && transport_wait_nonzero(&fx.empty_scans);
+    connman_wake_message_handler(&fx.cm);
+    int64_t before = platform_time_monotonic_us();
+    atomic_store(&fx.hold_scan, false);
+    ok = ok && transport_wait_nonzero(&fx.rescanned_us) &&
+         transport_was_prompt(before, atomic_load(&fx.rescanned_us));
+
+    bool idle = ok && transport_wait_for_message_sleep(&fx.cm, 0);
+    uint64_t cycles = atomic_load(&fx.cm.message_cycles);
+    platform_sleep_ms(30); /* real-clock: observe idle work inside one 100 ms wait */
+    idle = idle && atomic_load(&fx.cm.message_cycles) - cycles <= 1;
+
+    bool pollset_ready = socket_started && transport_wait_nonzero(&fx.pollsets);
+    int64_t stop_us = platform_time_monotonic_us();
+    connman_signal_stop(&fx.cm);
+    atomic_store(&fx.hold_poll, false);
+    if (socket_started)
+        pthread_join(socket_thread, NULL);
+    if (started)
+        pthread_join(message, NULL);
+    bool stopped = transport_was_prompt(stop_us, atomic_load(&fx.message_exit_us));
+    bool reactor_stopped = pollset_ready &&
+        transport_was_prompt(stop_us, atomic_load(&fx.socket_exit_us));
+    printf("connman: pre-wait wake %s (%lld us), idle wait %s, message stop %s, reactor stop %s\n",
+           transport_verdict(ok), (long long)(atomic_load(&fx.rescanned_us) - before),
+           transport_verdict(idle), transport_verdict(stopped),
+           transport_verdict(reactor_stopped));
+    transport_fixture_free(&fx);
+    return !(ok && idle && stopped && reactor_stopped);
+}
+
+static int test_connman_stop_overtakes_socket_wake(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    fx.cm.before_socket_wake_for_test = transport_before_socket_wake;
+    atomic_store(&fx.hold_poll, true);
+    atomic_store(&fx.hold_wake, true);
+    pthread_t reactor, producer;
+    bool reactor_started =
+        pthread_create(&reactor, NULL, transport_socket_worker, &fx) == 0;
+    bool producer_started = reactor_started && transport_wait_nonzero(&fx.pollsets) &&
+        pthread_create(&producer, NULL, transport_wake_worker, &fx.cm) == 0;
+    bool interleaved = producer_started && transport_wait_nonzero(&fx.wake_calls);
+    if (!interleaved)
+        atomic_store(&fx.hold_wake, false);
+
+    /* The reactor has built its poll set and the first producer cannot
+     * write until after the reactor exits. Shutdown must supply its own wake. */
+    connman_signal_stop(&fx.cm);
+    int64_t before = platform_time_monotonic_us();
+    atomic_store(&fx.hold_poll, false);
+    if (reactor_started)
+        pthread_join(reactor, NULL);
+    int64_t exited = atomic_load(&fx.socket_exit_us);
+    bool ok = interleaved && transport_was_prompt(before, exited);
+    atomic_store(&fx.hold_wake, false);
+    if (producer_started)
+        pthread_join(producer, NULL);
+    printf("connman: shutdown with a suspended wake producer %s (%lld us)\n",
+           transport_verdict(ok), (long long)(exited - before));
+    transport_fixture_free(&fx);
+    return !ok;
+}
+
+static bool transport_send_verack_prefix(struct transport_wake_fixture *fx,
+                                          struct msg_header *hdr)
+{
+    msg_header_init_full(hdr, fx->cm.manager.message_start, "verack", 0);
+    uint8_t hash[32];
+    hash256((const uint8_t *)"", 0, hash);
+    memcpy(&hdr->nChecksum, hash, sizeof(hdr->nChecksum));
+    uint64_t waits = atomic_load(&fx->cm.message_idle_waits);
+    if (platform_socket_send(fx->remote, hdr, 1) != 1 ||
+        !transport_wait_for_message_sleep(&fx->cm, waits))
+        return false;
+    zcl_mutex_lock(&fx->peer->cs_recv);
+    bool partial = fx->peer->recv_msg_count == 1 && fx->peer->recv_msgs[0].hdr_pos == 1;
+    zcl_mutex_unlock(&fx->peer->cs_recv);
+    return partial && atomic_load(&fx->cm.message_process_calls) == 0;
+}
+
+static bool transport_peer_removed(struct connman *cm)
+{
+    int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_LIMIT_US;
+    while (true) {
+        zcl_mutex_lock(&cm->manager.cs_nodes);
+        bool removed = cm->manager.num_nodes == 0;
+        zcl_mutex_unlock(&cm->manager.cs_nodes);
+        if (removed)
+            return platform_time_monotonic_us() < deadline;
+        if (platform_time_monotonic_us() >= deadline)
+            return false;
+        platform_sleep_ms(1); /* real-clock: observe removal by the reactor */
+    }
+}
+
+static int test_connman_inbound_wake(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    pthread_t message, socket_thread;
+    bool connected = transport_fixture_connect(&fx);
+    bool message_started = connected &&
+        pthread_create(&message, NULL, transport_message_worker, &fx) == 0;
+    bool socket_started = message_started &&
+        pthread_create(&socket_thread, NULL, transport_socket_worker, &fx) == 0;
+    struct msg_header hdr;
+    bool ok = socket_started && transport_wait_for_message_sleep(&fx.cm, 0) &&
+              transport_send_verack_prefix(&fx, &hdr);
+    int64_t sent_us = platform_time_monotonic_us();
+    ok = ok && transport_was_prompt(atomic_load(&fx.cm.message_last_progress_us),
+                                    sent_us) &&
+         platform_socket_send(fx.remote, (const uint8_t *)&hdr + 1,
+                              MSG_HEADER_SIZE - 1) == MSG_HEADER_SIZE - 1 &&
+         transport_wait_nonzero(&fx.dispatched_us) &&
+         transport_was_prompt(sent_us, atomic_load(&fx.dispatched_us));
+    if (connected)
+        close_socket(&fx.remote);
+    bool disconnected = socket_started && transport_peer_removed(&fx.cm);
+    connman_signal_stop(&fx.cm);
+    if (socket_started)
+        pthread_join(socket_thread, NULL);
+    if (message_started)
+        pthread_join(message, NULL);
+    printf("connman: inbound dispatch %s (%lld us), disconnect %s\n",
+           transport_verdict(ok), (long long)(atomic_load(&fx.dispatched_us) - sent_us),
+           transport_verdict(disconnected));
+    transport_fixture_free(&fx);
+    return !(ok && disconnected);
+}
+
+static bool transport_read_bytes(zcl_socket_t fd, size_t bytes)
+{
+    char buf[8192];
+    while (bytes > 0) {
+        platform_socket_pollfd pfd = {.fd = fd, .events = PLATFORM_SOCKET_POLL_READ};
+        if (platform_socket_poll(&pfd, 1, 1000) != 1)
+            return false;
+        int n = platform_socket_receive(fd, buf, bytes < sizeof(buf) ? bytes : sizeof(buf));
+        if (n <= 0)
+            return false;
+        bytes -= (size_t)n;
+    }
+    return true;
+}
+
+static size_t transport_queue_partial(struct p2p_node *peer,
+                                      const uint8_t *payload, size_t size)
+{
+    p2p_node_queue_raw(peer, payload, size);
+    zcl_mutex_lock(&peer->cs_send);
+    size_t sent = (size_t)peer->send_bytes;
+    bool partial = sent > 0 && sent < size && peer->send_size > 0;
+    zcl_mutex_unlock(&peer->cs_send);
+    return partial ? sent : 0;
+}
+
+static int test_connman_partial_send_wake(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    bool connected = transport_fixture_connect(&fx) &&
+        platform_socket_set_send_buffer(fx.peer->socket, 4096) == 0;
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    atomic_store(&fx.hold_poll, true);
+    pthread_t socket_thread;
+    bool started = connected &&
+        pthread_create(&socket_thread, NULL, transport_socket_worker, &fx) == 0;
+    static const uint8_t payload[256 * 1024];
+    size_t sent = 0;
+    if (started && transport_wait_nonzero(&fx.pollsets))
+        sent = transport_queue_partial(fx.peer, payload, sizeof(payload));
+    /* Remove the optimistic write before releasing the stale read-only poll
+     * set. The next readable byte must come from the reactor's write path. */
+    bool ready = sent > 0 && transport_read_bytes(fx.remote, sent);
+    platform_socket_pollfd pfd = {.fd = fx.remote, .events = PLATFORM_SOCKET_POLL_READ};
+    int64_t before = platform_time_monotonic_us();
+    atomic_store(&fx.hold_poll, false);
+    bool woke = ready && platform_socket_poll(&pfd, 1, WAKE_TEST_LIMIT_US / 1000) == 1 &&
+                (pfd.revents & PLATFORM_SOCKET_POLL_READ);
+    int64_t elapsed = platform_time_monotonic_us() - before;
+    woke = woke && elapsed < WAKE_TEST_LIMIT_US;
+    bool drained = woke && transport_read_bytes(fx.remote, sizeof(payload) - sent);
+    connman_signal_stop(&fx.cm);
+    if (started)
+        pthread_join(socket_thread, NULL);
+    printf("connman: partial write %s, reactor wake %s (%lld us), queue drain %s\n",
+           transport_verdict(sent > 0), transport_verdict(woke), (long long)elapsed,
+           transport_verdict(drained));
+    transport_fixture_free(&fx);
+    return !(sent > 0 && woke && drained);
+}
+
 int test_net(void)
 {
     int failures = 0;
 
+    failures += test_connman_wake_between_scan_and_wait();
+    failures += test_connman_stop_overtakes_socket_wake();
+    failures += test_connman_inbound_wake();
+    failures += test_connman_partial_send_wake();
     failures += test_net_peer_liveness_ping_boundary_is_monotonic_60_s();
     failures += test_net_peer_disconnect_first_cause_and_endpoint_gene();
     failures += test_net_msg_header();

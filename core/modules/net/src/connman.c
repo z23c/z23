@@ -1309,6 +1309,49 @@ bool connman_sweep_handshake_deadline(struct connman *cm, struct p2p_node *n,
     return true;
 }
 
+void connman_wake_socket_handler(struct connman *cm)
+{
+    if (!cm || cm->wake_fd[1] == ZCL_INVALID_SOCKET)
+        return;
+
+#ifdef ZCL_TESTING
+    if (cm->before_socket_wake_for_test)
+        cm->before_socket_wake_for_test(cm);
+#endif
+    /* Each caller sends its own wake. A full nonblocking socket already
+     * has wake data outstanding. */
+    const char byte = 0;
+    int sent;
+    do {
+        sent = platform_socket_send(cm->wake_fd[1], &byte, sizeof(byte));
+    } while (sent < 0 && platform_socket_error_interrupted(
+                              platform_socket_last_error()));
+}
+
+static void connman_drain_socket_wake(struct connman *cm)
+{
+    /* Yield to peer I/O under sustained wake traffic. Any unread bytes
+     * keep the socket readable for the next poll. */
+    char bytes[512];
+    for (unsigned i = 0; i < 8; i++) {
+        if (platform_socket_receive(cm->wake_fd[0], bytes, sizeof(bytes)) <= 0)
+            break;
+    }
+}
+
+static bool connman_poll_sockets(struct connman *cm,
+                                 platform_socket_pollfd *pfds, size_t npfds)
+{
+#ifdef ZCL_TESTING
+    if (cm->before_socket_poll_for_test)
+        cm->before_socket_poll_for_test(cm);
+#endif
+    int nready = platform_socket_poll(pfds, npfds, 50 /* ms */);
+    if (nready > 0 && (pfds[npfds - 1].revents & PLATFORM_SOCKET_POLL_READ))
+        connman_drain_socket_wake(cm);
+    return nready >= 0 && !g_stop;
+}
+
 static void *thread_socket_handler(void *arg)
 {
     struct connman *cm = (struct connman *)arg;
@@ -1321,7 +1364,7 @@ static void *thread_socket_handler(void *arg)
          * guarantees num_listen_sockets + max_connections never exceeds it,
          * so these loop bounds are a defense-in-depth belt, not the
          * enforcement point. */
-        platform_socket_pollfd pfds[REACTOR_MAX_FDS];
+        platform_socket_pollfd pfds[REACTOR_MAX_FDS + 1];
         size_t listen_count = cm->manager.num_listen_sockets;
 
         struct connman_reactor_node_fd node_fds[REACTOR_MAX_FDS];
@@ -1332,11 +1375,11 @@ static void *thread_socket_handler(void *arg)
             &noise_advertising, &noise_handshaked);
         connman_note_noisetransport_sample(noise_advertising, noise_handshaked);
 
-        /* High-water mark for operator/agent introspection (net/connman
-         * dump-state). Single writer (this thread), plain atomic store. */
-        if (npfds > atomic_load_explicit(&g_reactor_npfds_high_water,
+        /* Count listener and peer slots against the admission ceiling. */
+        size_t network_fds = npfds - 1;
+        if (network_fds > atomic_load_explicit(&g_reactor_npfds_high_water,
                                          memory_order_relaxed))
-            atomic_store_explicit(&g_reactor_npfds_high_water, npfds,
+            atomic_store_explicit(&g_reactor_npfds_high_water, network_fds,
                                   memory_order_relaxed);
 
         thread_liveness_beat(&g_sock_liveness,
@@ -1344,13 +1387,8 @@ static void *thread_socket_handler(void *arg)
                                  &g_sock_poll_iterations, 1,
                                  memory_order_relaxed) + 1);
 
-        if (npfds == 0) {
-            platform_sleep_ms(50);
+        if (!connman_poll_sockets(cm, pfds, npfds))
             continue;
-        }
-
-        int nready = platform_socket_poll(pfds, npfds, 50 /* ms */);
-        if (nready < 0) continue;
 
         connman_reactor_accept_ready(cm, pfds, listen_count);
 
@@ -1488,12 +1526,14 @@ static bool connman_message_cycle_send_peer(struct connman *cm,
 static bool connman_message_cycle_process_peer(struct connman *cm,
                                                struct p2p_node *node)
 {
-    bool has_recv_messages = false;
+    if (!cm->manager.signals.process_messages)
+        return false;
     zcl_mutex_lock(&node->cs_recv);
-    has_recv_messages = node->recv_msg_count > 0;
+    bool ready = node->recv_msg_count > 0 &&
+                 net_message_complete(&node->recv_msgs[0]);
     zcl_mutex_unlock(&node->cs_recv);
 
-    if (!has_recv_messages || !cm->manager.signals.process_messages)
+    if (!ready)
         return false;
     atomic_fetch_add_explicit(&cm->message_recv_ready, 1,
                               memory_order_relaxed);
@@ -1595,6 +1635,7 @@ void connman_wake_message_handler(struct connman *cm)
         return;
     atomic_fetch_add_explicit(&cm->message_wakes, 1, memory_order_relaxed);
     zcl_mutex_lock(&cm->manager.msg_handler_mutex);
+    cm->message_wake_gen++;
     zcl_cond_signal(&cm->manager.msg_handler_cond);
     zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
 }
@@ -1618,6 +1659,30 @@ void connman_run_deferred_free_sweep(struct connman *cm)
     cm->num_deferred_free = keep;
 }
 
+static void connman_wait_for_message(struct connman *cm, uint64_t gen_before)
+{
+    zcl_mutex_lock(&cm->manager.msg_handler_mutex);
+    if (!g_stop && cm->message_wake_gen == gen_before) {
+        atomic_fetch_add_explicit(&cm->message_idle_waits, 1,
+                                  memory_order_relaxed);
+#ifdef _WIN32
+        (void)SleepConditionVariableCS(&cm->manager.msg_handler_cond,
+                                       &cm->manager.msg_handler_mutex, 100);
+#else
+        struct timespec until;
+        platform_time_realtime_timespec(&until);
+        until.tv_nsec += 100 * 1000 * 1000;
+        if (until.tv_nsec >= 1000 * 1000 * 1000) {
+            until.tv_sec++;
+            until.tv_nsec -= 1000 * 1000 * 1000;
+        }
+        pthread_cond_timedwait(&cm->manager.msg_handler_cond,
+                               &cm->manager.msg_handler_mutex, &until);
+#endif
+    }
+    zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
+}
+
 static void *thread_message_handler(void *arg)
 {
     struct connman *cm = (struct connman *)arg;
@@ -1636,37 +1701,51 @@ static void *thread_message_handler(void *arg)
                               platform_time_monotonic_us(),
                               memory_order_relaxed);
         thread_liveness_beat(&g_msg_liveness, (int64_t)++msg_cycles);
-        bool did_work = connman_run_message_cycle(cm);
-        if (!did_work) {
-#ifdef _WIN32
-            atomic_fetch_add_explicit(&cm->message_idle_waits, 1,
-                                      memory_order_relaxed);
-            zcl_mutex_lock(&cm->manager.msg_handler_mutex);
-            if (!g_stop)
-                (void)SleepConditionVariableCS(
-                    &cm->manager.msg_handler_cond,
-                    &cm->manager.msg_handler_mutex, 100);
-            zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
-#else
-            struct timespec until;
-            platform_time_realtime_timespec(&until);
-            until.tv_nsec += 100 * 1000 * 1000;
-            if (until.tv_nsec >= 1000 * 1000 * 1000) {
-                until.tv_sec++;
-                until.tv_nsec -= 1000 * 1000 * 1000;
-            }
-            atomic_fetch_add_explicit(&cm->message_idle_waits, 1,
-                                      memory_order_relaxed);
-            zcl_mutex_lock(&cm->manager.msg_handler_mutex);
-            if (!g_stop)
-                pthread_cond_timedwait(&cm->manager.msg_handler_cond,
-                                       &cm->manager.msg_handler_mutex,
-                                       &until);
-            zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
+        /* Sample before the scan, without holding the wait mutex while
+         * taking peer locks or running callbacks. */
+        zcl_mutex_lock(&cm->manager.msg_handler_mutex);
+        uint64_t gen_before = cm->message_wake_gen;
+        zcl_mutex_unlock(&cm->manager.msg_handler_mutex);
+        if (!connman_run_message_cycle(cm)) {
+#ifdef ZCL_TESTING
+            if (cm->before_message_wait_for_test)
+                cm->before_message_wait_for_test(cm);
 #endif
+            connman_wait_for_message(cm, gen_before);
         }
     }
     return NULL;
+}
+
+#ifdef ZCL_TESTING
+void *connman_socket_handler_for_test(void *arg)
+{
+    return thread_socket_handler(arg);
+}
+
+void *connman_message_handler_for_test(void *arg)
+{
+    return thread_message_handler(arg);
+}
+#endif
+
+static bool connman_init_socket_wake(struct connman *cm)
+{
+    if (!platform_socket_pair(cm->wake_fd))
+        return false;
+    bool ok = platform_socket_set_nonblocking(cm->wake_fd[0], true) &&
+              platform_socket_set_nonblocking(cm->wake_fd[1], true);
+#ifdef _WIN32
+    ok = ok && platform_socket_set_no_delay(cm->wake_fd[1], true);
+#else
+    ok = ok && fcntl(cm->wake_fd[0], F_SETFD, FD_CLOEXEC) == 0 &&
+               fcntl(cm->wake_fd[1], F_SETFD, FD_CLOEXEC) == 0;
+#endif
+    if (!ok) {
+        close_socket(&cm->wake_fd[0]);
+        close_socket(&cm->wake_fd[1]);
+    }
+    return ok;
 }
 
 bool connman_init(struct connman *cm, const struct chain_params *params,
@@ -1683,6 +1762,7 @@ bool connman_init(struct connman *cm, const struct chain_params *params,
     peer_scoring_init();
 
     memset(cm, 0, sizeof(*cm));
+    cm->wake_fd[0] = cm->wake_fd[1] = ZCL_INVALID_SOCKET;
     atomic_init(&cm->dial_bounded_wait.deadline_us, 0);
     net_manager_init(&cm->manager);
     zcl_mutex_init(&cm->dht_hint_lock);
@@ -1768,6 +1848,10 @@ bool connman_init(struct connman *cm, const struct chain_params *params,
     snprintf(cm->manager.sub_version, MAX_SUBVERSION_LENGTH, "%s",
              msg_version_user_agent());
 
+    /* Keep the manager available to boot-time configuration even if socket
+     * allocation fails. connman_start reports the failure before spawning. */
+    if (!connman_init_socket_wake(cm))
+        LOG_WARN("net", "could not initialize reactor wake socket pair");
     return true;
 }
 
@@ -1808,6 +1892,8 @@ bool connman_start(struct connman *cm)
         LOG_FAIL("net", "connman_start called with NULL connman");
     if (cm->started)
         return true;
+    if (cm->wake_fd[0] == ZCL_INVALID_SOCKET)
+        LOG_FAIL("net", "cannot start P2P without a reactor wake socket");
 
     /* Stamp the time-to-first-peer epoch before any dial can complete a
      * handshake (connman_note_first_handshaked_peer measures against this). */
@@ -1872,7 +1958,7 @@ bool connman_start(struct connman *cm)
     if (thread_registry_spawn("zcl_dns_seed", thread_dns_seed, cm,
                                   &g_thread_dns_seed) != 0) {
         perror("connman: thread_registry_spawn dns_seed");
-        g_stop = true;
+        connman_signal_stop(cm);
         LOG_FAIL("net", "thread_registry_spawn failed for dns_seed thread");
     }
     cm->dns_seed_thread_started = true;
@@ -1881,7 +1967,7 @@ bool connman_start(struct connman *cm)
     if (thread_registry_spawn("zcl_connman_sock", thread_socket_handler,
                                   cm, &g_thread_socket) != 0) {
         perror("connman: thread_registry_spawn socket");
-        g_stop = true;
+        connman_signal_stop(cm);
         pthread_join(g_thread_dns_seed, NULL);
         cm->dns_seed_thread_started = false;
         LOG_FAIL("net", "thread_registry_spawn failed for socket_handler thread");
@@ -1896,7 +1982,7 @@ bool connman_start(struct connman *cm)
     if (thread_registry_spawn("zcl_connman_open", thread_open_connections,
                                   cm, &g_thread_open) != 0) {
         perror("connman: thread_registry_spawn open");
-        g_stop = true;
+        connman_signal_stop(cm);
         pthread_join(g_thread_socket, NULL);
         pthread_join(g_thread_dns_seed, NULL);
         cm->socket_thread_started = false;
@@ -1909,7 +1995,7 @@ bool connman_start(struct connman *cm)
     if (thread_registry_spawn("zcl_connman_msg", thread_message_handler,
                                   cm, &g_thread_message) != 0) {
         perror("connman: thread_registry_spawn message");
-        g_stop = true;
+        connman_signal_stop(cm);
         pthread_join(g_thread_open, NULL);
         pthread_join(g_thread_socket, NULL);
         pthread_join(g_thread_dns_seed, NULL);
@@ -1928,8 +2014,9 @@ bool connman_start(struct connman *cm)
 
 void connman_signal_stop(struct connman *cm)
 {
-    (void)cm;
     g_stop = true;
+    connman_wake_message_handler(cm);
+    connman_wake_socket_handler(cm);
 }
 
 /* pthread_timedjoin_np-based bounded join.
@@ -2253,6 +2340,8 @@ void connman_free(struct connman *cm)
     connman_save_addrman(cm);
 
     net_manager_free(&cm->manager);
+    close_socket(&cm->wake_fd[0]);
+    close_socket(&cm->wake_fd[1]);
     zcl_mutex_destroy(&cm->dht_hint_lock);
 
     /* free any deferred entries still pending. After

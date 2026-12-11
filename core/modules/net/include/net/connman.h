@@ -18,8 +18,8 @@
 
 #define MAX_ADDNODES 16
 
-/* Reactor fd-array ceiling for thread_socket_handler's poll() set (listen
- * sockets + connected peers). Named so the hand-sized pfds[]/node_fds[]
+/* Reactor limit for listen sockets and connected peers. The wake socket
+ * occupies a separate poll slot. Named so the pfds[]/node_fds[]
  * stack arrays and the connman_start() admission check below share one
  * source of truth instead of silently truncating past a hardcoded literal.
  * Ceiling doc: 8 listen sockets + up to ~1000 configured max_connections
@@ -217,6 +217,13 @@ struct connman {
     bool socket_thread_started;
     bool open_thread_started;
     bool message_thread_started;
+    /* Initialized before peer publication and closed after workers join. */
+    zcl_socket_t wake_fd[2];
+#ifdef ZCL_TESTING
+    void (*before_socket_wake_for_test)(struct connman *);
+    void (*before_socket_poll_for_test)(struct connman *);
+    void (*before_message_wait_for_test)(struct connman *);
+#endif
     struct p2p_node **deferred_free;
     size_t num_deferred_free;
     size_t deferred_free_cap;
@@ -310,6 +317,7 @@ struct connman {
     _Atomic uint64_t message_recv_ready;
     _Atomic uint64_t message_idle_waits;
     _Atomic uint64_t message_wakes;
+    uint64_t message_wake_gen; /* protected by manager.msg_handler_mutex */
     _Atomic int64_t  message_last_progress_us;
     _Atomic int64_t  dial_scheduler_last_progress_us;
 
@@ -548,6 +556,8 @@ bool connman_run_message_cycle(struct connman *cm);
  * timeout-requeued block downloads) is dispatched immediately instead of
  * waiting for the idle poll interval. Safe to call from service threads. */
 void connman_wake_message_handler(struct connman *cm);
+/* Publish socket poll interest after releasing the peer's send lock. */
+void connman_wake_socket_handler(struct connman *cm);
 
 /* one pass of the socket-handler deferred-free sweep.
  *
@@ -603,6 +613,8 @@ int connman_apply_onion_seed_directory_for_test(struct connman *cm,
 /* Regression seam for the owned discovery-thread shutdown wait. */
 bool connman_wait_for_stop_for_test(int seconds);
 void connman_set_stop_for_test(bool stop);
+void *connman_socket_handler_for_test(void *arg);
+void *connman_message_handler_for_test(void *arg);
 /* Pure form of the -connect idle gate. A pending chain-bound DHT hint must
  * keep the dialer awake even after every explicit addnode has a connection. */
 bool connman_connect_only_wait_needed_for_test(bool connect_only,

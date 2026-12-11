@@ -291,6 +291,7 @@ struct p2p_node {
     _Atomic enum peer_state state; /* explicit state machine — use peer_set_state_checked() */
     uint64_t services;
     zcl_socket_t socket;
+    struct connman *owner; /* fixed at creation, outlives this peer */
 
     struct send_segment *send_head;
     struct send_segment *send_tail;

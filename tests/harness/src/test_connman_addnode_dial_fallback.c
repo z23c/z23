@@ -1719,10 +1719,16 @@ static bool outbound_pin_cycle_expect(struct connman *cm,
            ctx->len == n && memcmp(ctx->log, want->log, n) == 0;
 }
 
-static void outbound_pin_clear_recv(struct connman *cm)
+static bool outbound_pin_seed_recv(struct connman *cm, struct p2p_node *node,
+                                   size_t count)
 {
-    for (size_t i = 0; i < cm->manager.num_nodes; i++)
-        cm->manager.nodes[i]->recv_msg_count = 0;
+    struct msg_header hdr;
+    msg_header_init_full(&hdr, cm->manager.message_start, "verack", 0);
+    for (size_t i = 0; i < count; i++)
+        if (!p2p_node_receive_bytes(node, (const char *)&hdr, MSG_HEADER_SIZE,
+                                    cm->manager.message_start))
+            return false;
+    return true;
 }
 
 static bool outbound_pin_cycle_no_peers(void)
@@ -1792,13 +1798,10 @@ static bool outbound_pin_cycle_recv_processed(void)
     bool ok = outbound_pin_cycle_setup(&cm, &sigs, &ctx, true, true);
     struct p2p_node *n = add_test_peer(&cm, 203, 0, 113, 73, PEER_ACTIVE,
                                        false, false);
-    ok = ok && n != NULL;
-    if (n)
-        n->recv_msg_count = 2;
+    ok = ok && n && outbound_pin_seed_recv(&cm, n, 2);
     bool got = connman_run_message_cycle(&cm);
     const struct outbound_pin_expect want = {true, 1, 1, 1, 1, "SP"};
     ok = ok && outbound_pin_cycle_expect(&cm, &ctx, got, &want);
-    outbound_pin_clear_recv(&cm);
     connman_free(&cm);
     return ok;
 }
@@ -1811,13 +1814,10 @@ static bool outbound_pin_cycle_recv_without_process(void)
     bool ok = outbound_pin_cycle_setup(&cm, &sigs, &ctx, true, false);
     struct p2p_node *n = add_test_peer(&cm, 203, 0, 113, 74, PEER_ACTIVE,
                                        false, false);
-    ok = ok && n != NULL;
-    if (n)
-        n->recv_msg_count = 2;
+    ok = ok && n && outbound_pin_seed_recv(&cm, n, 2);
     bool got = connman_run_message_cycle(&cm);
     const struct outbound_pin_expect want = {false, 1, 1, 0, 0, "S"};
     ok = ok && outbound_pin_cycle_expect(&cm, &ctx, got, &want);
-    outbound_pin_clear_recv(&cm);
     connman_free(&cm);
     return ok;
 }
@@ -1830,13 +1830,10 @@ static bool outbound_pin_cycle_process_without_send(void)
     bool ok = outbound_pin_cycle_setup(&cm, &sigs, &ctx, false, true);
     struct p2p_node *n = add_test_peer(&cm, 203, 0, 113, 75, PEER_ACTIVE,
                                        false, false);
-    ok = ok && n != NULL;
-    if (n)
-        n->recv_msg_count = 1;
+    ok = ok && n && outbound_pin_seed_recv(&cm, n, 1);
     bool got = connman_run_message_cycle(&cm);
     const struct outbound_pin_expect want = {true, 1, 0, 1, 1, "P"};
     ok = ok && outbound_pin_cycle_expect(&cm, &ctx, got, &want);
-    outbound_pin_clear_recv(&cm);
     connman_free(&cm);
     return ok;
 }
@@ -1853,18 +1850,14 @@ static bool outbound_pin_cycle_all_sends_before_processing(void)
                                        false, false);
     struct p2p_node *gone = add_test_peer(&cm, 203, 0, 113, 78, PEER_ACTIVE,
                                           false, true);
-    ok = ok && a != NULL && b != NULL && gone != NULL;
-    if (a)
-        a->recv_msg_count = 1;
-    if (b)
-        b->recv_msg_count = 1;
-    if (gone)
-        gone->recv_msg_count = 1;
+    ok = ok && a && b && gone &&
+         outbound_pin_seed_recv(&cm, a, 1) &&
+         outbound_pin_seed_recv(&cm, b, 1) &&
+         outbound_pin_seed_recv(&cm, gone, 1);
     bool got = connman_run_message_cycle(&cm);
     /* The disconnected peer is neither sent to nor processed. */
     const struct outbound_pin_expect want = {true, 2, 2, 2, 2, "SSPP"};
     ok = ok && outbound_pin_cycle_expect(&cm, &ctx, got, &want);
-    outbound_pin_clear_recv(&cm);
     connman_free(&cm);
     return ok;
 }

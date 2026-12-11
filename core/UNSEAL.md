@@ -1450,3 +1450,7 @@ later lane flips it HARD.
 - 2026-12-09T14:01:28Z — REASON: Allow research v6 transactions with non-zero Ironwood actions to satisfy vin/vout presence in tx_structural.c (zero change for mainnet/testnet3/regtest)
   old ROOT: bb949b613470384f39a3ec5d6912e4ee76272dbc3138f528f41a9cc3ceabb743
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T00:46:40Z — REASON: Owner-authorized 2026-12-11: eliminate 100ms P2P receive-dispatch and 50ms partial-send pollset latency in core/modules/net via connman_wake_message_handler generation predicate and reactor wake fd; zero consensus predicate changes
+  old ROOT: 66c5710b8674dbac9ee3eb2cc985a5651b522726f07066bd0a198d31aeee5d1a
+  by: owner unseal ritual (make core-unseal)

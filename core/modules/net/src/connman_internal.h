@@ -157,9 +157,8 @@ struct connman_reactor_node_fd {
     size_t node_idx;
 };
 
-/* Fill pfds with the listen sockets then the connected nodes (snapshot of
- * fd + index under cs_nodes, taken and released here) and count the
- * Noise-advertising census in the same hold. Returns the pfds used. */
+/* Fill REACTOR_MAX_FDS + 1 slots with listeners, connected peers and the
+ * wake socket last. Snapshot peers and count Noise ads under cs_nodes. */
 size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
                                      platform_socket_pollfd *pfds,
                                      struct connman_reactor_node_fd *node_fds,

@@ -63,10 +63,13 @@ size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
     zcl_mutex_lock(&cm->manager.cs_nodes);
     for (size_t i = 0; i < cm->manager.num_nodes && npfds < REACTOR_MAX_FDS; i++) {
         struct p2p_node *node = cm->manager.nodes[i];
+        zcl_mutex_lock(&node->cs_send);
         zcl_socket_t fd = node->socket;
+        bool pending = node->send_size > 0;
+        zcl_mutex_unlock(&node->cs_send);
         if (fd == ZCL_INVALID_SOCKET) continue;
         short events = PLATFORM_SOCKET_POLL_READ;
-        if (node->send_size > 0)
+        if (pending)
             events |= PLATFORM_SOCKET_POLL_WRITE;
         pfds[npfds].fd = fd;
         pfds[npfds].events = events;
@@ -91,6 +94,9 @@ size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
             (*noise_advertising)++;
     }
     zcl_mutex_unlock(&cm->manager.cs_nodes);
+    pfds[npfds++] = (platform_socket_pollfd){
+        .fd = cm->wake_fd[0], .events = PLATFORM_SOCKET_POLL_READ,
+    };
     return npfds;
 }
 
@@ -219,6 +225,14 @@ static void connman_reactor_recv_closed(struct connman *cm,
     }
 }
 
+/* The parser counts a frame as soon as it allocates a slot, so finishing
+ * that frame on a later recv may leave recv_msg_count unchanged. */
+static bool connman_reactor_partial_message(const struct p2p_node *node)
+{
+    size_t count = node->recv_msg_count;
+    return count > 0 && !net_message_complete(&node->recv_msgs[count - 1]);
+}
+
 static void connman_reactor_recv_node(struct connman *cm,
                                       struct p2p_node *node,
                                       zcl_socket_t target_fd)
@@ -236,8 +250,8 @@ static void connman_reactor_recv_node(struct connman *cm,
      * until the processing thread drains it. This prevents
      * disconnecting fast senders (e.g. snapshot serving over
      * localhost) just because we can't parse fast enough. */
-    size_t queued = node->recv_msg_count;
-    if (queued >= MAX_RECV_MESSAGES) {
+    size_t queued_before = node->recv_msg_count;
+    if (queued_before >= MAX_RECV_MESSAGES) {
         zcl_mutex_unlock(&node->cs_recv);
         return;
     }
@@ -247,18 +261,22 @@ static void connman_reactor_recv_node(struct connman *cm,
      * message queue, avoid reading a large kernel buffer that
      * would overflow the in-process protocol stream before the
      * message thread can drain it. */
-    size_t recv_cap = connman_recv_cap_for_queue(queued,
+    size_t recv_cap = connman_recv_cap_for_queue(queued_before,
                                                  sizeof(buf));
     if (bw_avail < recv_cap) recv_cap = bw_avail;
     if (recv_cap == 0) {
         zcl_mutex_unlock(&node->cs_recv);
         return;
     }
+    bool had_partial = connman_reactor_partial_message(node);
     int n = platform_socket_receive(target_fd, buf, recv_cap);
     if (n > 0)
         connman_reactor_recv_bytes(cm, node, buf, n, bw_id);
     else
         connman_reactor_recv_closed(cm, node, n);
+    bool wake_msg = !node->disconnect &&
+        (node->recv_msg_count > queued_before ||
+         (had_partial && !connman_reactor_partial_message(node)));
     /* If disconnecting, clean up messages while holding lock */
     if (node->disconnect) {
         for (size_t mi = 0; mi < node->recv_msg_count; mi++)
@@ -266,6 +284,8 @@ static void connman_reactor_recv_node(struct connman *cm,
         node->recv_msg_count = 0;
     }
     zcl_mutex_unlock(&node->cs_recv);
+    if (wake_msg)
+        connman_wake_message_handler(cm);
 }
 
 static void connman_reactor_send_node(struct p2p_node *node)
