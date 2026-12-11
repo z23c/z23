@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * SPDX-License-Identifier: Apache-2.0
- * purpose: Optional /dev/net/tun L3 forwarding and authenticated "ip"
+ * purpose: Optional native TUN L3 forwarding and authenticated "ip"
  * mesh_stream service (gated by MESH_PAIRING_CAP_TUNNEL).
  *
  * SECURITY INVARIANTS
@@ -12,7 +12,7 @@
  * - Every outbound L3 packet MUST pass mesh_overlay_packet_route_outbound
  *   (src IP == local overlay IP; dst IP resolves to an authorized paired
  *   peer).
- * - /dev/net/tun is strictly optional (Linux only, explicitly requested).
+ * - The native TUN device is optional and must be explicitly requested.
  *   If unavailable or unprivileged (EPERM/EACCES/ENOENT), degrades
  *   gracefully to MESH_TUN_MODE_SOCKS5_ONLY with an operator explanation.
  */
@@ -83,7 +83,10 @@ const char *mesh_tun_mode_string(enum mesh_tun_mode mode);
 void mesh_tun_wire(struct boot_svc_ctx *svc);
 void mesh_tun_shutdown(void);
 
-/* Attempt to open /dev/net/tun (Linux only) with IFF_TUN | IFF_NO_PI.
+/* On macOS and Windows, open a native TUN and configure the supplied IPv4,
+ * optional IPv6 (all zero omits it), and overlay MTU after checking routes.
+ * The portable port selects the interface and does not expose its name.
+ * On Linux, open /dev/net/tun with IFF_TUN | IFF_NO_PI.
  * When `local_ip` is non-NULL, validates that it lies inside 100.64.0.0/10
  * and fd7a:23::/32, checks that no other active Linux interface or non-default
  * route already owns an overlapping 100.64.0.0/10 or fd7a:23::/32 prefix
@@ -107,10 +110,10 @@ enum mesh_tun_mode mesh_tun_open(const char *ifname_opt,
                                  char *actual_ifname_out, size_t actual_cap,
                                  char *reason_out, size_t reason_cap);
 
-/* Set TUN mode directly to socks5_only without attempting /dev/net/tun. */
+/* Set TUN mode directly to socks5_only without opening a device. */
 void mesh_tun_set_socks5_only(const char *reason_opt);
 
-/* Close any open TUN fd and set mode to MESH_TUN_MODE_OFF. */
+/* Close the TUN device and set mode to MESH_TUN_MODE_OFF. */
 void mesh_tun_close_device(void);
 
 /* Validate and forward one outbound L3 packet over the "ip" mesh_stream
@@ -122,11 +125,16 @@ void mesh_tun_set_inbound_sink(mesh_tun_inbound_sink_fn fn, void *ctx);
 void mesh_tun_get_stats(struct mesh_tun_stats *out);
 
 #ifdef ZCL_TESTING
+struct mesh_tun_device_port;
+enum mesh_tun_mode mesh_tun_test_open_port(
+    const struct mesh_tun_device_port *port, const struct mesh_overlay_ip *local_ip,
+    char *reason_out, size_t reason_cap);
+void mesh_tun_test_write_packet(const uint8_t *pkt, size_t len);
+
 #ifdef __linux__
 typedef ssize_t (*mesh_tun_test_write_fn)(int fd, const void *pkt, size_t len);
 /* On success, the device owns the nonblocking packet fd. */
 bool mesh_tun_test_attach_fd(int fd, mesh_tun_test_write_fn write_fn);
-void mesh_tun_test_write_packet(const uint8_t *pkt, size_t len);
 bool mesh_tun_test_wait_for_batches(uint64_t batches);
 #endif
 

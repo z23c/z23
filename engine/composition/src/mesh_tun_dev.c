@@ -1,10 +1,10 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * SPDX-License-Identifier: Apache-2.0
- * purpose: Optional Linux /dev/net/tun device lifecycle with graceful
+ * purpose: Optional native TUN device lifecycle with graceful
  * unprivileged fallback to socks5_only mode.
  */
 
-// supervisor-ok:tun-reader - one device-owned reader stopped by pipe closure and joined before device teardown
+// supervisor-ok:tun-reader - one device-owned reader woken and joined before device teardown
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -12,18 +12,20 @@
 
 #include "mesh_tun_internal.h"
 
+#include "adapters/outbound/network/mesh_tun_device.h"
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "util/log_macros.h"
 #include "util/sync.h"
+#include "util/thread_registry.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
 #ifdef __linux__
 #include "platform/pipe_compat.h"
-#include "util/thread_registry.h"
 
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -32,7 +34,6 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
-#include <stdatomic.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -50,6 +51,7 @@ struct zcl_in6_ifreq {
 
 #define TUN_DEV_TAG "net.mesh_tun_dev"
 #define MESH_TUN_READS_PER_BATCH 64u
+#define MESH_TUN_IPV4_PREFIX_LEN 10u
 #define MESH_TUN_IPV6_PREFIX_LEN 32u
 #define MESH_TUN_MIN_MTU 1280u
 #define MESH_TUN_PROC_ROUTE_MAX_LINES 4096u
@@ -81,12 +83,15 @@ static uint64_t g_dev_rx_drops_error;
 static uint64_t g_dev_tx_drops;
 static uint64_t g_dev_pump_batches;
 
-#ifdef __linux__
-static int g_dev_fd = -1;
-static int g_dev_stop_pipe[2] = {-1, -1};
+static struct mesh_tun_device_port g_dev_port;
 static pthread_t g_dev_reader;
 static bool g_dev_reader_started;
 static atomic_bool g_dev_stopping;
+/* Readers set this on fault. Only lifecycle callers clear it. */
+static atomic_bool g_dev_reader_faulted;
+#ifdef __linux__
+static int g_dev_fd = -1;
+static int g_dev_stop_pipe[2] = {-1, -1};
 #ifdef ZCL_TESTING
 static mesh_tun_test_write_fn g_test_write;
 static pthread_cond_t g_test_batch_ready = PTHREAD_COND_INITIALIZER;
@@ -628,13 +633,25 @@ static void dev_close_fd(int *fd)
 
 #endif
 
-/* Caller holds the lifecycle lock. */
-static bool dev_close(void)
+static bool dev_stop_reader(void)
 {
-#ifdef __linux__
     dev_lock();
     atomic_store_explicit(&g_dev_stopping, true, memory_order_relaxed);
+    enum mesh_tun_status wake = MESH_TUN_OK;
+    if (g_dev_port.self && g_dev_reader_started && !atomic_load(&g_dev_reader_faulted))
+        wake = g_dev_port.wake(g_dev_port.self);
+#ifdef __linux__
     dev_close_fd(&g_dev_stop_pipe[1]);
+#endif
+    if (wake != MESH_TUN_OK) {
+        g_dev_mode = MESH_TUN_MODE_SOCKS5_ONLY;
+        (void)snprintf(g_dev_reason, sizeof(g_dev_reason),
+                       "TUN reader wake failed (status=%d); using socks5_only mode",
+                       wake);
+        LOG_ERROR(TUN_DEV_TAG, "%s", g_dev_reason);
+        dev_unlock();
+        return false;
+    }
     dev_unlock();
     if (g_dev_reader_started) {
         int error = pthread_join(g_dev_reader, NULL);
@@ -650,8 +667,18 @@ static bool dev_close(void)
         }
         g_dev_reader_started = false;
     }
-#endif
+    return true;
+}
+
+/* Caller holds the lifecycle lock. */
+static bool dev_close(bool preserve_fallback)
+{
+    if (!dev_stop_reader())
+        return false;
     dev_lock();
+    if (g_dev_port.self)
+        g_dev_port.close(&g_dev_port.self);
+    g_dev_port = (struct mesh_tun_device_port){0};
     dev_teardown_if_locked();
 #ifdef __linux__
     dev_close_fd(&g_dev_fd);
@@ -660,13 +687,16 @@ static bool dev_close(void)
     g_test_write = NULL;
 #endif
 #endif
-    g_dev_mode = MESH_TUN_MODE_OFF;
+    atomic_store(&g_dev_reader_faulted, false);
+    if (!preserve_fallback) {
+        g_dev_mode = MESH_TUN_MODE_OFF;
+        g_dev_reason[0] = '\0';
+    }
     g_dev_configured = false;
     g_dev_ipv4_ready = false;
     g_dev_ipv6_ready = false;
     g_dev_mtu = 0;
     g_dev_ifname[0] = '\0';
-    g_dev_reason[0] = '\0';
 #ifdef ZCL_TESTING
     g_test_if_ops_set = false;
     memset(&g_test_if_ops, 0, sizeof(g_test_if_ops));
@@ -678,7 +708,18 @@ static bool dev_close(void)
 void mesh_tun_close_device(void)
 {
     dev_lifecycle_lock();
-    (void)dev_close();
+    (void)dev_close(false);
+    dev_lifecycle_unlock();
+}
+
+void mesh_tun_step(void)
+{
+    if (!atomic_load(&g_dev_reader_faulted))
+        return;
+    dev_lifecycle_lock();
+    /* Close or reopen may have reclaimed the reader before we acquired the lock. */
+    if (atomic_load(&g_dev_reader_faulted))
+        (void)dev_close(true);
     dev_lifecycle_unlock();
 }
 
@@ -847,6 +888,95 @@ static enum mesh_tun_mode dev_apply_l3_locked(
                               reason_cap);
 }
 
+static bool mesh_tun_on_dev_packet(const uint8_t *pkt, size_t len,
+                                   struct mesh_overlay_table *table,
+                                   bool first_packet)
+{
+    if (first_packet)
+        (void)mesh_vpn_load_tun_table(table);
+    return mesh_tun_send_packet(pkt, len, table) == MESH_OVERLAY_PKT_OK;
+}
+
+static void dev_account_batch(size_t packets, size_t sent)
+{
+    dev_lock();
+    g_dev_tx_packets += sent;
+    g_dev_tx_drops += packets - sent;
+    g_dev_pump_batches++;
+#if defined(__linux__) && defined(ZCL_TESTING)
+    (void)pthread_cond_broadcast(&g_test_batch_ready);
+#endif
+    dev_unlock();
+}
+
+static enum mesh_tun_status dev_port_read_batch(const struct mesh_tun_device_port *port)
+{
+    struct mesh_overlay_table table;
+    size_t packets = 0, sent = 0;
+    bool first_packet = true;
+    enum mesh_tun_status status = MESH_TUN_OK;
+    while (packets < MESH_TUN_READS_PER_BATCH &&
+           !atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
+        uint8_t pkt[MESH_OVERLAY_MTU + 1u];
+        size_t length = 0;
+        status = port->read_packet(port->self, pkt, sizeof(pkt), &length);
+        if (status == MESH_TUN_AGAIN || status == MESH_TUN_STOPPED)
+            break;
+        packets++;
+        if (status == MESH_TUN_BAD_FRAME)
+            continue;
+        if (status != MESH_TUN_OK)
+            break;
+        if (length <= sizeof(pkt)) {
+            sent += mesh_tun_on_dev_packet(pkt, length, &table, first_packet);
+            first_packet = false;
+        }
+    }
+    if (packets)
+        dev_account_batch(packets, sent);
+    if (status == MESH_TUN_BAD_FRAME)
+        return MESH_TUN_OK;
+    return status;
+}
+
+static enum mesh_tun_status dev_port_reader_loop(
+    const struct mesh_tun_device_port *port, const char **operation)
+{
+    enum mesh_tun_status status = MESH_TUN_AGAIN;
+    while (!atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
+        /* Wintun can leave packets queued after a readiness event is consumed. */
+        if (status == MESH_TUN_AGAIN) {
+            *operation = "wait_ready";
+            status = port->wait_ready(port->self);
+        }
+        if (status == MESH_TUN_OK) {
+            *operation = "read_packet";
+            status = dev_port_read_batch(port);
+        }
+        if (status != MESH_TUN_OK && status != MESH_TUN_AGAIN)
+            return status;
+    }
+    return MESH_TUN_STOPPED;
+}
+
+static void *dev_port_reader_main(void *arg)
+{
+    const char *operation = NULL;
+    enum mesh_tun_status status = dev_port_reader_loop(arg, &operation);
+    dev_lock();
+    if (!atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
+        g_dev_mode = MESH_TUN_MODE_SOCKS5_ONLY;
+        (void)snprintf(g_dev_reason, sizeof(g_dev_reason),
+                       "TUN reader %s in %s (status=%d); using socks5_only mode",
+                       status == MESH_TUN_STOPPED ? "stopped unexpectedly" : "failed",
+                       operation, status);
+        LOG_WARN(TUN_DEV_TAG, "%s", g_dev_reason);
+        atomic_store(&g_dev_reader_faulted, true);
+    }
+    dev_unlock();
+    return NULL;
+}
+
 #ifdef __linux__
 static bool dev_would_block(int error)
 {
@@ -868,22 +998,11 @@ static int dev_read_batch(int fd)
             error = n == 0 ? EIO : errno;
             break;
         }
-        if (packets == 0)
-            (void)mesh_vpn_load_tun_table(&table);
-        if (mesh_tun_send_packet(pkt, (size_t)n, &table) == MESH_OVERLAY_PKT_OK)
-            sent++;
+        sent += mesh_tun_on_dev_packet(pkt, (size_t)n, &table, packets == 0);
         packets++;
     }
-    if (packets) {
-        dev_lock();
-        g_dev_tx_packets += sent;
-        g_dev_tx_drops += packets - sent;
-        g_dev_pump_batches++;
-#ifdef ZCL_TESTING
-        (void)pthread_cond_broadcast(&g_test_batch_ready);
-#endif
-        dev_unlock();
-    }
+    if (packets)
+        dev_account_batch(packets, sent);
     if (packets == MESH_TUN_READS_PER_BATCH)
         (void)sched_yield();
     return dev_would_block(error) || error == EINTR ? 0 : error;
@@ -920,12 +1039,12 @@ static void *dev_reader_main(void *arg)
     if (error) {
         dev_lock();
         if (!atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
-            atomic_store_explicit(&g_dev_stopping, true, memory_order_relaxed);
             g_dev_mode = MESH_TUN_MODE_SOCKS5_ONLY;
             (void)snprintf(g_dev_reason, sizeof(g_dev_reason),
                            "TUN reader failed (errno=%d); using socks5_only mode",
                            error);
             LOG_WARN(TUN_DEV_TAG, "%s", g_dev_reason);
+            atomic_store(&g_dev_reader_faulted, true);
         }
         dev_unlock();
     }
@@ -1017,13 +1136,90 @@ fallback:
 }
 #endif
 
-static enum mesh_tun_mode dev_open_path(
+static const char *dev_port_conflict_reason(enum mesh_tun_conflict conflict)
+{
+    if (conflict == MESH_TUN_CONFLICT_CLEAR)
+        return NULL;
+    return conflict == MESH_TUN_CONFLICT_OVERLAP ? "route_conflict" :
+                                                  "route_check_uncertain";
+}
+
+static const char *dev_configure_port(struct mesh_tun_device_port *port,
+    const struct mesh_overlay_ip *ip, struct mesh_tun_error *error)
+{
+    const uint8_t no_ipv6[16] = {0};
+    if (!ip || !mesh_overlay_is_cgnat(ip->ipv4))
+        return "invalid_overlay_ip";
+    struct mesh_tun_l3 config = {
+        .ipv4_prefix = MESH_TUN_IPV4_PREFIX_LEN,
+        .ipv6_prefix = MESH_TUN_IPV6_PREFIX_LEN,
+        .mtu = MESH_OVERLAY_MTU,
+        .enable_ipv6 = memcmp(ip->ipv6, no_ipv6, sizeof(no_ipv6)) != 0,
+    };
+    if (config.enable_ipv6 && !mesh_overlay_is_ula_z23(ip->ipv6))
+        return "invalid_overlay_ip";
+    memcpy(config.ipv4, ip->ipv4, sizeof(config.ipv4));
+    memcpy(config.ipv6, ip->ipv6, sizeof(config.ipv6));
+    const char *reason = dev_port_conflict_reason(
+        port->inspect_conflicts(port->self, &config, error));
+    if (reason)
+        return reason;
+    struct mesh_tun_l3_result l3 = port->configure_l3(port->self, &config, error);
+    reason = dev_port_conflict_reason(l3.conflict);
+    if (reason)
+        return reason;
+    if (l3.status != MESH_TUN_OK || !l3.ipv4_ready ||
+        (config.enable_ipv6 && !l3.ipv6_ready))
+        return "l3_config_failed";
+    g_dev_ipv4_ready = l3.ipv4_ready;
+    g_dev_ipv6_ready = l3.ipv6_ready;
+    return NULL;
+}
+
+static enum mesh_tun_mode dev_open_port_locked(struct mesh_tun_device_port port,
+    const struct mesh_overlay_ip *ip, char *actual_out, size_t actual_cap,
+    char *reason_out, size_t reason_cap)
+{
+    struct mesh_tun_error error = {0};
+    port.self = NULL;
+    const char *reason = "device_open_failed";
+    if (port.open(&port.self, &error) == MESH_TUN_OK)
+        reason = dev_configure_port(&port, ip, &error);
+    if (!reason) {
+        g_dev_port = port;
+        atomic_store_explicit(&g_dev_stopping, false, memory_order_relaxed);
+        // thread-supervision-ok: the device stop signal wakes this reader before join
+        int rc = thread_registry_spawn("zcl_tun_reader", dev_port_reader_main,
+                                       &g_dev_port, &g_dev_reader);
+        if (rc == 0) {
+            g_dev_reader_started = true;
+            g_dev_mode = MESH_TUN_MODE_ACTIVE;
+            g_dev_configured = true;
+            g_dev_mtu = MESH_OVERLAY_MTU;
+            dev_copy_out(actual_out, actual_cap, "");
+            dev_copy_out(reason_out, reason_cap, "");
+            return MESH_TUN_MODE_ACTIVE;
+        }
+        g_dev_port = (struct mesh_tun_device_port){0};
+        reason = "reader_start_failed";
+        error = (struct mesh_tun_error){"start TUN reader", (unsigned long)rc};
+    }
+    if (port.self)
+        port.close(&port.self);
+    char detail[MESH_TUN_REASON_MAX];
+    (void)snprintf(detail, sizeof(detail), "%s (%s, code=%lu); using socks5_only mode",
+                   reason, error.operation ? error.operation : "TUN", error.native_code);
+    LOG_INFO(TUN_DEV_TAG, "%s", detail);
+    return dev_degrade_locked(detail, actual_out, actual_cap, reason_out, reason_cap);
+}
+
+static enum mesh_tun_mode dev_open_path(const struct mesh_tun_device_port *override,
     const char *dev_path, const char *ifname_opt,
     const struct mesh_overlay_ip *local_ip, char *actual_out,
     size_t actual_cap, char *reason_out, size_t reason_cap)
 {
     dev_lifecycle_lock();
-    if (!dev_close()) {
+    if (!dev_close(false)) {
         dev_lock();
         dev_copy_out(actual_out, actual_cap, "");
         dev_copy_out(reason_out, reason_cap, g_dev_reason);
@@ -1032,21 +1228,28 @@ static enum mesh_tun_mode dev_open_path(
         return MESH_TUN_MODE_SOCKS5_ONLY;
     }
     dev_lock();
+    struct mesh_tun_device_port port = {0};
+    if (override)
+        port = *override;
+    else if (!dev_path)
+        port = mesh_tun_device_default();
+    enum mesh_tun_mode mode;
+    if (port.open) {
+        mode = dev_open_port_locked(port, local_ip, actual_out, actual_cap,
+                                    reason_out, reason_cap);
+    } else {
 #ifdef __linux__
-    const char *dev = (dev_path && dev_path[0]) ? dev_path : "/dev/net/tun";
-    const char *ifname = (ifname_opt && ifname_opt[0]) ? ifname_opt : "z23tun0";
-    enum mesh_tun_mode mode = dev_open_linux_locked(
-        dev, ifname, local_ip, actual_out, actual_cap, reason_out, reason_cap);
+        const char *dev = (dev_path && dev_path[0]) ? dev_path : "/dev/net/tun";
+        const char *ifname = (ifname_opt && ifname_opt[0]) ? ifname_opt : "z23tun0";
+        mode = dev_open_linux_locked(
+            dev, ifname, local_ip, actual_out, actual_cap, reason_out, reason_cap);
 #else
-    (void)dev_path;
-    (void)ifname_opt;
-    (void)local_ip;
-    (void)dev_apply_l3_locked;
-    enum mesh_tun_mode mode = dev_degrade_locked(
-        "kernel /dev/net/tun unsupported on this platform; using "
-        "zero-privilege socks5_only mode",
-        actual_out, actual_cap, reason_out, reason_cap);
+        (void)ifname_opt;
+        (void)dev_apply_l3_locked;
+        mode = dev_degrade_locked("TUN unavailable; using socks5_only mode",
+                                  actual_out, actual_cap, reason_out, reason_cap);
 #endif
+    }
     dev_unlock();
     dev_lifecycle_unlock();
     return mode;
@@ -1057,7 +1260,7 @@ enum mesh_tun_mode mesh_tun_open_configured(
     char *actual_ifname_out, size_t actual_cap, char *reason_out,
     size_t reason_cap)
 {
-    return dev_open_path("/dev/net/tun", ifname_opt, local_ip,
+    return dev_open_path(NULL, NULL, ifname_opt, local_ip,
                          actual_ifname_out, actual_cap, reason_out, reason_cap);
 }
 
@@ -1065,14 +1268,14 @@ enum mesh_tun_mode mesh_tun_open(const char *ifname_opt,
                                  char *actual_ifname_out, size_t actual_cap,
                                  char *reason_out, size_t reason_cap)
 {
-    return dev_open_path("/dev/net/tun", ifname_opt, NULL, actual_ifname_out,
-                         actual_cap, reason_out, reason_cap);
+    return mesh_tun_open_configured(ifname_opt, NULL, actual_ifname_out,
+                                    actual_cap, reason_out, reason_cap);
 }
 
 void mesh_tun_set_socks5_only(const char *reason_opt)
 {
     dev_lifecycle_lock();
-    if (!dev_close()) {
+    if (!dev_close(false)) {
         dev_lifecycle_unlock();
         return;
     }
@@ -1084,6 +1287,16 @@ void mesh_tun_set_socks5_only(const char *reason_opt)
                        : "socks5_only mode (no privileged TUN requested)");
     dev_unlock();
     dev_lifecycle_unlock();
+}
+
+static void dev_account_write(enum mesh_tun_status status)
+{
+    if (status == MESH_TUN_OK)
+        g_dev_rx_packets++;
+    else if (status == MESH_TUN_AGAIN)
+        g_dev_rx_drops_eagain++;
+    else
+        g_dev_rx_drops_error++;
 }
 
 #ifdef __linux__
@@ -1102,35 +1315,37 @@ static void dev_write_locked(const uint8_t *pkt, size_t len)
     if (written < 0 && errno == EINTR)
         written = dev_write_packet(g_dev_fd, pkt, len);
 
-    if (written < 0) {
-        if (dev_would_block(errno))
-            g_dev_rx_drops_eagain++;
-        else
-            g_dev_rx_drops_error++;
-    } else if ((size_t)written != len) {
-        /* A remainder written to TUN would be a separate packet. */
-        g_dev_rx_drops_error++;
-    } else {
-        g_dev_rx_packets++;
-    }
+    enum mesh_tun_status status = MESH_TUN_OK;
+    if (written < 0)
+        status = dev_would_block(errno) ? MESH_TUN_AGAIN : MESH_TUN_ERROR;
+    else if ((size_t)written != len)
+        status = MESH_TUN_SHORT_WRITE;
+    dev_account_write(status);
 }
 #endif
 
 void mesh_tun_dev_write(const uint8_t *pkt, size_t len)
 {
-#ifdef __linux__
     if (!pkt || len == 0)
         return;
     dev_lock();
-    /* Keep the nonblocking descriptor stable across both write attempts. */
-    if (g_dev_mode == MESH_TUN_MODE_ACTIVE && g_dev_fd >= 0 &&
-        !atomic_load_explicit(&g_dev_stopping, memory_order_relaxed))
-        dev_write_locked(pkt, len);
-    dev_unlock();
-#else
-    (void)pkt;
-    (void)len;
+    bool faulted = atomic_load(&g_dev_reader_faulted);
+    /* Inbound callbacks can hold the mesh stream lock. Step, close and open
+     * own join and teardown outside that lock. */
+    if (faulted)
+        dev_account_write(MESH_TUN_ERROR);
+    else if (g_dev_mode == MESH_TUN_MODE_ACTIVE &&
+        !atomic_load_explicit(&g_dev_stopping, memory_order_relaxed)) {
+        if (g_dev_port.self)
+            dev_account_write(g_dev_port.write_packet(g_dev_port.self, pkt, len));
+#ifdef __linux__
+        else if (g_dev_fd >= 0)
+            dev_write_locked(pkt, len);
 #endif
+    }
+    dev_unlock();
+    if (faulted)
+        mesh_vpn_request_tick();
 }
 
 void mesh_tun_dev_snapshot(struct mesh_tun_stats *out)
@@ -1155,6 +1370,18 @@ void mesh_tun_dev_snapshot(struct mesh_tun_stats *out)
 }
 
 #ifdef ZCL_TESTING
+enum mesh_tun_mode mesh_tun_test_open_port(
+    const struct mesh_tun_device_port *port, const struct mesh_overlay_ip *local_ip,
+    char *reason_out, size_t reason_cap)
+{
+    return dev_open_path(port, NULL, NULL, local_ip, NULL, 0, reason_out, reason_cap);
+}
+
+void mesh_tun_test_write_packet(const uint8_t *pkt, size_t len)
+{
+    mesh_tun_dev_write(pkt, len);
+}
+
 void mesh_tun_dev_reset_stats(void)
 {
     dev_lock();
@@ -1171,7 +1398,7 @@ void mesh_tun_dev_reset_stats(void)
 bool mesh_tun_test_attach_fd(int fd, mesh_tun_test_write_fn write_fn)
 {
     dev_lifecycle_lock();
-    if (!dev_close()) {
+    if (!dev_close(false)) {
         dev_lifecycle_unlock();
         return false;
     }
@@ -1185,11 +1412,6 @@ bool mesh_tun_test_attach_fd(int fd, mesh_tun_test_write_fn write_fn)
     dev_unlock();
     dev_lifecycle_unlock();
     return started;
-}
-
-void mesh_tun_test_write_packet(const uint8_t *pkt, size_t len)
-{
-    mesh_tun_dev_write(pkt, len);
 }
 
 bool mesh_tun_test_wait_for_batches(uint64_t batches)
@@ -1232,7 +1454,7 @@ enum mesh_tun_mode mesh_tun_test_open_path(const char *dev_path,
                                            char *actual_out, size_t actual_cap,
                                            char *reason_out, size_t reason_cap)
 {
-    return dev_open_path(dev_path, ifname_opt, NULL, actual_out, actual_cap,
+    return dev_open_path(NULL, dev_path, ifname_opt, NULL, actual_out, actual_cap,
                          reason_out, reason_cap);
 }
 
@@ -1244,7 +1466,7 @@ enum mesh_tun_mode mesh_tun_test_configure_active(
     if (!ifname || !ifname[0] || !ops || !ops->configure_v4 || !ops->set_up)
         return MESH_TUN_MODE_SOCKS5_ONLY;
     dev_lifecycle_lock();
-    if (!dev_close()) {
+    if (!dev_close(false)) {
         dev_lifecycle_unlock();
         return MESH_TUN_MODE_SOCKS5_ONLY;
     }

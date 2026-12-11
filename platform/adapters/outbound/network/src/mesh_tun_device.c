@@ -9,6 +9,17 @@
 #include <sys/socket.h>
 #endif
 
+struct mesh_tun_device_port mesh_tun_device_default(void)
+{
+#if defined(__APPLE__)
+    return mesh_tun_utun_device();
+#elif defined(_WIN32)
+    return mesh_tun_wintun_device();
+#else
+    return (struct mesh_tun_device_port){0};
+#endif
+}
+
 /* Darwin's utun header uses Darwin AF values even when decoded elsewhere. */
 enum { UTUN_WIRE_INET = 2, UTUN_WIRE_INET6 = 30 };
 #if defined(__APPLE__)

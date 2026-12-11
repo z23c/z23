@@ -6,6 +6,9 @@
 
 #include "ports/mesh_tun_device_port.h"
 
+/* An empty port means the platform has no portable default. */
+struct mesh_tun_device_port mesh_tun_device_default(void);
+
 #if defined(__APPLE__)
 struct mesh_tun_device_port mesh_tun_utun_device(void);
 #endif

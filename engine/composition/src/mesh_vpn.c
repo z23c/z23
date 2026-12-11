@@ -35,6 +35,7 @@
 #include "util/util.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +51,7 @@ static struct mesh_dns_server *g_vpn_dns;
 /* Protected by g_vpn_lock along with the service binding and name saves. */
 static struct mesh_overlay_table g_vpn_last_names;
 static char g_vpn_names_error[ZCL_RESULT_MSG_MAX];
-static supervisor_child_id g_vpn_child = SUPERVISOR_INVALID_ID;
+static _Atomic supervisor_child_id g_vpn_child = SUPERVISOR_INVALID_ID;
 static struct liveness_contract g_vpn_contract;
 
 static void vpn_lock_init(void) { zcl_mutex_init(&g_vpn_lock); }
@@ -240,6 +241,13 @@ static void vpn_fill_status_locked(struct mesh_vpn_status *out)
     out->ping_handled = mesh_ping_handled_total();
 }
 
+void mesh_vpn_request_tick(void)
+{
+    supervisor_child_id child = atomic_load(&g_vpn_child);
+    if (child != SUPERVISOR_INVALID_ID)
+        supervisor_request_tick(child);
+}
+
 static void vpn_supervisor_tick(struct liveness_contract *contract)
 {
     (void)contract;
@@ -249,6 +257,7 @@ static void vpn_supervisor_tick(struct liveness_contract *contract)
     if (g_vpn_dns)
         mesh_dns_step(g_vpn_dns);
     vpn_unlock();
+    mesh_tun_step();
     mesh_relay_step();
     mesh_tunnel_relay_step();
     supervisor_progress_idle(g_vpn_child);
@@ -317,8 +326,7 @@ void mesh_vpn_wire(struct boot_svc_ctx *svc)
 
 void mesh_vpn_shutdown(void)
 {
-    supervisor_child_id child = g_vpn_child;
-    g_vpn_child = SUPERVISOR_INVALID_ID;
+    supervisor_child_id child = atomic_exchange(&g_vpn_child, SUPERVISOR_INVALID_ID);
     if (child != SUPERVISOR_INVALID_ID)
         supervisor_unregister(child);
     mesh_vpn_down(NULL);
