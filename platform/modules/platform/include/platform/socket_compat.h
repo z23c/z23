@@ -1210,4 +1210,68 @@ static inline bool platform_socket_local_name(platform_socket_t sock,
     return false;
 }
 
+#define ZCL_SOCKET_IOV_MAX 16u
+#define ZCL_SOCKET_BATCH_MAX 16u
+
+typedef struct { const void *base; size_t len; } zcl_iovec_ro;
+typedef struct { void *base; size_t len; } zcl_iovec_rw;
+
+enum zcl_sock_io_status {
+    ZCL_SOCK_OK, ZCL_SOCK_WOULD_BLOCK, ZCL_SOCK_INTR, ZCL_SOCK_CLOSED,
+    ZCL_SOCK_ERR, ZCL_SOCK_TRUNCATED, ZCL_SOCK_NOT_ATTEMPTED,
+    ZCL_SOCK_SHORT_BATCH, /* Kernel did not report why the prefix stopped. */
+};
+
+typedef struct { size_t index, offset; } zcl_iov_cursor;
+typedef struct {
+    size_t count; /* Bytes for stream operations, datagrams for batches. */
+    enum zcl_sock_io_status status;
+    int native_error; /* Zero when no native error was reported. */
+} zcl_sock_io_result;
+
+typedef struct {
+    struct sockaddr_storage address;
+    size_t len;
+} zcl_socket_endpoint;
+
+enum { ZCL_SOCK_DGRAM_TRUNCATED = 1u };
+typedef struct {
+    size_t bytes; /* Bytes copied or sent. Discard truncated payloads. */
+    unsigned flags;
+    enum zcl_sock_io_status status;
+} zcl_socket_datagram_result;
+
+typedef struct {
+    const zcl_iovec_ro *iov;
+    size_t iov_count;
+    zcl_socket_endpoint endpoint; /* len == 0 for connected UDP. */
+    zcl_socket_datagram_result result;
+} zcl_socket_send_datagram;
+
+typedef struct {
+    const zcl_iovec_rw *iov;
+    size_t iov_count;
+    zcl_socket_endpoint endpoint; /* Output source address. */
+    zcl_socket_datagram_result result;
+} zcl_socket_recv_datagram;
+
+/* Use nonblocking sockets. On platforms with SO_NOSIGPIPE, use sockets
+ * prepared by socket_compat. Start a cursor at {0} and keep the vectors
+ * unchanged while resuming. A successful zero-byte request performs no I/O.
+ * Each vector list is bounded by ZCL_SOCKET_IOV_MAX and INT_MAX total bytes. */
+zcl_sock_io_result zcl_sock_sendv(platform_socket_t sock,
+    const zcl_iovec_ro *iov, size_t count, zcl_iov_cursor *cursor);
+zcl_sock_io_result zcl_sock_recvv(platform_socket_t sock,
+    const zcl_iovec_rw *iov, size_t count, zcl_iov_cursor *cursor);
+
+/* UDP only. Each slot in the returned committed prefix has a result,
+ * including empty and truncated datagrams. On a native failure with a known
+ * reason, the first uncommitted slot also records that status. A Linux short
+ * batch can hide the stop reason. Retry only the uncommitted suffix.
+ * Validation errors reject the request before performing any I/O. */
+zcl_sock_io_result zcl_sock_sendmmsg(platform_socket_t sock,
+    zcl_socket_send_datagram *messages, size_t count);
+zcl_sock_io_result zcl_sock_recvmmsg(platform_socket_t sock,
+    zcl_socket_recv_datagram *messages, size_t count);
+
 #endif

@@ -149,8 +149,10 @@ ZCL_CAPABILITY_SYMBOL("OPENSSL_init_ssl", CAP_NETWORK,
     "config file.")
 ZCL_CAPABILITY_SYMBOL("recv", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("recvfrom", CAP_NETWORK, "")
+ZCL_CAPABILITY_SYMBOL("recvmmsg", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("recvmsg", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("send", CAP_NETWORK, "")
+ZCL_CAPABILITY_SYMBOL("sendmmsg", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("sendmsg", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("sendto", CAP_NETWORK, "")
 ZCL_CAPABILITY_SYMBOL("setsockopt", CAP_NETWORK, "")
@@ -1144,6 +1146,14 @@ ZCL_CAPABILITY_SYMBOL("PEM_write_bio_X509", CAP_HARMLESS,
 ZCL_CAPABILITY_SYMBOL("perror", CAP_HARMLESS,
     "Writes to stderr and to nothing else. The stream taking printers "
     "are CAP_FS_WRITE.")
+ZCL_CAPABILITY_SYMBOL("epoll_create1", CAP_HARMLESS,
+    "Creates a local kernel readiness descriptor; opens no path or network.")
+ZCL_CAPABILITY_SYMBOL("epoll_ctl", CAP_HARMLESS,
+    "Registers descriptors the caller already holds in a local epoll instance.")
+ZCL_CAPABILITY_SYMBOL("epoll_wait", CAP_HARMLESS,
+    "Reports readiness of descriptors the caller already holds; same reach as poll.")
+ZCL_CAPABILITY_SYMBOL("eventfd", CAP_HARMLESS,
+    "Creates an in-process wakeup counter descriptor; opens no path or network.")
 ZCL_CAPABILITY_SYMBOL("pipe", CAP_HARMLESS,
     "Two descriptors joined to each other and to nothing else: no path, "
     "no socket, no new code. Contrast socketpair, which is the same "

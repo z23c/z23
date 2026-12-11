@@ -1188,7 +1188,10 @@ ZCL_WINDOWS_ACCEPTANCE_snapshot_install_activate_refusal_SOURCES := \
 	engine/composition/src/consensus_state_snapshot_install_activate_windows.c
 ZCL_WINDOWS_ACCEPTANCE_snapshot_install_activate_refusal_FLAGS := -Iengine/composition/src
 ZCL_WINDOWS_ACCEPTANCE_socket_compat_SOURCES := \
-	platform/modules/platform/tests/socket_compat_windows_acceptance.c
+	platform/modules/platform/tests/socket_compat_windows_acceptance.c \
+	platform/modules/platform/src/socket_batch.c \
+	platform/modules/platform/src/socket_events.c \
+	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_socket_compat_LIBS := -lws2_32
 # The retained-directory SQLite VFS proof binds its source-local private ACL
 # header by relative include, so this row does not broaden the include search

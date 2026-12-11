@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Headless native acceptance for Winsock lifecycle, options and bounded receive. */
 #include "platform/socket_compat.h"
+#include "platform/socket_events.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -132,6 +133,39 @@ static bool receive_connected_cases(void)
     }
     return ok;
 }
+static bool winsock_vector_readiness(void)
+{
+    platform_socket_t pair[2];
+    if (!platform_socket_pair(pair))
+        return false;
+    zcl_socket_events *events = zcl_socket_events_create(1, false);
+    bool ok = false;
+    if (events && platform_socket_set_nonblocking(pair[0], true) &&
+        platform_socket_set_nonblocking(pair[1], true)) {
+        zcl_socket_event_token token = zcl_socket_events_add(
+            events, 0, pair[1], ZCL_SOCKET_EVENT_READ);
+        zcl_socket_event ready;
+        bool woke;
+        int error;
+        char output[2] = {0};
+        const zcl_iovec_ro send[] = {{"a", 1}, {"b", 1}};
+        const zcl_iovec_rw recv[] = {{&output[0], 1}, {&output[1], 1}};
+        zcl_iov_cursor tx = {0}, rx = {0};
+        ok = zcl_socket_events_backend(events) == ZCL_SOCKET_EVENTS_WSAPOLL &&
+             token.value && zcl_socket_events_wake(events) &&
+             zcl_socket_events_wait(events, &ready, 1, 1000, &woke, &error) == 0 &&
+             woke && zcl_sock_sendv(pair[0], send, 2, &tx).count == 2 &&
+             zcl_socket_events_wait(events, &ready, 1, 1000, &woke, &error) == 1 &&
+             (ready.flags & ZCL_SOCKET_EVENT_READ) &&
+             ready.token.value == token.value &&
+             zcl_sock_recvv(pair[1], recv, 2, &rx).count == 2 &&
+             memcmp(output, "ab", sizeof(output)) == 0;
+    }
+    zcl_socket_events_destroy(events);
+    platform_socket_close(pair[0]);
+    platform_socket_close(pair[1]);
+    return ok;
+}
 #endif
 static int socket_completion_cases(platform_socket_t socket_handle)
 {
@@ -141,6 +175,7 @@ static int socket_completion_cases(platform_socket_t socket_handle)
     }
 #if defined(_WIN32)
     if (!receive_connected_cases()) return 12;
+    if (!winsock_vector_readiness()) return 13;
 #endif
     return 0;
 }

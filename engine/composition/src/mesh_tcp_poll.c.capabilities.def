@@ -1,3 +1,2 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
- * Readiness-driven TCP tunnel poll worker and wake socketpair. */
-ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tcp_poll.c", CAP_NETWORK|CAP_FS_WRITE, "Polls active mesh TCP tunnel sockets and signals/drains the internal wake socketpair.")
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_tcp_poll.c", CAP_NETWORK|CAP_FS_WRITE, "Opens, connects and closes TCP tunnel sockets and sets accepted sockets nonblocking. The platform event seam owns the wait and wake descriptors.")

@@ -15,6 +15,11 @@
 #include "test/test_core.h"
 
 #include "net/netbase.h"
+#include "platform/socket_events.h"
+#include "platform/time_compat.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
 #endif
 #include "platform/socket_compat.h"
 
@@ -208,6 +213,366 @@ static int socket_sigpipe_test(void)
 }
 #endif
 
+static void test_socket_close(platform_socket_t sock)
+{
+    if (sock != PLATFORM_SOCKET_INVALID)
+        platform_socket_close(sock);
+}
+
+static platform_socket_t bind_test_socket(int type, bool nonblocking,
+                                          zcl_socket_endpoint *endpoint)
+{
+    platform_socket_t sock = platform_socket_open(AF_INET, type, 0, true, nonblocking);
+    if (sock == PLATFORM_SOCKET_INVALID)
+        return sock;
+    struct sockaddr_in address = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    endpoint->len = sizeof(endpoint->address);
+    if (platform_socket_bind(sock, (const struct sockaddr *)&address, sizeof(address)) == 0 &&
+        platform_socket_local_address(sock, (struct sockaddr *)&endpoint->address,
+                                      &endpoint->len) == 0)
+        return sock;
+    test_socket_close(sock);
+    return PLATFORM_SOCKET_INVALID;
+}
+
+static bool loopback_tcp_pair(platform_socket_t pair[2])
+{
+    zcl_socket_endpoint endpoint;
+    platform_socket_t listener = bind_test_socket(SOCK_STREAM, false, &endpoint);
+    if (listener == PLATFORM_SOCKET_INVALID)
+        return false;
+    bool ok = false;
+    if (platform_socket_listen(listener, 1) == 0) {
+        pair[0] = platform_socket_open(AF_INET, SOCK_STREAM, 0, true, false);
+        if (pair[0] != PLATFORM_SOCKET_INVALID &&
+            platform_socket_connect(pair[0], (const struct sockaddr *)&endpoint.address,
+                                    endpoint.len) == 0) {
+            struct sockaddr_storage peer;
+            size_t peer_len = sizeof(peer);
+            pair[1] = platform_socket_accept(listener, (struct sockaddr *)&peer, &peer_len);
+            ok = pair[1] != PLATFORM_SOCKET_INVALID &&
+                 platform_socket_set_nonblocking(pair[0], true) &&
+                 platform_socket_set_nonblocking(pair[1], true);
+        }
+    }
+    test_socket_close(listener);
+    return ok;
+}
+
+static int socket_vector_test(void)
+{
+    int failures = 0;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    static unsigned char first[1u << 19], second[1u << 19];
+    static unsigned char output[sizeof(first) + sizeof(second) + 2];
+    TEST("socket vectors: TCP partial progress, scatter integrity and EOF") {
+        ASSERT(loopback_tcp_pair(pair));
+        ASSERT_EQ(platform_socket_set_send_buffer(pair[0], 4096), 0);
+        for (size_t i = 0; i < sizeof(first); ++i) {
+            first[i] = (unsigned char)(i ^ (i >> 8));
+            second[i] = (unsigned char)~first[i];
+        }
+        memset(output, 0xa5, sizeof(output));
+        const zcl_iovec_ro send[] = {{first, sizeof(first)}, {NULL, 0}, {second, sizeof(second)}};
+        const zcl_iovec_rw recv[] = {{output + 1, 13}, {output + 14, sizeof(output) - 15}};
+        zcl_iov_cursor tx = {0}, rx = {0};
+        zcl_sock_io_result io = zcl_sock_recvv(pair[1], recv, 2, &rx);
+        ASSERT_EQ(io.status, ZCL_SOCK_WOULD_BLOCK);
+        ASSERT_EQ(rx.index, 0);
+        ASSERT_EQ(rx.offset, 0);
+        const zcl_iovec_ro overflow[] = {{first, INT_MAX}, {second, 1}};
+        ASSERT_EQ(zcl_sock_sendv(pair[0], overflow, 2, &tx).status, ZCL_SOCK_ERR);
+        io = zcl_sock_sendv(pair[0], send, 3, &tx);
+        ASSERT_EQ(io.status, ZCL_SOCK_OK);
+        ASSERT(io.count > 0 && io.count < sizeof(first) + sizeof(second));
+        ASSERT_EQ(tx.index, 0);
+        ASSERT_EQ(tx.offset, io.count);
+        int64_t deadline = platform_time_monotonic_ms() + 5000;
+        while (rx.index < 2) {
+            ASSERT(platform_time_monotonic_ms() < deadline);
+            if (tx.index < 3) {
+                io = zcl_sock_sendv(pair[0], send, 3, &tx);
+                ASSERT(io.status == ZCL_SOCK_OK || io.status == ZCL_SOCK_WOULD_BLOCK);
+            }
+            io = zcl_sock_recvv(pair[1], recv, 2, &rx);
+            ASSERT(io.status == ZCL_SOCK_OK || io.status == ZCL_SOCK_WOULD_BLOCK);
+            if (io.status == ZCL_SOCK_WOULD_BLOCK)
+                ASSERT(platform_socket_wait_readable(pair[1], 20) >= 0);
+        }
+        ASSERT_EQ(tx.index, 3);
+        ASSERT_EQ(output[0], 0xa5);
+        ASSERT_EQ(output[sizeof(output) - 1], 0xa5);
+        ASSERT(memcmp(output + 1, first, sizeof(first)) == 0);
+        ASSERT(memcmp(output + 1 + sizeof(first), second, sizeof(second)) == 0);
+        test_socket_close(pair[0]);
+        pair[0] = PLATFORM_SOCKET_INVALID;
+        ASSERT(platform_socket_wait_readable(pair[1], 1000) > 0);
+        rx = (zcl_iov_cursor){0};
+        ASSERT_EQ(zcl_sock_recvv(pair[1], recv, 2, &rx).status, ZCL_SOCK_CLOSED);
+        ASSERT_EQ(rx.index, 0);
+        ASSERT_EQ(rx.offset, 0);
+        PASS();
+    } _test_next:;
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+
+static int socket_batch_test(void)
+{
+    int failures = 0;
+    platform_socket_t sender = PLATFORM_SOCKET_INVALID, receiver = PLATFORM_SOCKET_INVALID;
+    TEST("socket batches: UDP 1/4/8/16, empty, truncated and exact prefix") {
+        zcl_socket_endpoint source, destination;
+        sender = bind_test_socket(SOCK_DGRAM, true, &source);
+        receiver = bind_test_socket(SOCK_DGRAM, true, &destination);
+        ASSERT(sender != PLATFORM_SOCKET_INVALID && receiver != PLATFORM_SOCKET_INVALID);
+        const size_t sizes[] = {1, 4, 8, 16};
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
+            size_t count = sizes[j];
+            unsigned char payload[ZCL_SOCKET_BATCH_MAX], received[ZCL_SOCKET_BATCH_MAX];
+            zcl_iovec_ro send_spans[ZCL_SOCKET_BATCH_MAX];
+            zcl_iovec_rw recv_spans[ZCL_SOCKET_BATCH_MAX];
+            zcl_socket_send_datagram sends[ZCL_SOCKET_BATCH_MAX];
+            zcl_socket_recv_datagram recvs[ZCL_SOCKET_BATCH_MAX];
+            for (size_t i = 0; i < count; ++i) {
+                payload[i] = (unsigned char)(i + 17);
+                send_spans[i] = (zcl_iovec_ro){&payload[i], 1};
+                recv_spans[i] = (zcl_iovec_rw){&received[i], 1};
+                sends[i] = (zcl_socket_send_datagram){
+                    .iov = &send_spans[i], .iov_count = i != 0, .endpoint = destination,
+                };
+                recvs[i] = (zcl_socket_recv_datagram){.iov = &recv_spans[i], .iov_count = 1};
+            }
+            zcl_sock_io_result io = zcl_sock_sendmmsg(sender, sends, count);
+            ASSERT_EQ(io.status, ZCL_SOCK_OK);
+            ASSERT_EQ(io.count, count);
+            ASSERT(platform_socket_wait_readable(receiver, 1000) > 0);
+            io = zcl_sock_recvmmsg(receiver, recvs, count);
+            ASSERT_EQ(io.status, ZCL_SOCK_OK);
+            ASSERT_EQ(io.count, count);
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(sends[i].result.bytes, i != 0);
+                ASSERT_EQ(sends[i].result.status, ZCL_SOCK_OK);
+                ASSERT_EQ(recvs[i].result.status, ZCL_SOCK_OK);
+                ASSERT_EQ(recvs[i].result.bytes, i != 0);
+                ASSERT_EQ(recvs[i].result.flags, 0);
+                ASSERT_EQ(recvs[i].endpoint.len, source.len);
+                const struct sockaddr_in *from = (const struct sockaddr_in *)&recvs[i].endpoint.address;
+                const struct sockaddr_in *expected = (const struct sockaddr_in *)&source.address;
+                ASSERT_EQ(from->sin_family, AF_INET);
+                ASSERT_EQ(from->sin_port, expected->sin_port);
+                ASSERT_EQ(from->sin_addr.s_addr, expected->sin_addr.s_addr);
+                if (i != 0) ASSERT_EQ(received[i], payload[i]);
+            }
+        }
+        char tiny = 0;
+        const zcl_iovec_ro payload[] = {{"a", 1}, {"bc", 2}};
+        const zcl_iovec_rw buffer = {&tiny, 1};
+        zcl_socket_send_datagram packet = {.iov = payload, .iov_count = 2, .endpoint = destination};
+        zcl_socket_recv_datagram inbox[2] = {{.iov = &buffer, .iov_count = 1}, {0}};
+        ASSERT_EQ(zcl_sock_sendmmsg(sender, &packet, 1).count, 1);
+        ASSERT(platform_socket_wait_readable(receiver, 1000) > 0);
+        zcl_sock_io_result io = zcl_sock_recvmmsg(receiver, inbox, 2);
+        ASSERT_EQ(io.count, 1);
+#if defined(__linux__)
+        ASSERT_EQ(io.status, ZCL_SOCK_SHORT_BATCH);
+        ASSERT_EQ(inbox[1].result.status, ZCL_SOCK_NOT_ATTEMPTED);
+#else
+        ASSERT_EQ(io.status, ZCL_SOCK_WOULD_BLOCK);
+        ASSERT_EQ(inbox[1].result.status, ZCL_SOCK_WOULD_BLOCK);
+#endif
+        ASSERT_EQ(inbox[0].result.status, ZCL_SOCK_TRUNCATED);
+        ASSERT_EQ(inbox[0].result.flags, ZCL_SOCK_DGRAM_TRUNCATED);
+        ASSERT_EQ(inbox[0].result.bytes, 1);
+        ASSERT_EQ(tiny, 'a');
+        io = zcl_sock_recvmmsg(receiver, inbox, 1);
+        ASSERT_EQ(io.count, 0);
+        ASSERT_EQ(io.status, ZCL_SOCK_WOULD_BLOCK);
+        ASSERT(platform_socket_error_would_block(io.native_error));
+
+        static char oversized[65536];
+        const zcl_iovec_ro too_large = {oversized, sizeof(oversized)};
+        zcl_socket_send_datagram prefix[] = {
+            {.endpoint = destination},
+            {.iov = &too_large, .iov_count = 1, .endpoint = destination},
+            {.endpoint = destination},
+        };
+        io = zcl_sock_sendmmsg(sender, prefix, 3);
+        ASSERT_EQ(io.count, 1);
+#if defined(__linux__)
+        ASSERT_EQ(io.status, ZCL_SOCK_SHORT_BATCH);
+#else
+        ASSERT_EQ(io.status, ZCL_SOCK_ERR);
+#endif
+        ASSERT_EQ(prefix[0].result.status, ZCL_SOCK_OK);
+        ASSERT_EQ(prefix[2].result.status, ZCL_SOCK_NOT_ATTEMPTED);
+        ASSERT(platform_socket_wait_readable(receiver, 1000) > 0);
+        ASSERT_EQ(zcl_sock_recvmmsg(receiver, inbox, 1).count, 1);
+        ASSERT_EQ(inbox[0].result.status, ZCL_SOCK_OK);
+        ASSERT_EQ(inbox[0].result.bytes, 0);
+        ASSERT_EQ(zcl_sock_recvmmsg(receiver, inbox, 1).status, ZCL_SOCK_WOULD_BLOCK);
+        PASS();
+    } _test_next:;
+    test_socket_close(sender);
+    test_socket_close(receiver);
+    return failures;
+}
+
+struct socket_waker {
+    zcl_socket_events *events;
+    atomic_bool *start;
+    atomic_uint completed;
+    atomic_bool failed;
+};
+
+static void *socket_test_waker(void *arg)
+{
+    struct socket_waker *waker = arg;
+    while (!atomic_load_explicit(waker->start, memory_order_acquire))
+        ;
+    for (unsigned i = 1; i <= 500; ++i) {
+        atomic_store_explicit(&waker->completed, i, memory_order_release);
+        if (!zcl_socket_events_wake(waker->events)) {
+            atomic_store(&waker->failed, true);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int socket_events_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    platform_socket_t extra[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    TEST("socket events: duplicate refusal, bounded readiness, final bytes and generations") {
+        events = zcl_socket_events_create(2, force_poll);
+        ASSERT(events);
+#if defined(__linux__)
+        ASSERT_EQ(zcl_socket_events_backend(events),
+                  force_poll ? ZCL_SOCKET_EVENTS_POLL : ZCL_SOCKET_EVENTS_EPOLL);
+#elif defined(__APPLE__)
+        ASSERT_EQ(zcl_socket_events_backend(events),
+                  force_poll ? ZCL_SOCKET_EVENTS_POLL : ZCL_SOCKET_EVENTS_KQUEUE);
+#endif
+        ASSERT(loopback_tcp_pair(pair));
+        ASSERT(loopback_tcp_pair(extra));
+        zcl_socket_event_token first = zcl_socket_events_add(events, 0, pair[1],
+            ZCL_SOCKET_EVENT_READ | ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(first.value);
+        ASSERT_EQ(zcl_socket_events_add(events, 1, pair[1], ZCL_SOCKET_EVENT_WRITE).value, 0);
+        zcl_socket_event_token second = zcl_socket_events_add(events, 1, extra[1],
+            ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(second.value);
+        bool woke;
+        int error;
+        zcl_socket_event ready[2];
+        unsigned seen = 0;
+        for (unsigned i = 0; i < 4 && seen != 3; ++i) {
+            ASSERT_EQ(zcl_socket_events_wait(events, ready, 1, 1000, &woke, &error), 1);
+            ASSERT(!woke && !error);
+            ASSERT(ready[0].flags & ZCL_SOCKET_EVENT_WRITE);
+            ASSERT(zcl_socket_events_current(events, ready[0].token));
+            ASSERT(ready[0].slot < 2);
+            seen |= 1u << ready[0].slot;
+        }
+        ASSERT_EQ(seen, 3);
+        ASSERT(zcl_socket_events_remove(events, first));
+        ASSERT(zcl_socket_events_remove(events, second));
+        zcl_socket_event_token next = zcl_socket_events_add(events, 0, pair[1], ZCL_SOCKET_EVENT_READ);
+        ASSERT(next.value && next.value != first.value);
+        ASSERT(!zcl_socket_events_current(events, first));
+        ASSERT(!zcl_socket_events_remove(events, first));
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 2, 0, &woke, &error), 0);
+        ASSERT(!woke && !error);
+        ASSERT_EQ(platform_socket_send(pair[0], "end", 3), 3);
+#ifdef _WIN32
+        ASSERT_EQ(shutdown(pair[0], SD_SEND), 0);
+#else
+        ASSERT_EQ(shutdown(pair[0], SHUT_WR), 0);
+#endif
+        unsigned flags = 0;
+        int64_t deadline = platform_time_monotonic_ms() + 1000;
+        do {
+            ASSERT_EQ(zcl_socket_events_wait(events, ready, 2, 1000, &woke, &error), 1);
+            ASSERT_EQ(ready[0].token.value, next.value);
+            flags = ready[0].flags;
+            if (flags & ZCL_SOCKET_EVENT_HUP) break;
+#if !defined(__linux__)
+            if (zcl_socket_events_backend(events) != ZCL_SOCKET_EVENTS_KQUEUE) break;
+#endif
+        } while (platform_time_monotonic_ms() < deadline);
+#if defined(__linux__)
+        ASSERT(flags & ZCL_SOCKET_EVENT_HUP);
+#else
+        if (zcl_socket_events_backend(events) == ZCL_SOCKET_EVENTS_KQUEUE)
+            ASSERT(flags & ZCL_SOCKET_EVENT_HUP);
+#endif
+        ASSERT(flags & ZCL_SOCKET_EVENT_READ);
+        char tail[3];
+        ASSERT_EQ(platform_socket_receive(pair[1], tail, sizeof(tail)), 3);
+        ASSERT(memcmp(tail, "end", 3) == 0);
+        ASSERT(zcl_socket_events_remove(events, next));
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    for (size_t i = 0; i < 2; ++i) {
+        test_socket_close(pair[i]);
+        test_socket_close(extra[i]);
+    }
+    return failures;
+}
+
+static int socket_wake_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    atomic_bool start = false;
+    struct socket_waker wakers[2] = {0};
+    pthread_t threads[2];
+    size_t started = 0;
+    TEST("socket events: coalesced and concurrent wake") {
+        events = zcl_socket_events_create(2, force_poll);
+        ASSERT(events);
+        bool woke;
+        int error;
+        zcl_socket_event ready[2];
+        for (size_t i = 0; i < 100; ++i)
+            ASSERT(zcl_socket_events_wake(events));
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 2, 1000, &woke, &error), 0);
+        ASSERT(woke);
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, 2, 0, &woke, &error), 0);
+        ASSERT(!woke);
+        for (size_t i = 0; i < 2; ++i) {
+            wakers[i].events = events;
+            wakers[i].start = &start;
+            // thread-supervision-ok: test fixture joins both producers before teardown
+            ASSERT_EQ(pthread_create(&threads[i], NULL, socket_test_waker, &wakers[i]), 0);
+            ++started;
+        }
+        atomic_store_explicit(&start, true, memory_order_release);
+        int64_t deadline = platform_time_monotonic_ms() + 5000;
+        do {
+            ASSERT(platform_time_monotonic_ms() < deadline);
+            ASSERT_EQ(zcl_socket_events_wait(events, ready, 2, 1000, &woke, &error), 0);
+            ASSERT(woke);
+        } while (atomic_load_explicit(&wakers[0].completed, memory_order_acquire) != 500 ||
+                 atomic_load_explicit(&wakers[1].completed, memory_order_acquire) != 500);
+        PASS();
+    } _test_next:;
+    atomic_store_explicit(&start, true, memory_order_release);
+    for (size_t i = 0; i < started; ++i) {
+        if (pthread_join(threads[i], NULL) != 0 || atomic_load(&wakers[i].failed))
+            ++failures;
+    }
+    zcl_socket_events_destroy(events);
+    return failures;
+}
+
 int test_socket_resolve(void)
 {
     int failures = 0;
@@ -221,6 +586,14 @@ int test_socket_resolve(void)
     }
 
     failures += socket_resolve_addresses_test();
+    failures += socket_vector_test();
+    failures += socket_batch_test();
+    failures += socket_events_test(false);
+    failures += socket_wake_test(false);
+#if defined(__linux__) || defined(__APPLE__)
+    failures += socket_events_test(true);
+    failures += socket_wake_test(true);
+#endif
 #if !defined(_WIN32)
     failures += socket_sigpipe_test();
 #endif
