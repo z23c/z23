@@ -1034,7 +1034,7 @@ ZCL_WINDOWS_ACCEPTANCE_appb_bundle_SOURCES := \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/log_level.c \
-	platform/modules/sha3/src/sha3.c \
+	$(ZCL_SHA3_KECCAK_SRCS) \
 	platform/modules/slhdsa/src/fors.c \
 	platform/modules/slhdsa/src/hash.c \
 	platform/modules/slhdsa/src/params.c \
@@ -1162,7 +1162,7 @@ ZCL_WINDOWS_ACCEPTANCE_vcs_windows_SOURCES := \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_file.c \
-	platform/modules/sha3/src/sha3.c \
+	$(ZCL_SHA3_KECCAK_SRCS) \
 	platform/modules/slhdsa/src/fors.c \
 	platform/modules/slhdsa/src/hash.c \
 	platform/modules/slhdsa/src/params.c \

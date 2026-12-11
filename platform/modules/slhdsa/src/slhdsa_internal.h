@@ -16,6 +16,8 @@ enum {
     SLH_LG_W = 4,
     SLH_W = 16,
     SLH_LEN2 = 3,
+    SLH_MAX_LANES = 8,
+    SLH_MAX_TREE_HEIGHT = 14,
     SLH_RATE = 136,     /* SHAKE256 rate in bytes */
     SLH_ADRS_SIZE = 32
 };
@@ -127,7 +129,12 @@ struct slh_ctx {
     const struct slh_params *p;
     const uint8_t *pk_seed;
     const uint8_t *sk_seed;
+    unsigned lanes;
 };
+
+unsigned slh_batch_width(void);
+/* A test can cap the width for the current thread; zero uses auto dispatch. */
+extern thread_local unsigned slh_test_lane_limit;
 
 /* Two-part message so M' = header || M needs no copy. */
 struct slh_msg {
@@ -143,6 +150,13 @@ void slh_hash(const struct slh_ctx *c, const struct slh_adrs *a,
               const uint8_t *in, size_t in_len, uint8_t *out);
 /* PRF(PK.seed, SK.seed, ADRS). */
 void slh_prf(const struct slh_ctx *c, const struct slh_adrs *a, uint8_t *out);
+/* Up to c->lanes independent jobs. Only F and binary H use thash_batch.
+ * Each output may alias its corresponding input. */
+void slhdsa_thash_batch(const struct slh_ctx *c, const struct slh_adrs a[],
+                       const uint8_t *const in[], size_t in_len,
+                       uint8_t *const out[], unsigned count);
+void slhdsa_prf_batch(const struct slh_ctx *c, const struct slh_adrs a[],
+                     uint8_t *const out[], unsigned count);
 /* PRF_msg(SK.prf, opt_rand, M). */
 void slh_prf_msg(const struct slh_params *p, const uint8_t *sk_prf,
                  const uint8_t *opt_rand, const struct slh_msg *m, uint8_t *out);
@@ -156,16 +170,26 @@ void slh_base_2b(const uint8_t *x, unsigned b, unsigned out_len, uint32_t *out);
 
 /* WOTS+ (Algorithms 5-8). a must be type WOTS_HASH with layer, tree and key
  * pair set. sig has len * n bytes. */
-void slh_wots_pkgen(const struct slh_ctx *c, struct slh_adrs *a, uint8_t *pk);
+void slh_wots_gen_leaf_batch(const struct slh_ctx *c, const struct slh_adrs *base,
+                            uint32_t first, unsigned count, uint8_t *out);
 void slh_wots_sign(const struct slh_ctx *c, const uint8_t *m,
                    struct slh_adrs *a, uint8_t *sig);
 void slh_wots_pk_from_sig(const struct slh_ctx *c, const uint8_t *sig,
                           const uint8_t *m, struct slh_adrs *a, uint8_t *pk);
 
-/* Climbs an authentication path: a already holds the tree index of the leaf
- * (type TREE or FORS_TREE); node holds the leaf and receives the root. */
-void slh_climb(const struct slh_ctx *c, struct slh_adrs *a, uint8_t *node,
-               const uint8_t *auth, unsigned levels);
+/* Each address holds the leaf index (type TREE or FORS_TREE). Each node
+ * holds its leaf and receives the root of its own authentication path. */
+void slh_climb_batch(const struct slh_ctx *c, struct slh_adrs a[],
+                     uint8_t *const nodes[], const uint8_t *const auth[],
+                     unsigned levels, unsigned count);
+
+/* Leaves are written consecutively, n bytes each. The tree address carries
+ * the node type and, for FORS, the key-pair address. */
+typedef void (*slh_leaf_batch_fn)(const struct slh_ctx *, const struct slh_adrs *,
+                                  uint32_t, unsigned, uint8_t *);
+void slh_treehash(const struct slh_ctx *c, uint32_t index, unsigned height,
+                  const struct slh_adrs *base, slh_leaf_batch_fn leaves,
+                  uint8_t *out);
 
 /* XMSS and hypertree (Algorithms 9-13). base holds layer and tree address. */
 void slh_xmss_node(const struct slh_ctx *c, uint32_t i, unsigned z,

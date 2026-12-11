@@ -328,6 +328,8 @@ ZCL_BOX_SIGNER_CRYPTO_SRCS := core/modules/crypto/src/ed25519.c core/modules/cry
 ZCL_WINDOWS_ACCEPTANCE_SQLITE := $(ZCL_WINDOWS_ACCEPTANCE_DIR)/lib/libsqlite3.a
 ZCL_WINDOWS_ACCEPTANCE_TRIPLE := x86_64-w64-mingw32
 ZCL_WINDOWS_ACCEPTANCE_VENDOR := vendor/cross/$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE)
+ZCL_SHA3_KECCAK_SRCS := $(addprefix platform/modules/sha3/src/,sha3.c keccak_p1600_dispatch.c keccak_p1600_x86.c keccak_p1600_arm.c)
+ZCL_SHA3_KECCAK_HDRS := $(wildcard platform/modules/sha3/src/*.h platform/modules/sha3/include/sha3/*.h)
 SPAWN_SRCS = platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c
 SPAWN_WINDOWS_SRCS = platform/modules/util/src/spawn_windows.c \
     platform/modules/platform/src/process_lifecycle.c
@@ -2579,7 +2581,7 @@ WIKI_RUNTIME_ARCHIVE_SRCS = tools/dev/wiki_runtime.c \
     $(addprefix platform/modules/base/src/,cleanse.c log_level.c result.c safe_alloc.c) \
     platform/modules/encoding/src/utilstrencodings.c platform/modules/json/src/json.c \
     $(addprefix platform/modules/platform/src/,clock.c file_stream.c private_directory.c private_file.c rng.c) \
-    platform/modules/sha3/src/sha3.c \
+    $(ZCL_SHA3_KECCAK_SRCS) \
     $(SPAWN_TARGET_SRCS) $(addprefix platform/modules/util/src/,log_json.c trace.c util.c)
 NODE_C23_WIKI_RUNTIME_OBJS = $(if $(and $(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED),$(filter -march=x86-64-v3,$(ZCL_ARCH_CFLAGS))),\
     $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(filter $(WIKI_RUNTIME_ARCHIVE_SRCS),$(ALL_SRCS))),\
@@ -6028,8 +6030,8 @@ zcode-package-slhdsa-test: $(ZCODE_PACKAGE_SLHDSA_TEST_BIN)
 $(ZCODE_PACKAGE_SLHDSA_TEST_BIN): platform/modules/slhdsa/tests/test_slhdsa.c \
 		$(wildcard platform/modules/slhdsa/src/*.c) $(wildcard platform/modules/slhdsa/include/slhdsa/*.h) \
 		platform/modules/slhdsa/src/slhdsa_internal.h \
-		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h platform/modules/sha3/src/sha3.c \
-		platform/modules/base/src/cleanse.c
+		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h \
+		$(ZCL_SHA3_KECCAK_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS) platform/modules/base/src/cleanse.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/slhdsa/include -Iplatform/modules/sha3/include \
@@ -6095,8 +6097,8 @@ $(ZCODE_PACKAGE_MLKEM_ASAN_BIN): platform/modules/mlkem/tests/test_mlkem.c \
 $(ZCODE_PACKAGE_SLHDSA_ASAN_BIN): platform/modules/slhdsa/tests/test_slhdsa.c \
 		$(wildcard platform/modules/slhdsa/src/*.c) $(wildcard platform/modules/slhdsa/include/slhdsa/*.h) \
 		platform/modules/slhdsa/src/slhdsa_internal.h \
-		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h platform/modules/sha3/src/sha3.c \
-		platform/modules/base/src/cleanse.c
+		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h \
+		$(ZCL_SHA3_KECCAK_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS) platform/modules/base/src/cleanse.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 $(ZCODE_PACKAGE_ASAN_FLAGS) -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/slhdsa/include -Iplatform/modules/sha3/include \
@@ -6269,7 +6271,7 @@ $(ZCODE_PACKAGE_REGISTRY_CHECK_BIN): tools/zcode_package_registry_check.c \
 		contexts/commons/modules/vcs/src/package_capsule.c contexts/commons/modules/vcs/src/package_release.c \
 		$(wildcard platform/modules/slhdsa/src/*.c) \
 		$(wildcard platform/modules/slhdsa/include/slhdsa/*.h) platform/modules/slhdsa/src/slhdsa_internal.h \
-		platform/modules/json/src/json.c platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c \
+		platform/modules/json/src/json.c platform/modules/codec/src/cursor.c $(ZCL_SHA3_KECCAK_SRCS) $(ZCL_SHA3_KECCAK_HDRS) \
 		platform/modules/base/src/cleanse.c platform/modules/base/src/safe_alloc.c platform/modules/base/src/log_level.c \
 		platform/modules/platform/src/clock.c platform/modules/platform/src/directory_compat.c \
         | $(BIN_DIR)/jsonq$(ZCL_HOST_EXEEXT)
@@ -8810,7 +8812,7 @@ Z23_BOOTSTRAP_SRCS = \
 	platform/modules/install/src/front_door_pindex_auth.c \
 	platform/modules/install/src/front_door_dns_txt.c \
 	core/modules/crypto/src/sha256.c \
-	platform/modules/sha3/src/sha3.c \
+	$(ZCL_SHA3_KECCAK_SRCS) \
 	platform/modules/slhdsa/src/fors.c \
 	platform/modules/slhdsa/src/hash.c \
 	platform/modules/slhdsa/src/params.c \
@@ -8836,7 +8838,7 @@ Z23_BOOTSTRAP_BIN = $(BIN_DIR)/z23-bootstrap$(ZCL_HOST_EXEEXT)
 
 .PHONY: z23-bootstrap
 z23-bootstrap: $(Z23_BOOTSTRAP_BIN)
-$(Z23_BOOTSTRAP_BIN): $(Z23_BOOTSTRAP_SRCS) Makefile | $(NODE_VENDOR_LIBS)
+$(Z23_BOOTSTRAP_BIN): $(Z23_BOOTSTRAP_SRCS) $(ZCL_SHA3_KECCAK_HDRS) Makefile | $(NODE_VENDOR_LIBS)
 	@mkdir -p $(dir $@)
 	$(CC) $(Z23_BOOTSTRAP_CFLAGS) $(Z23_BOOTSTRAP_LDFLAGS) -o $@ $(Z23_BOOTSTRAP_SRCS) \
 		$(ZCL_VENDOR_LIB)/libssl.a $(ZCL_VENDOR_LIB)/libcrypto.a \
@@ -8870,7 +8872,7 @@ INSTALL_SELFTEST_SRCS = \
 	platform/modules/install/src/front_door_platform_index.c \
 	platform/modules/install/src/front_door_pindex_auth.c \
 	core/modules/crypto/src/sha256.c \
-	platform/modules/sha3/src/sha3.c \
+	$(ZCL_SHA3_KECCAK_SRCS) \
 	platform/modules/slhdsa/src/fors.c \
 	platform/modules/slhdsa/src/hash.c \
 	platform/modules/slhdsa/src/params.c \
@@ -8886,7 +8888,7 @@ INSTALL_SELFTEST_BIN = $(BIN_DIR)/install_selftest
 
 .PHONY: install-selftest
 install-selftest: $(INSTALL_SELFTEST_BIN)
-$(INSTALL_SELFTEST_BIN): $(INSTALL_SELFTEST_SRCS) tools/install/install_selftest.h
+$(INSTALL_SELFTEST_BIN): $(INSTALL_SELFTEST_SRCS) $(ZCL_SHA3_KECCAK_HDRS) tools/install/install_selftest.h
 	@mkdir -p $(dir $@)
 	$(CC) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L \
 	    $(HARDEN_CFLAGS) $(ZCL_PLATFORM_CPPFLAGS) $(Z23_BOOTSTRAP_INCLUDES) \
@@ -9448,7 +9450,7 @@ $(BIN_DIR)/corpus-census: tools/corpus_census.c \
 		contexts/commons/modules/vcs/src/package_build.c contexts/commons/modules/vcs/src/package_reproduce.c \
 		contexts/commons/modules/vcs/src/vcs_object.c \
 		core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
-		platform/modules/sha3/src/sha3.c \
+		$(ZCL_SHA3_KECCAK_SRCS) $(ZCL_SHA3_KECCAK_HDRS) \
 		platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/hash.c \
 		platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/slhdsa.c \
 		platform/modules/slhdsa/src/tree.c platform/modules/slhdsa/src/wots.c \
@@ -9475,7 +9477,7 @@ $(BIN_DIR)/corpus-census: tools/corpus_census.c \
 	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/slhdsa/include -Iplatform/modules/codec/include \
 	    -Iplatform/modules/json/include -Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	    -Icore/modules/core/include -Ivendor/include \
-	    -o $@ $^ -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
+	    -o $@ $(filter %.c,$^) -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
 
 # Run the corpus census. The default is a SMOKE run into build/corpus-census/
 # (unsigned, cutoff 1, quality unattested) so it can never overwrite the
@@ -9522,7 +9524,7 @@ $(BIN_DIR)/package-factory: tools/package_factory.c \
 		contexts/commons/modules/vcs/src/zcode_family_moderation.c \
 		contexts/commons/modules/vcs/src/signed_evidence.c \
 		core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
-		platform/modules/sha3/src/sha3.c \
+		$(ZCL_SHA3_KECCAK_SRCS) $(ZCL_SHA3_KECCAK_HDRS) \
 		platform/modules/slhdsa/src/slhdsa_envelope.c \
 		platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/hash.c \
 		platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/slhdsa.c \
@@ -9540,7 +9542,7 @@ $(BIN_DIR)/package-factory: tools/package_factory.c \
 	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/slhdsa/include -Iplatform/modules/codec/include \
 	    -Iplatform/modules/json/include -Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	    -Icore/modules/core/include -Ivendor/include \
-	    -o $@ $^ -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
+	    -o $@ $(filter %.c,$^) -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
 
 # arena_runner: deterministic 2-team zdogfight match driver (dev tool; NOT a
 # native command — engine/composition/commands/*.def untouched). Spawns one confined
@@ -14852,7 +14854,7 @@ GIT_HOOK_SRCS = tools/dev/z23_git_hook.c tools/dev/dev_proof_coverage.c \
 	tools/dev/dev_proof_signer.c tools/dev/dev_proof_signer_pq.c \
 	$(wildcard platform/modules/slhdsa/src/*.c) \
 	$(ZCL_BOX_SIGNER_CRYPTO_SRCS) \
-	platform/modules/sha3/src/sha3.c \
+	$(ZCL_SHA3_KECCAK_SRCS) \
 	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/platform/src/directory_compat.c \
@@ -14866,7 +14868,7 @@ GIT_HOOK_SRCS = tools/dev/z23_git_hook.c tools/dev/dev_proof_coverage.c \
 GIT_HOOK_HDRS = tools/dev/dev_proof_coverage.h \
 	tools/dev/dev_proof_observation_walk.h tools/dev/dev_proof_receipt.h \
 	tools/dev/dev_proof_signer.h tools/dev/dev_proof_signer_pq.h \
-	platform/modules/slhdsa/include/slhdsa/slhdsa.h
+	platform/modules/slhdsa/include/slhdsa/slhdsa.h $(ZCL_SHA3_KECCAK_HDRS)
 GIT_HOOK_LIBS =
 LINK_INPUTS_SRCS = tools/dev/dev_link_inputs.c tools/dev/dev_link_inputs_capture.c \
 	platform/modules/json/src/json.c core/modules/crypto/src/sha256.c \

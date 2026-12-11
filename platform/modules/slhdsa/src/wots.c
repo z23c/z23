@@ -21,16 +21,6 @@ void slh_base_2b(const uint8_t *x, unsigned b, unsigned out_len, uint32_t *out)
     }
 }
 
-/* Algorithm 5: advances x in place from step start by steps applications of F. */
-static void wots_chain(const struct slh_ctx *c, struct slh_adrs *a, uint8_t *x,
-                       unsigned start, unsigned steps)
-{
-    for (unsigned j = start; j < start + steps; j++) {
-        slh_adrs_set_hash(a, j);
-        slh_hash(c, a, x, c->p->n, x);
-    }
-}
-
 /* Message digits plus checksum digits (Algorithms 7 and 8, shared part). */
 static void wots_digits(const struct slh_params *p, const uint8_t *m,
                         uint32_t digits[SLH_MAX_LEN])
@@ -47,14 +37,13 @@ static void wots_digits(const struct slh_params *p, const uint8_t *m,
     slh_base_2b(csum_bytes, SLH_LG_W, SLH_LEN2, digits + len1);
 }
 
-static void wots_sk(const struct slh_ctx *c, const struct slh_adrs *a,
-                    unsigned chain, uint8_t *out)
+static struct slh_adrs wots_prf_adrs(const struct slh_adrs *a, unsigned chain)
 {
     struct slh_adrs ska = *a;
     slh_adrs_set_type(&ska, SLH_ADRS_WOTS_PRF);
     slh_adrs_set_keypair(&ska, slh_adrs_keypair(a));
     slh_adrs_set_chain(&ska, chain);
-    slh_prf(c, &ska, out);
+    return ska;
 }
 
 static void wots_compress(const struct slh_ctx *c, const struct slh_adrs *a,
@@ -66,43 +55,102 @@ static void wots_compress(const struct slh_ctx *c, const struct slh_adrs *a,
     slh_hash(c, &pka, tmp, (size_t)c->p->len * c->p->n, pk);
 }
 
-void slh_wots_pkgen(const struct slh_ctx *c, struct slh_adrs *a, uint8_t *pk)
+void slh_wots_gen_leaf_batch(const struct slh_ctx *c, const struct slh_adrs *base,
+                            uint32_t first, unsigned count, uint8_t *out)
 {
-    uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
+    uint8_t endpoints[SLH_MAX_LANES][SLH_MAX_LEN * SLH_MAX_N];
+    struct slh_adrs leaf[SLH_MAX_LANES];
     const unsigned n = c->p->n;
-    for (unsigned i = 0; i < c->p->len; i++) {
-        wots_sk(c, a, i, tmp + (size_t)i * n);
-        slh_adrs_set_chain(a, i);
-        wots_chain(c, a, tmp + (size_t)i * n, 0, SLH_W - 1);
+    for (unsigned i = 0; i < count; i++) {
+        leaf[i] = *base;
+        slh_adrs_set_type(&leaf[i], SLH_ADRS_WOTS_HASH);
+        slh_adrs_set_keypair(&leaf[i], first + i);
     }
-    wots_compress(c, a, tmp, pk);
-    memory_cleanse(tmp, sizeof(tmp));
+
+    /* Interleave leaves within a chain. Small subtrees fill the remaining
+     * lanes with adjacent chains from those same leaves. */
+    const unsigned chains_per_batch = c->lanes / count;
+    for (unsigned chain = 0; chain < c->p->len;) {
+        struct slh_adrs prf[SLH_MAX_LANES], hash[SLH_MAX_LANES];
+        uint8_t *output[SLH_MAX_LANES];
+        const uint8_t *input[SLH_MAX_LANES];
+        unsigned jobs = 0;
+        for (unsigned j = 0; j < chains_per_batch && chain < c->p->len; j++, chain++) {
+            for (unsigned i = 0; i < count; i++) {
+                prf[jobs] = wots_prf_adrs(&leaf[i], chain);
+                hash[jobs] = leaf[i];
+                slh_adrs_set_chain(&hash[jobs], chain);
+                input[jobs] = output[jobs] = endpoints[i] + (size_t)chain * n;
+                jobs++;
+            }
+        }
+        slhdsa_prf_batch(c, prf, output, jobs);
+        for (unsigned step = 0; step < SLH_W - 1; step++) {
+            for (unsigned k = 0; k < jobs; k++)
+                slh_adrs_set_hash(&hash[k], step);
+            slhdsa_thash_batch(c, hash, input, n, output, jobs);
+        }
+    }
+    for (unsigned i = 0; i < count; i++)
+        wots_compress(c, &leaf[i], endpoints[i], out + (size_t)i * n);
+    memory_cleanse(endpoints, count * sizeof(endpoints[0]));
+}
+
+/* Algorithms 7 and 8 walk complementary portions of the same chains.
+ * Compact chains that still have a step to run into the next F batch. */
+static void wots_partial(const struct slh_ctx *c, const uint8_t *m,
+                         const struct slh_adrs *a, const uint8_t *sig,
+                         uint8_t *out)
+{
+    uint32_t digits[SLH_MAX_LEN];
+    const unsigned n = c->p->n;
+    wots_digits(c->p, m, digits);
+    for (unsigned first = 0; first < c->p->len; first += c->lanes) {
+        const unsigned left = c->p->len - first;
+        const unsigned count = left < c->lanes ? left : c->lanes;
+        uint8_t nodes[SLH_MAX_LANES * SLH_MAX_N];
+        struct slh_adrs addrs[SLH_MAX_LANES];
+        uint8_t *output[SLH_MAX_LANES];
+        const uint8_t *input[SLH_MAX_LANES];
+        if (sig) {
+            memcpy(nodes, sig + (size_t)first * n, (size_t)count * n);
+        } else {
+            for (unsigned k = 0; k < count; k++) {
+                addrs[k] = wots_prf_adrs(a, first + k);
+                output[k] = nodes + (size_t)k * n;
+            }
+            slhdsa_prf_batch(c, addrs, output, count);
+        }
+        for (unsigned step = 0; step < SLH_W - 1; step++) {
+            unsigned jobs = 0;
+            for (unsigned k = 0; k < count; k++) {
+                const unsigned digit = digits[first + k];
+                if (sig ? step < digit : step >= digit)
+                    continue;
+                addrs[jobs] = *a;
+                slh_adrs_set_chain(&addrs[jobs], first + k);
+                slh_adrs_set_hash(&addrs[jobs], step);
+                input[jobs] = output[jobs] = nodes + (size_t)k * n;
+                jobs++;
+            }
+            if (jobs)
+                slhdsa_thash_batch(c, addrs, input, n, output, jobs);
+        }
+        memcpy(out + (size_t)first * n, nodes, (size_t)count * n);
+        memory_cleanse(nodes, sizeof(nodes));
+    }
 }
 
 void slh_wots_sign(const struct slh_ctx *c, const uint8_t *m,
                    struct slh_adrs *a, uint8_t *sig)
 {
-    uint32_t digits[SLH_MAX_LEN];
-    const unsigned n = c->p->n;
-    wots_digits(c->p, m, digits);
-    for (unsigned i = 0; i < c->p->len; i++) {
-        wots_sk(c, a, i, sig + (size_t)i * n);
-        slh_adrs_set_chain(a, i);
-        wots_chain(c, a, sig + (size_t)i * n, 0, digits[i]);
-    }
+    wots_partial(c, m, a, nullptr, sig);
 }
 
 void slh_wots_pk_from_sig(const struct slh_ctx *c, const uint8_t *sig,
                           const uint8_t *m, struct slh_adrs *a, uint8_t *pk)
 {
     uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
-    uint32_t digits[SLH_MAX_LEN];
-    const unsigned n = c->p->n;
-    wots_digits(c->p, m, digits);
-    for (unsigned i = 0; i < c->p->len; i++) {
-        memcpy(tmp + (size_t)i * n, sig + (size_t)i * n, n);
-        slh_adrs_set_chain(a, i);
-        wots_chain(c, a, tmp + (size_t)i * n, digits[i], SLH_W - 1 - digits[i]);
-    }
+    wots_partial(c, m, a, sig, tmp);
     wots_compress(c, a, tmp, pk);
 }

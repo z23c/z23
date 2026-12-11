@@ -229,7 +229,7 @@ dht_build_helper() {
         "$REPO_ROOT/core/modules/crypto/src/ed25519.c" \
         "$REPO_ROOT/core/modules/crypto/src/sha512.c" \
         "$REPO_ROOT/core/modules/crypto/src/sha256.c" \
-        "$REPO_ROOT/platform/modules/sha3/src/sha3.c" \
+        "$REPO_ROOT/platform/modules/sha3/src/sha3.c" "$REPO_ROOT/platform/modules/sha3/src/keccak_p1600_dispatch.c" "$REPO_ROOT/platform/modules/sha3/src/keccak_p1600_x86.c" "$REPO_ROOT/platform/modules/sha3/src/keccak_p1600_arm.c" \
         "$REPO_ROOT/platform/modules/mlkem/src/kpke.c" "$REPO_ROOT/platform/modules/mlkem/src/mlkem.c" \
         "$REPO_ROOT/platform/modules/mlkem/src/poly.c" "$REPO_ROOT/platform/modules/mlkem/src/sample.c" \
         "$REPO_ROOT/platform/modules/slhdsa/src/fors.c" "$REPO_ROOT/platform/modules/slhdsa/src/hash.c" \

@@ -34,7 +34,8 @@ static void keygen_core(const struct slh_params *p, const uint8_t *seed,
                         uint8_t *pk, uint8_t *sk)
 {
     const unsigned n = p->n;
-    struct slh_ctx c = {.p = p, .pk_seed = seed + 2 * n, .sk_seed = seed};
+    struct slh_ctx c = {.p = p, .pk_seed = seed + 2 * n, .sk_seed = seed,
+                        .lanes = slh_batch_width()};
     struct slh_adrs a = {0};
     uint8_t root[SLH_MAX_N];
     slh_adrs_set_layer(&a, p->d - 1);
@@ -86,7 +87,8 @@ static void sign_core(const struct slh_params *p, const uint8_t *sk,
                       uint8_t *sig)
 {
     const unsigned n = p->n;
-    const struct slh_ctx c = {.p = p, .pk_seed = sk + 2 * n, .sk_seed = sk};
+    const struct slh_ctx c = {.p = p, .pk_seed = sk + 2 * n, .sk_seed = sk,
+                              .lanes = slh_batch_width()};
     uint8_t digest[SLH_MAX_M], pk_fors[SLH_MAX_N];
     const uint8_t *md;
     uint64_t idx_tree;
@@ -202,7 +204,8 @@ static enum zcl_slhdsa_status verify_checked(
         return ZCL_SLHDSA_ERR_ARGUMENT;
     if (pk_len != 2u * p->n || sig_len != p->sig_size)
         return ZCL_SLHDSA_ERR_LENGTH;
-    c = (struct slh_ctx){.p = p, .pk_seed = pk, .sk_seed = nullptr};
+    c = (struct slh_ctx){.p = p, .pk_seed = pk, .sk_seed = nullptr,
+                         .lanes = slh_batch_width()};
     slh_h_msg(p, sig, pk, pk + p->n, m, digest);
     split_digest(p, digest, &md, &idx_tree, &idx_leaf);
     slh_adrs_set_tree(&a, idx_tree);

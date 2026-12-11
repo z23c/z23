@@ -91,8 +91,7 @@ static uint8_t fixed_random[ZCL_SLHDSA_MAX_RANDOM_SIZE];
 
 static bool fixed_random_fn(void *context, uint8_t *out, size_t len)
 {
-    (void)context;
-    memcpy(out, fixed_random, len);
+    memcpy(out, context, len);
     return true;
 }
 
@@ -183,7 +182,7 @@ static int sign_vector(enum zcl_slhdsa_param param, bool internal, bool det,
                ZCL_SLHDSA_OK;
     memcpy(fixed_random, v_rand, l->rnd);
     return zcl_slhdsa_sign(param, v_sk, l->sk, v_msg, l->msg, v_ctx, l->ctx,
-                           fixed_random_fn, nullptr, v_got, l->sig) !=
+                           fixed_random_fn, fixed_random, v_got, l->sig) !=
            ZCL_SLHDSA_OK;
 }
 
@@ -468,6 +467,69 @@ static int check_param(enum zcl_slhdsa_param param)
     return 0;
 }
 
+struct slht_backend_case {
+    uint8_t pk[ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE];
+    uint8_t sk[ZCL_SLHDSA_MAX_SECRET_KEY_SIZE];
+    uint8_t deterministic[ZCL_SLHDSA_MAX_SIGNATURE_SIZE];
+    uint8_t hedged[ZCL_SLHDSA_MAX_SIGNATURE_SIZE];
+};
+
+static int make_backend_case(enum zcl_slhdsa_param param,
+                              struct slht_backend_case *result)
+{
+    uint8_t seed[3 * SLH_MAX_N], hedge[SLH_MAX_N], msg[161], ctx[19];
+    for (size_t i = 0; i < sizeof(seed); i++)
+        seed[i] = (uint8_t)(1 + 7 * i);
+    for (size_t i = 0; i < sizeof(hedge); i++)
+        hedge[i] = (uint8_t)(253 - 3 * i);
+    memset(msg, 0xc9, sizeof(msg));
+    memset(ctx, 0x37, sizeof(ctx));
+    const size_t pl = zcl_slhdsa_public_key_size(param);
+    const size_t kl = zcl_slhdsa_secret_key_size(param);
+    const size_t sl = zcl_slhdsa_signature_size(param);
+    CHECK(zcl_slhdsa_keygen(param, fixed_random_fn, seed, result->pk, pl,
+                            result->sk, kl) == ZCL_SLHDSA_OK);
+    CHECK(zcl_slhdsa_sign_deterministic(param, result->sk, kl, msg, sizeof(msg),
+          ctx, sizeof(ctx), result->deterministic, sl) == ZCL_SLHDSA_OK);
+    CHECK(zcl_slhdsa_sign(param, result->sk, kl, msg, sizeof(msg), ctx, sizeof(ctx),
+          fixed_random_fn, hedge, result->hedged, sl) == ZCL_SLHDSA_OK);
+    CHECK(memcmp(result->deterministic, result->hedged, sl) != 0);
+    CHECK(zcl_slhdsa_verify(param, result->pk, pl, msg, sizeof(msg), ctx,
+                            sizeof(ctx), result->deterministic, sl) == ZCL_SLHDSA_OK);
+    CHECK(zcl_slhdsa_verify(param, result->pk, pl, msg, sizeof(msg), ctx,
+                            sizeof(ctx), result->hedged, sl) == ZCL_SLHDSA_OK);
+    return 0;
+}
+
+static int check_backend_parity(enum zcl_slhdsa_param param)
+{
+    struct slht_backend_case scalar, batched;
+    const unsigned native = slh_batch_width();
+    const size_t pl = zcl_slhdsa_public_key_size(param);
+    const size_t kl = zcl_slhdsa_secret_key_size(param);
+    const size_t sl = zcl_slhdsa_signature_size(param);
+    slh_test_lane_limit = 1;
+    int result = make_backend_case(param, &scalar);
+    slh_test_lane_limit = 0;
+    CHECK(result == 0);
+    for (unsigned width = 2; width <= native; width *= 2) {
+        /* x86 has no x2 SIMD kernel. */
+        if (width == 2 && native >= 4)
+            continue;
+        slh_test_lane_limit = width;
+        result = make_backend_case(param, &batched);
+        slh_test_lane_limit = 0;
+        CHECK(result == 0);
+        CHECK(memcmp(scalar.pk, batched.pk, pl) == 0);
+        CHECK(memcmp(scalar.sk, batched.sk, kl) == 0);
+        CHECK(memcmp(scalar.deterministic, batched.deterministic, sl) == 0);
+        CHECK(memcmp(scalar.hedged, batched.hedged, sl) == 0);
+        printf("backend parity SHAKE-%s: scalar vs x%u (native %s)\n",
+               param_label(param), width, keccak_simd_active_backend());
+    }
+    return 0;
+}
+
 int main(void)
 {
     prng_state = 7;
@@ -480,7 +542,10 @@ int main(void)
     if (check_vectors() || check_keygen_256s() || check_siggen_256s() ||
         check_param(ZCL_SLHDSA_SHAKE_128S) ||
         check_param(ZCL_SLHDSA_SHAKE_192S) ||
-        check_param(ZCL_SLHDSA_SHAKE_256S))
+        check_param(ZCL_SLHDSA_SHAKE_256S) ||
+        check_backend_parity(ZCL_SLHDSA_SHAKE_128S) ||
+        check_backend_parity(ZCL_SLHDSA_SHAKE_192S) ||
+        check_backend_parity(ZCL_SLHDSA_SHAKE_256S))
         return 1;
     printf("slhdsa test passed\n");
     return 0;

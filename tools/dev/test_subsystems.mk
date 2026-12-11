@@ -1,5 +1,7 @@
 # Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
 
+ZCL_SHA3_KECCAK_SRCS := $(addprefix platform/modules/sha3/src/,sha3.c keccak_p1600_dispatch.c keccak_p1600_x86.c keccak_p1600_arm.c)
+
 ZCL_SUBSYSTEMS := gamelink encoding base json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat varint hmac crc32c
 ZCL_SUB_GROUPS_gamelink := test_directlink_addr test_directlink_policy \
 	test_directlink_offer test_directlink_punch test_directlink_channel \
@@ -45,10 +47,10 @@ ZCL_SUB_SRCS_blobmerkle := platform/modules/blobmerkle/src/blobmerkle.c \
 	platform/modules/sha3/src/keccak_p1600_arm.c \
 	platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_slhdsa := $(filter-out platform/modules/slhdsa/src/slhdsa_envelope.c,$(wildcard platform/modules/slhdsa/src/*.c)) \
-	platform/modules/sha3/src/sha3.c platform/modules/base/src/cleanse.c
+	$(ZCL_SHA3_KECCAK_SRCS) platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_factoryproof := platform/modules/factoryproof/src/factoryproof.c \
 	$(wildcard platform/modules/slhdsa/src/*.c) platform/modules/codec/src/cursor.c \
-	platform/modules/sha3/src/sha3.c platform/modules/base/src/cleanse.c
+	$(ZCL_SHA3_KECCAK_SRCS) platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_fdt := platform/modules/fdt/src/fdt.c
 ZCL_SUB_TEST_SRCS_fdt := tests/harness/src/test_fdt.c
 ZCL_SUB_SRCS_astro := $(wildcard platform/modules/astro/src/*.c)

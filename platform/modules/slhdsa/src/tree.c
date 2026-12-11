@@ -2,45 +2,100 @@
  * Purpose: XMSS trees and the hypertree (FIPS 205 Algorithms 9-13). */
 
 #include "slhdsa_internal.h"
+#include "base/cleanse.h"
 
-void slh_climb(const struct slh_ctx *c, struct slh_adrs *a, uint8_t *node,
-               const uint8_t *auth, unsigned levels)
+void slh_climb_batch(const struct slh_ctx *c, struct slh_adrs a[],
+                     uint8_t *const nodes[], const uint8_t *const auth[],
+                     unsigned levels, unsigned count)
 {
     const unsigned n = c->p->n;
-    uint8_t buf[2 * SLH_MAX_N];
-    for (unsigned k = 0; k < levels; k++) {
-        const uint32_t idx = slh_adrs_index(a);
-        const uint8_t *sibling = auth + (size_t)k * n;
-        slh_adrs_set_height(a, k + 1);
-        slh_adrs_set_index(a, idx >> 1);
-        if ((idx & 1u) == 0) {
-            memcpy(buf, node, n);
-            memcpy(buf + n, sibling, n);
-        } else {
-            memcpy(buf, sibling, n);
-            memcpy(buf + n, node, n);
+    uint8_t pairs[SLH_MAX_LANES][2 * SLH_MAX_N];
+    const uint8_t *in[SLH_MAX_LANES];
+    for (unsigned level = 0; level < levels; level++) {
+        for (unsigned k = 0; k < count; k++) {
+            const uint32_t idx = slh_adrs_index(&a[k]);
+            const size_t side = (idx & 1u) * n;
+            slh_adrs_set_height(&a[k], level + 1);
+            slh_adrs_set_index(&a[k], idx >> 1);
+            memcpy(pairs[k] + side, nodes[k], n);
+            memcpy(pairs[k] + n - side, auth[k] + (size_t)level * n, n);
+            in[k] = pairs[k];
         }
-        slh_hash(c, a, buf, 2u * n, node);
+        slhdsa_thash_batch(c, a, in, 2u * n, nodes, count);
     }
+}
+
+/* Finish a block of leaves level by level so independent parents can share
+ * one permutation. Each level consumes adjacent left/right pairs in order. */
+static void tree_block(const struct slh_ctx *c, uint32_t first, unsigned count,
+                       const struct slh_adrs *base, slh_leaf_batch_fn leaves,
+                       uint8_t *nodes)
+{
+    const unsigned n = c->p->n;
+    const unsigned batch = count < c->lanes ? count : c->lanes;
+    for (unsigned offset = 0; offset < count; offset += batch)
+        leaves(c, base, first + offset, batch, nodes + (size_t)offset * n);
+    for (unsigned height = 1; count > 1; height++) {
+        struct slh_adrs addrs[SLH_MAX_LANES];
+        const uint8_t *in[SLH_MAX_LANES];
+        uint8_t *out[SLH_MAX_LANES];
+        count >>= 1;
+        first >>= 1;
+        for (unsigned k = 0; k < count; k++) {
+            addrs[k] = *base;
+            slh_adrs_set_height(&addrs[k], height);
+            slh_adrs_set_index(&addrs[k], first + k);
+            in[k] = nodes + (size_t)2 * k * n;
+            out[k] = nodes + (size_t)k * n;
+        }
+        slhdsa_thash_batch(c, addrs, in, 2u * n, out, count);
+    }
+}
+
+void slh_treehash(const struct slh_ctx *c, uint32_t index, unsigned height,
+                  const struct slh_adrs *base, slh_leaf_batch_fn leaves,
+                  uint8_t *out)
+{
+    const unsigned n = c->p->n;
+    const unsigned size = 1u << height;
+    unsigned block_height = 0;
+    unsigned block_size = 1;
+    while (block_size < size && block_size < 2 * c->lanes) {
+        block_size <<= 1;
+        block_height++;
+    }
+
+    uint8_t stack[SLH_MAX_TREE_HEIGHT + 1][SLH_MAX_N];
+    uint8_t nodes[2 * SLH_MAX_LANES * SLH_MAX_N];
+    uint8_t pair[2 * SLH_MAX_N];
+    struct slh_adrs addr = *base;
+    for (unsigned offset = 0; offset < size; offset += block_size) {
+        const uint32_t first = (index << height) + offset;
+        tree_block(c, first, block_size, base, leaves, nodes);
+        unsigned level = block_height;
+        uint32_t parent = first >> level;
+        /* Each set bit in the block ordinal has a pending left sibling. */
+        for (unsigned ordinal = offset >> level; ordinal & 1u; ordinal >>= 1) {
+            memcpy(pair, stack[level], n);
+            memcpy(pair + n, nodes, n);
+            level++;
+            parent >>= 1;
+            slh_adrs_set_height(&addr, level);
+            slh_adrs_set_index(&addr, parent);
+            slh_hash(c, &addr, pair, 2u * n, nodes);
+        }
+        memcpy(stack[level], nodes, n);
+    }
+    memcpy(out, stack[height], n);
+    memory_cleanse(nodes, sizeof(nodes));
 }
 
 void slh_xmss_node(const struct slh_ctx *c, uint32_t i, unsigned z,
                    const struct slh_adrs *base, uint8_t *out)
 {
     struct slh_adrs a = *base;
-    uint8_t pair[2 * SLH_MAX_N];
-    if (z == 0) {
-        slh_adrs_set_type(&a, SLH_ADRS_WOTS_HASH);
-        slh_adrs_set_keypair(&a, i);
-        slh_wots_pkgen(c, &a, out);
-        return;
-    }
-    slh_xmss_node(c, 2 * i, z - 1, base, pair);
-    slh_xmss_node(c, 2 * i + 1, z - 1, base, pair + c->p->n);
     slh_adrs_set_type(&a, SLH_ADRS_TREE);
-    slh_adrs_set_height(&a, z);
-    slh_adrs_set_index(&a, i);
-    slh_hash(c, &a, pair, 2u * c->p->n, out);
+    slh_treehash(c, i, z, &a, slh_wots_gen_leaf_batch, out);
 }
 
 /* Algorithm 10: sig_xmss = WOTS+ signature || authentication path. */
@@ -69,7 +124,9 @@ static void xmss_pk_from_sig(const struct slh_ctx *c, uint32_t idx,
     slh_wots_pk_from_sig(c, sig, m, &a, node);
     slh_adrs_set_type(&a, SLH_ADRS_TREE);
     slh_adrs_set_index(&a, idx);
-    slh_climb(c, &a, node, sig + (size_t)c->p->len * c->p->n, c->p->hp);
+    uint8_t *nodes[] = {node};
+    const uint8_t *auth[] = {sig + (size_t)c->p->len * c->p->n};
+    slh_climb_batch(c, &a, nodes, auth, c->p->hp, 1);
     memcpy(out, node, c->p->n);
 }
 
