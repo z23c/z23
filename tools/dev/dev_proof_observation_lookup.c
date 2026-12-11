@@ -2,6 +2,7 @@
  * purpose: Bounded receiver-local projection of signed test observations. */
 
 #include "dev_proof_observation_lookup.h"
+#include "dev_proof_signer.h"
 
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
@@ -18,6 +19,8 @@ static_assert(ZCL_DEV_PROOF_PUBKEY_BYTES == ZCL_DEV_PROOF_ROOT_BYTES,
 static_assert(ZCL_DEV_VERDICT_LEAF_KEY_BYTES == ZCL_DEV_PROOF_ROOT_BYTES,
               "observation key width");
 static_assert(ZCL_DEV_OBSERVATION_MAX_DOMAINS <= 16u, "domain bitset width");
+static_assert(ZCL_DEV_OBSERVATION_MAX_DOMAINS <= ZCL_DEV_PROOF_SIGNER_MAX_CHECKS,
+              "all domain signers must fit in one trust scan");
 
 /* Equality of 32-byte roots, keys, and producer pubkeys. */
 static bool obs_eq32(const uint8_t *a, const uint8_t *b)
@@ -35,13 +38,12 @@ static bool nonzero(const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES])
     return any != 0;
 }
 
-static bool valid_query(const struct zcl_dev_observation_query *query,
-                        size_t domain_count)
+static bool valid_query(const struct zcl_dev_observation_query *query)
 {
     return query && query->group && query->group[0] && query->now_unix != 0 &&
            nonzero(query->key) &&
            query->required_independent_domains != 0 &&
-           query->required_independent_domains <= domain_count;
+           query->required_independent_domains <= ZCL_DEV_OBSERVATION_MAX_DOMAINS;
 }
 
 static bool domain_pair_ok(const struct zcl_dev_observation_domain *domains,
@@ -79,7 +81,7 @@ static bool valid_inputs(const struct zcl_dev_observation_query *query,
         domain_count > ZCL_DEV_OBSERVATION_MAX_DOMAINS ||
         (object_count && !objects) || (domain_count && !domains))
         return false;
-    return valid_query(query, domain_count) &&
+    return valid_query(query) &&
            valid_domains(domains, domain_count);
 }
 
@@ -165,34 +167,57 @@ static int seen_root(uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32],
     return 0;
 }
 
-static bool slot_fits(size_t index, int domain, size_t domain_count,
-                      const struct zcl_dev_observation_result_detail *out)
+struct observation_scan {
+    struct zcl_dev_proof_signer_check checks[ZCL_DEV_OBSERVATION_MAX_DOMAINS];
+    struct zcl_dev_proof_allowlist_snapshot allowlist;
+    uint16_t pass_domains;
+    uint16_t fail_domains;
+};
+
+static bool capture_trust(struct observation_scan *scan,
+                          const struct zcl_dev_observation_domain *domains,
+                          size_t count)
 {
-    return index < ZCL_DEV_OBSERVATION_MAX_ROOTS &&
-           domain >= 0 &&
-           (unsigned)domain < ZCL_DEV_OBSERVATION_MAX_DOMAINS &&
-           (size_t)domain < domain_count &&
-           out->pass_count < ZCL_DEV_OBSERVATION_MAX_ROOTS &&
-           out->fail_count < ZCL_DEV_OBSERVATION_MAX_ROOTS;
+    for (size_t i = 0; i < count; i++)
+        memcpy(scan->checks[i].pubkey, domains[i].producer_pubkey, 32);
+    return !count || zcl_dev_proof_signer_snapshot(scan->checks, count,
+                                                   &scan->allowlist, NULL);
+}
+
+static bool trust_unchanged(const struct observation_scan *scan,
+                            const struct zcl_dev_observation_domain *domains,
+                            size_t count)
+{
+    struct observation_scan current = {0};
+    if (!capture_trust(&current, domains, count) ||
+        current.allowlist.present != scan->allowlist.present ||
+        !obs_eq32(current.allowlist.sha3, scan->allowlist.sha3)) return false;
+    for (size_t i = 0; i < count; i++)
+        if (current.checks[i].trusted != scan->checks[i].trusted) return false;
+    return true;
 }
 
 static bool account_object(
     const struct zcl_dev_observation_query *query,
     const struct zcl_dev_verdict_leaf_v1 *leaf,
     const struct zcl_dev_observation_domain *domains, size_t domain_count,
-    size_t index, uint16_t *pass_domains, uint16_t *fail_domains,
+    size_t index, struct observation_scan *scan,
     struct zcl_dev_observation_result_detail *out)
 {
     if (!obs_eq32(leaf->key, query->key) ||
         strcmp(leaf->group, query->group) != 0) return true;
-    char why[96];
-    if (!zcl_dev_verdict_leaf_verify(leaf, query->key, query->group,
-                                     why, sizeof(why))) {
+    int domain = domain_index(domains, domain_count, leaf->producer_pubkey);
+    if (domain < 0 || !scan->checks[domain].trusted) {
         out->invalid_count++;
         return true;
     }
-    int domain = domain_index(domains, domain_count, leaf->producer_pubkey);
-    if (domain < 0) {
+    char why[96];
+    if (!zcl_dev_verdict_leaf_verify(leaf, query->key, query->group,
+                                     why, sizeof(why))) {
+        /* The verifier also consults live trust. A refusal for a pinned
+         * signer must abort even if its grant returns before settlement. */
+        if (strcmp(why, ZCL_DEV_PROOF_SIGNER_WHY_SIGNATURE_INVALID) &&
+            strcmp(why, ZCL_DEV_VERDICT_WHY_UNSIGNED)) return false;
         out->invalid_count++;
         return true;
     }
@@ -200,13 +225,12 @@ static bool account_object(
         out->stale_count++;
         return true;
     }
-    if (!slot_fits(index, domain, domain_count, out)) return false;
     if (leaf->verdict == ZCL_DEV_VERDICT_LEAF_PASS) {
         out->pass_root_indices[out->pass_count++] = (uint16_t)index;
-        *pass_domains |= domain_bit((size_t)domain);
+        scan->pass_domains |= domain_bit((size_t)domain);
     } else {
         out->fail_root_indices[out->fail_count++] = (uint16_t)index;
-        *fail_domains |= domain_bit((size_t)domain);
+        scan->fail_domains |= domain_bit((size_t)domain);
     }
     return true;
 }
@@ -249,6 +273,18 @@ void zcl_dev_observation_lookup(
     const struct zcl_dev_observation_domain *domains, size_t domain_count,
     struct zcl_dev_observation_result_detail *out)
 {
+    zcl_dev_observation_lookup_with_hook(query, objects, object_count, complete,
+                                         domains, domain_count, out, NULL, NULL);
+}
+
+void zcl_dev_observation_lookup_with_hook(
+    const struct zcl_dev_observation_query *query,
+    const struct zcl_dev_observation_object *objects, size_t object_count,
+    bool complete,
+    const struct zcl_dev_observation_domain *domains, size_t domain_count,
+    struct zcl_dev_observation_result_detail *out,
+    void (*before_settle)(void *), void *context)
+{
     if (!out) {
         LOG_ERROR(OBS_LOG, "null observation result");
         return;
@@ -259,9 +295,14 @@ void zcl_dev_observation_lookup(
         LOG_ERROR(OBS_LOG, "incomplete or invalid local observation index");
         return;
     }
+    if (!object_count) {
+        out->result = ZCL_DEV_OBSERVATION_MISS;
+        return;
+    }
     uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32];
     size_t seen_count = 0;
-    uint16_t pass_domains = 0, fail_domains = 0;
+    struct observation_scan scan = {0};
+    if (!capture_trust(&scan, domains, domain_count)) return;
     for (size_t i = 0; i < object_count; i++) {
         struct zcl_dev_verdict_leaf_v1 leaf;
         int seen_state;
@@ -283,13 +324,18 @@ void zcl_dev_observation_lookup(
             continue;
         }
         if (!account_object(query, &leaf, domains, domain_count, i,
-                            &pass_domains, &fail_domains, out)) {
+                            &scan, out)) {
             obs_refuse(out);
             return;
         }
     }
-    finish_lookup(query, domains, domain_count, pass_domains,
-                  fail_domains, out);
+    if (before_settle) before_settle(context);
+    if (!trust_unchanged(&scan, domains, domain_count)) {
+        obs_refuse(out);
+        return;
+    }
+    finish_lookup(query, domains, domain_count, scan.pass_domains,
+                  scan.fail_domains, out);
 }
 
 void zcl_dev_observation_lookup_local(

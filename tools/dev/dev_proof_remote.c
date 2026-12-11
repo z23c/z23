@@ -5,6 +5,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "dev_proof_remote.h"
+#include "dev_proof_signer.h"
 #include "base/bytes.h"
 #include "base/hex.h"
 
@@ -16,6 +17,16 @@ static bool remote_refuse(char *why, size_t size, const char *reason)
 {
     if (why && size) (void)snprintf(why, size, "%s", reason);
     return false;
+}
+
+static bool remote_current_signer(const uint8_t pubkey[32], char *why, size_t size)
+{
+    struct zcl_dev_proof_signer_check check = {0};
+    const char *cause = NULL;
+    memcpy(check.pubkey, pubkey, sizeof(check.pubkey));
+    if (!zcl_dev_proof_signer_recheck(&check, 1, &cause))
+        return remote_refuse(why, size, cause ? cause : ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
+    return check.trusted || remote_refuse(why, size, ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN);
 }
 
 static bool remote_bytes_equal(const void *left, const void *right, size_t len)
@@ -597,12 +608,33 @@ static int remote_settlement_recheck(
         remote_workspace(assignment, owner_check, owner_ctx, &current,
             out->detail, sizeof(out->detail)) &&
         remote_execution_recheck(assignment, observed, &current,
+            out->detail, sizeof(out->detail)) &&
+        remote_current_signer(assignment->expected.signer_pubkey,
             out->detail, sizeof(out->detail));
     zcl_dev_proof_execution_release(guard);
     if (!checked) return -1;
     out->state = ZCL_DEV_PROOF_STATE_PASSED;
     return result;
 }
+
+#if defined(ZCL_TESTING)
+/* Supply only the successful native step result. The guard, workspace,
+ * source and signer checks all run against the actual placement. */
+int zcl_dev_proof_remote_test_settle_pass(
+    const struct zcl_dev_proof_remote_assignment *assignment,
+    const struct zcl_dev_proof_remote_placement *observed,
+    zcl_dev_proof_remote_owner_check owner_check, void *owner_ctx,
+    struct zcl_dev_proof_status *out);
+int zcl_dev_proof_remote_test_settle_pass(
+    const struct zcl_dev_proof_remote_assignment *assignment,
+    const struct zcl_dev_proof_remote_placement *observed,
+    zcl_dev_proof_remote_owner_check owner_check, void *owner_ctx,
+    struct zcl_dev_proof_status *out)
+{
+    *out = (struct zcl_dev_proof_status){.state = ZCL_DEV_PROOF_STATE_PASSED};
+    return remote_settlement_recheck(assignment, observed, owner_check, owner_ctx, out, 1);
+}
+#endif
 #endif
 
 int zcl_dev_proof_remote_execute(
@@ -704,6 +736,9 @@ bool zcl_dev_proof_remote_verify(
     if (!remote_local_identity(&receipt, capture, capture_ctx, why, why_len) ||
         !remote_bindings_match(&receipt, expected, why, why_len))
         return false;
+    /* Host capture can outlast a trust grant. Revalidate after the last
+     * callback, including the current local key and foreign allowlist. */
+    if (!remote_current_signer(receipt.signer_pubkey, why, why_len)) return false;
     *out = receipt;
     if (why && why_len) why[0] = '\0';
     return true;

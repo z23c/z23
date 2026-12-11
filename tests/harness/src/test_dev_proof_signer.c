@@ -329,14 +329,14 @@ static int test_dps_allowlist(void)
             ASSERT(bad_len > 0 && (size_t)bad_len < sizeof(line));
             ASSERT(dps_write(allow, line, (size_t)bad_len, 0600));
             ASSERT(!dps_validate(&parsed, why, sizeof(why)));
-            ASSERT(strcmp(why, "signer_unknown") == 0);
+            ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
             struct zcl_dev_proof_allowlist_state bad;
             ASSERT(zcl_dev_proof_signer_allowlist_state(&bad, &why_token));
             ASSERT(bad.present && bad.trusted == 0 && bad.malformed == 1);
             ASSERT(!bad.self_listed);
         }
-        /* Malformed and commented lines are counted and skipped; the trusted
-         * key may be the last line with no trailing newline. */
+        /* Diagnostics count valid records, but a broken record invalidates
+         * the whole list for admission. */
         int n = snprintf(line, sizeof(line),
                          "# boxes that may push here\n"
                          "\n"
@@ -344,7 +344,8 @@ static int test_dps_allowlist(void)
                          "%s", hex);
         ASSERT(n > 0 && (size_t)n < sizeof(line));
         ASSERT(dps_write(allow, line, (size_t)n, 0600));
-        ASSERT(dps_validate(&parsed, why, sizeof(why)));
+        ASSERT(!dps_validate(&parsed, why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
 
         struct zcl_dev_proof_allowlist_state state;
         ASSERT(zcl_dev_proof_signer_allowlist_state(&state, &why_token));
@@ -352,6 +353,10 @@ static int test_dps_allowlist(void)
         ASSERT(state.trusted == 1);
         ASSERT(state.malformed == 1);
         ASSERT(!state.self_listed);
+        n = snprintf(line, sizeof(line), "# trusted boxes\n\n%s", hex);
+        ASSERT(n > 0 && (size_t)n < sizeof(line));
+        ASSERT(dps_write(allow, line, (size_t)n, 0600));
+        ASSERT(dps_validate(&parsed, why, sizeof(why)));
 
         /* Trust is per key, not per file: a different foreign key is still
          * unknown while that file is on disk. */
@@ -944,6 +949,18 @@ static int test_dps_key_create(void)
     return failures;
 }
 
+struct dps_replace_allow {
+    const char *from;
+    const char *to;
+    bool replaced;
+};
+
+static void dps_replace_during_capture(void *context)
+{
+    struct dps_replace_allow *change = context;
+    change->replaced = rename(change->from, change->to) == 0;
+}
+
 static int test_dps_allowlist_shape(void)
 {
     int failures = 0;
@@ -979,18 +996,29 @@ static int test_dps_allowlist_shape(void)
         int n = snprintf(real, sizeof(real), "%s.real", allow);
         ASSERT(n > 0);
         ASSERT((size_t)n < sizeof(real));
+        /* Even a byte-identical replacement invalidates the pinned file. */
+        ASSERT(dps_write(real, line, line_len, 0600));
+        struct dps_replace_allow change = {real, allow, false};
+        struct zcl_dev_proof_signer_check check = {.trusted = true};
+        memcpy(check.pubkey, foreign_key.pubkey, sizeof(check.pubkey));
+        struct zcl_dev_proof_allowlist_snapshot snapshot;
+        const char *reason = NULL;
+        ASSERT(!zcl_dev_proof_signer_snapshot_with_hook(&check, 1, &snapshot,
+            &reason, dps_replace_during_capture, &change));
+        ASSERT(change.replaced && !check.trusted && !snapshot.present);
+        ASSERT_STR_EQ(reason, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
         ASSERT(rename(allow, real) == 0);
         ASSERT(symlink(real, allow) == 0);
         ASSERT(!dps_validate(&foreign, why, sizeof(why)));
-        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
         ASSERT(lstat(allow, &info) == 0);
         ASSERT(S_ISLNK(info.st_mode));
         ASSERT(dps_file_equals(real, line, line_len));
-        /* A directory where the list belongs: ignored, never replaced. */
+        /* A directory where the list belongs is an error. */
         ASSERT(unlink(allow) == 0);
         ASSERT(mkdir(allow, 0700) == 0);
         ASSERT(!dps_validate(&foreign, why, sizeof(why)));
-        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
         ASSERT(rmdir(allow) == 0);
         /* Too large: ignored as a whole, although the trusted key is its
          * very first line. */
@@ -998,7 +1026,7 @@ static int test_dps_allowlist_shape(void)
         memcpy(oversized, line, line_len);
         ASSERT(dps_write(allow, oversized, sizeof(oversized), 0600));
         ASSERT(!dps_validate(&foreign, why, sizeof(why)));
-        ASSERT_STR_EQ(why, "signer_unknown");
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
         /* None of that touches this box's own key, which needs no list. */
         ASSERT(dps_validate(&receipt, why, sizeof(why)));
         ASSERT(unlink(allow) == 0);
@@ -1924,6 +1952,111 @@ static int test_dps_local_observation_stale(void)
     return failures;
 }
 
+static bool dps_foreign_vote(struct zcl_dev_verdict_leaf_v1 *leaf,
+    const uint8_t seed[32], const uint8_t pubkey[32],
+    uint8_t wire[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES],
+    struct zcl_dev_observation_object *object)
+{
+    char why[128];
+    uint8_t message[sizeof(DPS_LEAF_DOMAIN) - 1u +
+                    ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES];
+    if (!zcl_dev_verdict_leaf_serialize(leaf, wire, why, sizeof(why))) return false;
+    memcpy(message, DPS_LEAF_DOMAIN, sizeof(DPS_LEAF_DOMAIN) - 1u);
+    memcpy(message + sizeof(DPS_LEAF_DOMAIN) - 1u, wire,
+           ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES);
+    memcpy(wire + ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES, pubkey, 32);
+    ed25519_sign(wire + ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES + 32,
+                 message, sizeof(message), seed, pubkey);
+    object->wire = wire;
+    object->wire_len = ZCL_DEV_VERDICT_LEAF_WIRE_BYTES;
+    return zcl_dev_verdict_leaf_parse(wire, object->wire_len, leaf, why, sizeof(why)) &&
+           zcl_dev_verdict_leaf_root(leaf, object->root, why, sizeof(why));
+}
+
+static bool dps_cached_vote_intact(const struct zcl_dev_observation_object *object)
+{
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    if (vcs_object_load_raw_bounded(g_dps_state, object->root, object->wire_len,
+                                    &wire, &len) != 0) return false;
+    bool intact = len == object->wire_len && memcmp(wire, object->wire, len) == 0;
+    free(wire);
+    return intact;
+}
+
+static bool dps_only_local_vote(const struct zcl_dev_observation_result_detail *result)
+{
+    return result->result == ZCL_DEV_OBSERVATION_INSUFFICIENT_DOMAINS &&
+           result->independent_domains == 1 && result->invalid_count == 1 &&
+           result->pass_count == 1 && result->pass_root_indices[0] == 0;
+}
+
+static bool dps_cached_quorum(const struct zcl_dev_observation_query *query,
+    const struct zcl_dev_observation_object objects[2],
+    const struct zcl_dev_observation_domain domains[2],
+    const char *allow_path, const char *allowed)
+{
+    uint8_t roots[2][32];
+    struct zcl_dev_observation_result_detail result;
+    if (!vcs_object_store_init(g_dps_state)) return false;
+    for (size_t i = 0; i < 2; i++) {
+        memcpy(roots[i], objects[i].root, 32);
+        if (!vcs_object_put_addressed(g_dps_state, roots[i],
+                objects[i].wire, objects[i].wire_len)) return false;
+    }
+    const uint8_t (*stored)[32] = (const uint8_t (*)[32])roots;
+    zcl_dev_observation_lookup_local(g_dps_state, query, stored, 2, true, domains, 2, &result);
+    if (result.result != ZCL_DEV_OBSERVATION_PASS_EVIDENCE ||
+        result.independent_domains != 2 || !dps_write(allow_path, "", 0, 0600)) return false;
+    zcl_dev_observation_lookup_local(g_dps_state, query, stored, 2, true, domains, 2, &result);
+    if (!dps_only_local_vote(&result) || !dps_cached_vote_intact(&objects[1]) ||
+        !dps_write(allow_path, allowed, 65, 0600)) return false;
+    /* Reinstated trust alone cannot replace a withdrawn domain mapping. */
+    zcl_dev_observation_lookup_local(g_dps_state, query, stored, 2, true, domains, 1, &result);
+    if (!dps_only_local_vote(&result)) return false;
+    zcl_dev_observation_lookup_local(g_dps_state, query, stored, 2, true, domains, 2, &result);
+    return result.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE &&
+           result.independent_domains == 2 && result.pass_count == 2;
+}
+
+struct dps_allow_change {
+    const char *path;
+    const char *line;
+    bool written;
+};
+
+static void dps_change_before_settlement(void *context)
+{
+    struct dps_allow_change *change = context;
+    change->written = dps_write(change->path, change->line, 65, 0600);
+}
+
+/* Replace a comment with an equal-length grant after the foreign FAIL
+ * has been scanned. Even a comment-only edit must invalidate the digest. */
+static bool dps_settlement_refuses_change(
+    const struct zcl_dev_observation_query *query,
+    const struct zcl_dev_observation_object objects[2],
+    const struct zcl_dev_observation_domain domains[2],
+    const char *path, const char *allowed)
+{
+    char comment[65];
+    memcpy(comment, allowed, sizeof(comment));
+    comment[0] = '#';
+    if (!dps_write(path, comment, sizeof(comment), 0600)) return false;
+    comment[1] = '#';
+    const char *updates[] = {comment, allowed};
+    for (size_t i = 0; i < 2; i++) {
+        struct dps_allow_change change = {.path = path, .line = updates[i]};
+        struct zcl_dev_observation_result_detail result;
+        zcl_dev_observation_lookup_with_hook(query, objects, 2, true, domains, 2,
+            &result, dps_change_before_settlement, &change);
+        if (!change.written || result.result != ZCL_DEV_OBSERVATION_UNAVAILABLE ||
+            result.pass_count || result.fail_count || result.invalid_count ||
+            result.independent_domains) return false;
+    }
+    return true;
+}
+
 static int test_dps_local_observation_domains(void)
 {
     int failures = 0;
@@ -1932,13 +2065,11 @@ static int test_dps_local_observation_domains(void)
         struct zcl_dev_verdict_leaf_v1 local = dps_leaf(), remote;
         uint8_t wires[2][ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
         uint8_t seed[32], pubkey[32], secret[32];
-        uint8_t message[sizeof(DPS_LEAF_DOMAIN) - 1u +
-                        ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES];
         struct zcl_dev_observation_object objects[2] = {0};
         struct zcl_dev_observation_domain domains[2] = {0};
         struct zcl_dev_observation_query query = {0};
         struct zcl_dev_observation_result_detail result;
-        char why[128], allow_path[PATH_MAX], allowed[66];
+        char allow_path[PATH_MAX], allowed[66];
         local.observed_unix = 1000;
         ASSERT(dps_observation_object(&local, wires[0], &objects[0]));
         remote = local;
@@ -1946,20 +2077,7 @@ static int test_dps_local_observation_domains(void)
         memset(remote.prev_log_head, 0x39, 32);
         memset(seed, 0x72, sizeof(seed));
         ed25519_keypair(pubkey, secret, seed);
-        ASSERT(zcl_dev_verdict_leaf_serialize(&remote, wires[1], why, sizeof(why)));
-        memcpy(message, DPS_LEAF_DOMAIN, sizeof(DPS_LEAF_DOMAIN) - 1u);
-        memcpy(message + sizeof(DPS_LEAF_DOMAIN) - 1u, wires[1],
-               ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES);
-        memcpy(wires[1] + ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES,
-               pubkey, 32);
-        ed25519_sign(wires[1] + ZCL_DEV_VERDICT_LEAF_UNSIGNED_WIRE_BYTES + 32,
-                     message, sizeof(message), seed, pubkey);
-        ASSERT(zcl_dev_verdict_leaf_parse(wires[1], sizeof(wires[1]),
-                                           &remote, why, sizeof(why)));
-        ASSERT(zcl_dev_verdict_leaf_root(&remote, objects[1].root,
-                                          why, sizeof(why)));
-        objects[1].wire = wires[1];
-        objects[1].wire_len = sizeof(wires[1]);
+        ASSERT(dps_foreign_vote(&remote, seed, pubkey, wires[1], &objects[1]));
         ASSERT(dps_allow_path(allow_path, sizeof(allow_path)));
         zcl_hex_encode(pubkey, 32, allowed);
         allowed[64] = '\n'; allowed[65] = 0;
@@ -1980,10 +2098,37 @@ static int test_dps_local_observation_domains(void)
                                    domains, 2, &result);
         ASSERT(result.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
         ASSERT(result.independent_domains == 2 && result.pass_count == 2);
+        ASSERT(dps_cached_quorum(&query, objects, domains, allow_path, allowed));
         memcpy(domains[1].domain_root, domains[0].domain_root, 32);
         zcl_dev_observation_lookup(&query, objects, 2, true,
                                    domains, 2, &result);
         ASSERT(result.result == ZCL_DEV_OBSERVATION_INSUFFICIENT_DOMAINS);
+        ASSERT(result.independent_domains == 1 && result.pass_count == 2);
+        query.required_independent_domains = 1;
+        remote.verdict = ZCL_DEV_VERDICT_LEAF_FAIL;
+        ASSERT(dps_foreign_vote(&remote, seed, pubkey, wires[1], &objects[1]));
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_CONFLICT_EVIDENCE);
+        ASSERT(unlink(allow_path) == 0);
+        ASSERT(mkdir(allow_path, 0700) == 0);
+        char why[96];
+        ASSERT(!zcl_dev_verdict_leaf_verify(&remote, query.key, query.group, why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_UNAVAILABLE && result.pass_count == 0);
+        ASSERT(rmdir(allow_path) == 0);
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
+        ASSERT(dps_write(allow_path, "broken\n", 7, 0600));
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_UNAVAILABLE && result.pass_count == 0);
+        ASSERT(dps_write(allow_path, "", 0, 0600));
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
+        ASSERT(result.invalid_count == 1 && result.fail_count == 0 && result.pass_count == 1);
+        ASSERT(dps_settlement_refuses_change(&query, objects, domains, allow_path, allowed));
+        zcl_dev_observation_lookup(&query, objects, 2, true, domains, 2, &result);
+        ASSERT(result.result == ZCL_DEV_OBSERVATION_CONFLICT_EVIDENCE);
         dps_restore();
         PASS();
     } _test_next:;

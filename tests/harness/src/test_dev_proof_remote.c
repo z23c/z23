@@ -37,6 +37,7 @@ struct dpr_fixture {
     unsigned captures;
     bool capture_available;
     bool capture_missing;
+    const char *retire_during_capture;
 };
 
 #define DPR_CHECK(label, condition) do { \
@@ -52,6 +53,8 @@ static bool dpr_capture(void *ctx, uint8_t roots[4][32], char *why, size_t cap)
 {
     struct dpr_fixture *f = ctx;
     f->captures++;
+    if (f->retire_during_capture && unlink(f->retire_during_capture) != 0)
+        return false;
     if (!f->capture_available) {
         if (why && cap) (void)snprintf(why, cap, "fixture_capture_failed");
         return false;
@@ -189,6 +192,32 @@ static bool dpr_refused(struct dpr_fixture *f, const uint8_t *wire, size_t len,
     if (!ok) printf("    accepted=%d why=%s expected=%s output_unchanged=%d\n",
         accepted, why, reason, memcmp(before, &out, sizeof(out)) == 0);
     return ok;
+}
+
+static int dpr_revocation(struct dpr_fixture *f)
+{
+    int failures = 0;
+    struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f), out = {0};
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    char path[4096], why[160];
+    bool ready = dpr_signed(f, &r, 0, wire) &&
+        zcl_dev_proof_signer_paths(NULL, 0, path, sizeof(path)) &&
+        zcl_dev_proof_remote_verify(wire, sizeof(wire), &f->expected,
+            dpr_capture, f, &out, why, sizeof(why));
+    DPR_CHECK("assigned signer initially eligible", ready);
+    if (!ready) return failures;
+    unsigned before = f->captures;
+    f->retire_during_capture = path;
+    bool refused = dpr_refused(f, wire, sizeof(wire), &f->expected, "signer_unknown");
+    f->retire_during_capture = NULL;
+    DPR_CHECK("revocation during host capture prevents settlement",
+        refused && f->captures == before + 1u);
+    DPR_CHECK("replayed receipt still refused after revocation",
+        dpr_refused(f, wire, sizeof(wire), &f->expected, "signer_unknown"));
+    DPR_CHECK("restored signer admits the same signed bytes", dpr_allow(f) &&
+        zcl_dev_proof_remote_verify(wire, sizeof(wire), &f->expected,
+            dpr_capture, f, &out, why, sizeof(why)));
+    return failures;
 }
 
 static int dpr_positive(struct dpr_fixture *f)
@@ -335,6 +364,12 @@ static int dpr_local_signer(struct dpr_fixture *f)
     bool refused = made && dpr_refused(f, wire, sizeof(wire), &expected, "remote_arguments_invalid");
     f->capture_missing = false;
     DPR_CHECK("requester-local signer cannot omit host capture", refused && f->captures == before);
+    char path[4096];
+    bool located = zcl_dev_proof_signer_paths(path, sizeof(path), NULL, 0);
+    f->retire_during_capture = located ? path : NULL;
+    refused = made && located && dpr_refused(f, wire, sizeof(wire), &expected, "signer_unknown");
+    f->retire_during_capture = NULL;
+    DPR_CHECK("explicit retirement during capture ends automatic local trust", refused);
     return failures;
 }
 
@@ -432,6 +467,7 @@ static int dpr_cases(void)
         failures += dpr_positive(f);
         failures += dpr_pinned_roots(f);
         failures += dpr_pairs_and_signers(f);
+        failures += dpr_revocation(f);
         failures += dpr_toolchains(f, &f->expected, f->workers[0]);
         failures += dpr_local_signer(f);
         failures += dpr_incomplete(f);
@@ -613,6 +649,39 @@ static int dpr_path_refusals(struct rpp_fixture *f)
     return failures;
 }
 
+extern int zcl_dev_proof_remote_test_settle_pass(
+    const struct zcl_dev_proof_remote_assignment *assignment,
+    const struct zcl_dev_proof_remote_placement *observed,
+    zcl_dev_proof_remote_owner_check owner_check, void *owner_ctx,
+    struct zcl_dev_proof_status *out);
+
+static bool dpr_placement_revocation(struct rpp_fixture *f)
+{
+    char path[4096], hex[65], why[256] = {0};
+    struct zcl_dev_proof_remote_placement observed = {0};
+    struct zcl_dev_proof_status status = {0};
+    zcl_hex_encode(f->assignment.expected.signer_pubkey, 32, hex);
+    if (!zcl_dev_proof_signer_paths(NULL, 0, path, sizeof(path))) return false;
+    FILE *list = fopen(path, "wb");
+    if (!list) return false;
+    bool written = fprintf(list, "%s\n", hex) == 65;
+    if (fclose(list) != 0 || !written ||
+        !zcl_dev_proof_remote_prepare(&f->assignment, rpp_owner, f->receiver,
+            &observed, why, sizeof(why)) || !observed.placed) {
+        printf("    placement failed: %s\n", why);
+        return false;
+    }
+    int rc = zcl_dev_proof_remote_test_settle_pass(&f->assignment, &observed,
+        rpp_owner, f->receiver, &status);
+    if (rc != 1 || status.state != ZCL_DEV_PROOF_STATE_PASSED || unlink(path) != 0)
+        return false;
+    rc = zcl_dev_proof_remote_test_settle_pass(&f->assignment, &observed,
+        rpp_owner, f->receiver, &status);
+    return rc == -1 && status.state == ZCL_DEV_PROOF_STATE_NO_VERDICT &&
+        !strcmp(status.detail, ZCL_DEV_PROOF_SIGNER_WHY_SIGNER_UNKNOWN) &&
+        dpr_path_guard_available(f);
+}
+
 static int dpr_path_child(void)
 {
     int failures = 0;
@@ -622,6 +691,13 @@ static int dpr_path_child(void)
     bool ready = dpr_path_environment(home) && dpr_path_setup(&fixture);
     DPR_CHECK("isolated remote path fixture", ready);
     if (ready) failures += dpr_path_refusals(&fixture);
+    struct rpp_fixture placed = {0};
+    char source[4096];
+    DPR_CHECK("revoked expected signer prevents PASS after real placement",
+        ready && getcwd(source, sizeof(source)) &&
+        setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0 && rpp_setup(&placed, source) &&
+        dpr_placement_revocation(&placed));
+    if (placed.root[0] && test_rm_rf_recursive(placed.root) != 0) failures++;
     bool cleaned = test_rm_rf_recursive(fixture.root) == 0 &&
         test_rm_rf_recursive(home) == 0;
     DPR_CHECK("remote path fixture teardown", cleaned);

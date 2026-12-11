@@ -22,7 +22,9 @@ struct zcl_dev_observation_object {
 };
 
 /* Trust domains are assigned by receiver policy to signer keys, never taken
- * from a producer's assertion. One domain may contain several keys. */
+ * from a producer's assertion. Supply the current receiver map at settlement,
+ * omitting retired identities, including retired local keys. Keep it stable
+ * during lookup. One domain may contain several keys. */
 struct zcl_dev_observation_domain {
     uint8_t producer_pubkey[ZCL_DEV_PROOF_PUBKEY_BYTES];
     uint8_t domain_root[ZCL_DEV_PROOF_ROOT_BYTES];
@@ -61,8 +63,9 @@ struct zcl_dev_observation_result_detail {
 /* Scan all locally enumerated roots. Each candidate's wire, CAS root, exact
  * key/group, signature, receiver trust domain and age are checked. A corrupt
  * or missing object makes the whole projection unavailable. Invalid signed
- * observations are counted but cannot create a PASS/FAIL conflict. An
- * eligible conflict is never collapsed. PASS_EVIDENCE is not acceptance:
+ * observations are counted but cannot create a PASS/FAIL conflict.
+ * A change to required trust data refuses the scan.
+ * An eligible conflict is never collapsed. PASS_EVIDENCE is not acceptance:
  * callers still verify artifact bytes, complete closure/policy generation,
  * coverage and their own action binding before skipping work. */
 void zcl_dev_observation_lookup(
@@ -71,6 +74,15 @@ void zcl_dev_observation_lookup(
     bool complete,
     const struct zcl_dev_observation_domain *domains, size_t domain_count,
     struct zcl_dev_observation_result_detail *out);
+
+/* Deterministic test seam after the last leaf and before trust revalidation. */
+void zcl_dev_observation_lookup_with_hook(
+    const struct zcl_dev_observation_query *query,
+    const struct zcl_dev_observation_object *objects, size_t object_count,
+    bool complete,
+    const struct zcl_dev_observation_domain *domains, size_t domain_count,
+    struct zcl_dev_observation_result_detail *out,
+    void (*before_settle)(void *), void *context);
 
 /* Read exact signed leaf wires from the existing local ZVCS addressed CAS.
  * `roots` comes from a separate complete local projection or authenticated

@@ -61,10 +61,37 @@ bool zcl_dev_proof_signer_sign(
     uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES],
     const char **why);
 
+/* Recheck already verified producers against one current local key and
+ * allowlist read. Membership alone never authenticates a signature.
+ * Retire the local key explicitly to end its automatic trust. */
+#define ZCL_DEV_PROOF_SIGNER_MAX_CHECKS 16u
+struct zcl_dev_proof_signer_check {
+    uint8_t pubkey[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    bool trusted;
+};
+
+/* Bind the checks to the exact bytes parsed for foreign trust. */
+struct zcl_dev_proof_allowlist_snapshot {
+    bool present;
+    uint8_t sha3[32];
+};
+bool zcl_dev_proof_signer_snapshot(struct zcl_dev_proof_signer_check *checks,
+                                   size_t count,
+                                   struct zcl_dev_proof_allowlist_snapshot *snapshot,
+                                   const char **why);
+/* Deterministic test seam between capture and validation. */
+bool zcl_dev_proof_signer_snapshot_with_hook(
+    struct zcl_dev_proof_signer_check *checks, size_t count,
+    struct zcl_dev_proof_allowlist_snapshot *snapshot, const char **why,
+    void (*after_read)(void *), void *context);
+bool zcl_dev_proof_signer_recheck(struct zcl_dev_proof_signer_check *checks,
+                                  size_t count, const char **why);
+
 /* Verify `signature` over `message` by `pubkey`, and only accept `pubkey`
  * when this box trusts it: it is this box's own key, or it is listed in
  * signers.allow. Refuses by name — signer_key_unreadable when this box has a
- * key file it cannot read, signer_unknown when the key is trusted by nobody
+ * key it cannot read or a required allowlist it cannot read or parse,
+ * signer_unknown when the key is trusted by nobody
  * here, signature_invalid when the bytes do not verify. Reading no allowlist
  * at all is not an error; it means only this box's own key is trusted. */
 bool zcl_dev_proof_signer_verify(
@@ -97,7 +124,7 @@ bool zcl_dev_proof_signer_lend_seed(
 struct zcl_dev_proof_allowlist_state {
     bool present;        /* signers.allow exists and was read */
     uint32_t trusted;    /* well-formed 64-hex keys accepted from the file */
-    uint32_t malformed;  /* lines counted and skipped, never fatal */
+    uint32_t malformed;  /* reported for diagnosis, fatal to foreign trust */
     bool self_listed;    /* this box's own key also appears in the file */
 };
 

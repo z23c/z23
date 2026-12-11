@@ -15,12 +15,14 @@
 #include "platform/private_file.h"
 #include "platform/rng.h"
 #include "platform/state_root.h"
+#include "sha3/sha3.h"
 
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <errno.h>
 #include <sys/stat.h>
 #endif
 
@@ -495,15 +497,17 @@ bool zcl_dev_proof_signer_lend_seed(
     return ok;
 }
 
-/* One pass over signers.allow. `target` (when non-NULL) is the key being
- * looked up; `own` (when present) is this box's key, so the same pass can
- * report whether the operator also listed it. */
+/* Match all requested producers in one pass over signers.allow. */
 struct signer_allow_scan {
+    void (*after_read)(void *);
+    void *context;
+    struct zcl_dev_proof_allowlist_snapshot *snapshot;
     bool present;
     uint32_t trusted;
     uint32_t malformed;
     bool self_listed;
-    bool found_target;
+    struct zcl_dev_proof_signer_check *checks;
+    size_t count;
 };
 
 static size_t signer_allow_end(const char *line, size_t start, size_t end)
@@ -515,7 +519,6 @@ static size_t signer_allow_end(const char *line, size_t start, size_t end)
 }
 
 static void signer_allow_line(const char *line, size_t end,
-                               const uint8_t *target,
                                const uint8_t *own, bool own_present,
                                struct signer_allow_scan *scan)
 {
@@ -532,7 +535,7 @@ static void signer_allow_line(const char *line, size_t end,
     if (start == end || line[start] == '#')
         return; /* blank and comment lines are neither trusted nor malformed */
     size_t len = end - start;
-    if (len + 1u > sizeof(text)) {
+    if (len != sizeof(text) - 1u) {
         scan->malformed++;
         return;
     }
@@ -543,27 +546,27 @@ static void signer_allow_line(const char *line, size_t end,
         return;
     }
     scan->trusted++;
-    if (target && zcl_dev_proof_ct_equal(key, target, sizeof(key)))
-        scan->found_target = true;
+    for (size_t i = 0; i < scan->count; i++)
+        if (zcl_dev_proof_ct_equal(key, scan->checks[i].pubkey, sizeof(key)))
+            scan->checks[i].trusted = true;
     if (own_present && own && zcl_dev_proof_ct_equal(key, own, sizeof(key)))
         scan->self_listed = true;
 }
 
-/* Fill one allocation with the whole file and name on the log why it is
- * being ignored when that cannot be done. */
+/* Never use a partial read as a trust snapshot. */
 static bool signer_allow_slurp(struct platform_positioned_file *file,
                                 const char *path, size_t size, char **text)
 {
     char *buffer = zcl_malloc(size + 1u, "dev-proof-signers-allow");
     if (!buffer) {
-        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: out of memory", path);
+        LOG_WARN(SIGNER_DOMAIN, "cannot read %s: out of memory", path);
         return false;
     }
     int64_t got = size ? platform_positioned_file_read(file, buffer, size, 0)
                        : 0;
     if (got < 0 || (uint64_t)got != size) {
         free(buffer);
-        LOG_WARN(SIGNER_DOMAIN, "ignoring %s: short read", path);
+        LOG_WARN(SIGNER_DOMAIN, "cannot read %s: short read", path);
         return false;
     }
     buffer[size] = 0;
@@ -571,61 +574,106 @@ static bool signer_allow_slurp(struct platform_positioned_file *file,
     return true;
 }
 
-/* Read the whole allowlist into one NUL-terminated allocation. False means
- * the state directory itself could not be resolved; an ignored or absent
- * list is true with no text, and is never silent when something is there. */
-static bool signer_allow_read(char **text, size_t *size)
+/* Keep the original handle pinned while checking the current directory entry. */
+static bool signer_allow_current(const struct platform_positioned_file *file,
+    const struct platform_positioned_file_snapshot *before,
+    const char *path, const char *text)
+{
+    struct platform_positioned_file current;
+    struct platform_positioned_file_snapshot after;
+    uint64_t bytes_after;
+    char block[4096];
+    if (platform_positioned_file_read(file, block, 1, before->size) != 0 ||
+        !platform_positioned_file_size(file, &bytes_after) ||
+        bytes_after != before->size)
+        return false;
+    platform_positioned_file_init(&current);
+    if (!platform_positioned_file_open(&current, path))
+        return false;
+    bool ok = platform_positioned_file_snapshot(&current, &after) &&
+              platform_positioned_file_snapshot_equal(before, &after);
+    for (size_t off = 0; ok && off < before->size; ) {
+        size_t n = (size_t)before->size - off;
+        if (n > sizeof(block)) n = sizeof(block);
+        ok = platform_positioned_file_read(&current, block, n, off) == (int64_t)n &&
+             memcmp(block, text + off, n) == 0;
+        off += n;
+    }
+    ok = ok && platform_positioned_file_snapshot(file, &after) &&
+         platform_positioned_file_snapshot_equal(before, &after);
+    platform_positioned_file_close(&current);
+    return ok;
+}
+
+/* Only absence permits an empty foreign trust set. Once present, a failed
+ * open (even if the file disappeared meanwhile) invalidates this read. */
+static bool signer_allow_read(char **text, size_t *size,
+                              const struct signer_allow_scan *scan)
 {
     char path[ZCL_DEV_PROOF_SIGNER_PATH_MAX];
     struct platform_positioned_file file;
-    uint64_t bytes = 0;
+    struct platform_positioned_file_snapshot before;
     *text = NULL;
     *size = 0;
     if (!signer_paths(NULL, 0, path, sizeof(path), false))
         return false;
+    if (platform_private_path_absent(path)) {
+#if defined(_WIN32)
+        return true;
+#else
+        /* The POSIX helper also reports ENOTDIR as absent. A broken
+         * path component must not silently retire foreign signers. */
+        return errno == ENOENT;
+#endif
+    }
     platform_positioned_file_init(&file);
     if (!platform_positioned_file_open(&file, path)) {
-        /* Present but not a regular file this user can read -- a link, a
-         * directory -- grants nothing, and saying so beats a silent shrug. */
-        if (!platform_private_path_absent(path))
-            LOG_WARN(SIGNER_DOMAIN,
-                     "ignoring %s: it must be a readable regular file; a "
-                     "link or a directory there grants no trust", path);
-        return true; /* no allowlist is a state, not a failure */
+        LOG_WARN(SIGNER_DOMAIN, "cannot open %s as a regular file", path);
+        return false;
     }
-    bool sized = platform_positioned_file_size(&file, &bytes) &&
-                 bytes <= SIGNER_ALLOW_MAX_BYTES;
-    bool loaded = sized && signer_allow_slurp(&file, path, (size_t)bytes,
+    bool sized = platform_positioned_file_snapshot(&file, &before) &&
+                 before.size <= SIGNER_ALLOW_MAX_BYTES;
+    bool loaded = sized && signer_allow_slurp(&file, path, (size_t)before.size,
                                               text);
+    if (loaded && scan->after_read) scan->after_read(scan->context);
+    if (loaded && !signer_allow_current(&file, &before, path, *text)) {
+        LOG_WARN(SIGNER_DOMAIN, "cannot confirm stable allowlist at %s", path);
+        free(*text);
+        *text = NULL;
+        loaded = false;
+    }
     platform_positioned_file_close(&file);
     if (loaded)
-        *size = (size_t)bytes;
+        *size = (size_t)before.size;
     if (!sized)
         LOG_WARN(SIGNER_DOMAIN,
-                 "ignoring %s: it must be readable and at most %u bytes",
+                 "cannot size %s: it must be readable and at most %u bytes",
                  path, SIGNER_ALLOW_MAX_BYTES);
-    return true;
+    return loaded;
 }
 
-static bool signer_allow_scan(const uint8_t *target, const uint8_t *own,
+static bool signer_allow_scan(const uint8_t *own,
                                bool own_present,
                                struct signer_allow_scan *scan)
 {
     char *text = NULL;
     size_t size = 0, begin = 0;
-    memset(scan, 0, sizeof(*scan));
-    if (!signer_allow_read(&text, &size))
+    if (!signer_allow_read(&text, &size, scan))
         return false;
     if (!text)
         return true;
     scan->present = true;
+    if (scan->snapshot) {
+        scan->snapshot->present = true;
+        sha3_256((const uint8_t *)text, size, scan->snapshot->sha3);
+    }
     /* Walk to the terminator, not to the last newline: a file whose final
      * line has no newline still has a key on it, and dropping that line
      * would silently un-trust the last box an operator added. */
     for (size_t i = 0; i <= size; i++) {
         if (i != size && text[i] != '\n')
             continue;
-        signer_allow_line(text + begin, i - begin, target, own, own_present,
+        signer_allow_line(text + begin, i - begin, own, own_present,
                           scan);
         begin = i + 1u;
     }
@@ -636,7 +684,7 @@ static bool signer_allow_scan(const uint8_t *target, const uint8_t *own,
 bool zcl_dev_proof_signer_allowlist_state(
     struct zcl_dev_proof_allowlist_state *out, const char **why)
 {
-    struct signer_allow_scan scan;
+    struct signer_allow_scan scan = {0};
     uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
     bool own_present = false;
     signer_why(why, NULL);
@@ -647,14 +695,62 @@ bool zcl_dev_proof_signer_allowlist_state(
     memset(out, 0, sizeof(*out));
     if (!zcl_dev_proof_signer_public(own, &own_present, why))
         return false;
-    if (!signer_allow_scan(NULL, own, own_present, &scan)) {
+    if (!signer_allow_scan(own, own_present, &scan)) {
         signer_why(why, WHY_UNREADABLE);
-        LOG_FAIL(SIGNER_DOMAIN, "cannot resolve the signer state directory");
+        LOG_FAIL(SIGNER_DOMAIN, "cannot read signer allowlist");
     }
     out->present = scan.present;
     out->trusted = scan.trusted;
     out->malformed = scan.malformed;
     out->self_listed = scan.self_listed;
+    return true;
+}
+
+bool zcl_dev_proof_signer_recheck(struct zcl_dev_proof_signer_check *checks,
+                                  size_t count, const char **why)
+{
+    return zcl_dev_proof_signer_snapshot(checks, count, NULL, why);
+}
+
+bool zcl_dev_proof_signer_snapshot(struct zcl_dev_proof_signer_check *checks,
+                                   size_t count,
+                                   struct zcl_dev_proof_allowlist_snapshot *snapshot,
+                                   const char **why)
+{
+    return zcl_dev_proof_signer_snapshot_with_hook(checks, count, snapshot,
+                                                    why, NULL, NULL);
+}
+
+bool zcl_dev_proof_signer_snapshot_with_hook(
+    struct zcl_dev_proof_signer_check *checks, size_t count,
+    struct zcl_dev_proof_allowlist_snapshot *snapshot, const char **why,
+    void (*after_read)(void *), void *context)
+{
+    if (snapshot) memset(snapshot, 0, sizeof(*snapshot));
+    uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
+    bool present = false, foreign = false;
+    signer_why(why, NULL);
+    if (!checks || !count || count > ZCL_DEV_PROOF_SIGNER_MAX_CHECKS) {
+        signer_why(why, WHY_ARGUMENTS);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) checks[i].trusted = false;
+    if (!legacy_enabled(why) || !zcl_dev_proof_signer_public(own, &present, why))
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        checks[i].trusted = present &&
+            zcl_dev_proof_ct_equal(own, checks[i].pubkey, sizeof(own));
+        if (!checks[i].trusted) foreign = true;
+    }
+    struct signer_allow_scan scan = {
+        .checks = checks, .count = count, .snapshot = snapshot,
+        .after_read = after_read, .context = context
+    };
+    if (foreign && (!signer_allow_scan(own, present, &scan) || scan.malformed)) {
+        for (size_t i = 0; i < count; i++) checks[i].trusted = false;
+        signer_why(why, WHY_UNREADABLE);
+        LOG_FAIL(SIGNER_DOMAIN, "cannot read or parse signer allowlist");
+    }
     return true;
 }
 
@@ -664,29 +760,16 @@ bool zcl_dev_proof_signer_verify(
     const uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES],
     const char **why)
 {
-    uint8_t own[ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES];
-    bool own_present = false;
-    struct signer_allow_scan scan;
     signer_why(why, NULL);
     if ((!message && message_len) || !pubkey || !signature ||
         !signer_range_valid(message, message_len)) {
         signer_why(why, WHY_ARGUMENTS);
         LOG_FAIL(SIGNER_DOMAIN, "verify needs a message, a key and a signature");
     }
-    if (!legacy_enabled(why)) return false;
-    if (!zcl_dev_proof_signer_public(own, &own_present, why))
-        return false; /* a key file this box cannot read is not a shrug */
-    bool trusted = own_present &&
-                   zcl_dev_proof_ct_equal(own, pubkey, sizeof(own));
-    if (!trusted) {
-        if (!signer_allow_scan(pubkey, own, own_present, &scan)) {
-            signer_why(why, WHY_UNREADABLE);
-            LOG_FAIL(SIGNER_DOMAIN,
-                     "cannot resolve the signer state directory");
-        }
-        trusted = scan.found_target;
-    }
-    if (!trusted) {
+    struct zcl_dev_proof_signer_check check = {0};
+    memcpy(check.pubkey, pubkey, sizeof(check.pubkey));
+    if (!zcl_dev_proof_signer_recheck(&check, 1, why)) return false;
+    if (!check.trusted) {
         char hex[ZCL_DEV_PROOF_SIGNER_PUBKEY_HEX];
         zcl_hex_encode(pubkey, ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES, hex);
         signer_why(why, WHY_UNKNOWN);
