@@ -34,6 +34,7 @@ struct relay_endpoint_slot {
     struct mesh_relay_hooks hooks;
     uint8_t *tx_buf;
     size_t tx_len;
+    uint32_t rx_grant;
 };
 
 static struct relay_endpoint_slot g_endpoints[RELAY_ENDPOINTS_MAX];
@@ -271,7 +272,7 @@ static void relay_ep_demux_step_locked(size_t idx, uint32_t gen,
 
 static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
                                 uint32_t gen, const uint8_t *payload,
-                                size_t len)
+                                size_t len, size_t *credit)
 {
     struct relay_demux_bind_out b;
     relay_lock();
@@ -294,6 +295,8 @@ static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return false;
     }
+    if (b.hooks.defer_rx_credit)
+        *credit = b.take;
     if (b.hooks.on_data) {
         b.hooks.on_data(b.peer_pub, b.handle, b.magic_copy,
                         sizeof(b.magic_copy), false, b.hooks.ctx);
@@ -302,6 +305,12 @@ static bool relay_ep_demux_bind(struct mesh_stream *st, size_t idx,
                             len - b.take, false, b.hooks.ctx);
     }
     return true;
+}
+
+static void relay_ep_flush_rx_grant(struct mesh_stream *st, uint32_t grant)
+{
+    if (grant > 0 && !st->ended && !mesh_stream_grant(st, grant))
+        mesh_stream_close(st, MESH_STREAM_REFUSED_UNAVAILABLE, NULL, 0);
 }
 
 void relay_ep_on_data(struct mesh_stream *st, size_t idx, uint32_t gen,
@@ -334,14 +343,17 @@ void relay_ep_on_data(struct mesh_stream *st, size_t idx, uint32_t gen,
         mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
         return;
     }
+    size_t credit = len;
     if (need_demux) {
-        if (!relay_ep_demux_bind(st, idx, gen, payload, len))
+        if (!relay_ep_demux_bind(st, idx, gen, payload, len, &credit))
             return;
     } else if (hooks.on_data) {
+        if (hooks.defer_rx_credit)
+            credit = 0;
         hooks.on_data(peer_pub, handle, payload, len, is_client, hooks.ctx);
     }
-    if (!st->ended && len <= UINT32_MAX)
-        (void)mesh_stream_grant(st, (uint32_t)len);
+    if (credit > 0 && credit <= UINT32_MAX)
+        relay_ep_flush_rx_grant(st, (uint32_t)credit);
 }
 
 static size_t relay_ep_prepare_tick_locked(struct relay_endpoint_slot *ep,
@@ -454,11 +466,18 @@ void relay_ep_tick(struct mesh_stream *st, size_t idx, uint32_t gen)
 
     relay_lock();
     struct relay_endpoint_slot *ep = relay_find_ep_by_tag_locked(idx, gen);
-    size_t rem_tx = ep && ep->live ? ep->tx_len : 0;
+    size_t rem_tx = 0;
+    uint32_t grant = 0;
+    if (ep && ep->live) {
+        rem_tx = ep->tx_len;
+        grant = ep->rx_grant;
+        ep->rx_grant = 0;
+    }
     if (rem_tx > 0 && st->send_credit > 0)
         relay_mark_need_tick_locked();
     relay_unlock();
 
+    relay_ep_flush_rx_grant(st, grant);
     mesh_stream_arm_credit_wake(st, (rem_tx > 0 && st->send_credit == 0) ? 1u : 0u);
 }
 
@@ -620,6 +639,20 @@ size_t mesh_relay_tx_room(uint32_t handle)
     return room;
 }
 
+void mesh_relay_grant(uint32_t handle, uint32_t credit)
+{
+    if (credit == 0)
+        return;
+    relay_lock();
+    struct relay_endpoint_slot *ep = relay_find_ep_by_handle_locked(handle);
+    if (ep && ep->live && ep->hooks_bound && ep->hooks.defer_rx_credit &&
+        credit <= MESH_RELAY_WINDOW - ep->rx_grant) {
+        ep->rx_grant += credit;
+        relay_mark_need_tick_locked();
+    }
+    relay_unlock();
+}
+
 bool mesh_relay_close(uint32_t handle)
 {
     if (handle == 0)
@@ -643,6 +676,7 @@ void mesh_relay_set_hooks(const struct mesh_relay_hooks *hooks)
         g_hooks = *hooks;
     else
         memset(&g_hooks, 0, sizeof(g_hooks));
+    g_hooks.defer_rx_credit = false;
     relay_unlock();
 }
 

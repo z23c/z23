@@ -3071,6 +3071,38 @@ static void rtun_test_bulk_io_step(platform_socket_t echo_conn,
     }
 }
 
+static bool rtun_test_bulk_result(const uint8_t *bulk_tx, const uint8_t *bulk_rx,
+                                  size_t bulk_len, size_t sent, size_t got,
+                                  unsigned rounds, unsigned idle,
+                                  uint32_t bp_tok, bool ping_ready, bool ping_ok)
+{
+    bool matched = sent == bulk_len && got == bulk_len &&
+                   memcmp(bulk_tx, bulk_rx, bulk_len) == 0;
+    if (matched && ping_ready && ping_ok)
+        return true;
+    fprintf(stderr, "relayed bulk and ping failed: rounds=%u idle=%u sent=%zu "
+                    "got=%zu matched=%d ping_ready=%d ping_ok=%d\n",
+            rounds, idle, sent, got, matched, ping_ready, ping_ok);
+    if (!ping_ready)
+        mesh_ping_cancel(bp_tok);
+    return false;
+}
+
+static void rtun_test_bulk_note_progress(platform_socket_pollfd watches[2],
+                                         size_t before, size_t sent, size_t got,
+                                         size_t bulk_len, unsigned *idle)
+{
+    if (sent + got != before) {
+        *idle = 0;
+        return;
+    }
+    ++(*idle);
+    /* A small client socket can take many drains. Wait for I/O
+     * only when a pump made no progress, then keep driving the relay. */
+    if (got < bulk_len)
+        (void)platform_socket_poll(watches, sent < bulk_len ? 2 : 1, 25);
+}
+
 static bool rtun_test_bulk_and_ping(
     struct net_manager *nm, const uint8_t relay_pub[32],
     const uint8_t target_pub[32], platform_socket_t echo_conn,
@@ -3082,7 +3114,7 @@ static bool rtun_test_bulk_and_ping(
     struct send_segment *qb, struct noise_transport *t_r_b,
     struct msg_processor *mp)
 {
-    enum { BULK_LEN = 262144 };
+    enum { BULK_LEN = 262144, BULK_IDLE_ROUNDS = 30, BULK_MAX_ROUNDS = 512 };
     uint8_t *bulk_tx = zcl_malloc(BULK_LEN, "rtun_bulk_tx");
     uint8_t *bulk_rx = zcl_malloc(BULK_LEN, "rtun_bulk_rx");
     if (!bulk_tx || !bulk_rx) {
@@ -3101,8 +3133,16 @@ static bool rtun_test_bulk_and_ping(
     nm->num_nodes = 4;
     mesh_relay_test_set_local_pubkey(relay_pub);
     size_t sent = 0, got = 0;
-    int rounds = 0;
-    for (; ok && rounds < 30 && got < BULK_LEN; rounds++) {
+    unsigned rounds = 0, idle = 0;
+    struct mesh_ping_result bp_res = {0};
+    bool ping_ready = false;
+    platform_socket_pollfd watches[] = {
+        {.fd = cli_ok, .events = POLLIN},
+        {.fd = echo_conn, .events = POLLOUT},
+    };
+    while (ok && idle < BULK_IDLE_ROUNDS && rounds < BULK_MAX_ROUNDS) {
+        ++rounds;
+        size_t before = sent + got;
         rtun_test_bulk_io_step(echo_conn, cli_ok, bulk_tx, bulk_rx, BULK_LEN,
                                &sent, &got);
         mesh_tunnel_relay_step();
@@ -3111,13 +3151,15 @@ static bool rtun_test_bulk_and_ping(
         mesh_tunnel_relay_step();
         rtun_test_bulk_io_step(echo_conn, cli_ok, bulk_tx, bulk_rx, BULK_LEN,
                                &sent, &got);
+        if (!ping_ready)
+            ping_ready = mesh_ping_take_result(bp_tok, &bp_res);
+        if (ping_ready && (!bp_res.ok || got == BULK_LEN))
+            break;
+        rtun_test_bulk_note_progress(watches, before, sent, got, BULK_LEN,
+                                     &idle);
     }
-    struct mesh_ping_result bp_res;
-    memset(&bp_res, 0, sizeof(bp_res));
-    bool matched = sent == (size_t)BULK_LEN && got == (size_t)BULK_LEN &&
-                   memcmp(bulk_tx, bulk_rx, BULK_LEN) == 0;
-    ok = ok && matched && rounds < 30 &&
-         mesh_ping_take_result(bp_tok, &bp_res) && bp_res.ok;
+    ok = rtun_test_bulk_result(bulk_tx, bulk_rx, BULK_LEN, sent, got, rounds,
+                               idle, bp_tok, ping_ready, bp_res.ok);
     free(bulk_tx);
     free(bulk_rx);
     return ok;

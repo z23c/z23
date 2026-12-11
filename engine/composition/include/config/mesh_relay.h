@@ -56,6 +56,9 @@ struct mesh_relay_hooks {
     mesh_relay_on_close_fn on_close;
     mesh_relay_on_tx_ready_fn on_tx_ready;
     void *ctx;
+    /* Registered services can return credit explicitly as data is consumed. The relay
+     * credits the inbound demux magic itself, even though on_data sees it. */
+    bool defer_rx_credit;
 };
 
 /* Wire and tear down the "rel" mesh_stream service (gated by
@@ -109,6 +112,10 @@ bool mesh_relay_send(uint32_t handle, const uint8_t *data, size_t len);
 /* Available TX buffer space (bytes) on a live relayed endpoint stream, or 0
  * when backpressured / closed. Safe outside g_relay_lock. */
 size_t mesh_relay_tx_room(uint32_t handle);
+
+/* Return credit for consumed bytes on a deferred-credit endpoint. Safe from
+ * callbacks and socket workers. The stream pump sends the WINDOW frame. */
+void mesh_relay_grant(uint32_t handle, uint32_t credit);
 
 /* Request graceful close of a local endpoint or client relayed stream. */
 bool mesh_relay_close(uint32_t handle);

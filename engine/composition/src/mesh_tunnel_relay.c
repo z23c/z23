@@ -36,6 +36,9 @@
 #define RTUN_READ_BURST_MAX 8u
 #define RTUN_POLL_TERMINAL (POLLERR | POLLHUP | POLLNVAL)
 
+static_assert(MESH_TUNNEL_WINDOW >= MESH_RELAY_WINDOW,
+              "relay receive window must fit in the tunnel pending buffer");
+
 struct rtun_slot {
     bool used;
     bool is_acceptor;
@@ -197,22 +200,25 @@ static bool rtun_retry_later(void);
 static bool rtun_flush_buf(platform_socket_t sock, const uint8_t *buf,
                            uint32_t len, uint32_t *off_inout);
 
-static void rtun_flush_slot_locked(struct rtun_slot *s)
+static uint32_t rtun_flush_slot_locked(struct rtun_slot *s)
 {
     if (!s || !s->opened || s->connecting || s->close_wanted ||
         s->sock == PLATFORM_SOCKET_INVALID)
-        return;
+        return 0;
+    uint32_t prior_off = s->pending_off;
     bool pfx_ok =
         rtun_flush_buf(s->sock, s->prefix, s->prefix_len, &s->prefix_off);
     bool pend_ok = !pfx_ok || s->prefix_off < s->prefix_len ||
                    rtun_flush_buf(s->sock, s->pending, s->pending_len,
                                   &s->pending_off);
+    uint32_t written = s->pending_off - prior_off;
     if (!pfx_ok || !pend_ok) {
         s->close_wanted = true;
     } else if (s->pending_off == s->pending_len) {
         s->pending_off = 0;
         s->pending_len = 0;
     }
+    return written;
 }
 
 /* ── Inbound relay hooks (invoked under g_stream_lock, g_relay_lock free) ─ */
@@ -275,6 +281,7 @@ static void rtun_finish_acceptor_open(uint32_t handle,
               mesh_tunnel_admit_inbound(origin_pub, port, peer_id) ==
                   MESH_TUNNEL_OK;
     int64_t now = platform_time_monotonic_ms();
+    uint32_t written = 0;
     rtun_lock();
     struct rtun_slot *s = rtun_find_locked(handle);
     bool accept = ok && g_rtun_running && s && !s->opened && !s->remote_closed;
@@ -291,12 +298,13 @@ static void rtun_finish_acceptor_open(uint32_t handle,
         if (due == 0 || s->next_recheck_ms < due)
             atomic_store(&g_rtun_recheck_due_ms, s->next_recheck_ms);
         if (rtun_append_pending_locked(s, tail, tail_len))
-            rtun_flush_slot_locked(s);
+            written = rtun_flush_slot_locked(s);
     } else if (s && !s->opened) {
         rtun_slot_clear_locked(s);
     }
     rtun_wake_locked();
     rtun_unlock();
+    mesh_relay_grant(handle, written);
     if (!accept) {
         (void)mesh_relay_close(handle);
         return;
@@ -329,6 +337,8 @@ static void rtun_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
     if (!is_client && !s->opened) {
         size_t need = 8u - s->hdr_got;
         size_t take = len < need ? len : need;
+        /* The demux replays the already credited magic as the first callback. */
+        uint32_t consumed = s->hdr_got == 0 ? 0 : (uint32_t)take;
         memcpy(s->hdr + s->hdr_got, data, take);
         s->hdr_got += take;
         rtun_wake_locked();
@@ -340,14 +350,17 @@ static void rtun_on_data(const uint8_t peer_pubkey[32], uint32_t handle,
             tail_len = len - take;
         }
         rtun_unlock();
+        mesh_relay_grant(handle, consumed);
         if (need_open)
             rtun_finish_acceptor_open(handle, origin_pub, hdr, tail, tail_len);
         return;
     }
+    uint32_t written = 0;
     if (rtun_append_pending_locked(s, data, len))
-        rtun_flush_slot_locked(s);
+        written = rtun_flush_slot_locked(s);
     rtun_wake_locked();
     rtun_unlock();
+    mesh_relay_grant(handle, written);
 }
 
 static void rtun_on_close(const uint8_t peer_pubkey[32], uint32_t handle,
@@ -627,28 +640,28 @@ static void rtun_read_slot(struct rtun_slot *s, uint32_t handle, bool hung_up)
     rtun_unlock();
 }
 
-static void rtun_service_output_locked(struct rtun_slot *s, short events)
+static uint32_t rtun_service_output_locked(struct rtun_slot *s, short events)
 {
     if (events & (POLLERR | POLLNVAL)) {
         s->close_wanted = true;
-        return;
+        return 0;
     }
     if (events & POLLHUP) {
         s->local_hangup = true;
         s->prefix_off = s->prefix_len;
         s->pending_off = s->pending_len;
         s->close_wanted = s->connecting || s->remote_closed;
-        return;
+        return 0;
     }
     if (!(events & POLLOUT))
-        return;
+        return 0;
     if (s->connecting) {
         int pending = 0;
         s->close_wanted = platform_socket_pending_error(s->sock, &pending) != 0 ||
                           pending != 0;
         s->connecting = false;
     }
-    rtun_flush_slot_locked(s);
+    return rtun_flush_slot_locked(s);
 }
 
 static void rtun_service_slot(size_t index, short events)
@@ -660,12 +673,13 @@ static void rtun_service_slot(size_t index, short events)
         rtun_try_reclaim(index);
         return;
     }
-    rtun_service_output_locked(s, events);
+    uint32_t written = rtun_service_output_locked(s, events);
     bool hung_up = s->local_hangup;
     bool read_ready = (events & (POLLIN | POLLHUP)) &&
                       !s->connecting && !s->close_wanted && !s->remote_closed;
     uint32_t handle = s->handle;
     rtun_unlock();
+    mesh_relay_grant(handle, written);
     /* A graceful hangup can still have unread bytes. Once observed, the
      * descriptor is omitted while relay credit is exhausted so persistent
      * POLLHUP cannot spin the worker. The credit callback rearms the read. */
@@ -800,6 +814,7 @@ static const struct mesh_relay_hooks k_rtun_hooks = {
     .on_deliver = rtun_on_deliver,
     .on_data = rtun_on_data,
     .on_tx_ready = rtun_on_tx_ready,
+    .defer_rx_credit = true,
     .on_close = rtun_on_close,
 };
 
