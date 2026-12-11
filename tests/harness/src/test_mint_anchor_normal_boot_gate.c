@@ -93,6 +93,63 @@ static int manbg_clean_allowed(void)
     return failures;
 }
 
+static int manbg_validation_statuses(const char *encoding)
+{
+    static const struct {
+        const char *table;
+        const char *ok;
+        const char *status;
+        bool allowed;
+    } cases[] = {
+        {"script_validate_log", "1", "'verified'", true},
+        {"script_validate_log", "1", "'Verified'", false},
+        {"script_validate_log", "1", "'verified '", false},
+        {"script_validate_log", "1", "'verified'||char(0)||'extra'", false},
+        {"script_validate_log", "1", "CAST('verified' AS BLOB)", false},
+        {"script_validate_log", "1", "NULL", false},
+        {"script_validate_log", "1", "42", false},
+        {"script_validate_log", "1", "42.5", false},
+        {"script_validate_log", "0", "'checkpoint_fold'", true},
+        {"script_validate_log", "NULL", "'checkpoint_fold'", true},
+        {"script_validate_log", "1", "'anchor'", false},
+        {"proof_validate_log", "1", "'anchor'", false},
+        {"utxo_apply_log", "1", "'anchor'", true},
+        {"utxo_apply_log", "1", "'Anchor'", false},
+        {"utxo_apply_log", "1", "CAST('anchor' AS BLOB)", false},
+        {"utxo_apply_log", "1", "'checkpoint_fold'", false},
+    };
+    sqlite3 *db = NULL;
+    char sql[512], reason[256];
+    int failures = 0;
+    snprintf(sql, sizeof(sql), "PRAGMA encoding='%s';"
+             "CREATE TABLE progress_meta(key TEXT PRIMARY KEY,value BLOB NOT NULL);", encoding);
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK ||
+        sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return manbg_expect("validation status fixture opens", false);
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        const char *table = cases[i].table;
+        snprintf(sql, sizeof(sql),
+                 "CREATE TABLE %s(ok INTEGER, status COLLATE NOCASE);"
+                 "INSERT INTO %s VALUES(%s,%s);", table, table,
+                 cases[i].ok, cases[i].status);
+        bool setup = sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+        snprintf(sql, sizeof(sql), "%s %s ok=%s status=%s", encoding, table,
+                 cases[i].ok, cases[i].status);
+        failures += manbg_expect(sql, setup &&
+            mint_anchor_normal_boot_allowed(db, reason, sizeof(reason)) == cases[i].allowed &&
+            (cases[i].allowed ? !reason[0] : strstr(reason, table) != NULL));
+        snprintf(sql, sizeof(sql), "DROP TABLE %s;", table);
+        if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) {
+            failures += manbg_expect("validation status fixture resets", false);
+            break;
+        }
+    }
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_mint_anchor_normal_boot_gate(void)
 {
     int failures = 0;
@@ -100,6 +157,8 @@ int test_mint_anchor_normal_boot_gate(void)
     printf("\n=== test_mint_anchor_normal_boot_gate ===\n");
     failures += manbg_marker_refused();
     failures += manbg_clean_allowed();
+    failures += manbg_validation_statuses("UTF-8");
+    failures += manbg_validation_statuses("UTF-16le");
     printf("=== test_mint_anchor_normal_boot_gate complete: %d failure(s) ===\n",
            failures);
     return failures;

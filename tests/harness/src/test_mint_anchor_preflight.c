@@ -679,7 +679,7 @@ static int map_preflight_typed_refusal(void)
  * autocheckpoint off (map_open_kernel(dir, false) sets wal_autocheckpoint=0)
  * and dies without closing, so -wal holds frames the main file lacks and a
  * stale -shm remains. */
-static bool map_crash_fixture(const char *dir, const char *marker_key)
+static bool map_crash_after_commit(const char *dir, const char *sql)
 {
     pid_t pid = fork();
     if (pid < 0)
@@ -687,11 +687,19 @@ static bool map_crash_fixture(const char *dir, const char *marker_key)
     if (pid == 0) {
         sqlite3 *db = map_open_kernel(dir, false);
         bool ok = db && sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", NULL, NULL, NULL) == SQLITE_OK &&
-                  map_put_marker(db, marker_key, "5a414d31");
+                  sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
         _exit(ok ? 0 : 1);
     }
     int status = 0;
     return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool map_crash_fixture(const char *dir, const char *marker_key)
+{
+    char sql[256];
+    int len = snprintf(sql, sizeof(sql),
+        "INSERT OR REPLACE INTO progress_meta(key,value) VALUES('%s',X'5a414d31');", marker_key);
+    return len > 0 && (size_t)len < sizeof(sql) && map_crash_after_commit(dir, sql);
 }
 
 /* The preflight must read the WAL in place: no private copy, the main file and
@@ -761,6 +769,34 @@ static void map_remove_shm(const char *dir)
     (void)unlink(shm);
 }
 
+static int test_normal_preflight_validation_evidence(void)
+{
+    int failures = 0;
+    char dir[256];
+    bool verdict = false;
+    test_fmt_tmpdir(dir, sizeof(dir), "mint_anchor_preflight", "validation_evidence");
+    mkdir_p("./test-tmp");
+    mkdir_p(dir);
+    sqlite3 *db = map_open_kernel(dir, true);
+    bool seeded = db && sqlite3_exec(db,
+        "CREATE TABLE proof_validate_log(ok INTEGER, status TEXT);"
+        "INSERT INTO proof_validate_log VALUES(1,'verified');",
+        NULL, NULL, NULL) == SQLITE_OK;
+    if (db) sqlite3_close(db);
+    MAP_CHECK("validation evidence: checkpointed verified row allowed without writes",
+              seeded && map_marked_preflight(dir, &verdict) && verdict);
+    MAP_CHECK("validation evidence: incompatible row committed only to WAL",
+              map_crash_after_commit(dir,
+                  "INSERT INTO proof_validate_log VALUES(1,CAST('verified' AS BLOB));"));
+    MAP_CHECK("validation evidence: dirty WAL row refused without main/WAL changes",
+              map_wal_read_in_place(dir, &verdict) && !verdict);
+    map_remove_shm(dir);
+    MAP_CHECK("validation evidence: same WAL row refused via copy without source changes",
+              map_copy_fallback(dir, &verdict) && !verdict);
+    map_cleanup_dir(dir);
+    return failures;
+}
+
 /* A WAL with frames but no -shm takes the copy path (the live open would
  * create a file in the datadir). Same verdicts as the in-place read. The
  * live-open-failure fallback is not forced here: an unreadable -shm is refused
@@ -806,6 +842,7 @@ int test_mint_anchor_preflight(void)
     failures += test_normal_preflight_marker_only_in_wal();
     failures += test_normal_preflight_crashed_wal_read_in_place();
     failures += test_normal_preflight_copy_fallbacks();
+    failures += test_normal_preflight_validation_evidence();
     failures += map_preflight_typed_refusal();
 #endif
 

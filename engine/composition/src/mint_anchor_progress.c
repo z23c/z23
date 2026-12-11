@@ -112,10 +112,13 @@ static bool table_has_non_full_success(sqlite3 *db, const char *table,
     *found = false;
     sqlite3_stmt *stmt = NULL;
     char sql[256];
+    /* BINARY compares all bytes of text, including embedded NULs. IS NOT
+     * also rejects NULL and non-text storage classes, so verified rows
+     * need only one comparison as the gate walks the validation log. */
     int n = snprintf(sql, sizeof(sql),
         "SELECT 1 FROM %s WHERE ok=1 AND "
-        "(typeof(status)!='text' OR (CAST(status AS BLOB)!=CAST('verified' AS BLOB) "
-        "AND (?=0 OR CAST(status AS BLOB)!=CAST('anchor' AS BLOB)))) "
+        "status COLLATE BINARY IS NOT 'verified' AND "
+        "(?=0 OR status COLLATE BINARY IS NOT 'anchor') "
         "LIMIT 1", table);
     if (n <= 0 || (size_t)n >= sizeof(sql))
         return false;
