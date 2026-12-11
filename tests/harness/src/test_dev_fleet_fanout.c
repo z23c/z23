@@ -470,6 +470,61 @@ _test_next:;
     return failures;
 }
 
+static int case_balance_after_augmentation(void)
+{
+    int failures = 0;
+    TEST("fanout: trade a costly displaced job for a shorter compatible job") {
+        struct fleet_fanout_machine pool[] = {
+            {.id = "wide", .os = "linux", .cpu_cores = 32, .spare_pct = 100,
+             .ram_free_mb = 8192, .disk_free_mb = 4096, .has_c23 = true,
+             .healthy = true, .max_concurrent_jobs = 2},
+            {.id = "small", .os = "linux", .cpu_cores = 4, .spare_pct = 100,
+             .ram_free_mb = 4096, .disk_free_mb = 512, .has_c23 = true,
+             .healthy = true, .max_concurrent_jobs = 1},
+            {.id = "win", .os = "windows", .cpu_cores = 16, .spare_pct = 100,
+             .ram_free_mb = 4096, .disk_free_mb = 4096, .has_c23 = true,
+             .healthy = true, .max_concurrent_jobs = 1},
+        };
+        const struct fleet_fanout_task tasks[] = {
+            {.name = "long", .weight_ms = 380000, .required_os = "linux",
+             .requires_c23 = true, .min_ram_mb = 4096},
+            {.name = "short", .weight_ms = 143000, .required_os = "linux",
+             .requires_c23 = true, .min_ram_mb = 1024},
+            {.name = "data", .weight_ms = 140000, .min_disk_free_mb = 1024,
+             .requires_c23 = true, .min_ram_mb = 1024},
+            {.name = "index", .weight_ms = 135000, .min_disk_free_mb = 1024,
+             .requires_c23 = true, .min_ram_mb = 4096},
+        };
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(pool, 3, tasks, 4, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 4);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        ASSERT_EQ(plan.assignments[0].machine_index, 0);
+        ASSERT_EQ(plan.assignments[1].machine_index, 1);
+        ASSERT_EQ(plan.assignments[2].machine_index, 2);
+        ASSERT_EQ(plan.assignments[3].machine_index, 0);
+        ASSERT_EQ(plan.predicted_makespan_ms, 1144000);
+        ASSERT_EQ(plan.assignments[3].predicted_finish_ms, 515000);
+
+        pool[0].queue_delay_ms = 300;
+        pool[0].missing_input_transfer_ms = 100;
+        pool[0].result_transfer_ms = 50;
+        ASSERT(fleet_fanout_plan_build(pool, 3, tasks, 4, 20, &plan));
+        ASSERT_EQ(plan.assignments[0].predicted_finish_ms, 380450);
+        ASSERT_EQ(plan.machine_load_ms[0], 515600);
+
+        /* Each job alone fits, but long and index cannot share this host. */
+        pool[0].ram_free_mb = 5120;
+        ASSERT(fleet_fanout_plan_build(pool, 3, tasks, 4, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 4);
+        ASSERT_EQ(plan.assignments[0].machine_index, 1);
+        ASSERT_EQ(plan.predicted_makespan_ms, 3040000);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int case_weights_tsv_parser(void)
 {
     int failures = 0;
@@ -1609,6 +1664,7 @@ int test_dev_fleet_fanout(void)
     failures += case_ram_retry();
     failures += case_constrained_task_first();
     failures += case_augmenting_path_assignment();
+    failures += case_balance_after_augmentation();
     failures += case_weights_tsv_parser();
     failures += case_portable_whole_jobs();
     failures += case_placement_requirements();

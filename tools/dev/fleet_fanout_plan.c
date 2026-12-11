@@ -392,6 +392,64 @@ static void fanout_rebuild_loads(const struct fleet_fanout_machine *machines,
     }
 }
 
+/* One task leaves and one arrives. Slot count, queue delay and transfer
+ * count stay fixed. Only the outgoing task's RAM becomes available. */
+static uint64_t fanout_replacement_load(const struct fleet_fanout_machine *m,
+                                        uint64_t load, uint64_t ram_left,
+                                        uint64_t ref_cap,
+                                        const struct fleet_fanout_task *leaving,
+                                        const struct fleet_fanout_task *arriving)
+{
+    if (fanout_task_compat_reason(m, arriving, ram_left + leaving->min_ram_mb))
+        return UINT64_MAX;
+    uint64_t cap = fanout_machine_cap(m);
+    return load - fanout_effective_ms(fanout_task_weight_ms(leaving), ref_cap, cap)
+                + fanout_effective_ms(fanout_task_weight_ms(arriving), ref_cap, cap);
+}
+
+/* Augmentation can move an expensive job onto a slow host. Try one exchange
+ * after placement, retaining every assigned task and its position in the
+ * dispatch order. Reducing the peak requires sending a lighter job there,
+ * so the other host's load cannot decrease. The second load is a lower
+ * bound, including when two hosts tie. First best pair wins ties. */
+static uint64_t fanout_balance_once(const struct fleet_fanout_machine *machines,
+                                    const struct fleet_fanout_task *tasks,
+                                    const uint64_t *ram_left, uint64_t ref_cap,
+                                    size_t peak, uint64_t second,
+                                    struct fleet_fanout_plan *plan)
+{
+    struct fleet_fanout_assignment *a = plan->assignments;
+    const uint64_t *loads = plan->machine_load_ms;
+    uint64_t best = loads[peak];
+    size_t from = SIZE_MAX, to = SIZE_MAX;
+    for (size_t i = 0; i < plan->assignment_count && best > second; i++) {
+        if (a[i].machine_index != peak) continue;
+        const struct fleet_fanout_task *leaving = &tasks[a[i].task_index];
+        for (size_t j = 0; j < plan->assignment_count; j++) {
+            size_t m = a[j].machine_index;
+            if (m == peak) continue;
+            const struct fleet_fanout_task *arriving = &tasks[a[j].task_index];
+            uint64_t x = fanout_replacement_load(&machines[peak], loads[peak],
+                ram_left[peak], ref_cap, leaving, arriving);
+            if (x >= best) continue;
+            uint64_t y = fanout_replacement_load(&machines[m], loads[m],
+                ram_left[m], ref_cap, arriving, leaving);
+            if (y >= best) continue;
+            best = x > y ? x : y;
+            if (best < second) best = second;
+            from = i;
+            to = j;
+            if (best == second) break;
+        }
+    }
+    if (from != SIZE_MAX) {
+        a[from].machine_index = a[to].machine_index;
+        a[to].machine_index = peak;
+        fanout_rebuild_loads(machines, tasks, ref_cap, plan);
+    }
+    return best;
+}
+
 static uint64_t fanout_assign_lpt(const struct fleet_fanout_machine *machines,
                                   size_t machine_count,
                                   const struct fleet_fanout_task *tasks,
@@ -425,11 +483,17 @@ static uint64_t fanout_assign_lpt(const struct fleet_fanout_machine *machines,
         a->machine_index = m;
         a->predicted_finish_ms = out->machine_load_ms[m];
     }
-    uint64_t makespan = 0;
-    for (size_t m = 0; m < machine_count; m++) {
-        if (out->machine_load_ms[m] > makespan) makespan = out->machine_load_ms[m];
+    size_t peak = 0;
+    uint64_t second = 0;
+    for (size_t m = 1; m < machine_count; m++) {
+        if (out->machine_load_ms[m] > out->machine_load_ms[peak]) {
+            second = out->machine_load_ms[peak];
+            peak = m;
+        } else if (out->machine_load_ms[m] > second) {
+            second = out->machine_load_ms[m];
+        }
     }
-    return makespan;
+    return fanout_balance_once(machines, tasks, ram_left, ref_cap, peak, second, out);
 }
 
 static bool fanout_local_is_as_fast(const struct fleet_fanout_machine *local,
