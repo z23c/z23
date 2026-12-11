@@ -12,6 +12,9 @@ struct lab_ctx {
     struct lab_source src;
     char root[LAB_ROOT_HEX + 1];
     char legacy_root[LAB_ROOT_HEX + 1];
+    /* Optional lab.check output. The caller supplies an empty value and
+     * owns the parsed cases document on return. Inline arrays stay borrowed. */
+    struct json_value *case_doc_out;
 };
 
 void lab_fail(struct zcl_command_reply *reply, const char *code,

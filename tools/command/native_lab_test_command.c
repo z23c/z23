@@ -762,6 +762,12 @@ void lab_test_context(const struct zcl_command_request *request,
                     lab_test_execute(ctx, &cs, &r, reply);
             }
         }
+        /* Preserve the document that supplied both the root and the run.
+         * The request itself owns a directly supplied array. */
+        if (ctx->case_doc_out && cs.arr == &cs.doc) {
+            *ctx->case_doc_out = cs.doc;
+            json_init(&cs.doc);
+        }
         if (own_ctx)
             lab_ctx_close(ctx);
     }

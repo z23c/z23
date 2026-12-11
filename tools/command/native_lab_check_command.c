@@ -605,28 +605,6 @@ static bool check_brief(struct json_value *d, const struct lab_check_first *f,
     return ok;
 }
 
-/* The failing case's own input, for the reply: a pointer borrowed from
- * `snapshot`, which the caller frees once the reply is built. The inner
- * leaf validated the cases; file-form cases are parsed again into the
- * snapshot, and an inline array is the request's own value. NULL when the
- * index is out of range, which the inner leaf's own run rules out. */
-static const struct json_value *check_case_input(const struct zcl_command_request *request,
-                                                 const struct lab_check_first *f,
-                                                 struct lab_case_snapshot *snapshot)
-{
-    struct zcl_command_reply scratch;
-    const struct json_value *input = NULL;
-    zcl_command_reply_init(&scratch, "zcl.lab_check.v1");
-    if (lab_cases_snapshot(request, snapshot, &scratch)) {
-        const struct json_value *arr = snapshot->parsed.type == JSON_ARR
-                                     ? &snapshot->parsed : snapshot->value;
-        if (arr && arr->type == JSON_ARR && f->index < arr->num_children)
-            input = json_at(arr, f->index);
-    }
-    zcl_command_reply_free(&scratch);
-    return input;
-}
-
 /* `body`: the receipt itself, byte for byte; or, from CHECK_STORED on, its
  * root for lab.show, which answers with the receipt as stored. */
 static bool check_body(struct json_value *d, const struct json_value *body,
@@ -744,13 +722,13 @@ void zcl_native_handle_lab_check(const struct zcl_command_request *request,
     const struct json_value *case_input = cases ? NULL : input;
     struct zcl_command_reply inner;
     struct lab_ctx ctx;
-    struct lab_case_snapshot snapshot;
+    struct json_value case_doc;
     struct lab_check_first first;
     struct json_value d;
     const char *file, *source;
     size_t need;
     bool ok, loaded = false;
-    memset(&snapshot, 0, sizeof(snapshot));
+    json_init(&case_doc);
     zcl_command_reply_init(&inner, "zcl.lab_check.v1");
     /* Given a caller-owned ctx, both inner leaves expect the source loaded,
      * as lab.promote loads it for lab.test. The shared validator names file
@@ -761,12 +739,14 @@ void zcl_native_handle_lab_check(const struct zcl_command_request *request,
         loaded = source ? lab_ctx_read_inline(&ctx, source, &inner)
                         : lab_ctx_read(&ctx, file, &inner);
     if (loaded) {
-        if (cases)
+        if (cases) {
+            ctx.case_doc_out = &case_doc;
             lab_test_context(request, &ctx, &inner, NULL);
-        else
+        } else
             lab_run_context(request, &ctx, &inner);
     }
     if (inner.status != ZCL_COMMAND_STATUS_PASSED) {
+        json_free(&case_doc);
         zcl_command_reply_free(reply);
         *reply = inner;
         if (loaded)
@@ -775,13 +755,14 @@ void zcl_native_handle_lab_check(const struct zcl_command_request *request,
     }
     const struct json_value *body = &inner.data;
     check_find(body, cases != NULL, ctx.src.base, &first);
+    /* A cases file may have changed while the program ran. Quote only the
+     * array lab.test used, including when it found a cached receipt. */
     if (cases && first.name)
-        case_input = check_case_input(request, &first, &snapshot);
+        case_input = json_at(cases->type == JSON_ARR ? cases : &case_doc, first.index);
     json_init(&d);
     need = check_compose(&d, body, &first, &ctx.src, case_input, input,
                          cases != NULL, request, &ok);
-    json_free(&snapshot.parsed);
-    free(snapshot.file_text);
+    json_free(&case_doc);
     lab_ctx_close(&ctx);
     zcl_command_reply_free(&inner);
     size_t allowance = check_allowance(request);

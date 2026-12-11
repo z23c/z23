@@ -3,7 +3,7 @@
  * one typed verdict and one fix; nothing is compiled or run twice. */
 #include "test/test_core.h"
 #include "test/test_package_fixture.h"
-#include "command/lab.h"
+#include "command/lab_priv.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "kernel/command_registry.h"
@@ -504,6 +504,7 @@ static int check_cases(void)
                                "\"expect_stdout\":\"5\\n\"},{\"name\":\"adds negative\","
                                "\"stdin\":\"-4 1\\n\",\"expect_stdout\":\"-3\\n\"}]}"));
             size_t compiles = lab_compile_count(), runs = lab_run_count();
+            size_t parses = lab_cases_test_parse_count();
             ASSERT(check_call("lab.check", &input, &envelope));
             struct check_want pass = {
                 .status = "pass", .kind = "test",
@@ -511,6 +512,7 @@ static int check_cases(void)
                 .passed = 2, .total = 2,
             };
             ASSERT(check_expect(&envelope, &input, &pass, NULL));
+            ASSERT_EQ(lab_cases_test_parse_count(), parses);
             ASSERT_EQ(lab_compile_count() - compiles, 1);
             ASSERT_EQ(lab_run_count() - runs, 2);
             json_free(&envelope);
@@ -520,6 +522,7 @@ static int check_cases(void)
                                "{\"cases\":\"tests/fixtures/lab/adder_cases.json\"}"));
             compiles = lab_compile_count();
             runs = lab_run_count();
+            parses = lab_cases_test_parse_count();
             ASSERT(check_call("lab.check", &input, &envelope));
             struct check_want failed = {
                 .status = "case_failed", .kind = "test",
@@ -528,6 +531,7 @@ static int check_cases(void)
                 .passed = 3, .total = 4,
             };
             ASSERT(check_expect(&envelope, &input, &failed, NULL));
+            ASSERT_EQ(lab_cases_test_parse_count() - parses, 1);
             ASSERT_EQ(lab_compile_count() - compiles, 1);
             ASSERT_EQ(lab_run_count() - runs, 4);
             const struct json_value *at =
@@ -537,6 +541,23 @@ static int check_cases(void)
             ASSERT(json_get(in, "args") && json_get(in, "args")->type == JSON_ARR &&
                    json_get(in, "args")->num_children == 0);
             check_show("case_failed", &envelope);
+            /* A cache hit still reads the cases for the root, exactly once.
+             * The brief must quote the same failing input as the fresh run. */
+            struct json_value again;
+            json_init(&again);
+            parses = lab_cases_test_parse_count();
+            ASSERT(check_call("lab.check", &input, &again));
+            ASSERT(check_expect(&again, &input, &failed, NULL));
+            ASSERT_EQ(lab_cases_test_parse_count() - parses, 1);
+            ASSERT_EQ(lab_compile_count() - compiles, 1);
+            ASSERT_EQ(lab_run_count() - runs, 4);
+            const struct json_value *fresh = json_get(&envelope, "data");
+            const struct json_value *cached = json_get(&again, "data");
+            ASSERT(check_flag(json_get(json_get(cached, "body"), "cache"), "hit"));
+            ASSERT_STR_EQ(check_str(fresh, "root"), check_str(cached, "root"));
+            ASSERT(check_json_equal(json_get(fresh, "verdict"), json_get(cached, "verdict")));
+            ASSERT(check_json_equal(json_get(fresh, "brief"), json_get(cached, "brief")));
+            json_free(&again);
             json_free(&envelope);
             /* a timed-out case outranks a diff; so does a crash */
             ASSERT(check_input(&input, "tests/fixtures/lab/spin.c", NULL,
@@ -552,7 +573,9 @@ static int check_cases(void)
             /* a crash outranks a diff; the crashing case takes args, echoed */
             ASSERT(check_input(&input, "tests/fixtures/lab/crash.c", NULL,
                                "{\"cases\":[{\"name\":\"boom\",\"args\":[\"one\",\"two\"]}]}"));
+            parses = lab_cases_test_parse_count();
             ASSERT(check_call("lab.check", &input, &envelope));
+            ASSERT_EQ(lab_cases_test_parse_count(), parses);
             struct check_want crash = {
                 .status = "crash", .kind = "test", .case_name = "boom", .passed = 0, .total = 1,
                 .fix = "Fix case \"boom\" (index 0): it was killed by signal 11 (SIGSEGV).",
@@ -1314,6 +1337,7 @@ static int check_registry(void)
         static const struct { const char *extra, *code, *text; } refusals[] = {
             { "{\"file\":\"tests/fixtures/lab/hello.c\",\"zzz\":1}", NULL, "unknown input key 'zzz'" },
             { "{\"file\":\"tests/fixtures/lab/hello.c\",\"cases\":[]}", "LAB_BAD_CASES", NULL },
+            { "{\"file\":\"tests/fixtures/lab/hello.c\",\"cases\":\"[{\"}", "LAB_BAD_CASES", NULL },
             { "{\"cases\":[{\"name\":\"c\"}]}", "LAB_BAD_INPUT", NULL },
             { "{\"file\":\"tests/fixtures/lab/hello.c\",\"source\":\"int main(void){return 0;}\"}",
               "LAB_BAD_INPUT", NULL },
