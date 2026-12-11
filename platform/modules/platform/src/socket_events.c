@@ -107,7 +107,7 @@ static bool init_poll(zcl_socket_events *events)
     for (size_t i = 0; i < 2; ++i) {
         platform_socket_t sock = events->wake_pair[i];
 #ifdef _WIN32
-        if (!platform_socket_set_no_delay(sock, true))
+        if (platform_socket_set_no_delay(sock, true) != 0)
             return false;
 #else
         if (fcntl(sock, F_SETFD, FD_CLOEXEC) != 0)
@@ -182,11 +182,9 @@ zcl_socket_event_capabilities zcl_socket_events_probe(const zcl_socket_events *e
         close((int)ring);
     }
 #elif defined(_WIN32)
-    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-    if (port) {
-        caps.iocp_available = true;
-        CloseHandle(port);
-    }
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    if (port)
+        caps.iocp_available = CloseHandle(port) != 0;
 #endif
     return caps;
 }
@@ -384,12 +382,43 @@ static size_t prepare_pollfds(zcl_socket_events *events)
     return active;
 }
 
+#ifdef _WIN32
+static int poll_once(platform_socket_pollfd *fds, size_t active, int timeout)
+{
+    int n = platform_socket_poll(fds, active, timeout);
+    if (n >= 0 && (fds[0].revents & POLLNVAL)) {
+        WSASetLastError(WSAENOTSOCK);
+        return -1;
+    }
+    if (n != 0)
+        return n;
+    for (size_t i = 1; i < active; ++i)
+        if (fds[i].revents & POLLNVAL)
+            return 1; /* The caller only needs to know whether to scan revents. */
+    return 0;
+}
+
+static int poll_descriptors(platform_socket_pollfd *fds, size_t active, int timeout)
+{
+    if (timeout && active > 1) {
+        /* WSAPoll sets POLLNVAL but excludes those entries from its return
+         * count and may block on the remaining valid sockets. */
+        int n = poll_once(fds, active, 0);
+        if (n != 0)
+            return n;
+    }
+    return poll_once(fds, active, timeout);
+}
+#else
+#define poll_descriptors platform_socket_poll
+#endif
+
 static int wait_poll(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout, bool *woke, int *error)
 {
     size_t active = prepare_pollfds(events);
     platform_socket_pollfd *fds = events->pollfds;
-    int n = platform_socket_poll(fds, active, timeout);
+    int n = poll_descriptors(fds, active, timeout);
     if (n < 0)
         *error = platform_socket_last_error();
     if (n <= 0)
