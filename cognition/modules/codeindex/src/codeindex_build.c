@@ -121,19 +121,7 @@ static bool collect_child_path(char *out, size_t cap,
     return true;
 }
 
-static bool collect_child_stat(const char *root, const char *child,
-                               struct stat *st)
-{
-    char cfull[CI_PATH_MAX];
-    int cn = snprintf(cfull, sizeof(cfull), "%s/%s", root, child);
-    if (cn <= 0 || (size_t)cn >= sizeof(cfull))
-        return false;
-    if (lstat(cfull, st) != 0)
-        return false;
-    return true;
-}
-
-static bool collect_entry(const char *root, const char *reldir,
+static bool collect_entry(const char *root, const char *reldir, int parent,
                           const char *name, struct strvec *vec)
 {
     if (name[0] == '.')
@@ -142,7 +130,8 @@ static bool collect_entry(const char *root, const char *reldir,
     if (!collect_child_path(child, sizeof(child), reldir, name))
         return false;
     struct stat st;
-    if (!collect_child_stat(root, child, &st))
+    if (strlen(root) + 1 + strlen(child) >= CI_PATH_MAX ||
+        fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0)
         return false;
     if (S_ISDIR(st.st_mode)) {
         if (prune_dir(name))
@@ -168,8 +157,12 @@ static bool collect_dir(const char *root, const char *reldir,
     if (!d) return errno == ENOENT;
     bool ok = true;
     struct dirent *e;
-    while (ok && (e = readdir(d)) != NULL)
-        ok = collect_entry(root, reldir, e->d_name, vec);
+    while (ok) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) { ok = errno == 0; break; }
+        ok = collect_entry(root, reldir, dirfd(d), e->d_name, vec);
+    }
     int saved = errno;
     if (closedir(d) != 0 && ok) {
         ok = false;
@@ -192,9 +185,24 @@ static void source_pass_progress(size_t completed, size_t total,
     *reported_ms = now;
 }
 
+static size_t source_unique_count(const struct strvec *vec)
+{
+    size_t total = vec->n;
+    for (size_t i = 1; i < vec->n; i++)
+        if (strcmp(vec->v[i], vec->v[i - 1]) == 0) total--;
+    return total;
+}
+
 bool ci_enumerate_sources(const char *root, ci_enum_cb cb, void *user)
 {
-    if (!root || !cb) LOG_FAIL("codeindex", "null arg to enumerate");
+    return ci_enumerate_source_slice(root, cb, user, 0, 1);
+}
+
+bool ci_enumerate_source_slice(const char *root, ci_enum_cb cb, void *user,
+                               size_t first, size_t stride)
+{
+    if (!root || !cb || first >= stride)
+        LOG_FAIL("codeindex", "invalid source slice");
 
     int64_t started_ms = platform_time_monotonic_ms();
     int64_t reported_ms = started_ms;
@@ -205,14 +213,12 @@ bool ci_enumerate_sources(const char *root, ci_enum_cb cb, void *user)
 #include "codeindex/source_roots.def"
 #undef SOURCE_ROOT
     };
-    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++)
+    for (size_t i = first; i < sizeof(roots) / sizeof(roots[0]); i += stride)
         if (!collect_dir(root, roots[i], &vec)) goto collect_failed;
 
     if (vec.n > 1) qsort(vec.v, vec.n, sizeof(vec.v[0]), sv_cmp);
 
-    size_t total = vec.n, completed = 0;
-    for (size_t i = 1; i < vec.n; i++)
-        if (strcmp(vec.v[i], vec.v[i - 1]) == 0) total--;
+    size_t total = source_unique_count(&vec), completed = 0;
     bool ok = true;
     for (size_t i = 0; i < vec.n && ok; i++) {
         /* de-dup exact repeats (a dir listed twice can't happen here, but be safe) */

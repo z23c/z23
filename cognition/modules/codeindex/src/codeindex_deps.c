@@ -1268,21 +1268,28 @@ bool ci_deps_scan_roots(const char *root, ci_dep_cb cb, void *user,
     return deps_scan_exact(root, cb, user, exact_out, stat_out);
 }
 
-static bool depfile_graph_note(const char *root, const char *relpath,
-                                size_t *count, int64_t *newest)
+bool ci_dep_snapshot(const char *root, const char *relpath,
+                     struct platform_positioned_file_snapshot *snapshot)
 {
     char full[CI_PATH_MAX];
     int fn = snprintf(full, sizeof(full), "%s/%s", root, relpath);
     struct platform_positioned_file file;
-    struct platform_positioned_file_snapshot snapshot;
     platform_positioned_file_init(&file);
     if (fn <= 0 || (size_t)fn >= sizeof(full) ||
         !platform_positioned_file_open(&file, full) ||
-        !platform_positioned_file_snapshot(&file, &snapshot)) {
+        !platform_positioned_file_snapshot(&file, snapshot)) {
         platform_positioned_file_close(&file);
         return false;
     }
     platform_positioned_file_close(&file);
+    return true;
+}
+
+static bool depfile_graph_note(const char *root, const char *relpath,
+                                size_t *count, int64_t *newest)
+{
+    struct platform_positioned_file_snapshot snapshot;
+    if (!ci_dep_snapshot(root, relpath, &snapshot)) return false;
     (*count)++;
     if (snapshot.modified_seconds > INT64_MAX / INT64_C(1000000000) ||
         snapshot.modified_seconds < INT64_MIN / INT64_C(1000000000)) {
@@ -1343,20 +1350,23 @@ bool codeindex_depfile_graph(const char *root, size_t *out_count,
 static bool dep_paths_stat_hash(const char *root, const struct dep_paths *paths,
                                 struct sha3_256_ctx *sha)
 {
-    for (size_t i = 0; i < paths->count; i++) {
-        char full[CI_PATH_MAX];
-        int fn = snprintf(full, sizeof(full), "%s/%s", root, paths->items[i]);
-        struct platform_positioned_file file;
-        struct platform_positioned_file_snapshot snapshot;
-        platform_positioned_file_init(&file);
-        if (fn <= 0 || (size_t)fn >= sizeof(full) ||
-            !platform_positioned_file_open(&file, full) ||
-            !platform_positioned_file_snapshot(&file, &snapshot)) {
-            platform_positioned_file_close(&file);
-            LOG_FAIL("codeindex", "inspect depfile metadata failed: %s",
-                     strerror(errno ? errno : EIO));
+#if !defined(_WIN32)
+    if (paths->count >= CI_STAT_PAR_MIN && paths->count <= CI_DEPS_KEY_MAX) {
+        struct platform_positioned_file_snapshot *rows =
+            zcl_calloc(paths->count, sizeof(*rows), "ci_dep_snapshots");
+        if (rows) {
+            bool ok = ci_dep_snapshots(root, paths->items, paths->count, rows);
+            for (size_t i = 0; ok && i < paths->count; ++i)
+                dep_stat_root_add(sha, paths->items[i], &rows[i]);
+            free(rows);
+            return ok;
         }
-        platform_positioned_file_close(&file);
+    }
+#endif
+    for (size_t i = 0; i < paths->count; i++) {
+        struct platform_positioned_file_snapshot snapshot;
+        if (!ci_dep_snapshot(root, paths->items[i], &snapshot))
+            return false;
         dep_stat_root_add(sha, paths->items[i], &snapshot);
     }
     return true;

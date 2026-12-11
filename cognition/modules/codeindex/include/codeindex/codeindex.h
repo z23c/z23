@@ -180,6 +180,10 @@ struct codeindex_stale_refusal {
  * itself inspects a checkout it has not rebuilt yet. */
 struct codeindex *codeindex_open_readonly(const char *root, bool *stale_out);
 
+/* Read-only generation for queries that also consume include edges. Checks
+ * all active depfiles as well as source freshness, without rebuilding. */
+struct codeindex *codeindex_open_readonly_full(const char *root, bool *stale_out);
+
 /* The owner marker at <root>/.codeindex/owner.v1. claim() is the resident's
  * heartbeat write and release() is its retirement; read() reports a claim
  * without judging its age, and is_live() applies the expiry above. Only the

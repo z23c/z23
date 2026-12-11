@@ -1307,7 +1307,7 @@ static bool pk_enclosing_symbol(struct pk_run *run, const struct ci_ref *ref,
                                 struct ci_symbol *out)
 {
     static struct ci_symbol hits[8];
-    int nh = codeindex_find(run->ctx.ci, ref->enclosing, hits, 8);
+    int nh = codeindex_find_exact(run->ctx.ci, ref->enclosing, hits, 8);
     for (int i = 0; i < nh; i++) {
         if (strcmp(hits[i].name, ref->enclosing) == 0 &&
             strcmp(hits[i].def_path, ref->ref_file) == 0 &&
@@ -1887,7 +1887,7 @@ static bool pk_open(const struct zcl_command_request *request,
 {
     bool stale = true;
     run->ctx.root = zcl_native_source_root(request);
-    run->ctx.ci = codeindex_open_readonly(run->ctx.root, &stale);
+    run->ctx.ci = codeindex_open_readonly_full(run->ctx.root, &stale);
     if (!run->ctx.ci) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_ABSENT",
@@ -1902,7 +1902,8 @@ static bool pk_open(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "CODEINDEX_STALE",
                                "open", true, false,
-                               "the source index is stale; run code.map, then retry; "
+                               "the index is stale; run code.map for sources or code.room "
+                               "with a file path for changed depfiles, then retry; "
                                "if an index owner is active, wait for its refresh",
                                "source_root_sha3");
         (void)zcl_command_reply_add_next(reply, "code.map", "{}",

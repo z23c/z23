@@ -542,7 +542,7 @@ static bool fw_capture_files(const char *key, const struct codeindex *ci,
  * and its files are stat'ed relative to it. The ~10k stats are the hit's
  * dominant cost, so a large inventory is split across a few threads; any
  * mismatch, missing file or error in any slice fails the whole check. */
-enum { FW_DEP_THREADS = 4, FW_DEP_PAR_MIN = 2048 };
+
 
 struct fw_dep_job {
     int rootfd;
@@ -593,7 +593,7 @@ static size_t fw_dep_par_min(void)
     size_t n = atomic_load_explicit(&g_fw_dep_par_min, memory_order_relaxed);
     if (n) return n;
 #endif
-    return FW_DEP_PAR_MIN;
+    return CI_STAT_PAR_MIN;
 }
 
 static bool fw_stat_thread_start(pthread_t *tid, void *(*run)(void *), void *job)
@@ -602,16 +602,21 @@ static bool fw_stat_thread_start(pthread_t *tid, void *(*run)(void *), void *job
     if (atomic_load_explicit(&g_fw_dep_thread_fail, memory_order_relaxed))
         return false;
 #endif
-    /* raw-pthread-ok: short-burst worker, joined by fw_stat_ranges */
+    /* raw-pthread-ok: short-burst worker, joined by ci_stat_ranges */
     return pthread_create(tid, NULL, run, job) == 0;
 }
 
 /* Source leaves and depfiles share the bounded slicing/fallback machinery.
  * Every range runs exactly once, including when a worker cannot start. */
-static void fw_stat_ranges(void *(*run)(void *), void **jobs, size_t slices)
+void ci_stat_ranges(void *(*run)(void *), void **jobs, size_t slices)
 {
-    pthread_t tid[FW_DEP_THREADS];
-    bool started[FW_DEP_THREADS] = {false};
+    if (slices == 0) return;
+    if (slices > CI_STAT_THREADS) {
+        for (size_t i = 0; i < slices; ++i) run(jobs[i]);
+        return;
+    }
+    pthread_t tid[CI_STAT_THREADS];
+    bool started[CI_STAT_THREADS] = {false};
     for (size_t t = 1; t < slices; t++)
         started[t] = fw_stat_thread_start(&tid[t], run, jobs[t]);
     run(jobs[0]);
@@ -647,15 +652,15 @@ static bool fw_files_current(const char *root, const struct merkle_snapshot *f)
     int rootfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (rootfd < 0) return false;
     atomic_bool bad = false;
-    size_t slices = f->nleaves >= fw_dep_par_min() ? FW_DEP_THREADS : 1;
-    struct fw_file_job jobs[FW_DEP_THREADS];
-    void *ranges[FW_DEP_THREADS];
+    size_t slices = f->nleaves >= fw_dep_par_min() ? CI_STAT_THREADS : 1;
+    struct fw_file_job jobs[CI_STAT_THREADS];
+    void *ranges[CI_STAT_THREADS];
     for (size_t t = 0; t < slices; t++) {
         jobs[t] = (struct fw_file_job){rootfd, root, f, f->nleaves * t / slices,
             f->nleaves * (t + 1) / slices, &bad, false};
         ranges[t] = &jobs[t];
     }
-    fw_stat_ranges(fw_file_range, ranges, slices);
+    ci_stat_ranges(fw_file_range, ranges, slices);
     bool ok = true;
     for (size_t t = 0; t < slices; t++) ok = ok && jobs[t].ok;
     close(rootfd);
@@ -667,15 +672,15 @@ static bool fw_deps_current(const char *root, const struct ci_deps_keys *d)
     int rootfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (rootfd < 0) return false;
     atomic_bool bad = false;
-    size_t slices = d->count >= fw_dep_par_min() ? FW_DEP_THREADS : 1;
-    struct fw_dep_job jobs[FW_DEP_THREADS];
-    void *ranges[FW_DEP_THREADS];
+    size_t slices = d->count >= fw_dep_par_min() ? CI_STAT_THREADS : 1;
+    struct fw_dep_job jobs[CI_STAT_THREADS];
+    void *ranges[CI_STAT_THREADS];
     for (size_t t = 0; t < slices; t++) {
         jobs[t] = (struct fw_dep_job){rootfd, d, d->count * t / slices,
                                       d->count * (t + 1) / slices, &bad, false};
         ranges[t] = &jobs[t];
     }
-    fw_stat_ranges(fw_dep_range, ranges, slices);
+    ci_stat_ranges(fw_dep_range, ranges, slices);
     bool ok = true;
     for (size_t t = 0; t < slices; t++) ok = ok && jobs[t].ok;
     close(rootfd);

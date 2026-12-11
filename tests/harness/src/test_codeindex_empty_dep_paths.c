@@ -50,6 +50,7 @@ static void empty_dep_sort(void *base, size_t count, size_t width,
 #define ci_deps_scan empty_dep_scan
 #define ci_deps_scan_roots empty_dep_scan_roots
 #define codeindex_depfile_graph empty_dep_graph
+#define ci_dep_snapshot empty_dep_snapshot
 #define ci_deps_stat_root_sha3 empty_dep_stat_root
 #define ci_deps_stat_keys empty_dep_stat_keys
 #define ci_deps_stat_keys_watched empty_dep_stat_keys_watched
@@ -62,6 +63,7 @@ static void empty_dep_sort(void *base, size_t count, size_t width,
 #undef stat
 #undef qsort
 #undef ci_deps_stat_root_sha3
+#undef ci_dep_snapshot
 #undef ci_deps_stat_keys
 #undef ci_deps_stat_keys_watched
 #undef ci_deps_keys_free

@@ -1008,7 +1008,7 @@ static const char *include_narrow_refusal(const struct codeindex *ci)
         return "include_meta_unreadable";
     if (!found || len != 1)
         return "include_meta_missing";
-    return bit[0] == '1' ? "" : NULL;
+    return bit[0] == '0' ? NULL : "";
 }
 
 static bool include_narrow_refused(const struct codeindex *ci)
@@ -1122,7 +1122,7 @@ int codeindex_reverse_includes(struct codeindex *ci, const char *path,
         cap > CI_IMPACT_CLOSURE_MAX_FILES || !dim)
         LOG_ERR("codeindex", "bad args to codeindex_reverse_includes");
 
-    int64_t edges = ci_store_include_edge_count(ci->store);
+    int edges = ci_store_has_includes(ci->store);
     bool narrow_refused = include_query_narrow_refused(ci, path);
     if (edges < 0)
         LOG_ERR("codeindex", "include edge count failed");

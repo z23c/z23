@@ -131,17 +131,23 @@ struct codeindex *codeindex_open_source_view(const char *root)
 struct codeindex *codeindex_open_readonly(const char *root, bool *stale_out)
 {
     if (stale_out) *stale_out = true;
-    struct codeindex *ci = codeindex_alloc(root);
+    struct codeindex *ci = codeindex_open_existing(root);
     if (!ci) return NULL;
-    ci->store = ci_store_open(root);
-    if (!ci->store) {
-        codeindex_close(ci);
-        return NULL;
-    }
     bool stale = true;
     if (!ci_codeindex_source_view_is_stale(ci, &stale))
         stale = true;
     if (stale_out) *stale_out = stale;
+    return ci;
+}
+
+struct codeindex *codeindex_open_readonly_full(const char *root, bool *stale_out)
+{
+    if (stale_out) *stale_out = true;
+    struct codeindex *ci = codeindex_open_existing(root);
+    if (!ci) return NULL;
+    ci->one_shot = true;
+    bool stale = true;
+    if (codeindex_is_stale(ci, &stale) && stale_out) *stale_out = stale;
     return ci;
 }
 

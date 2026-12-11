@@ -8,6 +8,46 @@
 #include "util/log_macros.h"
 
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include "platform/positioned_file.h"
+
+struct dep_range {
+    const char *root;
+    char *const *paths;
+    struct platform_positioned_file_snapshot *out;
+    size_t begin, end;
+    bool ok;
+};
+
+static void *observe_range(void *arg)
+{
+    struct dep_range *job = arg;
+    for (size_t i = job->begin; i < job->end; ++i)
+        if (!ci_dep_snapshot(job->root, job->paths[i], &job->out[i]))
+            return NULL;
+    job->ok = true;
+    return NULL;
+}
+
+/* Keep the original sorted positions. The caller folds them into one SHA3
+ * stream only after every open and snapshot has succeeded. */
+bool ci_dep_snapshots(const char *root, char *const *paths, size_t count,
+                      struct platform_positioned_file_snapshot *out)
+{
+    struct dep_range jobs[CI_STAT_THREADS];
+    void *ranges[CI_STAT_THREADS];
+    for (size_t i = 0; i < CI_STAT_THREADS; ++i) {
+        jobs[i] = (struct dep_range){root, paths, out, count * i / CI_STAT_THREADS,
+                                     count * (i + 1) / CI_STAT_THREADS, false};
+        ranges[i] = &jobs[i];
+    }
+    ci_stat_ranges(observe_range, ranges, CI_STAT_THREADS);
+    for (size_t i = 0; i < CI_STAT_THREADS; ++i)
+        if (!jobs[i].ok) return false;
+    return true;
+}
+#endif
 
 static bool freshness_profile_metadata_matches(
     const struct ci_merkle_node *source, const uint8_t cur_dep_stats[32],
@@ -105,32 +145,61 @@ static bool source_view_metadata_matches(struct ci_store *s,
                   sizeof(CI_SCHEMA_VERSION) - 1) == 0;
 }
 
+struct dep_observation {
+    const char *root;
+    uint8_t digest[32];
+    bool ok;
+};
+
+static void *observe_deps(void *arg)
+{
+    struct dep_observation *deps = arg;
+    deps->ok = ci_deps_stat_root_sha3(deps->root, deps->digest);
+    return NULL;
+}
+
+static bool dep_metadata_matches(const uint8_t live[32], const uint8_t stored[32],
+                                 bool found, size_t len)
+{
+    return found && len == 32 && memcmp(live, stored, 32) == 0;
+}
+
 static bool ci_is_stale_uncached(struct codeindex *ci, bool *stale)
 {
     if (stale) *stale = true;
     if (!ci || !ci->store) LOG_FAIL("codeindex", "null arg to is_stale");
     bool have_snapshot = false, unchanged = false;
     uint8_t source_root[32];
-    if (!ci_merkle_snapshot_inventory_current(ci->root, &have_snapshot,
-                                              &unchanged, source_root))
-        return false;
+    struct dep_observation deps = {.root = ci->root};
+    bool started = false;
+#if !defined(_WIN32)
+    pthread_t worker;
+    /* raw-pthread-ok: one independent metadata scan, joined before any return */
+    started = ci->one_shot && pthread_create(&worker, NULL, observe_deps, &deps) == 0;
+#endif
+    bool scanned = ci_merkle_snapshot_inventory_current(ci->root, &have_snapshot,
+                                                         &unchanged, source_root);
+#if !defined(_WIN32)
+    if (started) pthread_join(worker, NULL);
+#endif
+    if (!scanned) return false;
     if (!have_snapshot || !unchanged)
         return store_is_stale_profile(ci, true, stale);
 
     /* Settled source keys reuse the sealed root; include edges still require
      * their complete active depfile metadata observation. */
-    uint8_t current_deps[32], stored_deps[32];
+    uint8_t stored_deps[32];
     size_t len = 0;
     bool found = false;
-    if (!ci_deps_stat_root_sha3(ci->root, current_deps) ||
+    if (!started) observe_deps(&deps);
+    if (!deps.ok ||
         !ci_store_meta_get(ci->store, "dep_stat_root_sha3", stored_deps,
                            sizeof(stored_deps), &len, &found))
         LOG_FAIL("codeindex", "read full-view depfile freshness");
     bool current = source_view_metadata_matches(ci->store, source_root) &&
-        found && len == sizeof(stored_deps) &&
-        memcmp(current_deps, stored_deps, sizeof(stored_deps)) == 0;
+        dep_metadata_matches(deps.digest, stored_deps, found, len);
     memcpy(ci->fresh_merkle, source_root, 32);
-    memcpy(ci->fresh_dep, current_deps, 32);
+    memcpy(ci->fresh_dep, deps.digest, 32);
     ci_merkle_free(ci->pending_merkle);
     ci->pending_merkle = NULL;
     ci->pending_merkle_snapshot_used = false;

@@ -33,16 +33,17 @@ enum codeindex_exact_status ci_store_find_symbols_exact_checked(
     if (!s || !name || !out || cap <= 0 || !count)
         return CODEINDEX_EXACT_ERROR;
     pthread_mutex_lock(&s->lock);
-    sqlite3_stmt *stmt = NULL;
+    sqlite3_stmt **slot = &s->exact_checked_stmt;
     enum codeindex_exact_status status = CODEINDEX_EXACT_ERROR;
     int n = 0;
-    if (sqlite3_prepare_v2(s->db,
+    if ((*slot || sqlite3_prepare_v2(s->db,
         "SELECT " CI_SYM_COLS " FROM symbols WHERE name=?"
         " ORDER BY (def_path='') ASC, def_path ASC, def_line ASC",
-        -1, &stmt, NULL) == SQLITE_OK &&
-        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT) == SQLITE_OK)
-        status = ci_exact_checked_rows(stmt, out, cap, &n);
-    if (sqlite3_finalize(stmt) != SQLITE_OK) status = CODEINDEX_EXACT_ERROR;
+        -1, slot, NULL) == SQLITE_OK) &&
+        sqlite3_bind_text(*slot, 1, name, -1, SQLITE_TRANSIENT) == SQLITE_OK)
+        status = ci_exact_checked_rows(*slot, out, cap, &n);
+    if (*slot && ci_store_read_finish(slot, status != CODEINDEX_EXACT_ERROR) != SQLITE_OK)
+        status = CODEINDEX_EXACT_ERROR;
     pthread_mutex_unlock(&s->lock);
     if (status == CODEINDEX_EXACT_COMPLETE) *count = n;
     return status;

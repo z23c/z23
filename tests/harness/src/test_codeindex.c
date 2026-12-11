@@ -4685,6 +4685,44 @@ static int ci_reverse_public_faults(struct codeindex *ci, const char *path)
     }
     return failures;
 }
+static bool ci_reverse_ordered(char rows[4][256])
+{
+    return !strcmp(rows[0], "d.c") && !strcmp(rows[1], "e.c") && !strcmp(rows[2], "f.c");
+}
+
+static int ci_reverse_bounds(struct codeindex *ci, const char *path)
+{
+    int failures = 0;
+    char all[4][256], out[4][256];
+    enum codeindex_include_dim dim;
+    int n = codeindex_reverse_includes(ci, path, all, 4, &dim);
+    CI_CHECK("unbounded control has all three ordered readers",
+             n == 3 && dim == CODEINDEX_INCLUDE_DIM_COMPLETE &&
+             ci_reverse_ordered(all));
+    if (n != 3) return failures;
+    for (int cap = 1; cap <= n; ++cap) {
+        int got = codeindex_reverse_includes(ci, path, out, cap, &dim);
+        bool same = got == cap;
+        for (int i = 0; same && i < cap; ++i) same = !strcmp(out[i], all[i]);
+        CI_CHECK("bounded readers preserve prefix and distinguish exact fit",
+                 same && dim == (cap < n ? CODEINDEX_INCLUDE_DIM_TRUNCATED :
+                                           CODEINDEX_INCLUDE_DIM_COMPLETE));
+    }
+    CI_CHECK("unsafe evidence refuses completeness even with spare capacity",
+             ci_store_meta_set(ci->store, "include_narrow_unsafe", "1", 1) &&
+             codeindex_reverse_includes(ci, path, out, 4, &dim) == n &&
+             dim == CODEINDEX_INCLUDE_DIM_TRUNCATED);
+    CI_CHECK("unknown safety byte refuses completeness",
+             ci_store_meta_set(ci->store, "include_narrow_unsafe", "?", 1) &&
+             codeindex_reverse_includes(ci, path, out, 4, &dim) == n &&
+             dim == CODEINDEX_INCLUDE_DIM_TRUNCATED);
+    CI_CHECK("safety recovery restores exact fit",
+             ci_store_meta_set(ci->store, "include_narrow_unsafe", "0", 1) &&
+             codeindex_reverse_includes(ci, path, out, n, &dim) == n &&
+             dim == CODEINDEX_INCLUDE_DIM_COMPLETE);
+    return failures;
+}
+
 static int ci_reverse_public(struct ci_store *s)
 {
     int failures = 0; const char *path = "reverse-ci-header.h";
@@ -4699,7 +4737,10 @@ static int ci_reverse_public(struct ci_store *s)
     dim = CODEINDEX_INCLUDE_DIM_UNAVAILABLE;
     control = codeindex_reverse_includes(&ci, path, out, 2, &dim);
     CI_CHECK("reverse public cap probe reports truncation", added && control == 2 && dim == CODEINDEX_INCLUDE_DIM_TRUNCATED);
-    if (setup && added) failures += ci_reverse_public_faults(&ci, path);
+    if (setup && added) {
+        failures += ci_reverse_bounds(&ci, path);
+        failures += ci_reverse_public_faults(&ci, path);
+    }
     (void)unlink(FIX "/reverse-ci-header.h");
     return failures;
 }
@@ -4851,6 +4892,96 @@ static int ci_reverse_tests(void)
     return failures;
 }
 
+static bool ci_packet_verdict(const char *root, bool expected)
+{
+    bool stale = !expected;
+    struct codeindex *ci = codeindex_open_readonly_full(root, &stale);
+    bool ok = ci && stale == expected;
+    codeindex_close(ci);
+    return ok;
+}
+
+static bool ci_packet_refresh(const char *root)
+{
+    struct codeindex *ci = codeindex_open_one_shot(root);
+    if (!ci) return false;
+    codeindex_close(ci);
+    return ci_packet_verdict(root, false);
+}
+
+#define CI_PACKET_FIX "test-tmp/ci_full_read"
+static int ci_packet_source_changes(void)
+{
+    int failures = 0;
+    const char *root = CI_PACKET_FIX;
+    (void)test_rm_rf_recursive(root);
+    /* Exercise every inventory slice and the large-tree path. */
+    const char *dirs[] = {"platform", "engine", "tools", "tests"};
+    bool seeded = true;
+    for (int i = 0; seeded && i < 2048; ++i) {
+        char path[80];
+        snprintf(path, sizeof(path), "%s/r%d.def", dirs[i % 4], i);
+        seeded = mk_write(root, path, "/* registry */\n");
+    }
+    CI_CHECK("packet full view starts current", seeded &&
+             mk_write(root, "src/item.c", "int item(void) { return 1; }\n") &&
+             mk_write(root, "include/item.h", "int item(void);\n") &&
+             mk_write(root, "build/item.d", "item.o: src/item.c include/item.h\n") &&
+             ci_packet_refresh(root));
+    CI_CHECK("packet rejects same-length source edit immediately",
+             mk_write(root, "src/item.c", "int item(void) { return 2; }\n") &&
+             ci_packet_verdict(root, true));
+    CI_CHECK("packet rejects header edit immediately", ci_packet_refresh(root) &&
+             mk_write(root, "include/item.h", "int next(void);\n") &&
+             ci_packet_verdict(root, true));
+    CI_CHECK("packet rejects addition under new root immediately", ci_packet_refresh(root) &&
+             mk_write(root, "apps/new/added.h", "int added(void);\n") &&
+             ci_packet_verdict(root, true));
+    CI_CHECK("packet rejects deletion immediately", ci_packet_refresh(root) &&
+             unlink(CI_PACKET_FIX "/engine/r1.def") == 0 && ci_packet_verdict(root, true));
+    return failures;
+}
+
+static int ci_packet_dep_changes(void)
+{
+    int failures = 0;
+    const char *root = CI_PACKET_FIX;
+    struct timespec times[2] = {{.tv_nsec = UTIME_OMIT}, {.tv_sec = 123456789}};
+    CI_CHECK("packet rejects depfile touch without byte changes", ci_packet_refresh(root) &&
+             utimensat(AT_FDCWD, CI_PACKET_FIX "/build/item.d", times, 0) == 0 &&
+             ci_packet_verdict(root, true));
+    CI_CHECK("packet rejects depfile removal", ci_packet_refresh(root) &&
+             unlink(CI_PACKET_FIX "/build/item.d") == 0 && ci_packet_verdict(root, true));
+    CI_CHECK("packet rejects new depfile", ci_packet_refresh(root) &&
+             mk_write(root, "build/item.d", "item.o: src/item.c include/item.h\n") &&
+             ci_packet_verdict(root, true));
+    return failures;
+}
+
+static int ci_packet_parallel_changes(void)
+{
+    int failures = 0;
+    const char *root = CI_PACKET_FIX;
+    bool seeded = true;
+    for (int i = 0; seeded && i < 2048; ++i) {
+        char path[80];
+        snprintf(path, sizeof(path), "build/extra/u%04d.d", i);
+        seeded = mk_write(root, path, "item.o: src/item.c include/item.h\n");
+    }
+    CI_CHECK("parallel depfile observations agree with the build",
+             seeded && ci_packet_refresh(root));
+    codeindex_test_force_dep_thread_create_failure(true);
+    CI_CHECK("inline slices retain the complete source and depfile inventory",
+             ci_packet_verdict(root, false));
+    CI_CHECK("inline slices catch a last-range depfile edit",
+             mk_write(root, "build/extra/u2047.d", "item.o: src/item.c\n") &&
+             ci_packet_verdict(root, true));
+    codeindex_test_force_dep_thread_create_failure(false);
+    CI_CHECK("parallel slices catch the same edit", ci_packet_verdict(root, true));
+    CI_CHECK("remove packet fixture", test_rm_rf_recursive(root) == 0);
+    return failures;
+}
+
 static int ci_include_insert_tests(void)
 {
     struct ci_store *store = ci_store_open_path(":memory:");
@@ -4875,6 +5006,9 @@ int test_codeindex(void)
     failures += ci_family_tests();
     failures += ci_identity_tests();
     failures += ci_file_total_tests();
+    failures += ci_packet_source_changes();
+    failures += ci_packet_dep_changes();
+    failures += ci_packet_parallel_changes();
     failures += ci_reverse_tests();
     failures += ci_reverse_reuse_tests();
     failures += ci_reverse_empty_count();

@@ -46,6 +46,14 @@ static bool merkle_source_visit(const char *relpath,
     };
     return visitor->callback(relpath, &key, visitor->user);
 }
+
+bool ci_merkle_source_slice(const char *root, ci_merkle_source_cb cb,
+                            void *user, size_t first, size_t stride)
+{
+    struct merkle_source_visitor visitor = { .callback = cb, .user = user };
+    return ci_enumerate_source_slice(root, merkle_source_visit, &visitor,
+                                     first, stride);
+}
 #endif
 
 bool ci_enumerate_merkle_sources(const char *root,

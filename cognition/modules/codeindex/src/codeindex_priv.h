@@ -267,6 +267,7 @@ int  ci_store_dependents_of_file(struct ci_store *s, const char *dep_path,
 /* Total include edges in the store. ZERO means the depfile graph was ABSENT
  * when the index was built — an availability fact, not an empty answer. */
 int64_t ci_store_include_edge_count(struct ci_store *s);
+int ci_store_has_includes(struct ci_store *s);
 struct ci_row_counts;
 bool ci_store_row_counts(struct ci_store *s, struct ci_row_counts *out);
 
@@ -307,6 +308,11 @@ typedef bool (*ci_enum_cb)(const char *relpath, const struct stat *st,
                            void *user);
 bool ci_enumerate_sources(const char *root, ci_enum_cb cb, void *user);
 
+#if !defined(_WIN32)
+bool ci_enumerate_source_slice(const char *root, ci_enum_cb cb, void *user,
+                               size_t first, size_t stride);
+#endif
+
 /* Native source identity used by the Merkle leaf cache on every host. */
 struct ci_merkle_stat_key {
     uint64_t dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
@@ -315,6 +321,10 @@ typedef bool (*ci_merkle_source_cb)(const char *relpath,
     const struct ci_merkle_stat_key *key, void *user);
 bool ci_enumerate_merkle_sources(const char *root,
     ci_merkle_source_cb cb, void *user);
+#if !defined(_WIN32)
+bool ci_merkle_source_slice(const char *root, ci_merkle_source_cb cb,
+                            void *user, size_t first, size_t stride);
+#endif
 #if defined(_WIN32)
 /* Preserve native file identity and subsecond timestamps for freshness keys;
  * the CRT stat adapter narrows these fields and is unsuitable for reuse. */
@@ -502,6 +512,15 @@ int ci_seed_worktree_boundary(const char *root, const char *child);
  * nothing relevant and the store still carries the verified digests. Every
  * doubt falls back to the walk. */
 struct ci_fresh_watch;
+struct platform_positioned_file_snapshot;
+bool ci_dep_snapshot(const char *root, const char *path,
+                     struct platform_positioned_file_snapshot *snapshot);
+enum { CI_STAT_THREADS = 4, CI_STAT_PAR_MIN = 2048 };
+#if !defined(_WIN32)
+void ci_stat_ranges(void *(*run)(void *), void **jobs, size_t slices);
+bool ci_dep_snapshots(const char *root, char *const *paths, size_t count,
+                      struct platform_positioned_file_snapshot *out);
+#endif
 #if defined(_WIN32)
 /* No change-watch seam on Windows: every check walks. */
 static inline bool ci_fresh_memo_hit(struct codeindex *ci) { (void)ci; return false; }

@@ -208,10 +208,11 @@ static int ci_store_edges_run(struct ci_store *s, const char *callee,
                               const char *scope, struct ci_ref *out, int cap)
 {
     pthread_mutex_lock(&s->lock);
-    sqlite3_stmt *stmt = NULL;
+    sqlite3_stmt **slot = scope ? &s->scoped_edges_stmt : &s->caller_edges_stmt;
     const char *sql = scope ? CI_EDGE_SELECT CI_EDGE_SCOPED CI_EDGE_GROUP
                             : CI_EDGE_SELECT CI_EDGE_GROUP;
-    int rc = sqlite3_prepare_v2(s->db, sql, -1, &stmt, NULL);
+    int rc = *slot ? SQLITE_OK : sqlite3_prepare_v2(s->db, sql, -1, slot, NULL);
+    sqlite3_stmt *stmt = *slot;
     if (rc == SQLITE_OK)
         rc = sqlite3_bind_text(stmt, 1, callee, -1, SQLITE_TRANSIENT);
     if (rc == SQLITE_OK && scope)
@@ -227,7 +228,8 @@ static int ci_store_edges_run(struct ci_store *s, const char *callee,
         }
         n++;
     }
-    if (stmt && sqlite3_finalize(stmt) != SQLITE_OK) rc = SQLITE_ERROR;
+    if (stmt && ci_store_read_finish(slot, rc == SQLITE_OK) != SQLITE_OK)
+        rc = SQLITE_ERROR;
     pthread_mutex_unlock(&s->lock);
     if (rc != SQLITE_OK) LOG_ERR("codeindex", "caller edge query failed");
     return n;
@@ -766,30 +768,35 @@ int ci_store_dependents_of_file(struct ci_store *s, const char *dep_path,
     return n;
 }
 
-static bool ci_include_count_prepare(struct ci_store *s)
+/* The reverse walk needs a presence bit for every scoped symbol. Counting
+ * the entire includes table there makes each expansion graph-sized. Keep
+ * both queries live against the current transaction, including rollbacks. */
+static int64_t ci_include_total(struct ci_store *s, bool presence)
 {
-    return s->include_edge_count_stmt || sqlite3_prepare_v2(s->db,
-        "SELECT COUNT(*) FROM includes", -1, &s->include_edge_count_stmt, NULL) == SQLITE_OK;
+    if (!s) LOG_ERR("codeindex", "null store to include count");
+    pthread_mutex_lock(&s->lock);
+    sqlite3_stmt **slot = presence ? &s->include_exists_stmt : &s->include_edge_count_stmt;
+    const char *sql = presence ? "SELECT EXISTS(SELECT 1 FROM includes)"
+                               : "SELECT COUNT(*) FROM includes";
+    int64_t count = -1;
+    if ((*slot || sqlite3_prepare_v2(s->db, sql, -1, slot, NULL) == SQLITE_OK) &&
+        sqlite3_step(*slot) == SQLITE_ROW)  // raw-sql-ok:codeindex-derived
+        count = sqlite3_column_int64(*slot, 0);
+    int rc = *slot ? ci_store_read_finish(slot, count >= 0) : SQLITE_ERROR;
+    pthread_mutex_unlock(&s->lock);
+    if (count < 0 || rc != SQLITE_OK)
+        LOG_ERR("codeindex", "read include count");
+    return count;
 }
 
 int64_t ci_store_include_edge_count(struct ci_store *s)
 {
-    if (!s)
-        LOG_ERR("codeindex", "null store to include_edge_count");
-    pthread_mutex_lock(&s->lock);
-    if (!ci_include_count_prepare(s)) {
-        pthread_mutex_unlock(&s->lock);
-        LOG_ERR("codeindex", "prepare include_edge_count");
-    }
-    sqlite3_stmt *stmt = s->include_edge_count_stmt;
-    int64_t count = -1;
-    if (sqlite3_step(stmt) == SQLITE_ROW)  // raw-sql-ok:codeindex-derived
-        count = sqlite3_column_int64(stmt, 0);
-    int finish_rc = ci_store_read_finish(&s->include_edge_count_stmt, count >= 0);
-    pthread_mutex_unlock(&s->lock);
-    if (count < 0 || finish_rc != SQLITE_OK)
-        LOG_ERR("codeindex", "read include_edge_count");
-    return count;
+    return ci_include_total(s, false);
+}
+
+int ci_store_has_includes(struct ci_store *s)
+{
+    return (int)ci_include_total(s, true);
 }
 
 /* Exact row totals for the derived tables a caller can be shown: what the

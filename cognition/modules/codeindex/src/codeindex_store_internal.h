@@ -42,6 +42,10 @@ struct ci_store {
     sqlite3_stmt   *symbol_by_name_path_stmt;
     sqlite3_stmt   *dependents_stmt;
     sqlite3_stmt   *include_edge_count_stmt;
+    sqlite3_stmt   *include_exists_stmt;
+    sqlite3_stmt   *caller_edges_stmt;
+    sqlite3_stmt   *scoped_edges_stmt;
+    sqlite3_stmt   *exact_checked_stmt;
     pthread_mutex_t lock;   /* recursive: held begin..commit; reads take briefly */
     int             bound_fd; /* immutable canonical inode, -1 for :memory: */
     struct platform_positioned_file bound_file;

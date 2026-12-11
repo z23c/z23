@@ -35,6 +35,45 @@ static bool merkle_inventory_key_cb(const char *relpath,
     return true;
 }
 
+#if !defined(_WIN32)
+
+struct inventory_job {
+    struct merkle_inventory_match match;
+    const char *root;
+    size_t first;
+    bool ok;
+};
+
+static void *inventory_run(void *arg)
+{
+    struct inventory_job *job = arg;
+    job->ok = ci_merkle_source_slice(job->root, merkle_inventory_key_cb,
+                                      &job->match, job->first, CI_STAT_THREADS);
+    return NULL;
+}
+
+/* Each slice walks disjoint top-level roots in sorted path order, so each
+ * cursor can only match a leaf once. The combined count catches deletions,
+ * even when a whole root vanishes. Failure to start a worker loses no slice. */
+static bool inventory_parallel(const char *root, struct merkle_inventory_match *m)
+{
+    struct inventory_job jobs[CI_STAT_THREADS];
+    void *ranges[CI_STAT_THREADS];
+    for (size_t i = 0; i < CI_STAT_THREADS; ++i) {
+        jobs[i] = (struct inventory_job){.match.snap = m->snap, .root = root, .first = i};
+        ranges[i] = &jobs[i];
+    }
+    ci_stat_ranges(inventory_run, ranges, CI_STAT_THREADS);
+    bool ok = true;
+    for (size_t i = 0; i < CI_STAT_THREADS; ++i) {
+        m->seen += jobs[i].match.seen;
+        m->mismatch |= jobs[i].match.mismatch;
+        ok &= jobs[i].ok || jobs[i].match.mismatch;
+    }
+    return ok;
+}
+#endif
+
 bool ci_merkle_snapshot_inventory_current(const char *root,
                                           bool *have_snapshot,
                                           bool *unchanged,
@@ -56,9 +95,15 @@ bool ci_merkle_snapshot_inventory_current(const char *root,
     struct merkle_inventory_match match = {
         .snap = &snap, .seen = 0, .mismatch = false,
     };
-    bool enumerated =
-        ci_enumerate_merkle_sources(root, merkle_inventory_key_cb, &match);
-    if (!enumerated && !match.mismatch) {
+    bool enumerated;
+#if !defined(_WIN32)
+    if (snap.nleaves >= CI_STAT_PAR_MIN)
+        enumerated = inventory_parallel(root, &match);
+    else
+#endif
+        enumerated = ci_enumerate_merkle_sources(root, merkle_inventory_key_cb, &match) ||
+                     match.mismatch;
+    if (!enumerated) {
         merkle_snapshot_free(&snap);
         LOG_FAIL("codeindex", "enumerate inventory for snapshot current");
     }
