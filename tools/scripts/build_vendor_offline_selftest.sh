@@ -10,38 +10,24 @@ SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/zcl-vendor-offline-selftest.XXXXXX")"
 # the same physical spelling for compiler paths and the resulting checkout.
 SANDBOX="$(cd "$SANDBOX" && pwd -P)"
 real_make="$(command -v make)"
-lock_pid=
 bg_pids=()
-bg_logs=()
 bg_names=()
-
-wait_lock_selftest()
-{
-    [ -n "$lock_pid" ] || return 0
-    local status=0
-    wait "$lock_pid" || status=$?
-    lock_pid=
-    cat "$lock_log"
-    return "$status"
-}
 
 stop_bg_tasks()
 {
-    local p live=0 pids=()
-    [ "${#bg_pids[@]}" -eq 0 ] || pids=("${bg_pids[@]}")
-    [ -z "$lock_pid" ] || pids+=("$lock_pid")
-    [ "${#pids[@]}" -gt 0 ] || return 0
-    for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || :; done
+    local p live=0
+    [ "${#bg_pids[@]}" -gt 0 ] || return 0
+    for p in "${bg_pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || :; done
     for _ in {1..150}; do
         live=0
-        for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
+        for p in "${bg_pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
         [ "$live" -eq 0 ] && break
         sleep 0.02
     done
-    for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && kill -KILL -- "-$p" 2>/dev/null || :; done
+    for p in "${bg_pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && kill -KILL -- "-$p" 2>/dev/null || :; done
     for _ in {1..50}; do
         live=0
-        for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
+        for p in "${bg_pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
         [ "$live" -eq 0 ] && break
         sleep 0.01
     done
@@ -49,20 +35,20 @@ stop_bg_tasks()
         printf 'build_vendor_offline_selftest: background group remained active; preserving %s\n' "$SANDBOX" >&2
         return 1
     fi
-    wait "${pids[@]}" 2>/dev/null || :
-    bg_pids=()
-    lock_pid=
+    wait "${bg_pids[@]}" 2>/dev/null || :
 }
 wait_bg_tasks()
 {
-    local i status failed_name=
-    for i in "${!bg_pids[@]}"; do
+    local first="${1:-0}" i log status failed_name=
+    for ((i = first; i < ${#bg_pids[@]}; i++)); do
         status=0
         wait "${bg_pids[$i]}" || status=$?
-        [ ! -s "${bg_logs[$i]}" ] || cat "${bg_logs[$i]}"
+        log="$SANDBOX/${bg_names[$i]}.log"
+        [ ! -s "$log" ] || cat "$log"
         [ "$status" -eq 0 ] || [ -n "$failed_name" ] || failed_name="${bg_names[$i]}"
     done
-    bg_pids=()
+    bg_pids=("${bg_pids[@]:0:first}")
+    bg_names=("${bg_names[@]:0:first}")
     [ -z "$failed_name" ] || fail "parallel selftest group failed: $failed_name"
 }
 cleanup()
@@ -70,7 +56,6 @@ cleanup()
     status=$?
     trap - EXIT HUP INT TERM
     if stop_bg_tasks; then
-        wait_lock_selftest || :
         rm -rf "$SANDBOX"
     else
         [ "$status" -ne 0 ] || status=1
@@ -89,40 +74,37 @@ mkdir -p "$VENDOR_ARCHIVE_CACHE"
 
 fail()
 {
-    stop_bg_tasks || :
-    wait_lock_selftest || :
     printf 'build_vendor_offline_selftest: FAIL: %s\n' "$*" >&2
     exit 1
 }
 
-start_bg_case()
+start_bg_task()
 {
-    local name="$1" fn="$2"
-    shift 2
-    local work="$SANDBOX/w-$name" log="$SANDBOX/w-$name.log"
-    mkdir -p "$work/vendor-archive-cache"
-    cp -R -P "$SANDBOX/bin" "$SANDBOX/build" "$SANDBOX/platform" "$SANDBOX/tools" "$SANDBOX/vendor" "$work/"
+    local name="$1"
+    shift
     set -m
-    (
-        export VENDOR_ARCHIVE_CACHE="$work/vendor-archive-cache"
-        export VENDOR_LOCK_KEY_TRACE="$work/vendor-key.trace"
-        : > "$VENDOR_LOCK_KEY_TRACE"
-        "$fn" "$work" "$@"
-    ) >"$log" 2>&1 &
+    "$@" >"$SANDBOX/$name.log" 2>&1 &
     bg_pids+=("$!")
     set +m
-    bg_logs+=("$log")
     bg_names+=("$name")
 }
 
-lock_log="$SANDBOX/vendor-lock-selftest.log"
-set -m
-bash "$ROOT/tools/scripts/vendor_lock_selftest.sh" >"$lock_log" 2>&1 &
-lock_pid=$!
-set +m
+start_bg_case()
+{
+    local name="$1" fn="$2" work="$SANDBOX/w-$1"
+    shift 2
+    mkdir -p "$work/archive-cache" "$work/compiler-id-cache"
+    cp -R -P "$SANDBOX/bin" "$SANDBOX/build" "$SANDBOX/platform" "$SANDBOX/tools" "$SANDBOX/vendor" "$work/"
+    : > "$work/vendor-key.trace"
+    VENDOR_ARCHIVE_CACHE="$work/archive-cache" \
+        VENDOR_LOCK_KEY_TRACE="$work/vendor-key.trace" \
+        start_bg_task "$name" "$fn" "$work" "$@"
+}
+
+start_bg_task vendor-lock-selftest bash "$ROOT/tools/scripts/vendor_lock_selftest.sh"
 
 mkdir -p "$SANDBOX/tools/scripts" "$SANDBOX/tools/dev" "$SANDBOX/vendor/.cache" \
-    "$SANDBOX/vendor/lib" "$SANDBOX/vendor/include" "$SANDBOX/bin"
+    "$SANDBOX/vendor/lib" "$SANDBOX/vendor/include" "$SANDBOX/bin" "$SANDBOX/compiler-id-cache"
 # Preserve this Bash and GNU identity utilities without exposing host compilers.
 [ -x "$BASH" ] || fail 'the active Bash executable is unavailable'
 ln -s "$BASH" "$SANDBOX/bin/bash"
@@ -150,13 +132,20 @@ done
 cp "$ROOT/tools/vendor_lock.c" "$SANDBOX/tools/"
 cp "$ROOT/tools/dev/build-epoch-key.sh" "$SANDBOX/tools/dev/build-epoch-key-real.sh"
 export VENDOR_LOCK_KEY_TRACE="$SANDBOX/vendor-key.trace"
-cat > "$SANDBOX/tools/dev/build-epoch-key.sh" <<EOF
+cat > "$SANDBOX/tools/dev/build-epoch-key.sh" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "\${1:-}" >> "\$VENDOR_LOCK_KEY_TRACE"
-if [ "\${1:-}" = compiler-id ]; then cid_key="\$(printf '%s\0' "\$@" "\${PATH:-}" "\${HOSTCC:-}" "\${HOST_CC:-}" "\${CC:-}" "\${CXX:-}" "\${CFLAGS:-}" "\${VENDOR_CC:-}" "\${ZCL_BOOTSTRAP_CC:-}" | sha256sum | cut -d' ' -f1)" || exit 1; cid_cache="$SANDBOX/compiler-id.\${cid_key}.cache"; if [ -s "\$cid_cache" ]; then cat "\$cid_cache" || exit 1; exit 0; fi; temporary="\$cid_cache.\$\$"; "$SANDBOX/tools/dev/build-epoch-key-real.sh" "\$@" > "\$temporary" || { rc=\$?; rm -f "\$temporary"; exit "\$rc"; }; mv -f "\$temporary" "\$cid_cache" || { rc=\$?; rm -f "\$temporary"; exit "\$rc"; }; cat "\$cid_cache" || exit 1; exit 0; fi
-exec "$SANDBOX/tools/dev/build-epoch-key-real.sh" "\$@"
+printf '%s\n' "${1:-}" >> "$VENDOR_LOCK_KEY_TRACE"
+if [ "${1:-}" = compiler-id ]; then
+    cid_key="$(printf '%s\0' "$@" "${PATH:-}" "${HOSTCC:-}" "${HOST_CC:-}" "${CC:-}" "${CXX:-}" "${CFLAGS:-}" "${VENDOR_CC:-}" "${ZCL_BOOTSTRAP_CC:-}" | sha256sum | cut -d' ' -f1)" || exit 1
+    cid_dir="${0%/*}/../../compiler-id-cache"; mkdir -p "$cid_dir" || exit 1; cid_cache="$cid_dir/$cid_key"
+    [ ! -s "$cid_cache" ] || exec cat "$cid_cache"
+    temporary="$cid_cache.$$"
+    "${0%/*}/build-epoch-key-real.sh" "$@" > "$temporary" && mv -f "$temporary" "$cid_cache" ||
+        { rc=$?; rm -f "$temporary"; exit "$rc"; }
+    exec cat "$cid_cache"
+fi
+exec "${0%/*}/build-epoch-key-real.sh" "$@"
 EOF
-chmod +x "$SANDBOX/tools/dev/build-epoch-key.sh"
 : > "$VENDOR_LOCK_KEY_TRACE"
 for tool in curl wget; do
     printf '%s\n' '#!/usr/bin/env bash' \
@@ -355,6 +344,66 @@ case_read_only_vendor() (
     printf '%s\n' 'read_only_vendor: PASS current_verified=true tampered_refused=true missing_refused=true'
 )
 
+# Build, restore and corrupt an offline archive bundle in a private cache.
+case_zlib_cache()
+{
+    local w="$1" output bundle
+    cd "$w"
+    export DOWNLOADER_CONTACT_LOG="$w/contact.log"
+    : > "$DOWNLOADER_CONTACT_LOG"
+    cp "$zlib_tarball" vendor/.cache/
+    PATH="$w/bin:$PATH" ZCL_VENDOR_OFFLINE=1 \
+        tools/scripts/build_vendor.sh libz.a >/dev/null 2>&1 ||
+        fail 'offline build from the cached tarball failed'
+    [ -n "$(find "$VENDOR_ARCHIVE_CACHE/zlib" -name bundle.tar 2>/dev/null)" ] ||
+        fail 'a verified build did not populate the archive cache'
+    rm -rf vendor/lib/libz.a vendor/lib/.provenance \
+        vendor/.cache/zlib-1.3.1.tar.gz vendor/include/zlib.h
+    output="$(PATH="$w/bin:$PATH" ZCL_VENDOR_OFFLINE=1 \
+        tools/scripts/build_vendor.sh libz.a 2>&1)" ||
+        fail 'populated cache did not restore in offline mode'
+    [[ "$output" == *'restored libz.a (vendor archive cache)'* ]] ||
+        fail 'offline restore was not served from the archive cache'
+    [ -f vendor/lib/libz.a ] || fail 'restore left no archive'
+    [ ! -s "$DOWNLOADER_CONTACT_LOG" ] || fail 'offline cache restore invoked a downloader'
+    ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh \
+        --check-provenance libz.a >/dev/null 2>&1 ||
+        fail 'restored archive failed the provenance stamp check'
+    rm -rf vendor/lib/libz.a vendor/lib/.provenance
+    for bundle in "$VENDOR_ARCHIVE_CACHE"/zlib/*/bundle.tar; do printf x >>"$bundle"; done
+    if ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh libz.a >/dev/null 2>&1; then
+        fail 'corrupt cache bundle was accepted'
+    fi
+}
+
+case_zlib_compiler_isolation()
+{
+    local w="$1" leak="$1/leak" submake
+    cd "$w"
+    mkdir -p "$leak"
+    cp "$zlib_tarball" vendor/.cache/
+    cp "$ROOT/vendor/tor_stub.c" vendor/
+    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/vendor-cc.log'" \
+        "exec '$(command -v cc)' \"\$@\"" > "$leak/vendor-cc"
+    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/foreign-cc.log'" \
+        'exit 97' > "$leak/foreign-cc"
+    printf '%s\n' '#!/usr/bin/env bash' \
+        "printf 'MAKEFLAGS=[%s] args=[%s]\\n' \"\${MAKEFLAGS-<unset>}\" \"\$*\" >> '$leak/make.log'" \
+        "exec '$real_make' \"\$@\"" > "$w/bin/make"
+    chmod +x "$leak/vendor-cc" "$leak/foreign-cc" "$w/bin/make"
+    printf '%s\n\t%s\n' 'probe:' 'VENDOR_MAX_PARALLEL=2 tools/scripts/build_vendor.sh libz.a libtor_stub.a' \
+        > parent.mk
+    DOWNLOADER_CONTACT_LOG="$w/contact.log" PATH="$w/bin:$PATH" make --no-print-directory -f parent.mk -j4 JOBS=4 \
+        CC="$leak/foreign-cc" VENDOR_CC="$leak/vendor-cc" ZCL_VENDOR_OFFLINE=1 probe > "$leak/vendor.log" 2>&1 ||
+        fail "parallel compiler isolation probe failed: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
+    [ ! -s "$w/contact.log" ] || fail 'offline compiler isolation probe invoked a downloader'
+    submake="$(awk '/ libz\.a\]$/ { print; exit }' "$leak/make.log" 2>/dev/null || true)"
+    [ ! -s "$leak/foreign-cc.log" ] ||
+        fail "a parent make's command-line compiler reached a vendor sub-make: $(head -n 1 "$leak/foreign-cc.log")"
+    [ -s "$leak/vendor-cc.log" ] && [[ "$submake" == 'MAKEFLAGS=[] args=[-j2 '* ]] ||
+        fail "the vendor compiler did not build zlib alone with its share of the jobs: sub-make '${submake:-not run}'; build_vendor.sh said: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
+}
+
 start_bg_case compiler-selftest case_compiler_selftest
 start_bg_case host-selected case_host_selector selected
 start_bg_case host-override case_host_selector override
@@ -363,6 +412,11 @@ start_bg_case failed-parallel case_failed_group parallel 3
 start_bg_case failed-serial case_failed_group serial 1
 start_bg_case failcc-tor-stub case_failcc_tor_stub
 start_bg_case read-only-vendor case_read_only_vendor
+zlib_tarball="$ROOT/vendor/.cache/zlib-1.3.1.tar.gz"
+if [ -f "$zlib_tarball" ]; then
+    start_bg_case zlib-cache case_zlib_cache
+    start_bg_case zlib-compiler-isolation case_zlib_compiler_isolation
+fi
 
 eval "$(sed -n '/^vendor_machine_key()/,/^}/p' "$ROOT/tools/scripts/build_vendor.sh")"
 while read -r row; do
@@ -419,13 +473,10 @@ $(TOR_BOOTSTRAP_MK):
 MAKE
 } > "$probe_mk"
 
-probe_number=0
-probe_bootstrap()
+check_bootstrap()
 {
-    local expected="$1"
-    shift
-    probe_number=$((probe_number + 1))
-    local fixture="$SANDBOX/bootstrap-$probe_number"
+    local fixture="$1" expected="$2" service
+    shift 2
     mkdir -p "$fixture"
     if ! make --no-print-directory -C "$fixture" -f "$probe_mk" "$@" \
             > "$fixture/output" 2>&1; then
@@ -449,6 +500,17 @@ probe_bootstrap()
     done
 }
 
+# Keep the long-running vendor cases tracked while draining each probe batch.
+bootstrap_first=${#bg_pids[@]}
+probe_number=0
+probe_bootstrap()
+{
+    probe_number=$((probe_number + 1))
+    local name="bootstrap-$probe_number"
+    start_bg_task "$name" check_bootstrap "$SANDBOX/$name" "$@"
+    (( ${#bg_pids[@]} - bootstrap_first < 8 )) || wait_bg_tasks "$bootstrap_first"
+}
+
 for goal in windows-headless-run windows-headless-run-selftest \
         build/bin/z23-headless-run.exe build/bin/z23-tor-provenance \
         tools/tor-provenance z23-tor-provenance dep-audit build/bin/dep_audit; do
@@ -467,64 +529,8 @@ probe_bootstrap require audit
 probe_bootstrap require dep-audit audit
 probe_bootstrap require z23
 probe_bootstrap require
+wait_bg_tasks "$bootstrap_first"
 
-# A populated archive cache restores in offline mode without a downloader, and
-# the restored archive still passes the stamp check.
-zlib_tarball="$ROOT/vendor/.cache/zlib-1.3.1.tar.gz"
-if [ -f "$zlib_tarball" ]; then
-    rm -rf "$VENDOR_ARCHIVE_CACHE"; mkdir -p "$VENDOR_ARCHIVE_CACHE"
-    cp "$zlib_tarball" "$SANDBOX/vendor/.cache/"
-    (cd "$SANDBOX" && DOWNLOADER_CONTACT_LOG="$contact_log" \
-        PATH="$SANDBOX/bin:$PATH" ZCL_VENDOR_OFFLINE=1 \
-        tools/scripts/build_vendor.sh libz.a >/dev/null 2>&1) ||
-        fail 'offline build from the cached tarball failed'
-    [ -n "$(find "$VENDOR_ARCHIVE_CACHE/zlib" -name bundle.tar 2>/dev/null)" ] ||
-        fail 'a verified build did not populate the archive cache'
-    rm -rf "$SANDBOX/vendor/lib/libz.a" "$SANDBOX/vendor/lib/.provenance" \
-        "$SANDBOX/vendor/.cache/zlib-1.3.1.tar.gz" "$SANDBOX/vendor/include/zlib.h"
-    output="$(cd "$SANDBOX" && DOWNLOADER_CONTACT_LOG="$contact_log" \
-        PATH="$SANDBOX/bin:$PATH" ZCL_VENDOR_OFFLINE=1 \
-        tools/scripts/build_vendor.sh libz.a 2>&1)" ||
-        fail 'populated cache did not restore in offline mode'
-    [[ "$output" == *'restored libz.a (vendor archive cache)'* ]] ||
-        fail 'offline restore was not served from the archive cache'
-    [ -f "$SANDBOX/vendor/lib/libz.a" ] || fail 'restore left no archive'
-    [ ! -s "$contact_log" ] || fail 'offline cache restore invoked a downloader'
-    (cd "$SANDBOX" && ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh \
-        --check-provenance libz.a >/dev/null 2>&1) ||
-        fail 'restored archive failed the provenance stamp check'
-    rm -rf "$SANDBOX/vendor/lib/libz.a" "$SANDBOX/vendor/lib/.provenance"
-    for b in "$VENDOR_ARCHIVE_CACHE"/zlib/*/bundle.tar; do printf x >>"$b"; done
-    if (cd "$SANDBOX" && ZCL_VENDOR_OFFLINE=1 \
-        tools/scripts/build_vendor.sh libz.a >/dev/null 2>&1); then
-        fail 'corrupt cache bundle was accepted'
-    fi
-    leak="$SANDBOX/leak"
-    mkdir -p "$leak"
-    rm -rf "$VENDOR_ARCHIVE_CACHE"
-    cp "$zlib_tarball" "$SANDBOX/vendor/.cache/"
-    cp "$ROOT/vendor/tor_stub.c" "$SANDBOX/vendor/"
-    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/vendor-cc.log'" \
-        "exec '$(command -v cc)' \"\$@\"" > "$leak/vendor-cc"
-    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' \"\$*\" >> '$leak/foreign-cc.log'" \
-        'exit 97' > "$leak/foreign-cc"
-    printf '%s\n' '#!/usr/bin/env bash' \
-        "printf 'MAKEFLAGS=[%s] args=[%s]\\n' \"\${MAKEFLAGS-<unset>}\" \"\$*\" >> '$leak/make.log'" \
-        "exec '$real_make' \"\$@\"" > "$SANDBOX/bin/make"
-    chmod +x "$leak/vendor-cc" "$leak/foreign-cc" "$SANDBOX/bin/make"
-    printf '%s\n\t%s\n' 'probe:' 'VENDOR_MAX_PARALLEL=2 tools/scripts/build_vendor.sh libz.a libtor_stub.a' \
-        > "$SANDBOX/parent.mk"
-    (cd "$SANDBOX" && PATH="$SANDBOX/bin:$PATH" make --no-print-directory -f parent.mk -j4 JOBS=4 \
-        CC="$leak/foreign-cc" VENDOR_CC="$leak/vendor-cc" ZCL_VENDOR_OFFLINE=1 probe > "$leak/vendor.log" 2>&1) ||
-        fail "parallel compiler isolation probe failed: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
-    rm "$SANDBOX/bin/make"
-    submake="$(awk '/ libz\.a\]$/ { print; exit }' "$leak/make.log" 2>/dev/null || true)"
-    [ ! -s "$leak/foreign-cc.log" ] ||
-        fail "a parent make's command-line compiler reached a vendor sub-make: $(head -n 1 "$leak/foreign-cc.log")"
-    [ -s "$leak/vendor-cc.log" ] && [[ "$submake" == 'MAKEFLAGS=[] args=[-j2 '* ]] ||
-        fail "the vendor compiler did not build zlib alone with its share of the jobs: sub-make '${submake:-not run}'; build_vendor.sh said: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
-fi
 wait_bg_tasks
-wait_lock_selftest || fail 'vendor lock selftest failed'
 printf '%s\n' \
     'build_vendor_offline_selftest: PASS downloader_contacted=false cache_miss_refused=true launcher_vendor_and_tor_skipped=true source_query_vendor_and_tor_skipped=true mixed_goals_bootstrap=true'
