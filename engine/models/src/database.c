@@ -884,7 +884,7 @@ static bool node_db_open_abort(struct node_db *ndb)
             ndb->lifetime_backing_owner ? DB_LIFETIME_BACKING_OWNER
                                         : DB_LIFETIME_HANDLE_OWNER,
             ndb->lifetime_generation);
-        node_db_close_runtime_handle(ndb);
+        node_db_close_runtime_handle(ndb, false);
         db_lifetime_scope_leave(&scope);
         ndb->db = NULL;
     }
@@ -927,7 +927,7 @@ static bool db_quarantine_and_reopen(struct node_db *ndb, const char *path,
 {
     struct db_lifetime_scope scope;
     if (ndb->db) {
-        node_db_close_runtime_handle(ndb);
+        node_db_close_runtime_handle(ndb, false);
         ndb->db = NULL;
     }
     if (!db_quarantine_files(path)) return false;
@@ -1327,9 +1327,7 @@ void node_db_close(struct node_db *ndb)
                                     : DB_LIFETIME_HANDLE_OWNER,
         ndb->lifetime_generation);
     /* Release the reader first so SQLite can checkpoint WAL on ordinary close. */
-    sqlite3_close_v2(ndb->pairing_ro_db);
-    ndb->pairing_ro_db = NULL;
-    int close_rc = node_db_close_runtime_handle(ndb);
+    int close_rc = node_db_close_runtime_handle(ndb, true);
     /* Finalize leaked statements and retry before giving up ownership. */
     if (close_rc == SQLITE_BUSY) {
         int leaked = 0;
@@ -1342,7 +1340,7 @@ void node_db_close(struct node_db *ndb)
             sqlite3_finalize(s);
             leaked++;
         }
-        close_rc = node_db_close_runtime_handle(ndb);
+        close_rc = node_db_close_runtime_handle(ndb, true);
         LOG_WARN("db",
             "node_db_close: SQLITE_BUSY on close (%d leaked stmt(s) finalized); "
             "retry rc=%d", leaked, close_rc);
@@ -1391,7 +1389,7 @@ bool node_db_close_checked(struct node_db *ndb)
         close_rc = SQLITE_BUSY;
     else
 #endif
-        close_rc = node_db_close_runtime_handle(ndb);
+        close_rc = node_db_close_runtime_handle(ndb, false);
     db_lifetime_scope_leave(&close_scope);
     if (close_rc != SQLITE_OK) {
         if (profiled) (void)db_register_memory_profile(ndb);

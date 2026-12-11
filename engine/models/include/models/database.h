@@ -37,7 +37,7 @@ struct node_db {
     bool open;
     bool board_pq_storage;
     bool pairing_write_pending; /* guarded by the SQLite connection mutex */
-    sqlite3_stmt *stmt_data_version; /* guarded by the SQLite connection mutex */
+    sqlite3_stmt *stmt_data_version; /* guarded by the primary connection mutex */
     sqlite3 *pairing_ro_db; /* guarded by the primary SQLite connection mutex */
     char path[1024];
 

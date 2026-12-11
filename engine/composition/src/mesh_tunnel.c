@@ -623,6 +623,8 @@ static void tunnel_account_session_locked(struct mesh_tunnel_session *s)
     }
 }
 
+static const struct mesh_stream_service g_tunnel_service;
+
 static void tunnel_service_close(struct mesh_stream *st,
                                  enum mesh_stream_refusal reason,
                                  const uint8_t *payload, size_t payload_len,
@@ -636,6 +638,11 @@ static void tunnel_service_close(struct mesh_stream *st,
         if (s->listener_id)
             tunnel_note_end(s->listener_id, name, clean, mesh_tunnel_now_unix());
         if (st->remote_closed && clean) {
+            if (st->negotiated_features) {
+                mesh_stream_build_data_authority(st, &g_tunnel_service, &s->drain_authority);
+                s->drain_authority.ended = NULL; /* the drain owns no stream slot */
+                s->has_drain_authority = true;
+            }
             mesh_tunnel_lock();
             if (mesh_tunnel_defer_close(s)) {
                 tunnel_account_session_locked(s);
@@ -666,22 +673,28 @@ static void tunnel_service_release(struct mesh_stream *st, void *ctx)
     }
 }
 
+static const struct mesh_stream_service g_tunnel_service = {
+    .name = MESH_TUNNEL_SERVICE_NAME,
+    /* The service checks the owner grant and the exact loopback port. */
+    .required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ,
+    .allow_extended_window = true,
+    .on_paired_window = mesh_tunnel_paired_window,
+    .on_open = tunnel_service_open,
+    .on_data = mesh_tunnel_service_data,
+    .on_close = tunnel_service_close,
+    .on_tick = tunnel_service_tick,
+    .on_release = tunnel_service_release,
+    .on_send_ready = mesh_tunnel_drain_socket,
+};
+
 static bool tunnel_register_service(void)
 {
-    struct mesh_stream_service service;
-    memset(&service, 0, sizeof(service));
-    service.name = MESH_TUNNEL_SERVICE_NAME;
-    /* The service checks the owner grant and the exact loopback port. */
-    service.required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
-    service.allow_extended_window = true;
-    service.on_open = tunnel_service_open;
-    service.on_data = mesh_tunnel_service_data;
-    service.on_close = tunnel_service_close;
-    service.on_tick = tunnel_service_tick;
-    service.on_release = tunnel_service_release;
-    service.on_send_ready = mesh_tunnel_drain_socket;
+    struct mesh_stream_service service = g_tunnel_service;
     service.ctx = g_tun_svc;
-    return mesh_stream_service_register(&service);
+    if (!mesh_stream_service_register(&service))
+        return false;
+    mesh_pairing_register_change_hook(mesh_tunnel_pairing_changed);
+    return true;
 }
 
 /* ── Listener readiness ──────────────────────────────────────────────── */
@@ -1372,6 +1385,7 @@ void mesh_tunnel_shutdown(void)
 {
     if (!mesh_tcp_poll_stop())
         return;
+    mesh_pairing_register_change_hook(NULL);
     atomic_store(&g_tun_credit_service, -1);
     if (g_tun_registered)
         mesh_stream_service_unregister(MESH_TUNNEL_SERVICE_NAME);
@@ -1414,6 +1428,7 @@ void mesh_tunnel_test_bind(struct boot_svc_ctx *svc)
 {
     g_tun_manual_io = svc != NULL;
     if (!svc) {
+        mesh_pairing_register_change_hook(NULL);
         if (g_tun_registered)
             mesh_stream_service_unregister(MESH_TUNNEL_SERVICE_NAME);
         g_tun_registered = false;

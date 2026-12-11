@@ -20,6 +20,7 @@
 #include "mesh_tunnel_internal.h"
 #include "mesh_tunnel_relay_crypto.h"
 #include "mesh_relay_internal.h"
+#include "mesh_tcp_poll.h"
 
 #include "base/bytes.h"
 #include "base/cleanse.h"
@@ -843,9 +844,10 @@ static void rtun_recheck_due(int64_t now)
     }
 }
 
-static void mesh_tunnel_relay_reconcile_pairings(struct node_db *ndb,
-                                                 const struct db_mesh_pairing *row)
+void mesh_tunnel_pairing_changed(struct node_db *ndb, const struct db_mesh_pairing *row)
 {
+    /* The poll mutex is released before the worker checks pairing authority. */
+    mesh_tcp_poll_wake();
     for (size_t i = 0; i < MESH_TUNNEL_RELAY_MAX; i++) {
         rtun_lock();
         const struct rtun_slot *s = &g_rtuns[i];
@@ -1229,12 +1231,9 @@ void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc)
     pthread_mutex_lock(&g_rtun_lifecycle);
     if (!g_rtun_started) {
         if (mesh_relay_register_service(mesh_tunnel_relay_magic, &k_rtun_hooks)) {
-            mesh_pairing_register_change_hook(mesh_tunnel_relay_reconcile_pairings);
             rtun_start();
-            if (!g_rtun_started) {
-                mesh_pairing_register_change_hook(NULL);
+            if (!g_rtun_started)
                 mesh_relay_unregister_service(mesh_tunnel_relay_magic);
-            }
         } else {
             LOG_ERROR(RTUN_TAG, "relay tunnel service registration failed");
         }
@@ -1292,7 +1291,6 @@ static bool rtun_stop(void)
 void mesh_tunnel_relay_shutdown(void)
 {
     pthread_mutex_lock(&g_rtun_lifecycle);
-    mesh_pairing_register_change_hook(NULL);
     if (rtun_stop())
         mesh_relay_unregister_service(mesh_tunnel_relay_magic);
     pthread_mutex_unlock(&g_rtun_lifecycle);

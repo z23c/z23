@@ -111,19 +111,6 @@ static int stream_service_index_locked(const char *name, size_t name_len)
     return -1;
 }
 
-/* Every byte of a service name is lowercase, a digit, '_' or '.'. */
-static bool stream_service_name_chars_ok(const char *name, size_t name_len)
-{
-    for (size_t i = 0; i < name_len; i++) {
-        char c = name[i];
-        bool printable = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                         c == '_' || c == '.';
-        if (!printable)
-            return false;
-    }
-    return true;
-}
-
 bool mesh_stream_service_register(const struct mesh_stream_service *service)
 {
     if (!service || !service->name)
@@ -190,24 +177,6 @@ void mesh_stream_service_unregister(const char *name)
 }
 
 /* ── Table helpers (locked) ──────────────────────────────────────────── */
-
-/* A stream's frames are only honoured on the SAME established Noise
- * session the stream was opened on: a frame arriving over a newer or
- * different connection is not this stream's frame. */
-static bool stream_binds_session(const struct mesh_stream *st,
-                                 const struct noise_transport_snapshot *snap)
-{
-    if (!snap || !snap->established ||
-        snap->connection_generation != st->connection_generation)
-        return false;
-
-    uint8_t diff = 0;
-    for (size_t i = 0; i < 32; i++) {
-        diff |= (uint8_t)(snap->transcript_hash[i] ^ st->transcript_hash[i]);
-        diff |= (uint8_t)(snap->remote_static[i] ^ st->peer_static[i]);
-    }
-    return diff == 0;
-}
 
 /* Live streams only: a half-closed slot still holds its id so a verdict
  * can be read, but it is no longer a channel any frame reaches. */
@@ -553,8 +522,10 @@ static void stream_finish_close(struct mesh_stream *st,
     }
     const struct mesh_stream_service *service =
         g_service_used[st->service] ? &g_services[st->service] : NULL;
+    /* A clean close callback can snapshot the negotiated pairing for a drain. */
     if (service && service->on_close)
         service->on_close(st, reason, payload, payload_len, service->ctx);
+    mesh_stream_clear_features(st);
 }
 
 static void stream_close_locked(struct mesh_stream *st,
@@ -568,7 +539,6 @@ static void stream_close_locked(struct mesh_stream *st,
     st->end_reason = reason;
     st->send_credit = 0;
     st->recv_credit = 0;
-    mesh_stream_clear_features(st);
     mesh_stream_clear_credit_wake_locked(st);
     st->last_activity_unix = (int64_t)platform_time_wall_time_t();
     atomic_fetch_add(&g_streams_ended, 1);
@@ -596,6 +566,16 @@ void mesh_stream_io_pin(struct mesh_stream *st)
 
 void mesh_stream_io_unlock(void) { zcl_mutex_unlock(&g_stream_lock); }
 void mesh_stream_io_relock(void) { stream_lock(); }
+
+#if defined(ZCL_TESTING)
+bool mesh_stream_test_lane_available(void)
+{
+    if (!zcl_mutex_trylock(&g_stream_lock))
+        return false;
+    zcl_mutex_unlock(&g_stream_lock);
+    return true;
+}
+#endif
 
 void mesh_stream_io_unpin(struct mesh_stream *st)
 {
@@ -1069,8 +1049,12 @@ static void stream_receive_feature(
                   mesh_stream_same_session(&current, snap) && !atomic_load(&node->disconnect)
             : mesh_stream_send_u32(mp, node, snap, MESH_STREAM_KIND_FEATURE_ACK, id,
                               MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M);
-        if (accepted)
+        if (accepted) {
             mesh_stream_record_feature(st, &pairing, false);
+            const struct mesh_stream_service *service = &g_services[st->service];
+            if (service->on_paired_window)
+                service->on_paired_window(st);
+        }
     }
     zcl_mutex_unlock(&g_stream_lock);
 }
@@ -1178,17 +1162,30 @@ static bool stream_quiet_for(const struct mesh_stream *st, int64_t now,
 }
 
 static enum mesh_stream_refusal stream_check_liveness_locked(
-    struct mesh_stream *st, int64_t now)
+    struct mesh_stream *st, int64_t now, void (*write)(void *), void *ctx)
 {
     struct p2p_node *peer = stream_bound_peer_locked(st, NULL);
     if (!peer)
         return MESH_STREAM_ENDED_SESSION_LOST;
     mesh_stream_drop_peer(g_stream_svc->msg_processor->net_mgr, peer);
-    if (!stream_feature_pairing_current(st, now))
+    if (write && stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS))
+        return MESH_STREAM_ENDED_IDLE;
+    if (!mesh_stream_with_pairing_locked(st, &g_services[st->service], now, write, ctx))
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
-    if (stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS))
+    if (!write && stream_quiet_for(st, now, MESH_STREAM_IDLE_SECONDS))
         return MESH_STREAM_ENDED_IDLE;
     return MESH_STREAM_OK;
+}
+
+bool mesh_stream_with_sink_authority_locked(struct mesh_stream *st,
+                                            void (*write)(void *), void *ctx)
+{
+    enum mesh_stream_refusal reason = stream_check_liveness_locked(
+        st, (int64_t)platform_time_wall_time_t(), write, ctx);
+    if (reason == MESH_STREAM_OK)
+        return true;
+    stream_close_locked(st, reason, NULL, 0);
+    return false;
 }
 
 /* One slot on the pump tick, lane lock held. Count only an invoked tick
@@ -1203,7 +1200,7 @@ static bool stream_tick_slot_locked(struct mesh_stream *st, int64_t now,
             mesh_stream_release(st);
         return false;
     }
-    enum mesh_stream_refusal reason = stream_check_liveness_locked(st, now);
+    enum mesh_stream_refusal reason = stream_check_liveness_locked(st, now, NULL, NULL);
     if (reason != MESH_STREAM_OK) {
         stream_close_locked(st, reason, NULL, 0);
         return false;
@@ -1264,7 +1261,7 @@ static bool stream_tick_remaining_locked(struct stream_tick_schedule *cursor,
         const struct mesh_stream_service *service =
             stream_tick_service_locked(st, priority);
         if (service && !st->ended && service->on_tick &&
-            stream_check_liveness_locked(st, now) == MESH_STREAM_OK)
+            stream_check_liveness_locked(st, now, NULL, NULL) == MESH_STREAM_OK)
             return true;
     }
     cursor->remaining = 0;

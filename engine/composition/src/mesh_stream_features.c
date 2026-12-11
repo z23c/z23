@@ -9,6 +9,23 @@
 
 #include <string.h>
 
+#if defined(ZCL_TESTING)
+static thread_local void (*g_sink_boundary)(bool, void *);
+static thread_local void *g_sink_boundary_ctx;
+
+void mesh_stream_test_set_sink_boundary(void (*callback)(bool, void *), void *ctx)
+{
+    g_sink_boundary = callback;
+    g_sink_boundary_ctx = ctx;
+}
+
+void mesh_stream_test_sink_boundary(bool sending)
+{
+    if (g_sink_boundary)
+        g_sink_boundary(sending, g_sink_boundary_ctx);
+}
+#endif
+
 static bool stream_pairing_grants(const struct stream_data_authority *authority,
                                    const struct db_mesh_pairing *row, int64_t now)
 {
@@ -39,21 +56,25 @@ static bool stream_feature_pairing(const struct stream_data_authority *authority
 
 /* Holding the primary mutex, require the local view (including pending
  * writes) and the latest committed view of the same grant. */
-static bool stream_pairing_uncached(const struct stream_data_authority *authority,
+static bool stream_pairing_uncached(struct stream_data_authority *authority,
                                    struct node_db *ndb, int64_t now,
                                    struct db_mesh_pairing *row)
 {
     if (!ndb->pairing_ro_db || !stream_feature_pairing(authority, ndb, now, row))
         return false;
     struct db_mesh_pairing committed;
-    return db_mesh_pairing_find_live_noise_committed(ndb, authority->peer_static,
+    bool ok = db_mesh_pairing_find_live_noise_committed(ndb, authority->peer_static,
                                                       now, &committed) &&
            strcmp(row->pairing_id, committed.pairing_id) == 0 &&
            row->revocation_generation == committed.revocation_generation &&
            stream_pairing_grants(authority, &committed, now);
+    if (ok)
+        authority->expires_at = row->expires_at < committed.expires_at
+                              ? row->expires_at : committed.expires_at;
+    return ok;
 }
 
-bool mesh_stream_feature_pairing(const struct mesh_stream *st,
+bool mesh_stream_feature_pairing(struct mesh_stream *st,
                                  const struct mesh_stream_service *service,
                                  int64_t now, struct db_mesh_pairing *row)
 {
@@ -69,6 +90,11 @@ bool mesh_stream_feature_pairing(const struct mesh_stream *st,
                   sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_NONE;
     bool ok = pinned ? stream_pairing_uncached(&authority, ndb, now, row)
                      : stream_feature_pairing(&authority, ndb, now, row);
+    /* A clean FIN can drain a prefix before the first DATA check. */
+    if (ok && st->pairing_cache.db != ndb->db) {
+        st->pairing_cache.db = ndb->db;
+        st->pairing_cache.epoch = 0;
+    }
     sqlite3_mutex_leave(lock);
     return ok;
 }
@@ -91,28 +117,28 @@ static bool stream_pairing_snapshot_read(struct node_db *ndb,
 
 /* An unrelated write can invalidate a cache snapshot while the grant is live.
  * Retry once to catch a concurrent revocation and give the cache a stable read. */
-static bool stream_pairing_recheck(const struct stream_data_authority *authority,
+static bool stream_pairing_recheck(struct stream_data_authority *authority,
                                    struct node_db *ndb, int64_t now,
-                                   struct stream_pairing_snapshot *snapshot,
-                                   int64_t *cache_expiry)
+                                   struct stream_pairing_snapshot *snapshot)
 {
-    *cache_expiry = 0;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
         struct db_mesh_pairing row;
         if (!stream_feature_pairing(authority, ndb, now, &row))
             return false;
         struct stream_pairing_snapshot after;
-        if (!stream_pairing_snapshot_read(ndb, &after))
+        if (!stream_pairing_snapshot_read(ndb, &after)) {
+            snapshot->epoch = 0;
             return stream_pairing_uncached(authority, ndb, now, &row);
+        }
+        authority->expires_at = row.expires_at;
         if (snapshot->epoch != 0 && snapshot->epoch == after.epoch &&
             snapshot->data_version == after.data_version &&
             snapshot->changes == after.changes &&
-            after.epoch == mesh_pairing_mutation_epoch()) {
-            *cache_expiry = row.expires_at;
+            after.epoch == mesh_pairing_mutation_epoch())
             return true;
-        }
         *snapshot = after;
     }
+    snapshot->epoch = 0;
     return true;
 }
 
@@ -141,57 +167,81 @@ static bool stream_pairing_refresh_locked(struct mesh_stream *st,
         struct db_mesh_pairing row;
         return stream_pairing_uncached(&authority, ndb, now, &row);
     }
-    int64_t expires_at;
-    if (!stream_pairing_recheck(&authority, ndb, now, &snapshot, &expires_at))
+    if (!stream_pairing_recheck(&authority, ndb, now, &snapshot))
         return false;
-    if (expires_at != 0) {
+    if (snapshot.epoch != 0) {
         st->pairing_cache.epoch = snapshot.epoch;
         st->pairing_cache.changes = snapshot.changes;
         st->pairing_cache.data_version = snapshot.data_version;
         st->pairing_cache.checked_at = now;
-        st->pairing_cache.expires_at = expires_at;
+        st->pairing_cache.expires_at = authority.expires_at;
     }
     return true;
+}
+
+bool mesh_stream_with_pairing_locked(struct mesh_stream *st,
+                                     const struct mesh_stream_service *service,
+                                     int64_t now, void (*write)(void *), void *ctx)
+{
+    if (!st->negotiated_features) {
+        if (write)
+            write(ctx);
+        return true;
+    }
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open || !ndb->db)
+        return false;
+
+    /* Stream lane -> sqlite3_db_mutex(ndb->db). Local writers such as
+     * db_mesh_pairing_revoke serialize with the check and single nonblocking
+     * send. At check entry, pairing_ro_db's PRAGMA main.data_version detects
+     * separate-connection WAL commits so revoked grants fail before send.
+     * Cross-process commits during I/O would require per-send write locks
+     * to serialize. */
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    bool ok = stream_pairing_refresh_locked(st, service, ndb, now);
+    if (ok && write)
+        write(ctx);
+    sqlite3_mutex_leave(lock);
+    return ok;
 }
 
 bool mesh_stream_feature_pairing_current(struct mesh_stream *st,
                                          const struct mesh_stream_service *service,
                                          int64_t now)
 {
-    if (!st->negotiated_features)
-        return true;
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open || !ndb->db)
-        return false;
-
-    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
-    sqlite3_mutex_enter(lock);
-    bool ok = stream_pairing_refresh_locked(st, service, ndb, now);
-    sqlite3_mutex_leave(lock);
-    return ok;
+    return mesh_stream_with_pairing_locked(st, service, now, NULL, NULL);
 }
 
-static bool stream_data_pairing_locked(const struct stream_data_authority *authority,
+static bool stream_data_pairing_locked(struct stream_data_authority *authority,
                                        struct node_db *ndb)
 {
     struct stream_pairing_snapshot snapshot;
     bool cacheable = stream_pairing_snapshot_read(ndb, &snapshot);
     int64_t now = (int64_t)platform_time_wall_time_t();
-    if (!cacheable) {
-        struct db_mesh_pairing row;
-        return authority->feature_pairing_id[0] &&
-               stream_pairing_uncached(authority, ndb, now, &row);
-    }
-    if (authority->epoch != 0 && now >= authority->checked_at &&
+    if (cacheable && authority->epoch != 0 && now >= authority->checked_at &&
         now < authority->expires_at &&
         snapshot.changes == authority->changes &&
         snapshot.data_version == authority->data_version &&
         snapshot.epoch == authority->epoch && mesh_pairing_mutation_epoch() == snapshot.epoch)
         return true;
 
-    int64_t expires_at;
-    return authority->feature_pairing_id[0] &&
-           stream_pairing_recheck(authority, ndb, now, &snapshot, &expires_at);
+    authority->epoch = 0;
+    authority->expires_at = 0;
+    if (!authority->feature_pairing_id[0])
+        return false;
+    if (!cacheable) {
+        struct db_mesh_pairing row;
+        return stream_pairing_uncached(authority, ndb, now, &row);
+    }
+    if (!stream_pairing_recheck(authority, ndb, now, &snapshot))
+        return false;
+    authority->epoch = snapshot.epoch;
+    authority->changes = snapshot.changes;
+    authority->data_version = snapshot.data_version;
+    authority->checked_at = now;
+    return true;
 }
 
 void mesh_stream_build_data_authority(const struct mesh_stream *st,
@@ -212,17 +262,30 @@ void mesh_stream_build_data_authority(const struct mesh_stream *st,
            sizeof(out->feature_pairing_id));
 }
 
-bool mesh_stream_data_pairing_current(const struct stream_data_authority *authority)
+bool mesh_stream_with_data_authority_locked(struct stream_data_authority *authority,
+                                            void (*write)(void *), void *ctx)
 {
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb || !ndb->open || !ndb->db || ndb->db != authority->db)
         return false;
 
+    /* sqlite3_db_mutex(ndb->db) serializes local writers with the check
+     * and single nonblocking send. pairing_ro_db's PRAGMA main.data_version
+     * detects separate-connection WAL commits at check entry so revoked grants
+     * fail before send. Serializing cross-process commits across I/O would
+     * require per-send write locks. */
     sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
     sqlite3_mutex_enter(lock);
     bool ok = stream_data_pairing_locked(authority, ndb);
+    if (ok && write)
+        write(ctx);
     sqlite3_mutex_leave(lock);
     return ok;
+}
+
+bool mesh_stream_data_pairing_current(struct stream_data_authority *authority)
+{
+    return mesh_stream_with_data_authority_locked(authority, NULL, NULL);
 }
 
 void mesh_stream_record_feature(struct mesh_stream *st,

@@ -36,20 +36,38 @@ struct p2p_node *mesh_stream_find_peer(struct net_manager *nm, const struct mesh
                                       struct noise_transport_snapshot *snap);
 void mesh_stream_drop_peer(struct net_manager *nm, struct p2p_node *peer);
 
-bool mesh_stream_feature_pairing(const struct mesh_stream *st,
+bool mesh_stream_feature_pairing(struct mesh_stream *st,
                                  const struct mesh_stream_service *service,
                                  int64_t now, struct db_mesh_pairing *row);
 bool mesh_stream_feature_pairing_current(struct mesh_stream *st,
                                          const struct mesh_stream_service *service,
                                          int64_t now);
+bool mesh_stream_with_pairing_locked(struct mesh_stream *st,
+                                     const struct mesh_stream_service *service,
+                                     int64_t now, void (*write)(void *), void *ctx);
 void mesh_stream_build_data_authority(const struct mesh_stream *st,
                                       const struct mesh_stream_service *service,
                                       struct stream_data_authority *out);
-bool mesh_stream_data_pairing_current(const struct stream_data_authority *authority);
+bool mesh_stream_data_pairing_current(struct stream_data_authority *authority);
+bool mesh_stream_with_data_authority_locked(struct stream_data_authority *authority,
+                                            void (*write)(void *), void *ctx);
 void mesh_stream_record_feature(struct mesh_stream *st,
                                 const struct db_mesh_pairing *row,
                                 bool awaiting_ack);
 void mesh_stream_clear_features(struct mesh_stream *st);
+
+/* Every byte of a service name is lowercase, a digit, '_' or '.'. */
+static inline bool stream_service_name_chars_ok(const char *name, size_t name_len)
+{
+    for (size_t i = 0; i < name_len; i++) {
+        char c = name[i];
+        bool printable = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                         c == '_' || c == '.';
+        if (!printable)
+            return false;
+    }
+    return true;
+}
 
 static inline uint64_t stream_first_local_id(uint64_t parity,
                                              const struct mesh_stream_service *service)
@@ -59,6 +77,24 @@ static inline uint64_t stream_first_local_id(uint64_t parity,
     if (service->allow_extended_window)
         return parity | MESH_STREAM_ID_BULK_CONTROL;
     return parity;
+}
+
+/* A stream's frames are only honoured on the SAME established Noise
+ * session the stream was opened on: a frame arriving over a newer or
+ * different connection is not this stream's frame. */
+static inline bool stream_binds_session(const struct mesh_stream *st,
+                                        const struct noise_transport_snapshot *snap)
+{
+    if (!snap || !snap->established ||
+        snap->connection_generation != st->connection_generation)
+        return false;
+
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 32; i++) {
+        diff |= (uint8_t)(snap->transcript_hash[i] ^ st->transcript_hash[i]);
+        diff |= (uint8_t)(snap->remote_static[i] ^ st->peer_static[i]);
+    }
+    return diff == 0;
 }
 
 static inline bool mesh_stream_same_session(
@@ -116,6 +152,16 @@ void mesh_tunnel_credit_ready_locked(const struct mesh_stream *st);
 
 /* Observe the bound peer before a bulk producer takes ownership of bytes. */
 bool mesh_stream_bulk_send_congested_locked(const struct mesh_stream *st);
+
+/* The stream lock is held. The callback may issue one nonblocking send.
+ * An authority failure closes the stream without invoking the callback. */
+bool mesh_stream_with_sink_authority_locked(struct mesh_stream *st,
+                                            void (*write)(void *), void *ctx);
+
+#if defined(ZCL_TESTING)
+void mesh_stream_test_sink_boundary(bool sending);
+bool mesh_stream_test_lane_available(void);
+#endif
 
 /* An I/O pin keeps the slot and service state alive through pauses. Close
  * stops admission immediately and runs its wire send and callback on unpin.

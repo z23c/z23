@@ -13,6 +13,10 @@
 #include "util/thread_registry.h"
 
 #include <limits.h>
+#ifdef ZCL_TESTING
+#include <stdatomic.h>
+static atomic_bool g_test_wait_armed;
+#endif
 
 #define POLL_TAG "net.mesh_tunnel"
 
@@ -264,8 +268,14 @@ static bool poll_turn(const struct mesh_tcp_poll_ops *ops, int timeout_ms,
     zcl_socket_event ready[ZCL_SOCKET_EVENTS_MAX];
     bool woke = false;
     int error = 0;
+#ifdef ZCL_TESTING
+    atomic_store(&g_test_wait_armed, registered);
+#endif
     int count = registered ? zcl_socket_events_wait(events, ready,
         ZCL_SOCKET_EVENTS_MAX, timeout_ms, &woke, &error) : 0;
+#ifdef ZCL_TESTING
+    atomic_store(&g_test_wait_armed, false);
+#endif
     apply_readiness(&set, tokens, ready, count);
     bool running = manual || process_wake();
     if (running && (woke || count > 0))
@@ -354,6 +364,11 @@ bool mesh_tcp_poll_stop(void)
 }
 
 #ifdef ZCL_TESTING
+bool mesh_tcp_poll_test_wait_armed(void)
+{
+    return atomic_load(&g_test_wait_armed);
+}
+
 bool mesh_tcp_poll_test_stopped(void)
 {
     poll_lock();

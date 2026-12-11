@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Bound socket and buffer retention after any clean peer FIN if the local
+ * reader stops consuming, whether or not the stream is paired. */
 #define TUNNEL_DRAIN_MS 5000
 #define TUNNEL_NS_PER_SECOND UINT64_C(1000000000)
 #define TUNNEL_RTT_MIN_NS UINT64_C(1000000)
@@ -27,6 +29,7 @@
 #define TUNNEL_RTT_EXPIRY_NS INT64_C(30000000000)
 #define TUNNEL_RTT_CHECK_NS INT64_C(250000000)
 #define TUNNEL_IDLE_NS INT64_C(2000000000)
+#define TUNNEL_PAIRED_SEED (512u * 1024u)
 #define TUNNEL_SEND_QUEUE_HIGH (8u * MESH_STREAM_FRAME_MAX)
 
 static _Atomic unsigned g_sessions;
@@ -513,46 +516,76 @@ static bool tunnel_output_pending(const struct mesh_tunnel_session *s)
     return s->prefix_off < s->prefix_len || s->pending_len > 0;
 }
 
-/* Live buffers stay pinned while the lane is paused. DATA can append
- * beyond the outstanding span, while credit growth waits for the writer. */
-static int tunnel_write_span(const struct mesh_stream *st, platform_socket_t sock,
-                             const uint8_t *bytes, size_t len)
+struct tunnel_sink_span {
+    platform_socket_t sock;
+    const uint8_t *bytes;
+    size_t len;
+    int written;
+};
+
+static void tunnel_send_sink_span(void *ctx)
 {
-    if (st)
-        mesh_stream_io_unlock();
-    int n = tunnel_write(sock, bytes, len);
-    if (st)
-        mesh_stream_io_relock();
-    return n;
+    struct tunnel_sink_span *span = ctx;
+#if defined(ZCL_TESTING)
+    mesh_stream_test_sink_boundary(true);
+#endif
+    span->written = tunnel_write(span->sock, span->bytes, span->len);
 }
 
-static int tunnel_flush_prefix(const struct mesh_stream *st,
+/* Live authority refusal schedules close. Detached refusal retires the drain
+ * just like a socket error, so it cannot be mistaken for backpressure. */
+static int tunnel_write_sink(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                             const uint8_t *bytes, size_t len)
+{
+    if (!st && !s->has_drain_authority)
+        return tunnel_write(s->sock, bytes, len);
+#if defined(ZCL_TESTING)
+    mesh_stream_test_sink_boundary(false);
+#endif
+    struct tunnel_sink_span span = {.sock = s->sock, .bytes = bytes, .len = len};
+    if (!st)
+        return mesh_stream_with_data_authority_locked(&s->drain_authority,
+                    tunnel_send_sink_span, &span) ? span.written : -1;
+    return mesh_stream_with_sink_authority_locked(st, tunnel_send_sink_span, &span)
+               ? span.written : 0;
+}
+
+static void tunnel_consume_prefix(struct mesh_tunnel_session *s, int n)
+{
+    memory_cleanse(s->prefix + s->prefix_off, (size_t)n);
+    s->prefix_off += (uint32_t)n;
+}
+
+static int tunnel_flush_prefix(struct mesh_stream *st,
                                struct mesh_tunnel_session *s)
 {
     while (s->prefix_off < s->prefix_len) {
-        int n = tunnel_write_span(st, s->sock, s->prefix + s->prefix_off,
-                             s->prefix_len - s->prefix_off);
+        int n = tunnel_write_sink(st, s, s->prefix + s->prefix_off,
+                                  s->prefix_len - s->prefix_off);
         if (n <= 0)
             return n;
-        memory_cleanse(s->prefix + s->prefix_off, (size_t)n);
-        s->prefix_off += (uint32_t)n;
-        if (st && st->ended)
+        tunnel_consume_prefix(s, n);
+        if (st->ended)
             return 0;
     }
     return 1;
 }
 
-static int tunnel_flush_output(const struct mesh_stream *st,
-                               struct mesh_tunnel_session *s, uint32_t limit)
+static int tunnel_flush_output(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                               uint32_t limit)
 {
-    int prefix = tunnel_flush_prefix(st, s);
-    if (prefix <= 0)
-        return prefix;
+    if (s->prefix_off < s->prefix_len) {
+        int n = tunnel_write_sink(st, s, s->prefix + s->prefix_off,
+                                  s->prefix_len - s->prefix_off);
+        if (n > 0)
+            tunnel_consume_prefix(s, n);
+        return n;
+    }
     uint32_t remaining = tunnel_ring_span(s);
     if (remaining == 0)
         return 0;
-    int n = tunnel_write_span(st, s->sock, s->pending + s->pending_off,
-                         remaining < limit ? remaining : limit);
+    int n = tunnel_write_sink(st, s, s->pending + s->pending_off,
+                              remaining < limit ? remaining : limit);
     if (n > 0) {
         memory_cleanse(s->pending + s->pending_off, (size_t)n);
         s->pending_len -= (uint32_t)n;
@@ -703,30 +736,59 @@ static void tunnel_flush_available_credit(struct mesh_stream *st, struct mesh_tu
         (void)mesh_stream_grant_retryable(st, credit);
 }
 
+static void tunnel_seed_credit(struct mesh_stream *st, struct mesh_tunnel_session *s)
+{
+    s->seed_pending = false;
+    if (s->receive_capacity >= TUNNEL_PAIRED_SEED ||
+        tunnel_window_cap(st, s) < TUNNEL_PAIRED_SEED)
+        return;
+    uint32_t increment = TUNNEL_PAIRED_SEED - s->receive_capacity;
+    if (receive_reserve(&s->receive_lease, &s->pending, &s->receive_capacity,
+                        &s->pending_off, s->pending_len, st->peer_static,
+                        MESH_BUFFER_TIER_PAIRED, increment, increment,
+                        "mesh_tunnel_receive_ring")) {
+        s->target_bytes = TUNNEL_PAIRED_SEED;
+        s->last_progress_ns = clock_now_monotonic_ns();
+    }
+}
+
 void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
                               bool flush_remainder)
 {
-    if (!st->ended && !s->write_busy)
-        tunnel_flush_available_credit(st, s, flush_remainder);
+    if (st->ended || s->write_busy)
+        return;
+    if (s->seed_pending)
+        tunnel_seed_credit(st, s);
+    tunnel_flush_available_credit(st, s, flush_remainder);
+}
+
+void mesh_tunnel_paired_window(struct mesh_stream *st)
+{
+    struct mesh_tunnel_session *s = st->service_state;
+    if (s) {
+        s->paired_window = true;
+        s->seed_pending = true;
+        mesh_tunnel_flush_credit(st, s, false);
+    }
 }
 
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s)
 {
-    if (s->write_busy)
+    if (s->write_busy || !tunnel_output_pending(s))
         return;
-    mesh_stream_io_pin(st);
-    s->write_busy = true;
+    /* Published sinks are nonblocking. Keep close/reset serialized with
+     * the authority check and this bounded write. */
     int64_t now = clock_now_monotonic_ns();
     tunnel_idle_target(s, now);
     int n = tunnel_flush_output(st, s, MESH_TUNNEL_CHUNK);
-    s->write_busy = false;
-    if (n < 0)
+    if (n < 0) {
         mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+        return;
+    }
     if (n > 0) {
         s->last_progress_ns = now;
         mesh_tunnel_flush_credit(st, s, false);
     }
-    mesh_stream_io_unpin(st);
 }
 
 static void tunnel_queue_output(struct mesh_tunnel_session *s, uint32_t at,
@@ -744,13 +806,20 @@ static void tunnel_queue_output(struct mesh_tunnel_session *s, uint32_t at,
 static void tunnel_inline_output(struct mesh_stream *st, struct mesh_tunnel_session *s,
                                  const uint8_t *payload, size_t len, void *ctx)
 {
+    /* Hold the stream lane through prefix and DATA sends. The pin retains
+     * the session if the liveness check requests close. */
     mesh_stream_io_pin(st);
     s->write_busy = true;
     s->write_reserved = (uint32_t)len;
     int64_t now = clock_now_monotonic_ns();
     int prefix = tunnel_flush_prefix(st, s);
-    int n = prefix > 0 ? tunnel_write_span(st, s->sock, payload, len) : prefix;
+    int n = prefix > 0 ? tunnel_write_sink(st, s, payload, len) : prefix;
     s->write_reserved = 0;
+    if (st->ended) {
+        s->write_busy = false;
+        mesh_stream_io_unpin(st);
+        return;
+    }
     if (n < 0) {
         mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
     } else if ((size_t)n == len) {
@@ -762,7 +831,6 @@ static void tunnel_inline_output(struct mesh_stream *st, struct mesh_tunnel_sess
             tunnel_note_write(s, (uint32_t)n);
             s->last_progress_ns = now;
         }
-        /* Any DATA admitted during the write belongs after the remainder. */
         uint32_t left = (uint32_t)(len - (size_t)n);
         s->pending_off = (s->pending_off + s->receive_capacity - left) % s->receive_capacity;
         tunnel_queue_output(s, s->pending_off, payload + n, left);
@@ -776,8 +844,7 @@ static void tunnel_inline_output(struct mesh_stream *st, struct mesh_tunnel_sess
     mesh_stream_io_unpin(st);
 }
 
-/* Write directly on an empty queue. A competing reader may append DATA
- * during a write, but the outstanding buffer retains its place at the head. */
+/* Write directly on an empty queue and keep short writes at its head. */
 void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
                               size_t payload_len, void *ctx)
 {
@@ -843,18 +910,44 @@ static void tunnel_remove_drain(struct mesh_tunnel_session **link)
     mesh_tunnel_session_retire(s);
 }
 
+static bool tunnel_drain_authorized(struct mesh_tunnel_session *s)
+{
+    return !s->has_drain_authority ||
+           mesh_stream_with_data_authority_locked(&s->drain_authority, NULL, NULL);
+}
+
+static int64_t tunnel_drain_wait_deadline(const struct mesh_tunnel_session *s)
+{
+    int64_t expires_at = s->drain_authority.expires_at;
+    if (!s->has_drain_authority || expires_at <= 0)
+        return s->drain_deadline_ms;
+
+    int64_t wall_ms = clock_now_wall_ms();
+    int64_t wall_seconds = wall_ms / 1000;
+    if (expires_at > wall_seconds + TUNNEL_DRAIN_MS / 1000 + 1)
+        return s->drain_deadline_ms;
+    if (expires_at <= wall_seconds)
+        return platform_time_monotonic_ms();
+
+    int64_t remaining_ms = (expires_at - wall_seconds) * 1000 - wall_ms % 1000;
+    int64_t expiry_deadline_ms = platform_time_monotonic_ms() + remaining_ms;
+    return expiry_deadline_ms < s->drain_deadline_ms
+         ? expiry_deadline_ms : s->drain_deadline_ms;
+}
+
 int64_t mesh_tunnel_snapshot_drains(struct mesh_tcp_poll_set *set)
 {
     int64_t now = platform_time_monotonic_ms();
     int64_t deadline_ms = -1;
     for (struct mesh_tunnel_session **link = &g_drains; *link;) {
         struct mesh_tunnel_session *s = *link;
-        if (s->drain_deadline_ms <= now) {
+        if (s->drain_deadline_ms <= now || !tunnel_drain_authorized(s)) {
             tunnel_remove_drain(link);
             continue;
         }
-        if (deadline_ms < 0 || s->drain_deadline_ms < deadline_ms)
-            deadline_ms = s->drain_deadline_ms;
+        int64_t drain_deadline_ms = tunnel_drain_wait_deadline(s);
+        if (deadline_ms < 0 || drain_deadline_ms < deadline_ms)
+            deadline_ms = drain_deadline_ms;
         s->poll_index = mesh_tcp_poll_add(set, s->sock, PLATFORM_SOCKET_POLL_WRITE);
         link = &s->next_drain;
     }
@@ -863,7 +956,7 @@ int64_t mesh_tunnel_snapshot_drains(struct mesh_tcp_poll_set *set)
 
 static bool tunnel_drain_ready(struct mesh_tunnel_session *s, short events)
 {
-    if (events & (POLLERR | POLLHUP | POLLNVAL))
+    if (!tunnel_drain_authorized(s) || (events & (POLLERR | POLLHUP | POLLNVAL)))
         return false;
     if (!(events & PLATFORM_SOCKET_POLL_WRITE))
         return true;
@@ -875,6 +968,8 @@ static bool tunnel_drain_ready(struct mesh_tunnel_session *s, short events)
 
 void mesh_tunnel_dispatch_drains(const struct mesh_tcp_poll_set *set)
 {
+    /* Tunnel mutex -> SQLite connection mutex for paired sends. Pairing
+     * writers release SQLite before any tunnel operation. */
     int64_t now = platform_time_monotonic_ms();
     for (struct mesh_tunnel_session **link = &g_drains; *link;) {
         struct mesh_tunnel_session *s = *link;

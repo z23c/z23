@@ -482,7 +482,7 @@ int tunnel_revoke_live_case(struct tunnel_test_wire *wire,
         ASSERT_EQ(rx.credit.recv_credit, rx.credit.capacity);
         ASSERT_EQ(rx.credit.recv_credit, extended);
         ASSERT_EQ(tx.credit.send_credit, extended);
-        ASSERT(tunnel_budget_matches(2u * extended + 2u * MESH_TUNNEL_WINDOW, 4));
+        ASSERT(tunnel_budget_matches(2u * extended + 2u * TUNNEL_TEST_SEEDED_WINDOW, 4));
         ASSERT(wire->a_queue->next == NULL);
         ASSERT(wire->b_queue->next == NULL);
 

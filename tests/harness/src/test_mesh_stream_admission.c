@@ -815,6 +815,8 @@ int stream_test_pairing_cache(struct mesh_term_fixture *f)
         ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, stream_pairing_trace,
                                    &statements), SQLITE_OK);
         ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT(f->ndb.stmt_data_version &&
+               sqlite3_db_handle(f->ndb.stmt_data_version) == f->ndb.pairing_ro_db);
         ASSERT(statements > 0);
         statements = 0;
         ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));

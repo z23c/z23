@@ -26,6 +26,8 @@ int tunnel_without_pairing_case(struct tunnel_test_wire *wire,
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
                                     MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M, false));
         ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)0);
+        ASSERT_EQ(tunnel_credit_view().recv_credit, MESH_TUNNEL_WINDOW);
+        ASSERT(wire->a_queue->next == NULL);
         atomic_store(&g_tunnel_relay_credit_us, INT64_C(1000000));
         platform_clock_set_source(&g_tunnel_relay_credit_clock);
         ASSERT(tunnel_reach_window(wire, &c, MESH_STREAM_INITIAL_WINDOW, 10000));
@@ -196,11 +198,17 @@ int tunnel_growth_case(struct tunnel_test_wire *wire, bool pressure)
         ASSERT(handled);
         ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)0);
         ASSERT(wire->a_queue->next == NULL);
+        /* Exercise the original delivery ramp when the node's fair share is
+         * too small (pressure) or the initial growth allocation fails. */
+        if (!pressure)
+            zcl_alloc_fault_fail_next("mesh_tunnel_receive_ring");
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
                                     feature, false));
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
                                     feature, false));
         ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        ASSERT_EQ(tunnel_credit_view().recv_credit, MESH_TUNNEL_WINDOW);
+        ASSERT(tunnel_budget_matches(MESH_TUNNEL_WINDOW, 1));
         ASSERT(wire->a_queue->next == NULL);
 
         atomic_store(&g_tunnel_relay_credit_us, INT64_C(1000000));
@@ -297,6 +305,44 @@ _test_next:
     mesh_receive_ring_clear(&competing);
     wire->a->ping_usec_start = 0;
     wire->a->ping_usec_time = 0;
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+int tunnel_seed_peer_pressure_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    struct mesh_receive_ring other[4] = {0};
+    TEST("mesh tunnel: feature ACK leaves the opening window when the peer budget is full") {
+        mesh_stream_test_reset();
+        ASSERT(mesh_tunnel_test_budget_limit(MESH_BUFFER_BUDGET_BULK_DEFAULT));
+        ASSERT(tunnel_final_open(wire, &c, false, NULL, 0));
+        uint32_t word;
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_OPEN, c.id, &word));
+        ASSERT_EQ(word, MESH_TUNNEL_WINDOW);
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_FEATURE_OFFER, c.id, &word));
+        for (size_t i = 0; i < 4; ++i) {
+            size_t bytes = MESH_BUFFER_BUDGET_PAIRED_STREAM_MAX;
+            if (i == 3)
+                bytes -= MESH_TUNNEL_WINDOW;
+            ASSERT(mesh_receive_ring_reserve(&other[i], wire->f->resp_noise_pub,
+                                            MESH_BUFFER_TIER_PAIRED, bytes, bytes));
+        }
+        ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
+                                    word, false));
+        ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        ASSERT_EQ(tunnel_credit_view().recv_credit, MESH_TUNNEL_WINDOW);
+        ASSERT(wire->a_queue->next == NULL);
+        ASSERT(tunnel_budget_matches(MESH_BUFFER_BUDGET_PAIRED_PEER_MAX, 5));
+        PASS();
+    }
+_test_next:
+    for (size_t i = 0; i < 4; ++i)
+        mesh_receive_ring_clear(&other[i]);
     tunnel_final_drop(wire, &c);
     return failures;
 }
@@ -480,6 +526,8 @@ int tunnel_pairing_transactions_case(struct tunnel_test_wire *wire)
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
                                     value, false));
         ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_WINDOW, c.id, &value));
+        ASSERT_EQ(value, TUNNEL_TEST_SEEDED_WINDOW - MESH_TUNNEL_WINDOW);
         uint32_t credit = tunnel_credit_view().send_credit;
         ASSERT(credit < MESH_STREAM_EXTENDED_WINDOW);
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_WINDOW,
@@ -702,6 +750,653 @@ static bool tunnel_enqueue_pairing_frame(struct tunnel_test_wire *wire,
            frame[header] == MESH_STREAM_REFUSED_PEER_UNPAIRED;
 }
 
+static bool tunnel_take_seed(struct tunnel_test_wire *wire, uint64_t id)
+{
+    uint32_t word, feature;
+    return mesh_tcp_poll_test_stopped() &&
+           tunnel_take_word(wire, MESH_STREAM_KIND_OPEN, id, &word) &&
+           word == MESH_TUNNEL_WINDOW &&
+           tunnel_take_word(wire, MESH_STREAM_KIND_FEATURE_OFFER, id, &feature) &&
+           tunnel_feature_frame(wire, wire->a, id, MESH_STREAM_KIND_FEATURE_ACK,
+                                feature, false) &&
+           tunnel_take_word(wire, MESH_STREAM_KIND_WINDOW, id, &word) &&
+           word == TUNNEL_TEST_SEEDED_WINDOW - MESH_TUNNEL_WINDOW &&
+           tunnel_feature_frame(wire, wire->a, id, MESH_STREAM_KIND_FEATURE_ACK,
+                                feature, false) &&
+           wire->a_queue->next == NULL;
+}
+
+static bool tunnel_seeded_stalled_open(struct tunnel_test_wire *wire,
+                                       struct tunnel_final_conn *c,
+                                       const uint8_t *prefix, size_t prefix_len)
+{
+    platform_socket_t pair[2];
+    if (!platform_socket_pair(pair))
+        return false;
+    c->sender = pair[0];
+    c->reader = pair[1];
+    if (platform_socket_set_send_buffer(c->sender, 4096) != 0 ||
+        !platform_socket_set_nonblocking(c->sender, true))
+        return false;
+    c->filler = tunnel_fill_socket(c->sender);
+    if (!c->filler || mesh_tunnel_attach_socket(wire->f->resp_noise_pub, 22,
+                                               c->sender, prefix, prefix_len,
+                                               &c->id) != MESH_TUNNEL_OK)
+        return false;
+    c->attached = c->sender;
+    c->sender = PLATFORM_SOCKET_INVALID;
+    return tunnel_take_seed(wire, c->id);
+}
+
+static bool tunnel_write_ready_once(struct mesh_stream *st, void *ctx)
+{
+    (void)ctx;
+    if (!st->ended && st->service_state)
+        mesh_tunnel_write_ready(st, st->service_state);
+    return true;
+}
+
+static bool tunnel_sink_pending(struct mesh_stream *st, void *ctx)
+{
+    const struct mesh_tunnel_session *s = st->service_state;
+    if (!st->ended && s)
+        *(uint32_t *)ctx += s->pending_len;
+    return true;
+}
+
+static uint32_t tunnel_pending_sink_bytes(void)
+{
+    uint32_t pending = 0;
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_sink_pending, &pending);
+    return pending;
+}
+
+int tunnel_sink_backpressure_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    char *payload = malloc(TUNNEL_TEST_SEEDED_WINDOW);
+    char got[MESH_TUNNEL_CHUNK];
+    TEST("mesh tunnel: a full sink ring returns only socket-written credit and preserves FIFO") {
+        ASSERT(payload);
+        mesh_stream_test_reset();
+        atomic_store(&g_tunnel_relay_credit_us, INT64_C(1000000));
+        platform_clock_set_source(&g_tunnel_relay_credit_clock);
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, NULL, 0));
+        for (uint32_t i = 0; i < TUNNEL_TEST_SEEDED_WINDOW; ++i)
+            payload[i] = (char)(1u + (i + i / 251u) % 251u);
+        for (uint32_t pos = 0; pos < TUNNEL_TEST_SEEDED_WINDOW; pos += sizeof(got))
+            ASSERT(tunnel_receive_data(wire, c.id, payload + pos, sizeof(got)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), TUNNEL_TEST_SEEDED_WINDOW);
+        ASSERT_EQ(tunnel_credit_view().recv_credit, 0u);
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_write_ready_once, NULL);
+        ASSERT_EQ(tunnel_pending_sink_bytes(), TUNNEL_TEST_SEEDED_WINDOW);
+        ASSERT(wire->a_queue->next == NULL);
+        ASSERT(tunnel_budget_matches(TUNNEL_TEST_SEEDED_WINDOW, 1));
+        ASSERT(tunnel_read_filler(c.reader, c.filler));
+        uint32_t consumed = 0, credited = 0;
+        bool saw_short = false;
+        while (consumed < TUNNEL_TEST_SEEDED_WINDOW) {
+            ASSERT(platform_socket_wait_writable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+            mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_write_ready_once, NULL);
+            uint32_t written = TUNNEL_TEST_SEEDED_WINDOW - tunnel_pending_sink_bytes();
+            uint32_t delta = written - consumed;
+            ASSERT(delta > 0 && delta <= sizeof(got));
+            saw_short |= delta < sizeof(got) && written < TUNNEL_TEST_SEEDED_WINDOW;
+            ASSERT(tunnel_read_exact(c.reader, got, delta));
+            ASSERT(memcmp(got, payload + consumed, delta) == 0);
+            consumed = written;
+            while (wire->a_queue->next) {
+                uint32_t window = 0;
+                ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_WINDOW, c.id, &window));
+                credited += window;
+                ASSERT(credited <= consumed);
+            }
+            ASSERT_EQ(tunnel_credit_view().recv_credit, credited);
+        }
+        ASSERT(saw_short);
+        mesh_tunnel_test_tick(TUNNEL_TEST_PAIRED_AT);
+        ASSERT(tunnel_consume_window_frames(wire, c.id));
+        ASSERT_EQ(tunnel_credit_view().recv_credit, TUNNEL_TEST_SEEDED_WINDOW);
+        PASS();
+    }
+_test_next:
+    platform_clock_clear_source();
+    tunnel_final_drop(wire, &c);
+    free(payload);
+    return failures;
+}
+
+static bool tunnel_sink_eof(struct tunnel_final_conn *c)
+{
+    char trailing;
+    return tunnel_read_filler(c->reader, c->filler) &&
+           platform_socket_wait_readable(c->reader, TUNNEL_TEST_IO_WAIT_MS) > 0 &&
+           platform_socket_receive_nonblocking(c->reader, &trailing, 1) == 0;
+}
+
+static bool tunnel_reset_sink(struct mesh_stream *st, void *ctx)
+{
+    const uint64_t *id = ctx;
+    if (st->id != *id)
+        return true;
+    mesh_stream_close(st, MESH_STREAM_REFUSED_MALFORMED, NULL, 0);
+    return false;
+}
+
+static const uint8_t tunnel_inline_prefix[] = "prefix";
+
+struct tunnel_inline_close {
+    uint64_t id;
+    unsigned pause_at;
+    unsigned sends;
+    pthread_t worker;
+    pthread_mutex_t mutex;
+    pthread_cond_t ready;
+    bool started;
+    bool attempted;
+    bool lane_available;
+    bool finished_at_boundary;
+    _Atomic bool finished;
+};
+
+static void *tunnel_inline_reset(void *ctx)
+{
+    struct tunnel_inline_close *race = ctx;
+    /* The try-lock proves the reset's stream lane is contended while the
+     * send is paused. The visit then blocks on that same lock. */
+    pthread_mutex_lock(&race->mutex);
+    race->lane_available = mesh_stream_test_lane_available();
+    race->attempted = true;
+    pthread_cond_signal(&race->ready);
+    pthread_mutex_unlock(&race->mutex);
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_reset_sink, &race->id);
+    atomic_store(&race->finished, true);
+    return NULL;
+}
+
+static void tunnel_inline_close_boundary(bool sending, void *ctx)
+{
+    struct tunnel_inline_close *race = ctx;
+    if (sending && ++race->sends == race->pause_at) {
+        race->started = pthread_create(&race->worker, NULL, tunnel_inline_reset, race) == 0;
+        if (race->started) {
+            pthread_mutex_lock(&race->mutex);
+            while (!race->attempted)
+                pthread_cond_wait(&race->ready, &race->mutex);
+            pthread_mutex_unlock(&race->mutex);
+        }
+    }
+    if (sending)
+        race->finished_at_boundary |= atomic_load(&race->finished);
+}
+
+static bool tunnel_add_inline_prefix(struct mesh_stream *st, void *ctx)
+{
+    const uint64_t *id = ctx;
+    if (st->id != *id)
+        return true;
+    struct mesh_tunnel_session *s = st->service_state;
+    memcpy(s->prefix, tunnel_inline_prefix, sizeof(tunnel_inline_prefix));
+    s->prefix_len = sizeof(tunnel_inline_prefix);
+    return false;
+}
+
+static int tunnel_unpaired_inline_reset_at(struct tunnel_test_wire *wire, unsigned pause_at)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    struct tunnel_inline_close race = {
+        .pause_at = pause_at, .mutex = PTHREAD_MUTEX_INITIALIZER,
+        .ready = PTHREAD_COND_INITIALIZER,
+    };
+    const char sent[] = "before reset";
+    const char stale[] = "after reset";
+    char got[sizeof(tunnel_inline_prefix) + sizeof(sent)];
+    TEST(pause_at == 1 ? "mesh tunnel: unpaired reset races inline prefix delivery"
+                       : "mesh tunnel: unpaired reset races inline DATA delivery") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_final_open_unpaired(wire, &c));
+        ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)0);
+        race.id = c.id;
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_add_inline_prefix, &c.id);
+        mesh_stream_test_set_sink_boundary(tunnel_inline_close_boundary, &race);
+        bool accepted = tunnel_receive_data(wire, c.id, sent, sizeof(sent));
+        mesh_stream_test_set_sink_boundary(NULL, NULL);
+        ASSERT(race.started);
+        ASSERT_EQ(pthread_join(race.worker, NULL), 0);
+        ASSERT(accepted);
+        ASSERT_EQ(race.sends, 2u);
+        ASSERT(race.attempted && !race.lane_available && !race.finished_at_boundary);
+        ASSERT(atomic_load(&race.finished));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT(tunnel_receive_data(wire, c.id, stale, sizeof(stale)));
+        ASSERT(tunnel_read_exact(c.reader, got, sizeof(got)));
+        ASSERT(memcmp(got, tunnel_inline_prefix, sizeof(tunnel_inline_prefix)) == 0);
+        ASSERT(memcmp(got + sizeof(tunnel_inline_prefix), sent, sizeof(sent)) == 0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    pthread_cond_destroy(&race.ready);
+    pthread_mutex_destroy(&race.mutex);
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+int tunnel_unpaired_inline_close_case(struct tunnel_test_wire *wire)
+{
+    int failures = tunnel_unpaired_inline_reset_at(wire, 1);
+    return failures + tunnel_unpaired_inline_reset_at(wire, 2);
+}
+
+int tunnel_sink_close_case(struct tunnel_test_wire *wire, bool reset)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    const char data[] = "queued";
+    TEST(reset ? "mesh tunnel: local reset releases undelivered paired sink data"
+               : "mesh tunnel: abrupt peer CLOSE discards undelivered paired sink data") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, NULL, 0));
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), sizeof(data));
+        if (reset)
+            mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_reset_sink, &c.id);
+        else {
+            uint8_t frame[128];
+            size_t len = mesh_stream_test_close_frame(c.id, MESH_STREAM_REFUSED_MALFORMED,
+                                                      NULL, 0, frame, sizeof(frame));
+            ASSERT(len && mesh_stream_frame(wire->mp, wire->a, frame, len, NULL));
+        }
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static void *tunnel_sink_revoke(void *ctx)
+{
+    tunnel_mutate_during_enqueue(ctx);
+    return NULL;
+}
+
+struct tunnel_sink_boundary {
+    struct tunnel_enqueue_pairing_write *write;
+    bool probe_lock;
+    bool rendezvous;
+    bool mutex_held;
+    bool sending;
+};
+
+static void *tunnel_sink_probe_lock(void *ctx)
+{
+    struct tunnel_sink_boundary *boundary = ctx;
+    sqlite3_mutex *lock = sqlite3_db_mutex(boundary->write->ndb->db);
+    int rc = sqlite3_mutex_try(lock);
+    if (rc == SQLITE_OK)
+        sqlite3_mutex_leave(lock);
+    boundary->mutex_held = rc == SQLITE_BUSY;
+    return NULL;
+}
+
+static void tunnel_sink_race_boundary(bool sending, void *ctx)
+{
+    struct tunnel_sink_boundary *boundary = ctx;
+    boundary->sending |= sending;
+    if (sending != boundary->probe_lock || boundary->rendezvous)
+        return;
+    /* Delivery is still on the stack while the writer runs. The pre-check
+     * rendezvous lets revocation win. At send, probe without waiting on a
+     * lock held by the delivery thread. */
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, boundary->probe_lock ? tunnel_sink_probe_lock
+                                                          : tunnel_sink_revoke,
+                       boundary->probe_lock ? ctx : boundary->write) == 0)
+        boundary->rendezvous = pthread_join(worker, NULL) == 0;
+}
+
+static bool tunnel_sink_probe_stalled(struct tunnel_sink_boundary *boundary, size_t pending)
+{
+    boundary->probe_lock = true;
+    mesh_stream_test_set_sink_boundary(tunnel_sink_race_boundary, boundary);
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_write_ready_once, NULL);
+    mesh_stream_test_set_sink_boundary(NULL, NULL);
+    bool locked = boundary->rendezvous && boundary->sending && boundary->mutex_held;
+    *boundary = (struct tunnel_sink_boundary){.write = boundary->write};
+    return locked && tunnel_pending_sink_bytes() == pending;
+}
+
+static bool tunnel_capture_session(struct mesh_stream *st, void *ctx)
+{
+    *(struct mesh_tunnel_session **)ctx = st->service_state;
+    return false;
+}
+
+static int tunnel_drain_refresh_expiry(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    _Atomic int64_t wall = TUNNEL_TEST_EXPIRES - 2;
+    struct platform_clock_source clock = {
+        .monotonic_us = g_tunnel_relay_credit_clock.monotonic_us,
+        .wall_unix = tunnel_enqueue_wall,
+        .user = &wall,
+    };
+    struct mesh_tunnel_session *s = NULL;
+    static const uint8_t prefix[] = "prefix";
+    struct mesh_tcp_poll_set set = {.count = 1};
+    TEST("mesh tunnel: snapshot refreshes a prefix-only paired drain and clamps its deadline") {
+        mesh_stream_test_reset();
+        atomic_store(&g_tunnel_relay_credit_us, INT64_C(1000000));
+        platform_clock_set_source(&clock);
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, prefix, sizeof(prefix)));
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_capture_session, &s);
+        ASSERT(s);
+        ASSERT(tunnel_receive_close(wire, c.id));
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
+        ASSERT(s->has_drain_authority);
+        mesh_tunnel_lock();
+        /* Exercise a detached authority whose stream cache had no expiry. */
+        s->drain_authority.expires_at = 0;
+        int64_t deadline = mesh_tunnel_snapshot_drains(&set);
+        mesh_tunnel_unlock();
+        ASSERT_EQ(set.count, (size_t)2);
+        ASSERT_EQ(s->drain_authority.expires_at, TUNNEL_TEST_EXPIRES);
+        ASSERT_EQ(deadline, platform_time_monotonic_ms() + 2000);
+        ASSERT(deadline < s->drain_deadline_ms);
+        PASS();
+    }
+_test_next:
+    platform_clock_clear_source();
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static int tunnel_stalled_drain_revocation(struct tunnel_test_wire *wire,
+                                            const char *pairing_id, bool in_dispatch)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    _Atomic int64_t now = TUNNEL_TEST_PAIRED_AT + 1;
+    struct tunnel_enqueue_pairing_write write = {
+        .ndb = &wire->f->ndb, .db = wire->f->ndb.db, .pairing_id = pairing_id,
+        .now = &now, .mutation = TUNNEL_ENQUEUE_ACTIVE_RECORD,
+    };
+    static const uint8_t prefix[] = "prefix";
+    const char data[] = "queued tail";
+    struct mesh_tcp_poll_set set = {.count = 1};
+    TEST(in_dispatch ? "mesh tunnel: dispatch retires a revoked drain without write readiness"
+                     : "mesh tunnel: snapshot retires a revoked backpressured drain") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, prefix, sizeof(prefix)));
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), sizeof(data));
+        ASSERT(tunnel_receive_close(wire, c.id));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
+        ASSERT(tunnel_budget_matches(TUNNEL_TEST_SEEDED_WINDOW, 1));
+        ASSERT_EQ(platform_socket_wait_writable(c.attached, 0), 0);
+        if (in_dispatch) {
+            mesh_tunnel_lock();
+            int64_t deadline = mesh_tunnel_snapshot_drains(&set);
+            mesh_tunnel_unlock();
+            ASSERT(deadline > platform_time_monotonic_ms());
+            ASSERT_EQ(set.count, (size_t)2);
+            ASSERT_EQ(set.fds[1].fd, c.attached);
+        }
+        tunnel_mutate_during_enqueue(&write);
+        ASSERT(write.ok && write.changed);
+        ASSERT_EQ(platform_socket_wait_writable(c.attached, 0), 0);
+        mesh_tunnel_lock();
+        if (in_dispatch)
+            mesh_tunnel_dispatch_drains(&set); /* No socket events since snapshot. */
+        else
+            (void)mesh_tunnel_snapshot_drains(&set);
+        mesh_tunnel_unlock();
+        ASSERT_EQ(set.count, (size_t)(in_dispatch ? 2 : 1));
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    if (write.changed && tunnel_enqueue_set_revoked(&write, 0) != SQLITE_OK)
+        failures++;
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static int tunnel_live_drain_revocation(struct tunnel_test_wire *wire, const char *pairing_id)
+{
+    extern bool mesh_tunnel_relay_test_stopped(void);
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    struct tunnel_enqueue_pairing_write write = {
+        .ndb = &wire->f->ndb, .db = wire->f->ndb.db, .pairing_id = pairing_id,
+    };
+    static const uint8_t prefix[] = "prefix";
+    const char data[] = "queued tail";
+    TEST("mesh tunnel: pairing revoke wakes the live worker for a detached drain without relay") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, prefix, sizeof(prefix)));
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), sizeof(data));
+        int64_t armed_by = platform_time_monotonic_ms() + TUNNEL_TEST_IO_WAIT_MS;
+        ASSERT(tunnel_receive_close(wire, c.id));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
+        ASSERT(tunnel_budget_matches(TUNNEL_TEST_SEEDED_WINDOW, 1));
+        ASSERT(mesh_tunnel_test_io_start());
+        ASSERT(mesh_tunnel_relay_test_stopped());
+        while (!mesh_tcp_poll_test_wait_armed() && platform_time_monotonic_ms() < armed_by)
+            platform_sleep_ms(1); /* real-clock: rendezvous with the live socket wait. */
+        ASSERT(platform_time_monotonic_ms() < armed_by);
+        ASSERT_EQ(platform_socket_wait_writable(c.attached, 0), 0);
+
+        int64_t retire_by = platform_time_monotonic_ms() + TUNNEL_TEST_IO_WAIT_MS;
+        write.changed = db_mesh_pairing_revoke(write.ndb, pairing_id, TUNNEL_TEST_PAIRED_AT + 1);
+        ASSERT(write.changed);
+        while (mesh_tunnel_test_draining_count() != 0 && platform_time_monotonic_ms() < retire_by)
+            platform_sleep_ms(1); /* real-clock: bound revocation latency without draining the sink. */
+        ASSERT(platform_time_monotonic_ms() < retire_by);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    if (write.changed && tunnel_enqueue_set_revoked(&write, 0) != SQLITE_OK)
+        failures++;
+    return failures;
+}
+
+int tunnel_paired_clean_drain_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                  bool revoke)
+{
+    if (revoke) {
+        int failures = tunnel_drain_refresh_expiry(wire);
+        failures += tunnel_stalled_drain_revocation(wire, pairing_id, false);
+        failures += tunnel_stalled_drain_revocation(wire, pairing_id, true);
+        return failures + tunnel_live_drain_revocation(wire, pairing_id);
+    }
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    struct tunnel_enqueue_pairing_write write = {.ndb = &wire->f->ndb};
+    struct tunnel_sink_boundary boundary = {.write = &write, .probe_lock = true};
+    static const uint8_t prefix[] = "prefix";
+    const char data[] = "queued tail";
+    char got[sizeof(prefix) + sizeof(data)];
+    TEST("mesh tunnel: clean paired FIN drains the queued prefix and DATA intact") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, prefix, sizeof(prefix)));
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), sizeof(data));
+        ASSERT(tunnel_receive_close(wire, c.id));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)1);
+        ASSERT(tunnel_budget_matches(TUNNEL_TEST_SEEDED_WINDOW, 1));
+        ASSERT(tunnel_read_filler(c.reader, c.filler));
+        c.filler = 0;
+        ASSERT(platform_socket_wait_writable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        mesh_stream_test_set_sink_boundary(tunnel_sink_race_boundary, &boundary);
+        mesh_tunnel_test_listener_event(PLATFORM_SOCKET_POLL_WRITE);
+        mesh_stream_test_set_sink_boundary(NULL, NULL);
+        ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(boundary.rendezvous && boundary.sending && boundary.mutex_held);
+        ASSERT(tunnel_read_exact(c.reader, got, sizeof(got)));
+        ASSERT(memcmp(got, prefix, sizeof(prefix)) == 0);
+        ASSERT(memcmp(got + sizeof(prefix), data, sizeof(data)) == 0);
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_set_sink_boundary(NULL, NULL);
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static bool tunnel_sink_revocation_observed(const struct tunnel_sink_boundary *boundary,
+                                            struct tunnel_test_wire *wire, uint64_t id)
+{
+    const struct tunnel_enqueue_pairing_write *write = boundary->write;
+    return boundary->rendezvous && !boundary->sending && write->ok &&
+           write->changed && sqlite3_get_autocommit(write->db) &&
+           tunnel_enqueue_pairing_frame(wire, id, false);
+}
+
+int tunnel_sink_invalidation_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                  bool committed_elsewhere, bool reconnect)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    struct noise_transport *bound = wire->a->transport;
+    sqlite3 *db = wire->f->ndb.db, *other = NULL;
+    _Atomic int64_t now = TUNNEL_TEST_PAIRED_AT + 1;
+    struct tunnel_enqueue_pairing_write write = {
+        .ndb = &wire->f->ndb, .db = db, .pairing_id = pairing_id, .now = &now,
+        .mutation = committed_elsewhere ? TUNNEL_ENQUEUE_RAW_OTHER
+                                        : TUNNEL_ENQUEUE_ACTIVE_RECORD,
+    };
+    struct tunnel_sink_boundary boundary = {.write = &write};
+    TEST(reconnect ? "mesh tunnel: a replacement Noise session cannot deliver the old sink queue"
+                   : committed_elsewhere ? "mesh tunnel: an external commit at delivery discards the sink queue"
+                                         : "mesh tunnel: local revocation at delivery discards the sink queue") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, NULL, 0));
+        const char data[] = "queued";
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        ASSERT_EQ(tunnel_pending_sink_bytes(), sizeof(data));
+        int64_t local_changes = sqlite3_total_changes64(db);
+        if (reconnect)
+            wire->a->transport = wire->f->status_peer.ini;
+        else if (committed_elsewhere) {
+            ASSERT_EQ(sqlite3_open_v2(sqlite3_db_filename(db, "main"), &other,
+                                     SQLITE_OPEN_READWRITE, NULL), SQLITE_OK);
+            write.db = other;
+        } else {
+            /* The queue is still stalled. Check local writers are excluded
+             * at the actual send, then give revocation the next turn. */
+            ASSERT(tunnel_sink_probe_stalled(&boundary, sizeof(data)));
+        }
+        ASSERT(tunnel_read_filler(c.reader, c.filler));
+        c.filler = 0;
+        ASSERT(platform_socket_wait_writable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        if (!reconnect)
+            mesh_stream_test_set_sink_boundary(tunnel_sink_race_boundary, &boundary);
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_write_ready_once, NULL);
+        mesh_stream_test_set_sink_boundary(NULL, NULL);
+        if (!reconnect)
+            ASSERT(tunnel_sink_revocation_observed(&boundary, wire, c.id));
+        if (committed_elsewhere)
+            ASSERT_EQ(sqlite3_total_changes64(db), local_changes);
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_set_sink_boundary(NULL, NULL);
+    wire->a->transport = bound;
+    if (write.changed && tunnel_enqueue_set_revoked(&write, 0) != SQLITE_OK)
+        failures++;
+    if (other && sqlite3_close(other) != SQLITE_OK)
+        failures++;
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+int tunnel_sink_inline_revocation_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                       bool with_prefix)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    _Atomic int64_t now = TUNNEL_TEST_PAIRED_AT + 1;
+    struct tunnel_enqueue_pairing_write write = {
+        .ndb = &wire->f->ndb, .db = wire->f->ndb.db, .pairing_id = pairing_id,
+        .now = &now, .mutation = TUNNEL_ENQUEUE_ACTIVE_RECORD,
+    };
+    struct tunnel_sink_boundary boundary = {.write = &write};
+    static const uint8_t prefix[] = "prefix";
+    const char data[] = "inline";
+    TEST(with_prefix ? "mesh tunnel: local revocation suppresses an inline prefix and DATA"
+                     : "mesh tunnel: local revocation suppresses inline DATA") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_seeded_stalled_open(wire, &c, with_prefix ? prefix : NULL,
+                                          with_prefix ? sizeof(prefix) : 0));
+        ASSERT(tunnel_read_filler(c.reader, c.filler));
+        c.filler = 0;
+        ASSERT(platform_socket_wait_writable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        mesh_stream_test_set_sink_boundary(tunnel_sink_race_boundary, &boundary);
+        ASSERT(tunnel_receive_data(wire, c.id, data, sizeof(data)));
+        mesh_stream_test_set_sink_boundary(NULL, NULL);
+        ASSERT(tunnel_sink_revocation_observed(&boundary, wire, c.id));
+        ASSERT(tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_sink_eof(&c));
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_set_sink_boundary(NULL, NULL);
+    if (write.changed && tunnel_enqueue_set_revoked(&write, 0) != SQLITE_OK)
+        failures++;
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
 int tunnel_enqueue_pairing_case(struct tunnel_test_wire *wire,
                                        enum tunnel_enqueue_mutation mutation,
                                        const char *pairing_id, bool expect_data,
@@ -738,6 +1433,9 @@ int tunnel_enqueue_pairing_case(struct tunnel_test_wire *wire,
         ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
                                     feature, false));
         ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        uint32_t seeded;
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_WINDOW, c.id, &seeded));
+        ASSERT_EQ(seeded, TUNNEL_TEST_SEEDED_WINDOW - MESH_TUNNEL_WINDOW);
         ASSERT_EQ(platform_socket_send(c.reader, "x", 1), 1);
         ASSERT(platform_socket_wait_readable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
         int64_t local_changes = sqlite3_total_changes64(write.ndb->db);

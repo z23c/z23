@@ -176,9 +176,9 @@ int test_mesh_tunnel(void)
         struct tunnel_credit_view view = tunnel_credit_view();
         ASSERT_EQ(view.streams, (size_t)2);
         ASSERT_EQ(view.negotiated, (size_t)2);
-        ASSERT_EQ(view.recv_credit, MESH_TUNNEL_WINDOW);
+        ASSERT_EQ(view.recv_credit, TUNNEL_TEST_SEEDED_WINDOW);
         ASSERT(view.backed);
-        ASSERT(tunnel_budget_matches(2u * MESH_TUNNEL_WINDOW, 2));
+        ASSERT(tunnel_budget_matches(2u * TUNNEL_TEST_SEEDED_WINDOW, 2));
         ASSERT(tunnel_feature_frame(&wire, b, view.id, MESH_STREAM_KIND_FEATURE_OFFER,
                                     MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M, false));
         ASSERT(b_queue->next == NULL);
@@ -226,7 +226,7 @@ int test_mesh_tunnel(void)
         view = tunnel_credit_view();
         ASSERT(view.backed);
         ASSERT(view.max_capacity <= MESH_STREAM_EXTENDED_WINDOW);
-        ASSERT(tunnel_budget_matches(view.max_capacity + MESH_TUNNEL_WINDOW, 2));
+        ASSERT(tunnel_budget_matches(view.total_capacity, 2));
 
         /* The local program hangs up: the stream closes, and the far
          * socket sees the same end. */
@@ -372,6 +372,18 @@ int test_mesh_tunnel(void)
     failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_RAW_OTHER, peer_b, false,
         "mesh tunnel: cross-connection raw revocation after reservation cancels unlocked DATA");
     failures += tunnel_pairing_transactions_case(&wire);
+    failures += tunnel_sink_backpressure_case(&wire);
+    failures += tunnel_unpaired_inline_close_case(&wire);
+    failures += tunnel_paired_clean_drain_case(&wire, peer_b, false);
+    failures += tunnel_paired_clean_drain_case(&wire, peer_b, true);
+    failures += tunnel_sink_close_case(&wire, false);
+    failures += tunnel_sink_close_case(&wire, true);
+    failures += tunnel_sink_invalidation_case(&wire, peer_b, false, false);
+    failures += tunnel_sink_invalidation_case(&wire, peer_b, true, false);
+    failures += tunnel_sink_invalidation_case(&wire, peer_b, false, true);
+    failures += tunnel_sink_inline_revocation_case(&wire, peer_b, false);
+    failures += tunnel_sink_inline_revocation_case(&wire, peer_b, true);
+    failures += tunnel_seed_peer_pressure_case(&wire);
     failures += tunnel_growth_case(&wire, true);
     failures += tunnel_growth_case(&wire, false);
     failures += tunnel_record_boundary_case(&f);

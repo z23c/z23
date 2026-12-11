@@ -57,6 +57,7 @@ void mesh_tunnel_test_listener_event(short events);
 #define TUNNEL_TEST_FLOOD_BYTES (size_t)(512u * 1024u)
 #define TUNNEL_TEST_CLIENT_SNDBUF (1024 * 1024)
 #define TUNNEL_TEST_CREDIT_ROUNDS 3
+#define TUNNEL_TEST_SEEDED_WINDOW (512u * 1024u)
 
 /* ── The loopback wire (the stream fixture's, one service further on) ─── */
 
@@ -75,6 +76,7 @@ struct tunnel_credit_view {
     uint32_t recv_credit;
     uint32_t send_credit;
     uint32_t max_capacity;
+    size_t total_capacity;
     size_t streams;
     size_t negotiated;
     bool backed;
@@ -200,6 +202,7 @@ bool tunnel_receive_close(struct tunnel_test_wire *wire, uint64_t id);
 bool tunnel_receive_final_data(struct tunnel_test_wire *wire, uint64_t id,
                                       const char *data, size_t data_len);
 bool tunnel_read_filler(platform_socket_t sock, size_t remaining);
+size_t tunnel_fill_socket(platform_socket_t sock);
 bool tunnel_final_open(struct tunnel_test_wire *wire,
                               struct tunnel_final_conn *c, bool backpressure,
                               const char *prefix, size_t prefix_len);
@@ -212,6 +215,16 @@ bool tunnel_take_word(struct tunnel_test_wire *wire, uint8_t kind,
 int tunnel_without_pairing_case(struct tunnel_test_wire *wire,
                                        const char *description);
 int tunnel_growth_case(struct tunnel_test_wire *wire, bool pressure);
+int tunnel_seed_peer_pressure_case(struct tunnel_test_wire *wire);
+int tunnel_sink_backpressure_case(struct tunnel_test_wire *wire);
+int tunnel_sink_invalidation_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                  bool committed_elsewhere, bool reconnect);
+int tunnel_sink_close_case(struct tunnel_test_wire *wire, bool reset);
+int tunnel_unpaired_inline_close_case(struct tunnel_test_wire *wire);
+int tunnel_paired_clean_drain_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                  bool revoke);
+int tunnel_sink_inline_revocation_case(struct tunnel_test_wire *wire, const char *pairing_id,
+                                       bool with_prefix);
 int tunnel_initial_reservation_case(struct tunnel_test_wire *wire);
 int tunnel_direct_burst_case(struct tunnel_test_wire *wire);
 int tunnel_pairing_transactions_case(struct tunnel_test_wire *wire);

@@ -33,12 +33,17 @@
 
 bool node_db_read_data_version(struct node_db *ndb, int64_t *version)
 {
-    /* A pinned read can hide an external commit even in autocommit mode. */
+    /* A pinned primary view requires both a local and a committed row check. */
     if (!sqlite3_get_autocommit(ndb->db) ||
         sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_NONE)
         return false;
+    sqlite3 *db = ndb->pairing_ro_db ? ndb->pairing_ro_db : ndb->db;
+    if (ndb->stmt_data_version && sqlite3_db_handle(ndb->stmt_data_version) != db) {
+        sqlite3_finalize(ndb->stmt_data_version);
+        ndb->stmt_data_version = NULL;
+    }
     if (!ndb->stmt_data_version &&
-        !node_db_prepare_readonly_stmt(ndb->db, "PRAGMA main.data_version",
+        !node_db_prepare_readonly_stmt(db, "PRAGMA main.data_version",
                                        &ndb->stmt_data_version))
         return false;
 
@@ -49,19 +54,25 @@ bool node_db_read_data_version(struct node_db *ndb, int64_t *version)
     return sqlite3_reset(stmt) == SQLITE_OK && ok;
 }
 
-int node_db_close_runtime_handle(struct node_db *ndb)
+static void node_db_close_pairing_reader(struct node_db *ndb)
+{
+    sqlite3_close_v2(ndb->pairing_ro_db);
+    ndb->pairing_ro_db = NULL;
+}
+
+int node_db_close_runtime_handle(struct node_db *ndb, bool close_reader_first)
 {
     sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
     sqlite3_mutex_enter(lock);
     sqlite3_finalize(ndb->stmt_data_version);
     ndb->stmt_data_version = NULL;
+    if (close_reader_first)
+        node_db_close_pairing_reader(ndb);
     sqlite3_mutex_leave(lock);
 
     int rc = sqlite3_close(ndb->db);
-    if (rc == SQLITE_OK) {
-        sqlite3_close_v2(ndb->pairing_ro_db);
-        ndb->pairing_ro_db = NULL;
-    }
+    if (rc == SQLITE_OK && !close_reader_first)
+        node_db_close_pairing_reader(ndb);
     return rc;
 }
 

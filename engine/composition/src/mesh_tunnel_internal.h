@@ -7,7 +7,7 @@
 #ifndef ZCL_MESH_TUNNEL_INTERNAL_H
 #define ZCL_MESH_TUNNEL_INTERNAL_H
 
-#include "config/mesh_stream.h"
+#include "mesh_stream_internal.h"
 #include "config/mesh_tunnel.h"
 #include "platform/socket_compat.h"
 #include "services/mesh_buffer_budget.h"
@@ -17,16 +17,19 @@
 #include <stdint.h>
 
 struct boot_svc_ctx;
+struct db_mesh_pairing;
 struct mesh_tcp_poll_set;
+struct node_db;
 
-/* A stream owns the session until a clean peer CLOSE leaves TCP output
- * queued. The detached output queue then owns it under the tunnel mutex. */
+/* Clean remote CLOSE can transfer pending output to a detached drain. */
 struct mesh_tunnel_session {
     platform_socket_t sock;
     size_t poll_index;
     bool connecting;
     bool read_hangup; /* drain queued TCP reads on credit before closing */
     bool write_busy;
+    bool paired_window;
+    bool seed_pending;
     uint32_t write_reserved;
     uint64_t listener_id;
     char peer[65];
@@ -52,6 +55,8 @@ struct mesh_tunnel_session {
     int64_t last_progress_ns;
     struct mesh_buffer_lease receive_lease;
     struct mesh_buffer_lease drain_lease;
+    struct stream_data_authority drain_authority;
+    bool has_drain_authority;
     int64_t last_byte_unix;
     int64_t drain_deadline_ms; /* detached after a clean peer CLOSE */
     struct mesh_tunnel_session *next_drain;
@@ -72,6 +77,7 @@ bool mesh_tunnel_reserve_initial(struct mesh_tunnel_session *s,
 void mesh_tunnel_session_free(struct mesh_tunnel_session *s);
 void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
                               bool flush_remainder);
+void mesh_tunnel_paired_window(struct mesh_stream *st);
 void mesh_tunnel_session_retire(struct mesh_tunnel_session *s);
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s);
 enum mesh_stream_send_state mesh_tunnel_drain_socket(
@@ -98,6 +104,7 @@ enum mesh_tunnel_refusal mesh_tunnel_admit_inbound(
 bool mesh_tunnel_recheck_inbound(const uint8_t peer_static[32],
                                  const char *peer_id, uint16_t port);
 void mesh_tunnel_note_stream_opened(void);
+void mesh_tunnel_pairing_changed(struct node_db *ndb, const struct db_mesh_pairing *row);
 
 /* 1-hop relay tunnel lifecycle and fallback open (mesh_tunnel_relay.c). */
 void mesh_tunnel_relay_wire(struct boot_svc_ctx *svc);

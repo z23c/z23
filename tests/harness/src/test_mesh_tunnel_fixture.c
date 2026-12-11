@@ -221,6 +221,7 @@ bool tunnel_read_credit(struct mesh_stream *st, void *ctx)
     v->id = st->id;
     v->negotiated += st->negotiated_features == MESH_STREAM_FEAT_PAIRED_BULK_WINDOW_4M;
     v->capacity = s->receive_capacity;
+    v->total_capacity += s->receive_capacity;
     v->target = s->target_bytes;
     if (v->max_capacity < s->receive_capacity)
         v->max_capacity = s->receive_capacity;
@@ -529,9 +530,9 @@ struct platform_clock_source g_tunnel_relay_credit_clock = {
     .wall_unix = tunnel_relay_credit_wall,
 };
 
-/* Fill a real TCP send buffer while the other end is deliberately idle.
+/* Fill a real send buffer while the other end is deliberately idle.
  * Wait briefly on EAGAIN so loopback ACKs cannot leave room for the test DATA. */
-static size_t tunnel_fill_socket(platform_socket_t sock)
+size_t tunnel_fill_socket(platform_socket_t sock)
 {
     const char filler[4096] = {0};
     size_t total = 0;

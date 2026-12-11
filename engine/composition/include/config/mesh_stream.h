@@ -266,6 +266,8 @@ struct mesh_stream_service {
     enum mesh_stream_priority priority;
     /* Bulk services may opt in once their receive capacity backs all credit. */
     bool allow_extended_window;
+    /* The feature handshake completed under the stream lock. */
+    void (*on_paired_window)(struct mesh_stream *st);
     /* Optional DATA producer. Send at most allowance bytes with mesh_stream_send. */
     enum mesh_stream_send_state (*on_send_ready)(struct mesh_stream *st,
                                               uint32_t allowance, void *ctx);
@@ -370,6 +372,10 @@ void mesh_stream_visit(const char *service_name, mesh_stream_visitor visit,
  * driven directly. */
 /* Run a fixture callback after DATA reserves credit and drops the lane lock. */
 void mesh_stream_test_before_data_enqueue(void (*callback)(void *), void *ctx);
+#if defined(ZCL_TESTING)
+/* Called before checking sink authority and immediately before the send. */
+void mesh_stream_test_set_sink_boundary(void (*callback)(bool, void *), void *ctx);
+#endif
 void mesh_stream_test_reset(void);
 size_t mesh_stream_test_live_count(const char *service_name);
 bool mesh_stream_test_inject(const char *service_name,

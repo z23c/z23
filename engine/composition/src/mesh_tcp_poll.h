@@ -46,6 +46,7 @@ bool mesh_tcp_connect_ready(platform_socket_t fd, short events);
 bool mesh_tcp_socket_retry_later(void);
 
 #ifdef ZCL_TESTING
+bool mesh_tcp_poll_test_wait_armed(void);
 bool mesh_tcp_poll_test_stopped(void);
 void mesh_tcp_poll_test_turn(const struct mesh_tcp_poll_ops *ops);
 void mesh_tcp_poll_test_first_event(const struct mesh_tcp_poll_ops *ops,
