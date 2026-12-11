@@ -237,7 +237,7 @@ enforced by `make check-package-anatomy`.
 
 ### Hexagonal seam — `platform/ports/` + `platform/adapters/`
 
-Outbound-only by design: 14 port interfaces in `platform/ports/include/ports/*_port.h`
+Outbound-only by design: 15 port interfaces in `platform/ports/include/ports/*_port.h`
 + 14 sqlite/file write impls in `platform/adapters/outbound/persistence/{src,include}/`.
 Reads are owned by Models (Law 5), so inbound repository ports are
 reserved-empty. Both counts are pinned by the `DOC-COUNTS` block below —
@@ -258,7 +258,7 @@ page changing with it.
 <!-- The test-group count is not declared here (every new group bumped it); it is  -->
 <!-- printed by `build/bin/test-group-list --count`, and `make t-list` lists them.  -->
 
-port_interfaces: 14
+port_interfaces: 15
 persistence_adapters: 14
 condition_registrations: 55
 command_bundles: 39

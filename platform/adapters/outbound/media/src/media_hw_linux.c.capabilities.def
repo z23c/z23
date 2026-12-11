@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/media/src/media_hw_linux.c",
+    CAP_DYNLOAD | CAP_FS_READ,
+    "Loads optional media libraries and opens DRM render descriptors for VA-API capability queries.")

@@ -27,9 +27,17 @@
 # 2026-12-03: the Linux GUI adapter loads Xlib at runtime so desktop
 # applications build with vendored headers and no X11 development package.
 #
+# 2026-12-11: the outbound media hardware capability adapters probe optional
+# platform media runtimes (VA-API/NVENC/NVDEC/oneVPL/AMF on Linux,
+# VideoToolbox on macOS, NDK MediaCodec on Android) at runtime so Z23 builds
+# cleanly without vendor media SDK link dependencies.
+#
 # Format: "<path>:dlcall", one row per file with an unguarded dl* call
 # outside engine/modules/hotswap/. Shrink-only: a NEW row or a STALE row
 # (baselined but no longer found) both FAIL the gate.
+platform/adapters/outbound/media/src/media_hw_android.c:dlcall
+platform/adapters/outbound/media/src/media_hw_linux.c:dlcall
+platform/adapters/outbound/media/src/media_hw_macos.c:dlcall
 platform/modules/gui/src/window_cocoa.c:dlcall
 platform/modules/gui/src/window_x11.c:dlcall
 platform/modules/platform/src/os_sandbox_stub.c:dlcall

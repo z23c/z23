@@ -268,6 +268,7 @@ ZCL_DARWIN_TOR_WEAK_UNDEFS = \
 	-Wl,-U,_dynhost_webserver_has_complete_request
 ZCL_PLATFORM_NODE_LIBS = -framework Cocoa -framework CoreGraphics \
 	-framework QuartzCore -framework CoreVideo \
+	-framework CoreFoundation -framework CoreMedia -framework AudioToolbox \
 	$(if $(TOR_FULL),,$(ZCL_DARWIN_TOR_WEAK_UNDEFS))
 ZCL_CXX_RUNTIME_LIB = -lc++
 ZCL_WARN_MAYBE_UNINITIALIZED =
@@ -1234,10 +1235,14 @@ APPLICATION_SRCS = $(call zcl_filter_ephemeral_sources,\
 # live in app/controllers and tools/command until a real adapter shape
 # is introduced.
 ADAPTERS_INCLUDES = -Iplatform/adapters/outbound/persistence/include \
-	-Iplatform/adapters/outbound/network/include
+	-Iplatform/adapters/outbound/network/include \
+	-Iplatform/adapters/outbound/media/include
+# Keep guarded adapter objects in the epoch so capability closure can observe
+# which native bodies compiled for the target.
 ADAPTERS_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(sort $(wildcard platform/adapters/outbound/persistence/src/*.c)) \
-	$(sort $(wildcard platform/adapters/outbound/network/src/*.c)))
+	$(sort $(wildcard platform/adapters/outbound/network/src/*.c)) \
+	$(sort $(wildcard platform/adapters/outbound/media/src/*.c)))
 
 # tools/ header root (the "command/" prefix for the native command adapter,
 # plus any other tools headers).
