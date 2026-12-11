@@ -501,10 +501,41 @@ static int make_backend_case(enum zcl_slhdsa_param param,
     return 0;
 }
 
+/* Reconstruct the same leaf from signatures with empty, full, alternating
+ * and staggered chains. The independent leaf builder always runs all steps. */
+static int check_wots_steps(enum zcl_slhdsa_param param)
+{
+    const struct slh_params *p = slh_params_get(param);
+    const uint8_t pk_seed[SLH_MAX_N] = {1}, sk_seed[SLH_MAX_N] = {2};
+    struct slh_ctx c = {.p = p, .pk_seed = pk_seed, .sk_seed = sk_seed, .lanes = 1};
+    struct slh_adrs a = {0};
+    slh_adrs_set_layer(&a, 1);
+    slh_adrs_set_tree(&a, 37);
+    slh_adrs_set_type(&a, SLH_ADRS_WOTS_HASH);
+    slh_adrs_set_keypair(&a, 9);
+    uint8_t expected[SLH_MAX_N], got[SLH_MAX_N], msg[SLH_MAX_N];
+    uint8_t sig[SLH_MAX_LEN * SLH_MAX_N];
+    slh_wots_gen_leaf_batch(&c, &a, 9, 1, expected);
+    const uint8_t patterns[] = {0, 0xff, 0x0f};
+    for (unsigned i = 0; i <= sizeof(patterns); i++) {
+        for (unsigned j = 0; j < p->n; j++)
+            msg[j] = i == sizeof(patterns) ? (uint8_t)(0x01u + 0x22u * (j % 8)) : patterns[i];
+        c.lanes = 1;
+        slh_wots_sign(&c, msg, &a, sig);
+        for (unsigned width = 1; width <= slh_batch_width(); width *= 2) {
+            c.lanes = width;
+            slh_wots_pk_from_sig(&c, sig, msg, &a, got);
+            CHECK(memcmp(got, expected, p->n) == 0);
+        }
+    }
+    return 0;
+}
+
 static int check_backend_parity(enum zcl_slhdsa_param param)
 {
     struct slht_backend_case scalar, batched;
     const unsigned native = slh_batch_width();
+    CHECK(check_wots_steps(param) == 0);
     const size_t pl = zcl_slhdsa_public_key_size(param);
     const size_t kl = zcl_slhdsa_secret_key_size(param);
     const size_t sl = zcl_slhdsa_signature_size(param);
