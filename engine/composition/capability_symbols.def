@@ -760,6 +760,8 @@ ZCL_CAPABILITY_SYMBOL("umount2", CAP_PRIVILEGE,
     "Detaches a filesystem mount from the caller's namespace.")
 
 /* ---- CAP_HARMLESS ---- */
+ZCL_CAPABILITY_SYMBOL("getauxval", CAP_HARMLESS,
+    "Reads a value from the process auxiliary vector supplied at startup.")
 ZCL_CAPABILITY_SYMBOL("__clear_cache", CAP_HARMLESS,
     "Synchronizes instruction caches for an address range already held; "
     "acquires no mapping or executable permission and changes no authority.")

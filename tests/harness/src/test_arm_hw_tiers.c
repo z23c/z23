@@ -43,6 +43,9 @@
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#elif defined(__linux__) && defined(__aarch64__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
 #endif
 
 #include <stdbool.h>
@@ -213,16 +216,20 @@ static int check_sha256_parity(void)
 static int check_crc32c_reachability(void)
 {
     int failures = 0;
-    if (host_has("hw.optional.arm.FEAT_CRC32")) {
+#if defined(__linux__) && defined(__aarch64__)
+    bool advertised = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+#else
+    bool advertised = host_has("hw.optional.arm.FEAT_CRC32");
+#endif
+    if (advertised) {
         printf("arm_hw_tiers: FEAT_CRC32 advertised, tier active... ");
-        (void)zcl_crc32c("", 0);   /* force the once-only probe + self-check */
         const char *impl = zcl_crc32c_impl_name();
-        if (zcl_crc32c_hw_available() && strstr(impl, "hardware") == impl) {
+        if (zcl_crc32c_hw_available() && strcmp(impl, "hardware-armv8-crc32") == 0) {
             printf("OK (%s)\n", impl);
         } else {
             printf("FAIL (%s)\n", impl);
             printf("  The OS reports FEAT_CRC32 but the self-checked hardware\n"
-                   "  tier is not active. Either the sysctl gate or the\n"
+                   "  tier is not active. Either the OS feature gate or the\n"
                    "  startup self-check in platform/modules/util/src/crc32c.c refused it;\n"
                    "  a compile-time guard there would be the silent\n"
                    "  compile-out defect this group exists to catch.\n");
@@ -233,7 +240,6 @@ static int check_crc32c_reachability(void)
          * tier is unreachable rather than skipping the leg outright. */
         printf("arm_hw_tiers: host advertises no FEAT_CRC32; ARM crc32c "
                "tier unreachable... ");
-        (void)zcl_crc32c("", 0);   /* force the once-only probe + self-check */
         const char *impl = zcl_crc32c_impl_name();
         if (strstr(impl, "armv8") == NULL) {
             printf("OK (%s)\n", impl);

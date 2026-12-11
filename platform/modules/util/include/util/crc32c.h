@@ -3,10 +3,9 @@
  * crc32c — Castagnoli CRC-32C (polynomial 0x1EDC6F41), reflected form,
  * init 0xFFFFFFFF, final xor 0xFFFFFFFF.
  *
- * The immutable software table and streaming/combine primitives require no
- * runtime initialization, allocation or OS dependencies. Define
- * ZCL_CRC32C_PORTABLE_ONLY when compiling crc32c.c for standalone pure C23.
- * Native builds retain the existing self-checked hardware one-shot dispatch.
+ * Define ZCL_CRC32C_PORTABLE_ONLY when compiling crc32c.c for standalone pure
+ * C23 without runtime initialization or OS dependencies. Native builds use
+ * the self-checked hardware tier for both one-shot and streaming CRCs.
  *
  * Two on-disk formats depend on these exact bytes: the append-only event
  * log (storage/event_log.h) and LevelDB's block/record trailers
@@ -20,8 +19,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Finalized CRC state: fresh data starts at zero. No allocation or runtime
- * initialization. data must be readable for len bytes; NULL is valid at zero. */
+/* Finalized CRC state: fresh data starts at zero. No allocation. Native builds
+ * check hardware on first use. data must be readable for len bytes; NULL is
+ * valid at zero. */
 uint32_t zcl_crc32c_extend(uint32_t init_crc, const void *data, size_t len);
 uint32_t zcl_crc32c_mask(uint32_t crc);
 uint32_t zcl_crc32c_unmask(uint32_t masked);
@@ -39,7 +39,7 @@ uint32_t zcl_crc32c_final(const zcl_crc32c_ctx_t *ctx);
 /* Fresh finalized CRC, equivalent to extend(0, data, len). */
 uint32_t zcl_crc32c(const void *data, size_t len);
 
-/* Compatibility alias for existing storage callers. */
+/* Fresh finalized CRC using the bytewise software reference. */
 uint32_t zcl_crc32c_sw(const void *data, size_t len);
 
 /* Existing hardware diagnostics; false/"software-table" in portable mode. */

@@ -33,6 +33,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	consensus_state_publication_cas_refusal \
 	contrib_v3_windows \
 	cpu_topology \
+	crc32c_hw \
 	database_lifetime \
 	datadir_privacy \
 	dev_agent_claim \
@@ -1093,6 +1094,11 @@ ZCL_WINDOWS_ACCEPTANCE_private_directory_SOURCES := \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_private_directory_LIBS := -ladvapi32
+ZCL_WINDOWS_ACCEPTANCE_crc32c_hw_SOURCES := \
+	platform/modules/platform/tests/crc32c_hw_windows_acceptance.c \
+	platform/modules/util/src/crc32c.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_crc32c_hw_LIBS := $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 ZCL_WINDOWS_ACCEPTANCE_event_log_SOURCES := \
 	tests/harness/src/event_log_windows_acceptance.c \
 	engine/modules/storage/src/event_log.c \

@@ -15,6 +15,8 @@
 
 #include "util/crc32c.h"
 
+#define CRC32C_POLYNOMIAL 0x82f63b78u
+
 static const uint32_t g_crc32c_table[256] = {
     0x00000000u, 0xf26b8303u, 0xe13b70f7u, 0x1350f3f4u, 0xc79a971fu, 0x35f1141cu, 0x26a1e7e8u, 0xd4ca64ebu,
     0x8ad958cfu, 0x78b2dbccu, 0x6be22838u, 0x9989ab3bu, 0x4d43cfd0u, 0xbf284cd3u, 0xac78bf27u, 0x5e133c24u,
@@ -51,17 +53,22 @@ static const uint32_t g_crc32c_table[256] = {
 };
 
 #ifndef ZCL_CRC32C_PORTABLE_ONLY
+#include "base/serialize_le.h"
+
 #include <pthread.h>
 #include <stdio.h>
-#include <string.h>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <nmmintrin.h>
+#define CRC32C_TARGET __attribute__((target("sse4.2")))
 #endif
 #if defined(__aarch64__)
 #include <arm_acle.h>
+#define CRC32C_TARGET __attribute__((target("+crc")))
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
 #endif
 #endif
 
@@ -70,7 +77,7 @@ static bool g_crc32c_use_hw = false;
 
 #endif /* !ZCL_CRC32C_PORTABLE_ONLY */
 
-uint32_t zcl_crc32c_extend(uint32_t init_crc, const void *data, size_t len)
+static uint32_t crc32c_extend_sw(uint32_t init_crc, const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = ~init_crc;
@@ -80,43 +87,195 @@ uint32_t zcl_crc32c_extend(uint32_t init_crc, const void *data, size_t len)
 }
 
 #ifndef ZCL_CRC32C_PORTABLE_ONLY
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("sse4.2")))
-static uint32_t crc32c_hw(const void *data, size_t len)
+#if defined(__x86_64__) || defined(__aarch64__)
+enum { CRC32C_SHORT_STRIPE = 256, CRC32C_LONG_STRIPE = 1024 };
+
+/* Column i is the raw CRC of a 1u << i register advanced over zero bytes.
+ * Each byte advances the reflected Castagnoli LFSR eight times. */
+static const uint32_t g_crc32c_shift_short[32] = {
+    0xdcb17aa4u, 0xbc8e83b9u, 0x7cf17183u, 0xf9e2e306u,
+    0xf629b0fdu, 0xe9bf170bu, 0xd69258e7u, 0xa8c8c73fu,
+    0x547df88fu, 0xa8fbf11eu, 0x541b94cdu, 0xa837299au,
+    0x558225c5u, 0xab044b8au, 0x53e4e1e5u, 0xa7c9c3cau,
+    0x4a7ff165u, 0x94ffe2cau, 0x2c13b365u, 0x582766cau,
+    0xb04ecd94u, 0x6571edd9u, 0xcae3dbb2u, 0x902bc195u,
+    0x25bbf5dbu, 0x4b77ebb6u, 0x96efd76cu, 0x2833d829u,
+    0x5067b052u, 0xa0cf60a4u, 0x4472b7b9u, 0x88e56f72u,
+};
+
+static const uint32_t g_crc32c_shift_long[32] = {
+    0xfe314258u, 0xf98ef241u, 0xf6f19273u, 0xe80f5217u,
+    0xd5f2d2dfu, 0xae09d34fu, 0x59ffd06fu, 0xb3ffa0deu,
+    0x6213374du, 0xc4266e9au, 0x8da0abc5u, 0x1ead217bu,
+    0x3d5a42f6u, 0x7ab485ecu, 0xf5690bd8u, 0xef3e6141u,
+    0xdb90b473u, 0xb2cd1e17u, 0x60764adfu, 0xc0ec95beu,
+    0x84355d8du, 0x0d86cdebu, 0x1b0d9bd6u, 0x361b37acu,
+    0x6c366f58u, 0xd86cdeb0u, 0xb535cb91u, 0x6f87e1d3u,
+    0xdf0fc3a6u, 0xbbf3f1bdu, 0x720b958bu, 0xe4172b16u,
+};
+
+static const uint32_t g_crc32c_shift_double_long[32] = {
+    0xf7506984u, 0xeb4ca5f9u, 0xd3753d03u, 0xa3060cf7u,
+    0x43e06f1fu, 0x87c0de3eu, 0x0a6dca8du, 0x14db951au,
+    0x29b72a34u, 0x536e5468u, 0xa6dca8d0u, 0x48552751u,
+    0x90aa4ea2u, 0x24b8ebb5u, 0x4971d76au, 0x92e3aed4u,
+    0x202b2b59u, 0x405656b2u, 0x80acad64u, 0x04b52c39u,
+    0x096a5872u, 0x12d4b0e4u, 0x25a961c8u, 0x4b52c390u,
+    0x96a58720u, 0x28a778b1u, 0x514ef162u, 0xa29de2c4u,
+    0x40d7b379u, 0x81af66f2u, 0x06b2bb15u, 0x0d65762au,
+};
+
+typedef uint32_t crc32c_shift_table[4][256];
+static crc32c_shift_table g_crc32c_short;
+static crc32c_shift_table g_crc32c_long;
+static crc32c_shift_table g_crc32c_double_long;
+
+/* Expand the matrix into byte lookups once, outside the checksum hot path. */
+static void crc32c_shift_table_init(crc32c_shift_table table,
+                                  const uint32_t matrix[32])
 {
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned byte = 0; byte < 4; byte++) {
+        for (unsigned bit = 0; bit < 8; bit++) {
+            unsigned span = 1u << bit;
+            uint32_t column = matrix[8 * byte + bit];
+            for (unsigned i = 0; i < span; i++)
+                table[byte][span + i] = table[byte][i] ^ column;
+        }
+    }
+}
+
+static inline uint32_t crc32c_shift(const crc32c_shift_table table, uint32_t crc)
+{
+    uint8_t bytes[4];
+    zcl_write_u32_le(bytes, crc);
+    return table[0][bytes[0]] ^ table[1][bytes[1]] ^
+           table[2][bytes[2]] ^ table[3][bytes[3]];
+}
+
+static bool crc32c_shift_check(const uint32_t matrix[32], uint32_t anchor)
+{
+    if (matrix[0] != anchor)
+        return false;
+
+    /* The byte shift commutes with a one-bit step. The reflected step is
+     * invertible, and maps basis bit i to basis bit i-1 for i > 0. The
+     * software anchor therefore fixes every column without 32 full passes. */
+    for (unsigned i = 1; i < 32; i++) {
+        uint32_t column = matrix[i];
+        uint32_t stepped = (column >> 1) ^ (CRC32C_POLYNOMIAL & (0u - (column & 1u)));
+        if (stepped != matrix[i - 1])
+            return false;
+    }
+    return true;
+}
+
 #if defined(__x86_64__)
+typedef uint64_t crc32c_word_state; /* Match the input/output width of crc32q. */
+#else
+typedef uint32_t crc32c_word_state;
+#endif
+
+CRC32C_TARGET
+static inline crc32c_word_state crc32c_hw_word(crc32c_word_state crc, const uint8_t *p)
+{
+    uint64_t word = zcl_read_u64_le(p);
+#if defined(__aarch64__)
+    return __crc32cd(crc, word);
+#else
+    return _mm_crc32_u64(crc, word);
+#endif
+}
+
+CRC32C_TARGET
+static inline uint32_t crc32c_hw_stripe3(uint32_t crc, const uint8_t *p,
+                                       size_t stripe)
+{
+    crc32c_word_state c0 = crc, c1 = 0, c2 = 0;
+    for (size_t i = 0; i < stripe; i += 8) {
+        c0 = crc32c_hw_word(c0, p + i);
+        c1 = crc32c_hw_word(c1, p + stripe + i);
+        c2 = crc32c_hw_word(c2, p + 2 * stripe + i);
+    }
+
+    /* The zero-seeded lanes contribute linearly in concatenation order. */
+    if (stripe == CRC32C_LONG_STRIPE)
+        return crc32c_shift(g_crc32c_double_long, (uint32_t)c0) ^
+               crc32c_shift(g_crc32c_long, (uint32_t)c1) ^ (uint32_t)c2;
+    uint32_t first_two = crc32c_shift(g_crc32c_short, (uint32_t)c0) ^ (uint32_t)c1;
+    return crc32c_shift(g_crc32c_short, first_two) ^ (uint32_t)c2;
+}
+#endif
+
+#ifdef CRC32C_TARGET
+CRC32C_TARGET
+static inline uint32_t crc32c_hw_byte(uint32_t crc, uint8_t byte)
+{
+#if defined(__aarch64__)
+    return __crc32cb(crc, byte);
+#else
+    return _mm_crc32_u8(crc, byte);
+#endif
+}
+
+CRC32C_TARGET
+static uint32_t crc32c_hw_tail(uint32_t crc, const uint8_t *p, size_t len)
+{
+#if defined(__x86_64__) || defined(__aarch64__)
     while (len >= 8) {
-        uint64_t v;
-        memcpy(&v, p, sizeof(v));
-        crc = (uint32_t)_mm_crc32_u64((uint64_t)crc, v);
+        crc = (uint32_t)crc32c_hw_word(crc, p);
         p += 8;
         len -= 8;
     }
-#else
+#endif
+#if defined(__i386__)
     while (len >= 4) {
-        uint32_t v;
-        memcpy(&v, p, sizeof(v));
-        crc = _mm_crc32_u32(crc, v);
+        crc = _mm_crc32_u32(crc, zcl_read_u32_le(p));
+        p += 4;
+        len -= 4;
+    }
+#elif defined(__aarch64__)
+    if (len >= 4) {
+        crc = __crc32cw(crc, zcl_read_u32_le(p));
         p += 4;
         len -= 4;
     }
 #endif
-    while (len > 0) {
-        crc = _mm_crc32_u8(crc, *p++);
+    while (len != 0) {
+        crc = crc32c_hw_byte(crc, *p++);
         len--;
     }
-    return crc ^ 0xFFFFFFFFu;
+    return crc;
+}
+
+CRC32C_TARGET
+static uint32_t crc32c_hw_extend(uint32_t init_crc, const void *data, size_t len)
+{
+    const uint8_t *p = data;
+    uint32_t crc = ~init_crc;
+#if defined(__x86_64__) || defined(__aarch64__)
+    if (len >= 8) {
+        while (((uintptr_t)p & 7u) != 0) {
+            crc = crc32c_hw_byte(crc, *p++);
+            len--;
+        }
+    }
+    while (len >= 3 * CRC32C_LONG_STRIPE) {
+        crc = crc32c_hw_stripe3(crc, p, CRC32C_LONG_STRIPE);
+        p += 3 * CRC32C_LONG_STRIPE;
+        len -= 3 * CRC32C_LONG_STRIPE;
+    }
+    while (len >= 3 * CRC32C_SHORT_STRIPE) {
+        crc = crc32c_hw_stripe3(crc, p, CRC32C_SHORT_STRIPE);
+        p += 3 * CRC32C_SHORT_STRIPE;
+        len -= 3 * CRC32C_SHORT_STRIPE;
+    }
+#endif
+    return ~crc32c_hw_tail(crc, p, len);
 }
 #endif
 
 #if defined(__aarch64__)
-/* The OS feature report, not a raw instruction probe: the kernel has to be
- * willing to save the CRC extension's register state for the instructions to
- * be usable at all. FEAT_CRC32 is the arm64 analogue of the x86
- * `__builtin_cpu_supports("sse4.2")` check below. Fail closed when the
- * report is absent or says anything but 1. */
+/* Use the OS feature report before executing any CRC instructions. */
 static bool crc32c_arm_feat_crc32_present(void)
 {
 #if defined(__APPLE__)
@@ -126,57 +285,77 @@ static bool crc32c_arm_feat_crc32_present(void)
                      NULL, 0) != 0)
         return false;
     return present == 1;
+#elif defined(__linux__)
+    return (getauxval(AT_HWCAP) & (1UL << 7)) != 0; /* HWCAP_CRC32 */
 #else
-    /* No OS-level probe wired for non-Apple arm64 yet; stay on the software
-     * table rather than guessing. */
     return false;
 #endif
 }
-
-/* Mirror of the x86 SSE4.2 block above: same loop shape, the Castagnoli
- * instruction per width instead of `_mm_crc32_u*`. Compiled into every
- * arm64 build via the per-function target attribute and selected at
- * RUNTIME — never behind a compile-time feature predicate, which would
- * delete the hardware tier from the shipped binary on every CPU that has
- * the extension (the Darwin build passes no -march at all). */
-__attribute__((target("+crc")))
-static uint32_t crc32c_hw(const void *data, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
-    while (len >= 8) {
-        uint64_t v;
-        memcpy(&v, p, sizeof(v));
-        crc = __crc32cd(crc, v);
-        p += 8;
-        len -= 8;
-    }
-    while (len >= 4) {
-        uint32_t v;
-        memcpy(&v, p, sizeof(v));
-        crc = __crc32cw(crc, v);
-        p += 4;
-        len -= 4;
-    }
-    while (len > 0) {
-        crc = __crc32cb(crc, *p++);
-        len--;
-    }
-    return crc ^ 0xFFFFFFFFu;
-}
 #endif
 
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
-static bool crc32c_hw_selfcheck(void)
+#ifdef CRC32C_TARGET
+static bool crc32c_selfcheck_stripes(const uint8_t *p)
 {
-    uint8_t buf[4099];
-    for (size_t i = 0; i < sizeof(buf); i++)
-        buf[i] = (uint8_t)(i * 31u + 7u);
-    for (size_t n = 0; n <= sizeof(buf); n += (n < 64 ? 1 : 257)) {
-        if (crc32c_hw(buf, n) != zcl_crc32c_sw(buf, n))
+    static const struct { size_t len, offset; } cases[] = {
+        {768, 0}, {769, 3}, {1536, 0}, {2048, 0},
+        {3072, 0}, {3073, 3}, {6144, 0}, {7001, 3},
+    };
+    const uint32_t seed = 0x12345678u;
+    /* Both starting pointers share one software pass. Seed the unaligned
+     * runs with the reference state at their start to compare each endpoint. */
+    uint32_t unaligned_seed = crc32c_extend_sw(seed, p, 3);
+    uint32_t expected = seed;
+    size_t prev = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t end = cases[i].offset + cases[i].len;
+        expected = crc32c_extend_sw(expected, p + prev, end - prev);
+        uint32_t start = cases[i].offset == 0 ? seed : unaligned_seed;
+        if (crc32c_hw_extend(start, p + cases[i].offset, cases[i].len) != expected)
             return false;
+        prev = end;
     }
     return true;
+}
+
+static bool crc32c_selfcheck_small(const uint8_t *buf)
+{
+    uint32_t expected[8] = {
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        0x12345678u, 0x12345678u, 0x12345678u, 0x12345678u,
+    };
+    for (size_t n = 0; n <= 64; n++) {
+        size_t slot = n % 8;
+        const uint8_t *p = buf + 2 * (slot % 4) + 1;
+        uint32_t seed = slot < 4 ? UINT32_MAX : 0x12345678u;
+        /* Each slot keeps the reference CRC at the previous length for its
+         * alignment and seed. */
+        size_t prev = n < 8 ? 0 : n - 8;
+        expected[slot] = crc32c_extend_sw(expected[slot], p + prev, n - prev);
+        if (crc32c_hw_extend(seed, p, n) != expected[slot])
+            return false;
+    }
+    return crc32c_hw_extend(UINT32_MAX, NULL, 0) == UINT32_MAX;
+}
+
+static bool crc32c_hw_selfcheck(void)
+{
+    alignas(8) uint8_t buf[7001 + 7];
+#if defined(__x86_64__) || defined(__aarch64__)
+    memset(buf, 0, 2 * CRC32C_LONG_STRIPE);
+    uint32_t short_crc = crc32c_extend_sw(~1u, buf, CRC32C_SHORT_STRIPE);
+    uint32_t long_crc = crc32c_extend_sw(short_crc, buf, CRC32C_LONG_STRIPE - CRC32C_SHORT_STRIPE);
+    uint32_t double_crc = crc32c_extend_sw(long_crc, buf, CRC32C_LONG_STRIPE);
+    if (!crc32c_shift_check(g_crc32c_shift_short, ~short_crc) ||
+        !crc32c_shift_check(g_crc32c_shift_long, ~long_crc) ||
+        !crc32c_shift_check(g_crc32c_shift_double_long, ~double_crc))
+        return false;
+    crc32c_shift_table_init(g_crc32c_short, g_crc32c_shift_short);
+    crc32c_shift_table_init(g_crc32c_long, g_crc32c_shift_long);
+    crc32c_shift_table_init(g_crc32c_double_long, g_crc32c_shift_double_long);
+#endif
+    for (size_t i = 0; i < sizeof(buf); i++)
+        buf[i] = (uint8_t)(i * 31u + i / 256u);
+    return crc32c_selfcheck_small(buf) && crc32c_selfcheck_stripes(buf);
 }
 #endif
 
@@ -187,7 +366,7 @@ static void crc32c_init_once(void)
 #elif defined(__x86_64__) || defined(__i386__)
     bool available = __builtin_cpu_supports("sse4.2");
 #endif
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
+#ifdef CRC32C_TARGET
     if (!available) return;
     g_crc32c_use_hw = crc32c_hw_selfcheck();
     if (!g_crc32c_use_hw) {
@@ -200,28 +379,33 @@ static void crc32c_init_once(void)
 
 #endif /* !ZCL_CRC32C_PORTABLE_ONLY */
 
+uint32_t zcl_crc32c_extend(uint32_t init_crc, const void *data, size_t len)
+{
+    if (len == 0)
+        return init_crc;
+#ifndef ZCL_CRC32C_PORTABLE_ONLY
+#ifdef CRC32C_TARGET
+    if (pthread_once(&g_crc32c_once, crc32c_init_once) == 0 && g_crc32c_use_hw)
+        return crc32c_hw_extend(init_crc, data, len);
+#endif
+#endif
+    return crc32c_extend_sw(init_crc, data, len);
+}
+
 uint32_t zcl_crc32c(const void *data, size_t len)
 {
-#ifndef ZCL_CRC32C_PORTABLE_ONLY
-    pthread_once(&g_crc32c_once, crc32c_init_once);
-#if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
-    if (g_crc32c_use_hw)
-        return crc32c_hw(data, len);
-#endif
-#endif
     return zcl_crc32c_extend(0u, data, len);
 }
 
 uint32_t zcl_crc32c_sw(const void *data, size_t len)
 {
-    return zcl_crc32c_extend(0u, data, len);
+    return crc32c_extend_sw(0u, data, len);
 }
 
 bool zcl_crc32c_hw_available(void)
 {
 #ifndef ZCL_CRC32C_PORTABLE_ONLY
-    pthread_once(&g_crc32c_once, crc32c_init_once);
-    return g_crc32c_use_hw;
+    return pthread_once(&g_crc32c_once, crc32c_init_once) == 0 && g_crc32c_use_hw;
 #else
     return false;
 #endif
@@ -273,7 +457,7 @@ uint32_t zcl_crc32c_combine(uint32_t crc1, uint32_t crc2, uint64_t len2)
 {
     if (len2 == 0) return crc1;
     uint32_t odd[32], even[32];
-    odd[0] = 0x82f63b78u; /* one zero bit */
+    odd[0] = CRC32C_POLYNOMIAL; /* one zero bit */
     for (unsigned i = 1; i < 32; i++) odd[i] = 1u << (i - 1);
     crc32c_matrix_square(even, odd); /* two zero bits */
     crc32c_matrix_square(odd, even); /* four zero bits */

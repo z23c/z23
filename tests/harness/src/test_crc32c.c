@@ -1,11 +1,12 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#include "base/serialize_le.h"
 #include "test/test_core.h"
 #include "util/crc32c.h"
 
 /* Independent bitwise oracle: deliberately no production lookup or helpers. */
-static uint32_t crc32c_oracle(const uint8_t *data, size_t len)
+static uint32_t crc32c_oracle(uint32_t seed, const uint8_t *data, size_t len)
 {
-    uint32_t crc = UINT32_MAX;
+    uint32_t crc = ~seed;
     for (size_t i = 0; i < len; i++) {
         crc ^= data[i];
         for (unsigned bit = 0; bit < 8; bit++) {
@@ -56,7 +57,7 @@ static int crc32c_streaming(void)
     for (size_t i = 0; i < sizeof(data); i++)
         data[i] = (uint8_t)(crc32c_random(&state) >> 24);
     for (size_t len = 0; len <= sizeof(data); len++) {
-        uint32_t expected = crc32c_oracle(data, len);
+        uint32_t expected = crc32c_oracle(0, data, len);
         failures += zcl_crc32c(data, len) != expected;
         failures += zcl_crc32c_extend(0, data, len) != expected;
         zcl_crc32c_ctx_t ctx;
@@ -78,6 +79,35 @@ static int crc32c_streaming(void)
     zcl_crc32c_update(NULL, NULL, SIZE_MAX);
     failures += zcl_crc32c_final(NULL) != 0;
     failures += zcl_crc32c_extend(0x12345678u, NULL, 0) != 0x12345678u;
+    return failures;
+}
+
+static int crc32c_stripe_streaming(void)
+{
+    static const size_t lengths[] = {767, 768, 769, 3071, 3072, 3073, 6144, 7001};
+    alignas(8) uint8_t data[7001 + 7];
+    uint32_t state = 194;
+    for (size_t i = 0; i < sizeof(data); i += sizeof(state))
+        zcl_write_u32_le(data + i, crc32c_random(&state));
+
+    int failures = 0;
+    for (size_t offset = 0; offset < 8; offset++) {
+        const uint8_t *p = data + offset;
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+            size_t len = lengths[i];
+            uint32_t seed = crc32c_random(&state) | 1u;
+            uint32_t expected = crc32c_oracle(seed, p, len);
+            zcl_crc32c_ctx_t ctx = { .crc = seed };
+            zcl_crc32c_update(&ctx, p, len);
+            failures += zcl_crc32c_final(&ctx) != expected;
+
+            size_t prefix = 8 - offset;
+            uint32_t first = zcl_crc32c_extend(seed, p, prefix);
+            failures += zcl_crc32c_extend(first, p + prefix, len - prefix) != expected;
+            uint32_t second = zcl_crc32c_sw(p + prefix, len - prefix);
+            failures += zcl_crc32c_combine(first, second, len - prefix) != expected;
+        }
+    }
     return failures;
 }
 
@@ -157,7 +187,8 @@ static int crc32c_large(void)
 
 int test_crc32c(void)
 {
-    int failures = crc32c_vectors() + crc32c_streaming() + crc32c_masks();
+    int failures = crc32c_vectors() + crc32c_streaming() + crc32c_stripe_streaming();
+    failures += crc32c_masks();
     failures += crc32c_splits() + crc32c_associative() + crc32c_large();
     printf("crc32c: vectors, oracle, streaming, masks, combine: %d failure(s)\n", failures);
     return failures;
