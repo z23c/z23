@@ -7,6 +7,7 @@
 #include "codeindex_priv.h"
 #include "codeindex/codeindex_capability.h"
 #include "codeindex_capability_alias.h"
+#include "codeindex_inventory_internal.h"
 
 #include "base/serialize_le.h"
 #include "util/log_macros.h"
@@ -55,6 +56,7 @@ struct cap_anchor {
     uint32_t symbol_masks[CI_CAP_SYMBOL_MASK_CAP];
     int      symbol_mask_count;
     bool     symbol_masks_truncated;
+    bool     fallback;       /* test evidence for an implementation query */
     uint32_t name_mask;      /* stems found in some symbol NAME here */
     uint32_t doc_mask;       /* stems found in some symbol doc/signature */
     uint32_t purpose_mask;   /* stems found in the file purpose or prose */
@@ -75,6 +77,8 @@ struct cap_stemset {
     int           base;            /* the query's own terms */
     char          stems[CI_CAP_STEM_CAP][CI_CAPABILITY_TERM_MAX];
     unsigned char grp[CI_CAP_STEM_CAP];
+    unsigned char first[1024];  /* one-based stem chains by two-byte prefix */
+    unsigned char next[CI_CAP_STEM_CAP];
 };
 
 struct cap_scan {
@@ -84,6 +88,7 @@ struct cap_scan {
     int                cap;
     int                rank_cap;
     bool               truncated;
+    bool               wants_tests;
     int               *slot;      /* CI_CAP_SLOTS entries; -1 == empty */
     uint32_t           df[CI_CAPABILITY_TERM_CAP];
     uint32_t           idf[CI_CAPABILITY_TERM_CAP];
@@ -155,8 +160,26 @@ void ci_capability_stem(char *word)
         word[n - 1] = '\0';
 }
 
+/* Recognize explicit intent before suffix stripping and term truncation. */
+static bool cap_test_word(const char *word)
+{
+    static const char *const words[] = {
+        "test", "tests", "testing", "selftest", "selftests", "fixture",
+        "fixtures", "harness", "harnesses", "adversarial", NULL
+    };
+    for (int i = 0; words[i]; i++)
+        if (strcmp(word, words[i]) == 0) return true;
+    return false;
+}
+
+static unsigned char cap_ascii_lower(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
 /* Split `text` into at most CI_CAPABILITY_TERM_CAP stems. Returns the count. */
-static int cap_terms(const char *text, struct ci_capability_query *q)
+static int cap_terms(const char *text, struct ci_capability_query *q,
+                     bool *wants_tests)
 {
     q->term_count = 0;
     q->terms_dropped = 0;
@@ -168,11 +191,12 @@ static int cap_terms(const char *text, struct ci_capability_query *q)
         size_t k = 0;
         while (*p && isalnum((unsigned char)*p)) {
             if (k + 1 < sizeof(word))
-                word[k++] = (char)tolower((unsigned char)*p);
+                word[k++] = (char)cap_ascii_lower((unsigned char)*p);
             p++;
         }
         word[k] = '\0';
         if (k < 3) continue;
+        *wants_tests |= cap_test_word(word);
         ci_capability_stem(word);
         if (cap_is_stopword(word)) continue;
         /* A stem already present adds nothing and would double-count its
@@ -234,18 +258,41 @@ static bool cap_is_include_guard(const char *name, char kind)
     return true;
 }
 
-static bool cap_contains(const char *hay, const char *needle)
+/* Every stem has at least two bytes, including short aliases. ASCII case
+ * pairs share their low five bits. Verify the entire stem on collision. */
+static unsigned cap_prefix(const char *p)
 {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nl = strlen(needle);
-    for (const char *p = hay; *p; p++) {
-        size_t i = 0;
-        while (i < nl && p[i] &&
-               tolower((unsigned char)p[i]) == (unsigned char)needle[i])
-            i++;
-        if (i == nl) return true;
+    return ((cap_ascii_lower((unsigned char)p[0]) & 31u) << 5) |
+           (cap_ascii_lower((unsigned char)p[1]) & 31u);
+}
+
+static void cap_index_stems(struct cap_stemset *q)
+{
+    for (int t = 0; t < q->term_count; t++) {
+        unsigned k = cap_prefix(q->stems[t]);
+        q->next[t] = q->first[k];
+        q->first[k] = (unsigned char)(t + 1);
     }
-    return false;
+}
+
+static bool cap_starts(const char *p, const char *stem)
+{
+    for (; *stem; p++, stem++)
+        if (cap_ascii_lower((unsigned char)*p) !=
+            cap_ascii_lower((unsigned char)*stem)) return false;
+    return true;
+}
+
+/* Scan each field once, even when the query expands to many aliases. */
+static uint32_t cap_field_mask(const struct cap_stemset *q, const char *text)
+{
+    uint32_t mask = 0;
+    if (!text) return 0;
+    for (const char *p = text; *p; p++) {
+        for (int i = q->first[cap_prefix(p)]; i; i = q->next[i - 1])
+            if (cap_starts(p, q->stems[i - 1])) mask |= 1u << (i - 1);
+    }
+    return mask;
 }
 
 static bool cap_where(char *sql, size_t cap, const char *const *cols,
@@ -288,11 +335,8 @@ static void cap_term_masks(const struct cap_stemset *q,
                            const char *name, const char *doc, const char *sig,
                            uint32_t *nm, uint32_t *dm)
 {
-    for (int t = 0; t < q->term_count; t++) {
-        if (cap_contains(name, q->stems[t])) *nm |= 1u << t;
-        else if (cap_contains(doc, q->stems[t]) ||
-                 cap_contains(sig, q->stems[t])) *dm |= 1u << t;
-    }
+    *nm = cap_field_mask(q, name);
+    *dm = (cap_field_mask(q, doc) | cap_field_mask(q, sig)) & ~*nm;
 }
 
 /* A name hit on an anchor. An adjacent repeat of the last name is one hit. */
@@ -344,12 +388,13 @@ static void cap_symbol_row(struct cap_scan *s, struct ci_capability_query *q,
                            const char *doc, const char *sig,
                            const char *kindtext)
 {
+    uint32_t nm = 0, dm = 0;
+    cap_term_masks(&s->ss, name, doc, sig, &nm, &dm);
+    if (!(nm | dm)) return;
     char kind = kindtext && kindtext[0] ? kindtext[0] : '\0';
     const char *anchor = cap_anchor_path(defp, declp);
     if (!name || !anchor || cap_is_include_guard(name, kind)) return;
     q->symbol_rows++;
-    uint32_t nm = 0, dm = 0;
-    cap_term_masks(&s->ss, name, doc, sig, &nm, &dm);
     uint32_t base_mask = 0;
     for (int i = 0; i < s->ss.term_count; ++i)
         if ((nm | dm) & (1u << i)) base_mask |= 1u << s->ss.grp[i];
@@ -378,10 +423,6 @@ enum {
 static const char cap_pack_leaf[] = "capability_scan.v1";
 static const char cap_pack_magic[] = "ZCLCAP01";
 
-static unsigned char cap_fold(unsigned char c)
-{
-    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
-}
 
 static void cap_put_u16(unsigned char *p, unsigned v)
 {
@@ -398,35 +439,6 @@ static uint32_t cap_get_u32(const unsigned char *p)
     return zcl_read_u32_le(p);
 }
 
-static bool cap_ascii_has(const char *hay, const char *needle)
-{
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nl = strlen(needle);
-    unsigned char n0 = (unsigned char)needle[0];
-    for (const unsigned char *p = (const unsigned char *)hay; *p; p++) {
-        if (cap_fold(*p) != n0) continue;
-        size_t i = 1;
-        for (; i < nl; i++) {
-            if (!p[i] || cap_fold(p[i]) != (unsigned char)needle[i])
-                break;
-        }
-        if (i == nl) return true;
-    }
-    return false;
-}
-
-static bool cap_row_prefilter(const char *name, const char *doc,
-                              const char *sig,
-                              const struct cap_stemset *q)
-{
-    const char *fields[3] = { name, doc, sig };
-    for (int t = 0; t < q->term_count; t++) {
-        for (int f = 0; f < 3; f++) {
-            if (cap_ascii_has(fields[f], q->stems[t])) return true;
-        }
-    }
-    return false;
-}
 
 static bool cap_pack_next(const unsigned char **cursor,
                           const unsigned char *end,
@@ -573,7 +585,6 @@ static bool cap_pack_apply(struct cap_scan *s, struct ci_capability_query *q,
         const char *f[CAP_PACK_FIELDS];
         if (!cap_pack_next(&p, end, f)) return false;
         /* name, def, decl, group, doc, signature, kind */
-        if (!cap_row_prefilter(f[0], f[4], f[5], &s->ss)) continue;
         cap_symbol_row(s, q, f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
     }
     return p == end;
@@ -686,12 +697,10 @@ static void cap_file_masks(const struct cap_scan *s, struct cap_anchor *a,
 {
     const char *slash = strrchr(path, '/');
     const char *base = slash ? slash + 1 : path;
-    for (int t = 0; t < s->ss.term_count; t++) {
-        if (cap_contains(purpose, s->ss.stems[t])) a->purpose_mask |= 1u << t;
-        if (cap_contains(path, s->ss.stems[t]))    a->path_mask |= 1u << t;
-        if (cap_contains(grp, s->ss.stems[t]))     a->group_mask |= 1u << t;
-        if (cap_contains(base, s->ss.stems[t]))    a->stem_mask |= 1u << t;
-    }
+    a->purpose_mask |= cap_field_mask(&s->ss, purpose);
+    a->path_mask |= cap_field_mask(&s->ss, path);
+    a->group_mask |= cap_field_mask(&s->ss, grp);
+    a->stem_mask |= cap_field_mask(&s->ss, base);
 }
 
 static bool cap_scan_files(struct ci_store *st, struct cap_scan *s,
@@ -741,12 +750,9 @@ static void cap_doc_row(struct cap_scan *s, struct ci_capability_query *q,
     if (!a) return;
     if (!a->group[0]) ci_cpy(a->group, sizeof(a->group), "docs");
     cap_file_masks(s, a, path, "docs", NULL);
-    for (int t = 0; t < s->ss.term_count; t++) {
-        if (cap_contains(title, s->ss.stems[t]) ||
-            cap_contains(summary, s->ss.stems[t]) ||
-            cap_contains(headings, s->ss.stems[t]))
-            a->purpose_mask |= 1u << t;
-    }
+    a->purpose_mask |= cap_field_mask(&s->ss, title) |
+                       cap_field_mask(&s->ss, summary) |
+                       cap_field_mask(&s->ss, headings);
 }
 
 static bool cap_scan_docs(struct ci_store *st, struct cap_scan *s,
@@ -1075,9 +1081,23 @@ static bool cap_scan_alloc(struct cap_scan *s)
     return true;
 }
 
+static bool cap_test_path(const char *path)
+{
+    if (inv_is_test_path(path)) return true;
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    return strncmp(leaf, "selftest_", 9) == 0 || strstr(leaf, "_selftest_") ||
+           strstr(leaf, "_selftest.") || strstr(leaf, "_test.") ||
+           strstr(leaf, "_fixture.") || strstr(leaf, "_adversarial.");
+}
+
 static void cap_idf_prepare(struct cap_scan *s)
 {
+    uint32_t n = 0;
     for (int i = 0; i < s->n; i++) {
+        s->a[i].fallback = !s->wants_tests && cap_test_path(s->a[i].path);
+        if (s->a[i].fallback) continue;
+        n++;
         uint32_t groups = cap_groups(&s->ss,
             s->a[i].name_mask | s->a[i].doc_mask | s->a[i].purpose_mask |
             s->a[i].path_mask | s->a[i].group_mask);
@@ -1085,7 +1105,6 @@ static void cap_idf_prepare(struct cap_scan *s)
             if (groups & (1u << b)) s->df[b]++;
     }
     for (int b = 0; b < s->ss.base; b++) {
-        uint32_t n = (uint32_t)s->n;
         s->idf[b] = n ? 1u + 63u * (n - s->df[b]) / n : 1u;
     }
 }
@@ -1115,6 +1134,7 @@ static bool cap_scan_run(struct codeindex *ci, struct cap_scan *s,
 static bool cap_pool_before(const struct cap_scan *s, int prev, int i,
                             int psc, int sc, bool specific)
 {
+    if (s->a[prev].fallback != s->a[i].fallback) return !s->a[prev].fallback;
     if (!specific)
         return psc > sc || (psc == sc &&
                strcmp(s->a[prev].path, s->a[i].path) < 0);
@@ -1195,6 +1215,7 @@ static const char *cap_rarest_named(const struct cap_scan *s,
         named[b] = false;
     }
     for (int i = 0; i < s->n; i++) {
+        if (s->a[i].fallback) continue;
         uint32_t covered = cap_groups(&s->ss,
                                       s->a[i].path_mask | s->a[i].stem_mask);
         int matched = cap_terms_matched(s, &s->a[i]);
@@ -1219,6 +1240,7 @@ static void cap_pool_keep_named(const struct cap_scan *s, const char *rare,
     int at = -1;
     int low = 0;
     if (pool_n < s->rank_cap) return;
+    if (s->a[named_i].fallback) return;
     for (int i = 0; i < pool_n; i++) {
         int sc;
         if (ci_cap_basename_eq(s->a[pool_idx[i]].path, rare)) continue;
@@ -1260,7 +1282,8 @@ static int cap_admit(const struct cap_scan *s, struct ci_capability_query *q,
     int full_n = 0;
     for (int need = q->term_count; need >= floor_need && need >= 1; need--) {
         cap_admit_pass(s, need, pool_idx, &pool_n, specific);
-        if (need == q->term_count) full_n = pool_n;
+        if (need == q->term_count && pool_n && !s->a[pool_idx[0]].fallback)
+            full_n = pool_n;
     }
     q->relaxed = full_n == 0;
     if (q->relaxed)
@@ -1308,6 +1331,20 @@ static bool cap_fill_candidate(struct codeindex *ci, const struct cap_scan *s,
     return true;
 }
 
+/* Separate the two tiers before rank fusion so a harness cannot consume
+ * an implementation's rank in any ordering. Skip unused caller lookups. */
+static int cap_partition(const struct cap_scan *s, int *idx, int n)
+{
+    int primary = 0;
+    for (int i = 0; i < n; i++) {
+        if (s->a[idx[i]].fallback) continue;
+        int next = idx[i];
+        idx[i] = idx[primary];
+        idx[primary++] = next;
+    }
+    return primary;
+}
+
 static bool cap_fill_pool(struct codeindex *ci, struct cap_scan *s,
                           const int *pool_idx, int pool_n,
                           struct ci_capability *pool)
@@ -1322,6 +1359,23 @@ static bool cap_fill_pool(struct codeindex *ci, struct cap_scan *s,
     return true;
 }
 
+static int cap_admit_union(struct cap_scan *s, struct ci_capability_query *q,
+                           const char *rare, int *pool_idx)
+{
+    int base_idx[CI_CAP_ONE_RANK_POOL];
+    s->rank_cap = CI_CAP_ONE_RANK_POOL;
+    int pool_n = cap_admit(s, q, rare, pool_idx, true);
+    struct ci_capability_query base_q = *q;
+    int base_n = cap_admit(s, &base_q, rare, base_idx, false);
+    q->relaxed = q->relaxed && base_q.relaxed;
+    for (int i = 0; i < base_n; i++) {
+        if (pool_n >= CI_CAP_RANK_POOL) break;
+        if (!cap_pool_has(pool_idx, pool_n, base_idx[i]))
+            pool_idx[pool_n++] = base_idx[i];
+    }
+    return pool_n;
+}
+
 int codeindex_capabilities(struct codeindex *ci, const char *text,
                            struct ci_capability *out, int cap,
                            struct ci_capability_query *q)
@@ -1329,13 +1383,14 @@ int codeindex_capabilities(struct codeindex *ci, const char *text,
     if (!cap_args_ok(ci, text, out, cap, q))
         LOG_ERR("codeindex", "bad arg to codeindex_capabilities");
     memset(q, 0, sizeof(*q));
-    if (cap_terms(text, q) == 0)
+    struct cap_scan s = { 0 };
+    if (cap_terms(text, q, &s.wants_tests) == 0)
         return 0;   /* nothing searchable survived stopword/length filtering */
 
-    struct cap_scan s = { 0 };
     s.ss.base = q->term_count;
     s.ss.term_count = ci_cap_alias_expand(q->stems, q->term_count,
                                           s.ss.stems, s.ss.grp);
+    cap_index_stems(&s.ss);
     if (!cap_scan_alloc(&s))
         LOG_ERR("codeindex", "alloc capability anchors");
     if (!cap_scan_run(ci, &s, q))
@@ -1343,26 +1398,21 @@ int codeindex_capabilities(struct codeindex *ci, const char *text,
 
     const char *rare = cap_rarest_named(&s, q);
     int pool_idx[CI_CAP_RANK_POOL];
-    int base_idx[CI_CAP_ONE_RANK_POOL];
-    s.rank_cap = CI_CAP_ONE_RANK_POOL;
-    int pool_n = cap_admit(&s, q, rare, pool_idx, true);
-    struct ci_capability_query base_q = *q;
-    int base_n = cap_admit(&s, &base_q, rare, base_idx, false);
-    q->relaxed = q->relaxed && base_q.relaxed;
-    for (int i = 0; i < base_n; i++) {
-        if (pool_n >= CI_CAP_RANK_POOL) break;
-        if (!cap_pool_has(pool_idx, pool_n, base_idx[i]))
-            pool_idx[pool_n++] = base_idx[i];
-    }
+    int pool_n = cap_admit_union(&s, q, rare, pool_idx);
     if (pool_n == 0) { free(s.a); return 0; }
 
     /* Materialise the pool, then buy the usage count for it. */
+    int primary = cap_partition(&s, pool_idx, pool_n);
+    if (primary >= cap) pool_n = primary;
     struct ci_capability pool[CI_CAP_RANK_POOL];
     memset(pool, 0, sizeof(pool));
     if (!cap_fill_pool(ci, &s, pool_idx, pool_n, pool))
         LOG_ERR("codeindex", "capability usage failed");
 
-    if (!ci_cap_rerank(pool, pool_n, q->relaxed ? rare : NULL, q->term_count))
+    /* Explicit test intent takes precedence over basename preference. */
+    if (s.wants_tests && !q->relaxed) rare = NULL;
+    if (!ci_cap_rerank(pool, primary, rare, q->term_count) ||
+        !ci_cap_rerank(pool + primary, pool_n - primary, NULL, q->term_count))
         LOG_ERR("codeindex", "capability rank merge failed");
     int n = pool_n < cap ? pool_n : cap;
     for (int i = 0; i < n; i++) out[i] = pool[i];

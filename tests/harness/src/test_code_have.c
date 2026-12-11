@@ -150,6 +150,24 @@ static const char *PURPOSE_HUGE_C =
 
 static bool ch_write_mixed_fixture(void);
 
+#define CH_IMPL "engine/models/src/loom.c"
+#define CH_TEST "tests/harness/src/cobalt_spindle_fixture.c"
+#define CH_SELFTEST "engine/models/src/cobalt_spindle_selftest.c"
+
+static bool ch_write_rank_fixture(void)
+{
+    if (!ch_write(HAVE_FIX, "engine/models/src/coral.c",
+                  "int coral(void) { return 1; }\n")) return false;
+    return ch_write(HAVE_FIX, CH_IMPL,
+                    "int coral_weave(void) { return 1; }\n"
+                    "int cobalt_spindle(void) { return 1; }\n") &&
+           ch_write(HAVE_FIX, CH_TEST,
+                    "int indigo_shuttle(void) { return 1; }\n"
+                    "int cobalt_spindle_fixture(void) { return 1; }\n") &&
+           ch_write(HAVE_FIX, CH_SELFTEST,
+                    "int cobalt_spindle_selftest(void) { return 1; }\n");
+}
+
 static bool ch_write_fixture(bool with_sixth_caller)
 {
     if (!ch_write(HAVE_FIX, "engine/models/include/models/arfix.h", ARFIX_H))
@@ -178,7 +196,7 @@ static bool ch_write_fixture(bool with_sixth_caller)
         snprintf(body, sizeof(body), "#include \"models/scatter.h\"\nint use%d(void) { return quartz_event() + meridian_repair(); }\n", i);
         if (!ch_write(HAVE_FIX, path, body)) return false;
     }
-    if (!ch_write_mixed_fixture()) return false;
+    if (!ch_write_mixed_fixture() || !ch_write_rank_fixture()) return false;
     return ch_write(HAVE_FIX, "core/modules/net/src/foo.c", NET_FOO_C) &&
            ch_write(HAVE_FIX, "core/modules/net/src/purpose_long.c", PURPOSE_LONG_C) &&
            ch_write(HAVE_FIX, "core/modules/net/src/purpose_huge.c", PURPOSE_HUGE_C);
@@ -589,6 +607,31 @@ static int ch_check_coherence_positive(struct codeindex *fx, struct ci_capabilit
                                        struct ci_capability_query *q);
 static bool ch_paired_header_ownership(struct codeindex *ci);
 
+/* Both harness filenames cover the query better than the implementation. */
+static int ch_check_rank_fixture(struct codeindex *fx, struct ci_capability *caps,
+                                 struct ci_capability_query *q)
+{
+    int failures = 0;
+    int n = codeindex_capabilities(fx, "cobalt spindle", caps, 8, q);
+    CH_CHECK("the implementation precedes both matching test files",
+             ch_find(caps, n, CH_IMPL) == 0 &&
+             ch_find(caps, n, CH_TEST) > 0 && ch_find(caps, n, CH_SELFTEST) > 0);
+    n = codeindex_capabilities(fx, "cobalt spindle fixtures", caps, 8, q);
+    CH_CHECK("explicit fixture intent finds the harness first",
+             ch_find(caps, n, CH_TEST) == 0);
+    n = codeindex_capabilities(fx, "cobalt spindle selftest", caps, 8, q);
+    CH_CHECK("explicit selftest intent finds the selftest first",
+             ch_find(caps, n, CH_SELFTEST) == 0);
+    n = codeindex_capabilities(fx, "indigo shuttle", caps, 8, q);
+    CH_CHECK("a harness alone answers an implementation query",
+             n == 1 && ch_find(caps, n, CH_TEST) == 0);
+    n = codeindex_capabilities(fx, "coral weave", caps, 8, q);
+    CH_CHECK("complete coverage precedes a partial exact basename",
+             ch_find(caps, n, CH_IMPL) == 0 &&
+             ch_find(caps, n, "engine/models/src/coral.c") > 0);
+    return failures;
+}
+
 /* Run the hermetic-fixture checks: purpose capacity, the capability's
  * counts, absence and warm-cache agreement. */
 static int ch_check_hermetic_fixture(struct codeindex *fx,
@@ -616,6 +659,7 @@ static int ch_check_hermetic_fixture(struct codeindex *fx,
     failures += ch_check_cached_answer_matches(caps, n, at);
 
     failures += ch_check_coherence(fx, caps, q);
+    failures += ch_check_rank_fixture(fx, caps, q);
     return failures;
 }
 

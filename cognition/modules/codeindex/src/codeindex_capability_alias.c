@@ -190,13 +190,14 @@ static int cap_order_source(const struct ci_capability *p,
     bool pd = strcmp(p->group, "docs") == 0;
     bool kd = strcmp(k->group, "docs") == 0;
     if (pd != kd) return pd ? 1 : -1;
+    /* Complete path and purpose evidence beats a partial filename. */
+    if (p->whole_cover != k->whole_cover) return p->whole_cover ? -1 : 1;
     if (p->file_stem_terms != k->file_stem_terms)
         return p->file_stem_terms > k->file_stem_terms ? -1 : 1;
     if (p->idf_where != k->idf_where)
         return p->idf_where > k->idf_where ? -1 : 1;
     if (p->used_by_files != k->used_by_files)
         return p->used_by_files > k->used_by_files ? -1 : 1;
-    if (p->whole_cover != k->whole_cover) return p->whole_cover ? -1 : 1;
     if (p->terms_matched != k->terms_matched)
         return p->terms_matched > k->terms_matched ? -1 : 1;
     return cap_score_path(p, k);
@@ -204,8 +205,24 @@ static int cap_order_source(const struct ci_capability *p,
 
 enum { CI_RANK_BASE, CI_RANK_SPECIFIC, CI_RANK_SOURCE, CI_RANK_KINDS };
 
+/* An exact basename may lead the relaxed results only after all complete
+ * matches. Keep unrelated candidates in their ordinary evidence order. */
+static void cap_defer_partial_names(const struct ci_capability *pool, int *order,
+                                    int n, const char *rare, int terms)
+{
+    int last = n - 1;
+    while (last >= 0 && pool[order[last]].terms_matched < terms) last--;
+    for (int i = last - 1; i >= 0; i--) {
+        int idx = order[i];
+        if (pool[idx].terms_matched == terms ||
+            !ci_cap_basename_eq(pool[idx].header, rare)) continue;
+        memmove(order + i, order + i + 1, (size_t)(last - i) * sizeof(*order));
+        order[last--] = idx;
+    }
+}
+
 static void cap_rank_fill(struct ci_capability *pool, int n, const char *rare,
-                          int kind, int *ranks)
+                          int terms, int kind, int *ranks)
 {
     int order[CI_CAP_RANK_POOL];
     for (int i = 0; i < n; i++) order[i] = i;
@@ -225,6 +242,7 @@ static void cap_rank_fill(struct ci_capability *pool, int n, const char *rare,
         }
         order[j + 1] = key;
     }
+    if (rare) cap_defer_partial_names(pool, order, n, rare, terms);
     for (int i = 0; i < n; i++) ranks[order[i]] = i;
 }
 
@@ -253,7 +271,7 @@ bool ci_cap_rerank(struct ci_capability *pool, int pool_n, const char *rare,
     }
     int ranks[CI_RANK_KINDS][CI_CAP_RANK_POOL];
     for (int kind = 0; kind < CI_RANK_KINDS; kind++)
-        cap_rank_fill(pool, pool_n, rare, kind, ranks[kind]);
+        cap_rank_fill(pool, pool_n, rare, base_terms, kind, ranks[kind]);
     for (int i = 1; i < pool_n; i++) {
         struct ci_capability key = pool[i];
         int keys[CI_RANK_KINDS];
