@@ -373,6 +373,140 @@ static int bmt_null_path(void)
     return failures;
 }
 
+enum { BMT_SIMD_LEAVES = 64 };
+
+static void bmt_scalar_path(const uint8_t leaves[][32], size_t count,
+                            size_t index, struct bmerk_result *out)
+{
+    uint8_t work[BMT_SIMD_LEAVES][32];
+    memcpy(work, leaves, count * sizeof(*work));
+    *out = (struct bmerk_result){.count = count, .index = index};
+    while (count > 1) {
+        size_t sibling = index ^ 1u;
+        if (sibling < count)
+            memcpy(out->siblings[out->used++], work[sibling], 32);
+        size_t pairs = count / 2;
+        for (size_t row = 0; row < pairs; ++row)
+            bmt_oracle_node(work[2 * row], work[2 * row + 1], work[row]);
+        if (count % 2) memcpy(work[pairs], work[count - 1], 32);
+        count = pairs + count % 2;
+        index /= 2;
+    }
+    memcpy(out->root, work[0], 32);
+}
+
+/* These fixtures have one byte per chunk, and all metadata fits one byte. */
+static void bmt_scalar_chunk(uint8_t index, uint8_t count, uint8_t byte,
+                             uint8_t out[32])
+{
+    uint8_t bytes[40] = "\003Z23BM/chunk/v1";
+    bytes[15] = index;
+    bytes[19] = count;
+    bytes[23] = count;
+    bytes[31] = 1;
+    bytes[39] = byte;
+    sha3_256(bytes, sizeof(bytes), out);
+}
+
+static void bmt_mixed_items(struct bmerk_item items[BMT_SIMD_LEAVES],
+                            uint8_t paths[BMT_SIMD_LEAVES][255])
+{
+    static const size_t lengths[] = {86, 88, 87, 89, 255};
+    for (size_t i = 0; i < BMT_SIMD_LEAVES; ++i) {
+        memset(paths[i], 'z', sizeof(paths[i]));
+        paths[i][0] = i == 0 ? 'a' : 'b';
+        paths[i][1] = (uint8_t)('0' + i / 10);
+        paths[i][2] = (uint8_t)('0' + i % 10);
+        items[i].path = paths[i];
+        items[i].path_len = i == 0 ? 1 : lengths[(i - 1) % 5];
+        for (size_t byte = 0; byte < 32; ++byte)
+            items[i].blob_sha3[byte] = (uint8_t)(i * 37 + byte * 11);
+    }
+}
+
+static bool bmt_manifest_proof(const struct bmerk_item *items, size_t count,
+                               size_t index, const struct bmerk_result *expected)
+{
+    struct bmerk_result actual;
+    if (!bmerk_prove(items, count, index, bmt_work, count, &actual)) return false;
+    if (actual.count != count || actual.index != index || actual.used != expected->used)
+        return false;
+    if (memcmp(actual.siblings, expected->siblings, 32 * expected->used) != 0)
+        return false;
+    return bmerk_verify_proof(&items[index], &actual, expected->root, count, index);
+}
+
+static bool bmt_manifest_parity(const struct bmerk_item *items, size_t count)
+{
+    struct bmerk_result actual;
+    uint8_t root[32];
+    const uint8_t empty[] = "\002Z23BM/empty/v1";
+    if (count == 0) sha3_256(empty, sizeof(empty) - 1, root);
+    else bmt_oracle(items, count, root);
+    if (!bmerk_root(items, count, bmt_work, count, &actual)) return false;
+    if (memcmp(actual.root, root, 32) != 0 || actual.count != count ||
+        actual.index != count || actual.used != 0) return false;
+    if (count == 0)
+        return !bmerk_prove(items, count, 0, bmt_work, count, &actual) &&
+               !bmerk_verify_proof(items, &actual, root, 0, 0);
+
+    uint8_t leaves[BMT_SIMD_LEAVES][32];
+    for (size_t i = 0; i < count; ++i) bmt_oracle_leaf(&items[i], leaves[i]);
+    for (size_t i = 0; i < count; ++i) {
+        struct bmerk_result expected;
+        bmt_scalar_path(leaves, count, i, &expected);
+        if (memcmp(expected.root, root, 32) != 0 ||
+            !bmt_manifest_proof(items, count, i, &expected)) return false;
+    }
+    return true;
+}
+
+static bool bmt_chunk_parity(uint32_t count)
+{
+    struct blobmerkle_proof proof = {0};
+    uint8_t root[32] = {0};
+    if (count == 0)
+        return !blobmerkle_prove(bmt_work, 0, 0, 0, 0, &proof, root) &&
+               !blobmerkle_verify(&proof, root, 1, root);
+
+    uint8_t leaves[BMT_SIMD_LEAVES][32];
+    for (uint32_t i = 0; i < count; ++i)
+        bmt_scalar_chunk((uint8_t)i, (uint8_t)count, (uint8_t)(i * 23), leaves[i]);
+    for (uint32_t i = 0; i < count; ++i) {
+        struct bmerk_result expected;
+        bmt_scalar_path(leaves, count, i, &expected);
+        memcpy(bmt_work, leaves, count * sizeof(*leaves));
+        if (!blobmerkle_prove(bmt_work, count, count, count, i, &proof, root))
+            return false;
+        if (proof.count != count || proof.index != i || proof.total_bytes != count ||
+            proof.depth != expected.used) return false;
+        if (memcmp(root, expected.root, 32) != 0 ||
+            memcmp(proof.siblings, expected.siblings, 32 * expected.used) != 0)
+            return false;
+        uint8_t byte = (uint8_t)(i * 23);
+        if (!blobmerkle_verify(&proof, &byte, 1, expected.root)) return false;
+    }
+    return true;
+}
+
+static int bmt_batch_parity(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: scalar parity for SIMD widths and mixed path boundaries") {
+        static const uint32_t counts[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16,
+                                          17, 31, 32, 33, 64};
+        struct bmerk_item items[BMT_SIMD_LEAVES];
+        uint8_t paths[BMT_SIMD_LEAVES][255];
+        bmt_mixed_items(items, paths);
+        for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+            ASSERT(bmt_manifest_parity(items, counts[i]));
+            ASSERT(bmt_chunk_parity(counts[i]));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_blobmerkle(void)
 {
     bmt_fixture();
@@ -388,6 +522,7 @@ int test_blobmerkle(void)
     failures += bmt_chunk_codec();
     failures += bmt_chunk_receive();
     failures += bmt_chunk_bounds();
+    failures += bmt_batch_parity();
     return failures;
 }
 

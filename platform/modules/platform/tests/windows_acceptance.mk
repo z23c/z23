@@ -18,6 +18,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	fleet_bundle \
 	fleet_job_rpc \
 	block_swarm_scale \
+	blobmerkle_sha3_simd \
 	boot_auto_install_bundle_refusal \
 	boot_export_refusal \
 	build_fabric_worker_refusal \
@@ -118,6 +119,18 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	workpool \
 	z23wallet_headless \
 	zcode_benchmark_executor_refusal
+
+ZCL_WINDOWS_ACCEPTANCE_blobmerkle_sha3_simd_SOURCES := \
+	platform/modules/platform/tests/blobmerkle_sha3_simd_windows_acceptance.c \
+	platform/modules/blobmerkle/src/blobmerkle.c \
+	platform/modules/codec/src/cursor.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/sha3/src/keccak_p1600_dispatch.c \
+	platform/modules/sha3/src/keccak_p1600_x86.c \
+	platform/modules/sha3/src/keccak_p1600_arm.c \
+	platform/modules/sha3/src/keccak_xof.c \
+	platform/modules/base/src/cleanse.c
+ZCL_WINDOWS_ACCEPTANCE_blobmerkle_sha3_simd_FLAGS := -march=x86-64
 
 ZCL_WINDOWS_ACCEPTANCE_app_launch_record_SOURCES := \
 	platform/modules/platform/tests/app_launch_record_windows_acceptance.c \

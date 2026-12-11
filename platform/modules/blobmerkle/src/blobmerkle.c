@@ -2,6 +2,7 @@
  * Purpose: implement one canonical SHA3 manifest-tree and proof authority. */
 #include "blobmerkle/blobmerkle.h"
 
+#include "base/serialize_le.h"
 #include "codec/cursor.h"
 #include "sha3/sha3.h"
 
@@ -111,53 +112,115 @@ static bool bmerk_validate(const struct bmerk_item *items, size_t count,
     return bmerk_entries(items, count, work, work_bytes, out);
 }
 
-static void bmerk_begin(struct sha3_256_ctx *ctx, uint8_t type)
+static const uint8_t bmerk_leaf_tag[] = "\000Z23BM/leaf/v1";
+static const uint8_t bmerk_node_tag[] = "\001Z23BM/node/v1";
+static const uint8_t bmerk_empty_tag[] = "\002Z23BM/empty/v1";
+
+enum {
+    BMERK_RATE = SHA3_256_RATE_BITS / 8,
+    BMERK_LEAF_PREFIX = sizeof(bmerk_leaf_tag) - 1 + 2,
+    BMERK_NODE_BYTES = sizeof(bmerk_node_tag) - 1 + 64,
+    BMERK_SINGLE_BLOCK_PATH = BMERK_RATE - BMERK_LEAF_PREFIX - 32 - 1,
+    BMERK_BATCH = 8
+};
+
+static void bmerk_leaf_prefix(uint8_t prefix[BMERK_LEAF_PREFIX], size_t length)
 {
-    static const char *const bmerk_domains[] = {
-        "Z23BM/leaf/v1",
-        "Z23BM/node/v1",
-        "Z23BM/empty/v1"
-    };
-    sha3_256_init(ctx);
-    sha3_256_write(ctx, &type, 1);
-    sha3_256_write(ctx, (const unsigned char *)bmerk_domains[type],
-                   strlen(bmerk_domains[type]));
+    memcpy(prefix, bmerk_leaf_tag, sizeof(bmerk_leaf_tag) - 1);
+    zcl_write_u16_le(prefix + sizeof(bmerk_leaf_tag) - 1, (uint16_t)length);
 }
 
-/* Caller has validated the item. The codec supplies the single u16le
- * encoding authority rather than introducing another byte-order helper. */
-static bool bmerk_leaf(const struct bmerk_item *item, uint8_t out[32])
+/* Caller has validated the item. */
+static void bmerk_leaf(const struct bmerk_item *item, uint8_t out[32])
 {
-    uint8_t length[2];
-    struct zcl_codec_writer writer;
-    zcl_codec_writer_init(&writer, length, sizeof(length));
-    if (!zcl_codec_write_u16le(&writer, (uint16_t)item->path_len))
-        return false;
+    uint8_t prefix[BMERK_LEAF_PREFIX];
+    bmerk_leaf_prefix(prefix, item->path_len);
     struct sha3_256_ctx ctx;
-    bmerk_begin(&ctx, 0);
-    sha3_256_write(&ctx, length, sizeof(length));
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, prefix, sizeof(prefix));
     sha3_256_write(&ctx, item->path, item->path_len);
     sha3_256_write(&ctx, item->blob_sha3, sizeof(item->blob_sha3));
     sha3_256_finalize(&ctx, out);
-    return true;
+}
+
+static void bmerk_node_preimage(uint8_t bytes[BMERK_NODE_BYTES],
+                                const uint8_t left[32], const uint8_t right[32])
+{
+    const size_t tag_len = sizeof(bmerk_node_tag) - 1;
+    memcpy(bytes, bmerk_node_tag, tag_len);
+    memcpy(bytes + tag_len, left, 32);
+    memcpy(bytes + tag_len + 32, right, 32);
 }
 
 /* out may alias either child: both children are absorbed before finalize. */
 static void bmerk_node(const uint8_t left[32], const uint8_t right[32],
                         uint8_t out[32])
 {
-    struct sha3_256_ctx ctx;
-    bmerk_begin(&ctx, 1);
-    sha3_256_write(&ctx, left, 32);
-    sha3_256_write(&ctx, right, 32);
-    sha3_256_finalize(&ctx, out);
+    uint8_t bytes[BMERK_NODE_BYTES];
+    bmerk_node_preimage(bytes, left, right);
+    sha3_256(bytes, sizeof(bytes), out);
+}
+
+/* Exactly one rate block: at length 135 both padding bits share the byte. */
+static void bmerk_pack(uint64_t state[25], uint8_t block[BMERK_RATE], size_t len)
+{
+    memset(block + len, 0, BMERK_RATE - len);
+    block[len] ^= 0x06;
+    block[BMERK_RATE - 1] ^= 0x80;
+    for (size_t i = 0; i < SHA3_256_RATE_BUFFERS; ++i)
+        state[i] = zcl_read_u64_le(block + 8 * i);
+    memset(state + SHA3_256_RATE_BUFFERS, 0,
+           (25 - SHA3_256_RATE_BUFFERS) * sizeof(*state));
+}
+
+static void bmerk_digest(const uint64_t state[25], uint8_t out[32])
+{
+    for (size_t i = 0; i < 4; ++i)
+        zcl_write_u64_le(out + 8 * i, state[i]);
+}
+
+static size_t bmerk_batch_width(size_t pending)
+{
+    if (pending >= 8) return 8;
+    if (pending >= 4) return 4;
+    if (pending >= 2) return 2;
+    return 1;
+}
+
+/* Caller supplies a full batch of width 2, 4 or 8. */
+static void bmerk_permute(uint64_t states[BMERK_BATCH][25], size_t width)
+{
+    uint64_t *lanes[BMERK_BATCH];
+    for (size_t i = 0; i < width; ++i) lanes[i] = states[i];
+    if (width == 8) keccak_p1600_24_x8(lanes);
+    else if (width == 4) keccak_p1600_24_x4(lanes);
+    else keccak_p1600_24_x2(lanes);
+}
+
+static void bmerk_node_batch(uint8_t (*work)[32], size_t first, size_t width)
+{
+    uint64_t states[BMERK_BATCH][25];
+    /* Absorb every child before writing any parent into overlapping rows. */
+    for (size_t j = 0; j < width; ++j) {
+        size_t child = 2 * (first + j);
+        uint8_t block[BMERK_RATE];
+        bmerk_node_preimage(block, work[child], work[child + 1]);
+        bmerk_pack(states[j], block, BMERK_NODE_BYTES);
+    }
+    bmerk_permute(states, width);
+    for (size_t j = 0; j < width; ++j)
+        bmerk_digest(states[j], work[first + j]);
 }
 
 static size_t bmerk_reduce(uint8_t (*work)[32], size_t count)
 {
     size_t pairs = count / 2;
-    for (size_t i = 0; i < pairs; ++i)
-        bmerk_node(work[2 * i], work[2 * i + 1], work[i]);
+    for (size_t i = 0; i < pairs;) {
+        size_t width = bmerk_batch_width(pairs - i);
+        if (width == 1) bmerk_node(work[2 * i], work[2 * i + 1], work[i]);
+        else bmerk_node_batch(work, i, width);
+        i += width;
+    }
     if ((count & 1) != 0)
         memcpy(work[pairs], work[count - 1], 32);
     return pairs + (count & 1);
@@ -176,11 +239,51 @@ static void bmerk_finish(uint8_t (*work)[32], size_t count, size_t index,
         count = bmerk_reduce(work, count);
         index /= 2;
     }
-    if (count == 0) {
-        struct sha3_256_ctx ctx;
-        bmerk_begin(&ctx, 2);
-        sha3_256_finalize(&ctx, result->root);
-    } else memcpy(result->root, work[0], 32);
+    if (count == 0)
+        sha3_256(bmerk_empty_tag, sizeof(bmerk_empty_tag) - 1, result->root);
+    else memcpy(result->root, work[0], 32);
+}
+
+static void bmerk_leaf_batch(const struct bmerk_item *items, uint8_t (*work)[32],
+                             const size_t *indices, size_t width)
+{
+    uint64_t states[BMERK_BATCH][25];
+    for (size_t j = 0; j < width; ++j) {
+        const struct bmerk_item *item = &items[indices[j]];
+        uint8_t block[BMERK_RATE];
+        bmerk_leaf_prefix(block, item->path_len);
+        memcpy(block + BMERK_LEAF_PREFIX, item->path, item->path_len);
+        size_t digest_offset = BMERK_LEAF_PREFIX + item->path_len;
+        memcpy(block + digest_offset, item->blob_sha3, 32);
+        bmerk_pack(states[j], block, digest_offset + 32);
+    }
+    bmerk_permute(states, width);
+    for (size_t j = 0; j < width; ++j)
+        bmerk_digest(states[j], work[indices[j]]);
+}
+
+static void bmerk_leaves(const struct bmerk_item *items, size_t count,
+                         uint8_t (*work)[32])
+{
+    size_t indices[BMERK_BATCH];
+    size_t pending = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].path_len > BMERK_SINGLE_BLOCK_PATH) {
+            bmerk_leaf(&items[i], work[i]);
+            continue;
+        }
+        indices[pending++] = i;
+        if (pending == BMERK_BATCH) {
+            bmerk_leaf_batch(items, work, indices, BMERK_BATCH);
+            pending = 0;
+        }
+    }
+    for (size_t i = 0; i < pending;) {
+        size_t width = bmerk_batch_width(pending - i);
+        if (width == 1) bmerk_leaf(&items[indices[i]], work[indices[i]]);
+        else bmerk_leaf_batch(items, work, indices + i, width);
+        i += width;
+    }
 }
 
 static bool bmerk_run(const struct bmerk_item *items, size_t count,
@@ -188,8 +291,7 @@ static bool bmerk_run(const struct bmerk_item *items, size_t count,
                        struct bmerk_result *out)
 {
     if (!bmerk_validate(items, count, work, work_rows, out)) return false;
-    for (size_t i = 0; i < count; ++i)
-        if (!bmerk_leaf(&items[i], work[i])) return false;
+    bmerk_leaves(items, count, work);
     struct bmerk_result result = {0};
     result.count = count;
     result.index = index;
@@ -256,7 +358,7 @@ bool bmerk_verify_proof(const struct bmerk_item *item,
                             expected_count, expected_index))
         return false;
     uint8_t hash[32];
-    if (!bmerk_leaf(item, hash)) return false;
+    bmerk_leaf(item, hash);
     if (!bmerk_ascend(proof, expected_count, expected_index, hash))
         return false;
     if (memcmp(proof->root, expected_root, 32) != 0) return false;

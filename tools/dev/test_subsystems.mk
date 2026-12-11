@@ -39,7 +39,11 @@ ZCL_SUB_SRCS_json_pointer := platform/modules/util/src/json_pointer.c \
 	platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_sha3 := platform/modules/sha3/src/sha3.c
 ZCL_SUB_SRCS_blobmerkle := platform/modules/blobmerkle/src/blobmerkle.c \
-	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c
+	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c \
+	platform/modules/sha3/src/keccak_p1600_dispatch.c \
+	platform/modules/sha3/src/keccak_p1600_x86.c \
+	platform/modules/sha3/src/keccak_p1600_arm.c \
+	platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_slhdsa := $(filter-out platform/modules/slhdsa/src/slhdsa_envelope.c,$(wildcard platform/modules/slhdsa/src/*.c)) \
 	platform/modules/sha3/src/sha3.c platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_factoryproof := platform/modules/factoryproof/src/factoryproof.c \
@@ -75,7 +79,7 @@ ZCL_SUB_INCLUDES_gamelink := -Iengine/modules/gamelink/include \
 ZCL_SUB_INCLUDES_encoding := -Iplatform/modules/encoding/include -Icore/modules/core/include
 ZCL_SUB_INCLUDES_json_pointer := -Iplatform/modules/json/include
 ZCL_SUB_INCLUDES_sha3 := -Icore/modules/crypto/include -Iplatform/modules/sha3/include
-ZCL_SUB_INCLUDES_blobmerkle := $(addprefix -Iplatform/modules/,$(addsuffix /include,blobmerkle codec sha3))
+ZCL_SUB_INCLUDES_blobmerkle := $(addprefix -Iplatform/modules/,$(addsuffix /include,base blobmerkle codec sha3))
 ZCL_SUB_INCLUDES_slhdsa := $(addprefix -Iplatform/modules/,$(addsuffix /include,slhdsa sha3))
 ZCL_SUB_INCLUDES_factoryproof := $(addprefix -Iplatform/modules/,$(addsuffix /include,factoryproof slhdsa codec sha3))
 ZCL_SUB_INCLUDES_fdt := -Iplatform/modules/fdt/include
