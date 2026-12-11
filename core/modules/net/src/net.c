@@ -40,15 +40,6 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include "net/file_market.h"
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
-#ifndef MSG_DONTWAIT
-#define MSG_DONTWAIT 0
-#endif
-#else
-#define MSG_NOSIGNAL 0
-#define MSG_DONTWAIT 0
 #endif
 
 /* --- net_message --- */
@@ -462,9 +453,7 @@ void p2p_node_free(struct p2p_node *node)
     zcl_mutex_unlock(&node->cs_send);
 
     zcl_mutex_lock(&node->cs_recv);
-    for (size_t i = 0; i < node->recv_msg_count; i++)
-        net_message_free(&node->recv_msgs[i]);
-    node->recv_msg_count = 0;
+    p2p_node_clear_recv_messages(node);
     free(node->recv_msgs);
     node->recv_msgs = NULL;
     zcl_mutex_unlock(&node->cs_recv);
@@ -553,33 +542,51 @@ void p2p_log_peer_close(const struct p2p_node *node, const char *event,
               (unsigned long long)node->endpoint_generation);
 }
 
+void p2p_node_clear_recv_messages(struct p2p_node *node)
+{
+    for (size_t i = 0; i < node->recv_msg_count; i++)
+        net_message_free(p2p_node_recv_message_at(node, i));
+    node->recv_msg_head = 0;
+    node->recv_msg_count = 0;
+}
+
 bool p2p_node_pop_complete_message(struct p2p_node *node,
                                    struct net_message *msg)
 {
     zcl_mutex_lock(&node->cs_recv);
     if (node->recv_msg_count == 0 ||
-        !net_message_complete(&node->recv_msgs[0])) {
+        !net_message_complete(p2p_node_recv_message_at(node, 0))) {
         zcl_mutex_unlock(&node->cs_recv);
         return false;
     }
 
     bool was_full = node->recv_msg_count >= MAX_RECV_MESSAGES;
-    *msg = node->recv_msgs[0];
-    memmove(&node->recv_msgs[0], &node->recv_msgs[1],
-            (node->recv_msg_count - 1) * sizeof(struct net_message));
+    *msg = *p2p_node_recv_message_at(node, 0);
     node->recv_msg_count--;
+    node->recv_msg_head++;
+    if (!node->recv_msg_count || node->recv_msg_head == node->recv_msg_cap)
+        node->recv_msg_head = 0;
     zcl_mutex_unlock(&node->cs_recv);
     if (was_full)
         connman_wake_socket_handler(node->owner);
     return true;
 }
 
-/* Next capacity for the receive queue: double, clamped to the hard cap. */
-static size_t p2p_recv_next_cap(const struct p2p_node *node)
+static bool p2p_node_grow_recv_queue(struct p2p_node *node)
 {
-    size_t newcap = node->recv_msg_cap ? node->recv_msg_cap * 2 : 16;
-    if (newcap > MAX_RECV_MESSAGES) newcap = MAX_RECV_MESSAGES;
-    return newcap;
+    size_t new_cap = node->recv_msg_cap ? node->recv_msg_cap * 2 : 16;
+    if (new_cap > MAX_RECV_MESSAGES)
+        new_cap = MAX_RECV_MESSAGES;
+    struct net_message *messages = zcl_malloc(new_cap * sizeof(*messages), "recv_msgs");
+    if (!messages)
+        LOG_FAIL("net", "allocation failed for recv_msgs: new_cap=%zu", new_cap);
+    for (size_t i = 0; i < node->recv_msg_count; i++)
+        messages[i] = *p2p_node_recv_message_at(node, i);
+    free(node->recv_msgs);
+    node->recv_msgs = messages;
+    node->recv_msg_cap = new_cap;
+    node->recv_msg_head = 0;
+    return true;
 }
 
 /* Tags a framing-layer parse failure for peer scoring and prints the parse
@@ -632,29 +639,19 @@ bool p2p_node_receive_bytes(struct p2p_node *node, const char *data,
     unsigned int orig_nbytes = nbytes;
     int msg_idx = 0;
     while (nbytes > 0) {
-        if (node->recv_msg_count >= MAX_RECV_MESSAGES)
-            LOG_FAIL("net", "recv queue full: count=%zu max=%d", node->recv_msg_count, MAX_RECV_MESSAGES);
-        if (node->recv_msg_count == 0 ||
-            net_message_complete(&node->recv_msgs[node->recv_msg_count - 1])) {
-            /* Enforce message queue limit — prevents OOM from fast senders */
-            if (node->recv_msg_count >= MAX_RECV_MESSAGES) {
-                event_emitf(EV_PEER_MISBEHAVE, (uint32_t)node->id,
-                            "recv queue full (%zu msgs)", node->recv_msg_count);
-                LOG_FAIL("net", "recv queue full after recheck: count=%zu", node->recv_msg_count);
-            }
-            if (node->recv_msg_count >= node->recv_msg_cap) {
-                size_t newcap = p2p_recv_next_cap(node);
-                struct net_message *tmp = zcl_realloc(node->recv_msgs,
-                                                   newcap * sizeof(*tmp), "recv_msgs");
-                if (!tmp) LOG_FAIL("net", "realloc failed for recv_msgs: newcap=%zu", newcap);
-                node->recv_msgs = tmp;
-                node->recv_msg_cap = newcap;
-            }
-            net_message_init(&node->recv_msgs[node->recv_msg_count], msgstart);
+        struct net_message *msg = node->recv_msg_count
+            ? p2p_node_recv_message_at(node, node->recv_msg_count - 1) : NULL;
+        if (!msg || net_message_complete(msg)) {
+            if (node->recv_msg_count >= MAX_RECV_MESSAGES)
+                LOG_FAIL("net", "recv queue full: count=%zu max=%d", node->recv_msg_count, MAX_RECV_MESSAGES);
+            if (node->recv_msg_count == node->recv_msg_cap &&
+                !p2p_node_grow_recv_queue(node))
+                return false;
+            msg = p2p_node_recv_message_at(node, node->recv_msg_count);
+            net_message_init(msg, msgstart);
             node->recv_msg_count++;
         }
 
-        struct net_message *msg = &node->recv_msgs[node->recv_msg_count - 1];
         int handled;
         if (!msg->in_data)
             handled = net_message_read_header(msg, data, nbytes);
@@ -1217,54 +1214,6 @@ void p2p_node_queue_raw(struct p2p_node *node, const uint8_t *bytes, size_t len)
 void p2p_node_queue_owned_raw(struct p2p_node *node, uint8_t *bytes, size_t len)
 {
     p2p_node_queue_raw_bytes(node, bytes, len, bytes);
-}
-
-/* --- socket_send_data --- */
-
-size_t socket_send_data_budget(struct p2p_node *node, size_t budget)
-{
-    size_t written = 0;
-    while (node->send_head && written < budget) {
-        struct send_segment *seg = node->send_head;
-        size_t remain = seg->size - node->send_offset;
-        size_t available = budget - written;
-        if (remain > available)
-            remain = available;
-        ssize_t sent = send(node->socket,
-                            (const char *)(seg->data + node->send_offset),
-                            remain, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (sent > 0) {
-            written += (size_t)sent;
-            node->last_send = GetTime();
-            node->send_bytes += (uint64_t)sent;
-            node->send_offset += (size_t)sent;
-
-            if (node->send_offset >= seg->size) {
-                node->send_head = seg->next;
-                if (!node->send_head)
-                    node->send_tail = NULL;
-                node->send_size -= seg->size;
-                node->send_offset = 0;
-                send_segment_free(seg);
-            } else {
-                break;
-            }
-        } else {
-            if (sent < 0) {
-                int err = platform_socket_last_error(); /* Winsock reports here, never errno */
-                if (!platform_socket_error_would_block(err) && !platform_socket_error_interrupted(err) &&
-                    !platform_socket_error_in_progress(err))
-                    p2p_node_close_socket(node);
-            }
-            break;
-        }
-    }
-    return written;
-}
-
-void socket_send_data(struct p2p_node *node)
-{
-    (void)socket_send_data_budget(node, SIZE_MAX);
 }
 
 /* --- net_manager --- */

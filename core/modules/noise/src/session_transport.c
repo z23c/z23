@@ -84,7 +84,8 @@ bool session_transport_encrypt(struct session_transport *t,
                                const uint8_t *plaintext, size_t len,
                                uint8_t *out, size_t *out_len)
 {
-    if (!t || !out || !out_len) LOG_FAIL("session", "encrypt: null arg");
+    if (!t || !out || !out_len || (len && !plaintext))
+        LOG_FAIL("session", "encrypt: null arg");
     if (len > SESSION_MAX_PAYLOAD)
         LOG_FAIL("session", "encrypt: payload %zu exceeds max %d", len, SESSION_MAX_PAYLOAD);
 
@@ -96,25 +97,23 @@ bool session_transport_encrypt(struct session_transport *t,
             LOG_FAIL("session", "encrypt: send rekey failed; refusing frame");
     }
 
-    /* inner plaintext = [channel tag][payload] */
-    uint8_t inner[SESSION_FRAME_MAX_PLAINTEXT];
-    inner[0] = (uint8_t)channel;
-    if (len) memcpy(inner + 1, plaintext, len);
     size_t inner_len = len + 1;
 
     uint32_t wire_len = (uint32_t)(inner_len + SESSION_TAG_LEN); /* ciphertext incl tag */
     uint8_t nonce[12]; frame_nonce(t->send_n, nonce);
     uint8_t aad[7];    frame_aad(t->send_epoch, wire_len, aad);
 
+    uint8_t *inner = out + SESSION_FRAME_LEN_BYTES;
+    if (len) memmove(inner + 1, plaintext, len);
+    inner[0] = (uint8_t)channel;
     out[0] = (uint8_t)(wire_len);
     out[1] = (uint8_t)(wire_len >> 8);
     out[2] = (uint8_t)(wire_len >> 16);
     if (!chacha20poly1305_encrypt(inner, inner_len, aad, sizeof(aad), nonce,
-                                  t->send_key, out + SESSION_FRAME_LEN_BYTES)) {
-        memory_cleanse(inner, sizeof(inner));
+                                  t->send_key, inner)) {
+        memory_cleanse(inner, inner_len);
         LOG_FAIL("session", "encrypt: AEAD seal failed");
     }
-    memory_cleanse(inner, sizeof(inner));
 
     *out_len = SESSION_FRAME_LEN_BYTES + wire_len;
     t->send_n++;
@@ -122,12 +121,10 @@ bool session_transport_encrypt(struct session_transport *t,
     return true;
 }
 
-bool session_transport_decrypt(struct session_transport *t,
-                               enum session_channel *channel,
-                               const uint8_t *in, size_t in_len,
-                               uint8_t *out, size_t *out_len)
+static bool session_transport_open_inner(struct session_transport *t,
+                                         const uint8_t *in, size_t in_len,
+                                         uint8_t *inner, size_t *inner_len_out)
 {
-    if (!t || !in || !out || !out_len) LOG_FAIL("session", "decrypt: null arg");
     if (in_len < SESSION_FRAME_LEN_BYTES + SESSION_TAG_LEN)
         LOG_FAIL("session", "decrypt: frame too short (%zu)", in_len);
 
@@ -147,23 +144,49 @@ bool session_transport_decrypt(struct session_transport *t,
     uint8_t nonce[12]; frame_nonce(t->recv_n, nonce);
     uint8_t aad[7];    frame_aad(t->recv_epoch, wire_len, aad);
 
-    uint8_t inner[SESSION_FRAME_MAX_PLAINTEXT];
     if (!chacha20poly1305_decrypt(in + SESSION_FRAME_LEN_BYTES, wire_len, aad, sizeof(aad),
                                   nonce, t->recv_key, inner)) {
         /* tamper OR replay/reorder (counter is bound into the nonce). Drop. */
-        memory_cleanse(inner, sizeof(inner));
         LOG_FAIL("session", "decrypt: AEAD auth failed (tamper/replay/reorder) at n=%llu",
                  (unsigned long long)t->recv_n);
     }
 
-    if (channel) *channel = (enum session_channel)inner[0];
-    size_t payload_len = inner_len - 1;
-    if (payload_len) memcpy(out, inner + 1, payload_len);
-    *out_len = payload_len;
-    memory_cleanse(inner, sizeof(inner));
-
+    *inner_len_out = inner_len;
     t->recv_n++;
     t->recv_bytes_epoch += inner_len;
+    return true;
+}
+
+bool session_transport_decrypt(struct session_transport *t,
+                               enum session_channel *channel,
+                               const uint8_t *in, size_t in_len,
+                               uint8_t *out, size_t *out_len)
+{
+    if (!t || !in || !out || !out_len) LOG_FAIL("session", "decrypt: null arg");
+    uint8_t inner[SESSION_FRAME_MAX_PLAINTEXT];
+    size_t inner_len;
+    if (!session_transport_open_inner(t, in, in_len, inner, &inner_len))
+        return false;
+    if (channel) *channel = (enum session_channel)inner[0];
+    *out_len = inner_len - 1;
+    if (*out_len) memcpy(out, inner + 1, *out_len);
+    memory_cleanse(inner, inner_len);
+    return true;
+}
+
+bool session_transport_decrypt_in_place(struct session_transport *t,
+                                        enum session_channel *channel,
+                                        uint8_t *frame, size_t frame_len,
+                                        size_t *payload_len)
+{
+    if (!t || !frame || !payload_len || frame_len < SESSION_FRAME_LEN_BYTES)
+        LOG_FAIL("session", "decrypt in place: invalid argument");
+    uint8_t *inner = frame + SESSION_FRAME_LEN_BYTES;
+    size_t inner_len;
+    if (!session_transport_open_inner(t, frame, frame_len, inner, &inner_len))
+        return false;
+    if (channel) *channel = (enum session_channel)inner[0];
+    *payload_len = inner_len - 1;
     return true;
 }
 

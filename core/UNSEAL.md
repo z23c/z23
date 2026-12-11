@@ -1466,3 +1466,11 @@ later lane flips it HARD.
 - 2026-12-11T07:50:00Z — REASON: Owner-authorized zcode-package.json sha3 dependency pin rederivation for Apple Clang 17 static const unsigned dispatch flag fix. Zero consensus or core C code changes.
   old ROOT: 
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T03:07:29Z — REASON: Owner-authorized networking and crypto data plane: streaming Poly1305 AEAD MAC, direct Noise seal/open, O(1) bounded recv ring, and bounded scatter/gather send. No consensus predicate changes.
+  old ROOT: d652976b8ec87d7974f7f7395de3ce6c3e9be67961783e7e807c9fbc790095fe
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T11:05:28Z — REASON: Owner-authorized relocation of queued socket send helpers from the reactor into a dedicated source file. No consensus predicate changes.
+  old ROOT: e91d9a2ff89067274c160c0e91e8167154d5a16f899fa39458820b3d9964c47d
+  by: owner unseal ritual (make core-unseal)

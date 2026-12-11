@@ -252,6 +252,10 @@ int test_session_transport(void)
         ASSERT(session_transport_encrypt(&s3, SESSION_CH_DATA, p1, sizeof(p1), f1, &l1));
         f1[SESSION_FRAME_LEN_BYTES + 2] ^= 0x80;
         ASSERT(!session_transport_decrypt(&r3, &ch, f1, l1, out, &olen));
+        uint8_t tampered[SESSION_FRAME_MAX_WIRE];
+        memcpy(tampered, f1, l1);
+        ASSERT(!session_transport_decrypt_in_place(&r3, &ch, f1, l1, &olen));
+        ASSERT(memcmp(tampered, f1, l1) == 0 && r3.recv_n == 0);
 
         /* Rekey boundary: poke both counters to the frame limit so the next
          * record rekeys each direction in lockstep, then confirm it still opens
@@ -264,10 +268,11 @@ int test_session_transport(void)
         const uint8_t pr[] = "post-rekey";
         ASSERT(session_transport_encrypt(&s4, SESSION_CH_DATA, pr, sizeof(pr), f1, &l1));
         ASSERT(s4.send_epoch == 1);            /* sender rekeyed */
-        ASSERT(session_transport_decrypt(&r4, &ch, f1, l1, out, &olen));
+        ASSERT(session_transport_decrypt_in_place(&r4, &ch, f1, l1, &olen));
         ASSERT(r4.recv_epoch == 1);            /* receiver rekeyed in lockstep */
         ASSERT(ch == SESSION_CH_DATA);
-        ASSERT(olen == sizeof(pr) && memcmp(out, pr, olen) == 0);
+        ASSERT(olen == sizeof(pr) &&
+               memcmp(f1 + SESSION_FRAME_LEN_BYTES + 1, pr, olen) == 0);
 
         /* Oversize payload is rejected, not truncated. */
         static uint8_t big[SESSION_MAX_PAYLOAD + 1];

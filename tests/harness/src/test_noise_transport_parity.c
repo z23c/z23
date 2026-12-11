@@ -354,6 +354,74 @@ static void *handshake_thread(void *arg)
     return fits;
 }
 
+static bool record_fragment_matches(struct noise_transport *receiver,
+                                    const uint8_t *fragment, size_t length,
+                                    const uint8_t *expected, size_t expected_len)
+{
+    uint8_t *wire = NULL, *plain = NULL;
+    size_t wire_len = 0, plain_len = 0;
+    bool ok = noise_transport_feed(receiver, fragment, length, &wire, &wire_len,
+                                   &plain, &plain_len) &&
+              wire_len == 0 && plain_len == expected_len &&
+              (expected_len == 0 || memcmp(plain, expected, expected_len) == 0);
+    free(wire);
+    free(plain);
+    return ok;
+}
+
+static bool record_boundary_fragments(struct noise_transport *sender,
+                                      struct noise_transport *receiver)
+{
+    uint8_t message[SESSION_MAX_PAYLOAD + 1];
+    for (size_t i = 0; i < sizeof(message); i++)
+        message[i] = (uint8_t)(i * 109u + 3u);
+    sender->rec.send_n = SESSION_REKEY_FRAME_LIMIT - 1;
+    receiver->rec.recv_n = SESSION_REKEY_FRAME_LIMIT - 1;
+    uint8_t *ciphertext = NULL;
+    size_t ciphertext_len = 0;
+    const size_t split = SESSION_FRAME_MAX_WIRE + 1;
+    bool ok = noise_transport_write(sender, message, sizeof(message), &ciphertext,
+                                    &ciphertext_len) &&
+              ciphertext_len == SESSION_FRAME_MAX_WIRE + SESSION_FRAME_LEN_BYTES + SESSION_TAG_LEN + 2 &&
+              record_fragment_matches(receiver, ciphertext, 2, NULL, 0) &&
+              record_fragment_matches(receiver, ciphertext + 2, split - 2,
+                                      message, SESSION_MAX_PAYLOAD) &&
+              record_fragment_matches(receiver, ciphertext + split,
+                                      ciphertext_len - split,
+                                      message + SESSION_MAX_PAYLOAD, 1) &&
+              sender->rec.send_epoch == 1 && receiver->rec.recv_epoch == 1;
+    free(ciphertext);
+    return ok;
+}
+
+static bool record_batch_rejects_bad_tag(void)
+{
+    struct noise_transport *sender = NULL, *receiver = NULL;
+    if (!run_handshake(&sender, &receiver))
+        return false;
+
+    const uint8_t msg[SESSION_MAX_PAYLOAD + 1] = {0x5a};
+    uint8_t *ciphertext = NULL, *wire = NULL, *plain = NULL;
+    size_t ciphertext_len = 0, wire_len = 0, plain_len = 0;
+    bool ok = record_boundary_fragments(sender, receiver) &&
+              noise_transport_write(sender, msg, sizeof(msg), &ciphertext,
+                                    &ciphertext_len) &&
+              ciphertext_len > SESSION_FRAME_MAX_WIRE;
+    if (ok) {
+        ciphertext[ciphertext_len - 1] ^= 0xff;
+        ok = !noise_transport_feed(receiver, ciphertext, ciphertext_len,
+                                   &wire, &wire_len, &plain, &plain_len) &&
+             plain == NULL && plain_len == 0 && wire_len == 0 &&
+             receiver->state == NOISE_FAILED;
+    }
+    free(ciphertext);
+    free(wire);
+    free(plain);
+    noise_transport_free(sender);
+    noise_transport_free(receiver);
+    return ok;
+}
+
 int test_noise_transport_parity(void)
 {
     int failures = 0;
@@ -553,27 +621,7 @@ int test_noise_transport_parity(void)
             noise_transport_free(r);
         }
 
-        /* (5b) a tampered ciphertext record fails closed. */
-        {
-            struct noise_transport *i = NULL, *r = NULL;
-            ASSERT(run_handshake(&i, &r));
-
-            uint8_t msg[80];
-            for (int k = 0; k < 80; k++) msg[k] = (uint8_t)(k ^ 0x5a);
-            uint8_t *ct = NULL; size_t ct_len = 0;
-            ASSERT(noise_transport_write(i, msg, sizeof(msg), &ct, &ct_len));
-            ASSERT(ct_len > 3);
-            ct[ct_len - 1] ^= 0xff;      /* flip a ciphertext byte */
-            uint8_t *wire = NULL, *pt = NULL;
-            size_t wire_len = 0, pt_len = 0;
-            bool res = noise_transport_feed(r, ct, ct_len, &wire, &wire_len,
-                                         &pt, &pt_len);
-            free(ct); free(wire); free(pt);
-            ASSERT(!res);
-            ASSERT(r->state == NOISE_FAILED);
-            noise_transport_free(i);
-            noise_transport_free(r);
-        }
+        ASSERT(record_batch_rejects_bad_tag());
 
         /* (5c) an oversize frame-length prefix fails closed before decrypt. */
         {

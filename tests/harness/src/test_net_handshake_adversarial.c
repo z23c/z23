@@ -115,8 +115,7 @@ static void hs_fixture_teardown(struct hs_fixture *f)
     }
 
     if (f->node.recv_msgs) {
-        for (size_t i = 0; i < f->node.recv_msg_count; i++)
-            net_message_free(&f->node.recv_msgs[i]);
+        p2p_node_clear_recv_messages(&f->node);
         free(f->node.recv_msgs);
     }
 
@@ -160,11 +159,9 @@ static bool hs_drive_message(struct msg_processor *mp, struct p2p_node *node,
                              const char *command, struct byte_stream *payload)
 {
     if (node->recv_msgs) {
-        for (size_t i = 0; i < node->recv_msg_count; i++)
-            net_message_free(&node->recv_msgs[i]);
+        p2p_node_clear_recv_messages(node);
         free(node->recv_msgs);
         node->recv_msgs = NULL;
-        node->recv_msg_count = 0;
         node->recv_msg_cap = 0;
     }
 

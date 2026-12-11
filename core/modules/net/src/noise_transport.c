@@ -413,15 +413,16 @@ feed_established_step_locked(struct noise_transport *t,
         return STEP_FAIL;
     if (t->acc_len < frame)
         return STEP_NEEDMORE;
-    uint8_t ptbuf[SESSION_MAX_PAYLOAD];
-    size_t ptlen = 0;
-    enum session_channel ch = SESSION_CH_DATA;
-    if (!session_transport_decrypt(&t->rec, &ch, t->acc, frame,
-                                   ptbuf, &ptlen))
+    size_t payload_len = 0;
+    enum session_channel channel;
+    if (!session_transport_decrypt_in_place(&t->rec, &channel, t->acc,
+                                            frame, &payload_len))
         return STEP_FAIL;
-    if (ch != SESSION_CH_DATA)
-        return STEP_FAIL;
-    if (!buf_append(pt, plen, pcap, ptbuf, ptlen))
+    uint8_t *inner = t->acc + SESSION_FRAME_LEN_BYTES;
+    bool accepted = channel == SESSION_CH_DATA &&
+                    buf_append(pt, plen, pcap, inner + 1, payload_len);
+    memory_cleanse(inner, payload_len + 1);
+    if (!accepted)
         return STEP_FAIL;
     t->recv_frames++;
     memmove(t->acc, t->acc + frame, t->acc_len - frame);
@@ -493,6 +494,7 @@ bool noise_transport_feed(struct noise_transport *t,
     if (!ok) {
         t->state = NOISE_FAILED;
         free(wire);
+        if (plen) memory_cleanse(pt, plen);
         free(pt);
         zcl_mutex_unlock(&t->lock);
         LOG_FAIL("net", "noise_transport_feed: hard failure state=%d", (int)t->state);

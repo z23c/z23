@@ -8,11 +8,9 @@
 #include "support/cleanse.h"
 #include "platform/time_compat.h"
 #include "support/log_throttle.h"
-#include "util/safe_alloc.h"
 #include "util/log_macros.h"
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdlib.h>
 #include <string.h>
 
 #if defined(__aarch64__)
@@ -788,7 +786,7 @@ void poly1305_mac(const uint8_t *message, size_t len,
     struct poly1305_state st;
     poly1305_init(&st, key);
 
-    size_t full_blocks = len & ~15u;
+    size_t full_blocks = len & ~(size_t)15;
     if (full_blocks > 0)
         poly1305_blocks(&st, message, full_blocks, 1u << 24);
 
@@ -803,16 +801,35 @@ void poly1305_mac(const uint8_t *message, size_t len,
     poly1305_finish(&st, tag);
 }
 
-/* AEAD construction per RFC 7539 Section 2.8 */
-
-static void pad16(uint8_t *mac_data, size_t *mac_pos, size_t data_len)
+/* RFC 8439 §2.8 pads each input to full Poly1305 blocks. */
+static void poly1305_aead_input(struct poly1305_state *state,
+                               const uint8_t *data, size_t len, uint8_t block[16])
 {
-    size_t rem = data_len % 16;
-    if (rem > 0) {
-        uint8_t zeros[15] = {0};
-        memcpy(mac_data + *mac_pos, zeros, 16 - rem);
-        *mac_pos += 16 - rem;
+    size_t tail = len % 16;
+    size_t full_bytes = len - tail;
+    if (full_bytes)
+        poly1305_blocks(state, data, full_bytes, 1u << 24);
+    if (tail) {
+        memset(block, 0, 16);
+        memcpy(block, data + full_bytes, tail);
+        poly1305_blocks(state, block, 16, 1u << 24);
     }
+}
+
+static void poly1305_aead_mac(const uint8_t *aad, size_t aad_len,
+                             const uint8_t *ciphertext, size_t ciphertext_len,
+                             const uint8_t key[32], uint8_t tag[16])
+{
+    struct poly1305_state state;
+    uint8_t block[16];
+    poly1305_init(&state, key);
+    poly1305_aead_input(&state, aad, aad_len, block);
+    poly1305_aead_input(&state, ciphertext, ciphertext_len, block);
+    store64_le(block, aad_len);
+    store64_le(block + 8, ciphertext_len);
+    poly1305_blocks(&state, block, sizeof(block), 1u << 24);
+    poly1305_finish(&state, tag);
+    memory_cleanse(&state, sizeof(state));
 }
 
 bool chacha20poly1305_encrypt(const uint8_t *plaintext, size_t plen,
@@ -831,42 +848,7 @@ bool chacha20poly1305_encrypt(const uint8_t *plaintext, size_t plen,
         LOG_FAIL("chacha20poly1305", "encrypt plaintext exhausts counter space");
     }
 
-    /* Construct Poly1305 MAC input:
-     * aad || pad(aad) || ciphertext || pad(ciphertext) || le64(aad_len) || le64(plen) */
-    size_t mac_len = 0;
-    if (aad_len > 0) mac_len += aad_len;
-    mac_len += (16 - (aad_len % 16)) % 16;
-    mac_len += plen;
-    mac_len += (16 - (plen % 16)) % 16;
-    mac_len += 16;
-
-    uint8_t mac_stack[2048];
-    uint8_t *mac_data = mac_stack;
-    if (mac_len > sizeof(mac_stack)) {
-        mac_data = zcl_malloc(mac_len, "chacha20poly1305_mac");
-        if (!mac_data)
-            LOG_FAIL("chacha20poly1305", "encrypt: MAC allocation failed");
-    }
-
-    size_t pos = 0;
-    if (aad_len > 0) {
-        memcpy(mac_data + pos, aad, aad_len);
-        pos += aad_len;
-    }
-    pad16(mac_data, &pos, aad_len);
-    memcpy(mac_data + pos, ciphertext, plen);
-    pos += plen;
-    pad16(mac_data, &pos, plen);
-    store64_le(mac_data + pos, aad_len); pos += 8;
-    store64_le(mac_data + pos, plen); pos += 8;
-
-    poly1305_mac(mac_data, pos, poly_key, ciphertext + plen);
-    if (mac_data != mac_stack) {
-        memory_cleanse(mac_data, mac_len);
-        free(mac_data);
-    }
-    /* Wipe the Poly1305 one-time key: last read was the MAC call above; tag
-     * already written to ciphertext+plen. */
+    poly1305_aead_mac(aad, aad_len, ciphertext, plen, poly_key, ciphertext + plen);
     memory_cleanse(poly_key, sizeof(poly_key));
     return true;
 }
@@ -888,51 +870,15 @@ bool chacha20poly1305_decrypt(const uint8_t *ciphertext, size_t clen,
     uint8_t poly_key[64];
     chacha20_block(key, 0, nonce, poly_key);
 
-    /* Verify MAC */
-    size_t mac_len = 0;
-    if (aad_len > 0) mac_len += aad_len;
-    mac_len += (16 - (aad_len % 16)) % 16;
-    mac_len += plen;
-    mac_len += (16 - (plen % 16)) % 16;
-    mac_len += 16;
-
-    uint8_t mac_stack[2048];
-    uint8_t *mac_data = mac_stack;
-    if (mac_len > sizeof(mac_stack)) {
-        mac_data = zcl_malloc(mac_len, "chacha20poly1305_mac");
-        if (!mac_data)
-            LOG_FAIL("chacha20poly1305", "decrypt: MAC allocation failed");
-    }
-
-    size_t pos = 0;
-    if (aad_len > 0) {
-        memcpy(mac_data + pos, aad, aad_len);
-        pos += aad_len;
-    }
-    pad16(mac_data, &pos, aad_len);
-    memcpy(mac_data + pos, ciphertext, plen);
-    pos += plen;
-    pad16(mac_data, &pos, plen);
-    store64_le(mac_data + pos, aad_len); pos += 8;
-    store64_le(mac_data + pos, plen); pos += 8;
-
     uint8_t computed_tag[16];
-    poly1305_mac(mac_data, pos, poly_key, computed_tag);
-    if (mac_data != mac_stack) {
-        memory_cleanse(mac_data, mac_len);
-        free(mac_data);
-    }
+    poly1305_aead_mac(aad, aad_len, ciphertext, plen, poly_key, computed_tag);
+    memory_cleanse(poly_key, sizeof(poly_key));
 
     /* Constant-time comparison. Tag mismatch is the expected path when an
      * attacker tampers with ciphertext — do not log the tag itself. */
     uint8_t diff = 0;
     for (int i = 0; i < 16; i++)
         diff |= computed_tag[i] ^ ciphertext[plen + i];
-    /* Both secrets are fully consumed at this point: poly_key's last read was
-     * the MAC call, computed_tag's last read was the compare loop above. Wipe
-     * before the branch so BOTH the mismatch (LOG_FAIL returns) and success
-     * return paths are covered. `diff` (the verdict) is preserved. */
-    memory_cleanse(poly_key, sizeof(poly_key));
     memory_cleanse(computed_tag, sizeof(computed_tag));
     if (diff != 0) {
         uint64_t suppressed = 0;

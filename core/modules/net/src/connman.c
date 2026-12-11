@@ -1532,7 +1532,7 @@ static bool connman_message_cycle_process_peer(struct connman *cm,
         return false;
     zcl_mutex_lock(&node->cs_recv);
     bool ready = node->recv_msg_count > 0 &&
-                 net_message_complete(&node->recv_msgs[0]);
+                 net_message_complete(p2p_node_recv_message_at(node, 0));
     zcl_mutex_unlock(&node->cs_recv);
 
     if (!ready)

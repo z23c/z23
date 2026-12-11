@@ -1043,8 +1043,7 @@ static int test_msg_process_messages_yields_after_bounded_batch(void)
         ASSERT(!node.disconnect);
         ASSERT(node.recv_msg_count == total - ZCL_MSG_PROCESS_MAX_PER_CYCLE);
 
-        for (size_t i = 0; i < node.recv_msg_count; i++)
-            net_message_free(&node.recv_msgs[i]);
+        p2p_node_clear_recv_messages(&node);
         free(node.recv_msgs);
         zcl_mutex_destroy(&node.cs_recv);
         PASS();

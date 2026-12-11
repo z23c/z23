@@ -61,6 +61,7 @@ static inline bool platform_socket_runtime_init(void)
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 /* Darwin hides this socket option with strict POSIX feature selection.
  * Its stable kernel ABI is still available to standalone portable callers. */
@@ -823,6 +824,46 @@ static inline int platform_socket_send(platform_socket_t sock,
     flags = MSG_NOSIGNAL;
 #endif
     return (int)send(sock, data, (size_t)part, flags);
+#endif
+}
+
+#if defined(_WIN32)
+typedef WSABUF platform_socket_send_buffer;
+#else
+typedef struct iovec platform_socket_send_buffer;
+#endif
+
+static inline platform_socket_send_buffer platform_socket_send_buffer_make(
+    const void *data, size_t size)
+{
+#if defined(_WIN32)
+    return (WSABUF){.buf = (char *)data, .len = (ULONG)size};
+#else
+    return (struct iovec){.iov_base = (void *)data, .iov_len = size};
+#endif
+}
+
+/* One scatter/gather send on a reactor's nonblocking stream socket.
+ * The caller bounds the vector count and total bytes to fit in int. */
+static inline int platform_socket_send_vector(platform_socket_t sock,
+                                              platform_socket_send_buffer *buffers,
+                                              size_t count)
+{
+#if defined(_WIN32)
+    DWORD sent = 0;
+    if (WSASend(sock, buffers, (DWORD)count, &sent, 0, NULL, NULL) == SOCKET_ERROR)
+        return -1;
+    return (int)sent;
+#else
+    struct msghdr message = {.msg_iov = buffers, .msg_iovlen = (int)count};
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    flags |= MSG_DONTWAIT;
+#endif
+    return (int)sendmsg(sock, &message, flags);
 #endif
 }
 

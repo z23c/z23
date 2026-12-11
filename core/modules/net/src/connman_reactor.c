@@ -303,7 +303,7 @@ static void connman_reactor_recv_closed(struct connman *cm,
 static bool connman_reactor_partial_message(const struct p2p_node *node)
 {
     size_t count = node->recv_msg_count;
-    return count > 0 && !net_message_complete(&node->recv_msgs[count - 1]);
+    return count > 0 && !net_message_complete(p2p_node_recv_message_at(node, count - 1));
 }
 
 /* Under cs_recv, discard frames on disconnect or report new message work. */
@@ -312,9 +312,7 @@ static bool connman_reactor_finish_receive(struct p2p_node *node,
                                             bool had_partial, bool noise_pending)
 {
     if (node->disconnect) {
-        for (size_t i = 0; i < node->recv_msg_count; i++)
-            net_message_free(&node->recv_msgs[i]);
-        node->recv_msg_count = 0;
+        p2p_node_clear_recv_messages(node);
         return false;
     }
     return node->recv_msg_count > queued_before ||
@@ -370,6 +368,8 @@ static void connman_reactor_recv_node(struct connman *cm,
     if (wake_msg)
         connman_wake_message_handler(cm);
 }
+
+/* --- queued socket writes --- */
 
 void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *node)
 {
@@ -623,9 +623,7 @@ void connman_reactor_close_flagged_node(struct p2p_node *node)
 
     /* Clean recv messages */
     zcl_mutex_lock(&node->cs_recv);
-    for (size_t mi = 0; mi < node->recv_msg_count; mi++)
-        net_message_free(&node->recv_msgs[mi]);
-    node->recv_msg_count = 0;
+    p2p_node_clear_recv_messages(node);
     zcl_mutex_unlock(&node->cs_recv);
 }
 

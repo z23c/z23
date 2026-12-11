@@ -713,9 +713,7 @@ simnet_wire_pump_one_chunk(struct simnet_wire *wire, struct wire_peer *peer,
             node, P2P_DISCONNECT_MESSAGE_PARSE,
             P2P_DISCONNECT_SOURCE_SOCKET,
             node->endpoint_generation);
-        for (size_t i = 0; i < node->recv_msg_count; i++)
-            net_message_free(&node->recv_msgs[i]);
-        node->recv_msg_count = 0;
+        p2p_node_clear_recv_messages(node);
         zcl_mutex_unlock(&node->cs_recv);
         return SIMNET_WIRE_PUMP_REJECTED;
     }
@@ -1035,7 +1033,7 @@ static bool simnet_wire_idle(const struct simnet_wire *wire)
      * as "busy" spins the run to max_ticks. The GARBAGE_AFTER_VERACK
      * bad-handshake sub-case is exactly this: the peer completes its own
      * handshake then emits a 4-byte fragment that lands as an incomplete
-     * 24-byte header the node harmlessly parks in recv_msgs[0] before going
+     * 24-byte header the node harmlessly parks at the receive queue head before going
      * silent (seeds 0xf/0x69/0x8e). */
     for (size_t i = 0; i < wire->peer_count; i++) {
         const struct p2p_node *node = wire->peers[i].node;
@@ -1044,7 +1042,7 @@ static bool simnet_wire_idle(const struct simnet_wire *wire)
         if (node->send_size > 0)
             return false;
         if (node->recv_msg_count > 0 &&
-            net_message_complete(&node->recv_msgs[0]))
+            net_message_complete(p2p_node_recv_message_at(node, 0)))
             return false;
     }
     if (simnet_wire_scenario_partitions_pending(wire))

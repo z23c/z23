@@ -29,6 +29,7 @@
 #include "net/net_fault.h"
 #include "net/noise_transport.h"
 #include "../../../core/modules/net/src/connman_internal.h"
+#include "../../../core/modules/net/src/net_internal.h"
 #include "controllers/event_healthcheck_controller.h"
 #include "models/mesh_pairing.h"
 #include "net/peer_scoring.h"
@@ -2084,7 +2085,7 @@ static int test_net_p2p_node_receive_bytes_parses_message(void)
         ok = ok && p2p_node_receive_bytes(node, (const char *)&hdr,
                                             MSG_HEADER_SIZE, magic);
         ok = ok && (node->recv_msg_count == 1);
-        ok = ok && net_message_complete(&node->recv_msgs[0]);
+        ok = ok && net_message_complete(p2p_node_recv_message_at(node, 0));
 
         char cmd[COMMAND_SIZE + 1];
         msg_header_get_command(&node->recv_msgs[0].hdr, cmd, sizeof(cmd));
@@ -2251,11 +2252,11 @@ static int test_net_char_receive_bytes_split_header(void)
     if (ok) {
         ok = char_recv(node, verack, 10);
         ok = ok && node->recv_msg_count == 1 &&
-             !net_message_complete(&node->recv_msgs[0]) &&
+             !net_message_complete(p2p_node_recv_message_at(node, 0)) &&
              node->recv_msgs[0].hdr_pos == 10;
         ok = ok && char_recv(node, verack + 10, MSG_HEADER_SIZE - 10);
         ok = ok && node->recv_msg_count == 1 &&
-             net_message_complete(&node->recv_msgs[0]);
+             net_message_complete(p2p_node_recv_message_at(node, 0));
         char cmd[COMMAND_SIZE + 1];
         msg_header_get_command(&node->recv_msgs[0].hdr, cmd, sizeof(cmd));
         ok = ok && strcmp(cmd, "verack") == 0;
@@ -2282,7 +2283,7 @@ static int test_net_char_receive_bytes_recv_budget(void)
         unsetenv("ZCL_MAX_RECVBUFFER_TOTAL_BYTES");
         ok = char_recv(node, frame, sizeof(frame));
         ok = ok && node->recv_msg_count == 1 &&
-             net_message_complete(&node->recv_msgs[0]);
+             net_message_complete(p2p_node_recv_message_at(node, 0));
         p2p_node_free(node);
     }
     net_manager_free(&nm);
@@ -2359,6 +2360,107 @@ static int test_net_char_receive_bytes_queue_limit(void)
     if (ok) printf("OK\n");
     else { printf("FAIL\n"); return 1; }
     return 0;
+}
+
+static bool recv_ring_pop_byte(struct p2p_node *node, uint8_t expected)
+{
+    struct net_message message;
+    if (!p2p_node_pop_complete_message(node, &message))
+        return false;
+    bool ok = message.data_pos == 1 && message.recv_data[0] == expected;
+    net_message_free(&message);
+    return ok;
+}
+
+static bool recv_ring_append_byte(struct p2p_node *node, size_t value, bool partial)
+{
+    uint8_t frame[MSG_HEADER_SIZE + 1];
+    char_frame(frame, char_magic, "ping", 1);
+    frame[MSG_HEADER_SIZE] = (uint8_t)value;
+    return char_recv(node, frame, sizeof(frame) - partial);
+}
+
+static bool recv_ring_finish_at_limit(struct p2p_node *node, bool split)
+{
+    const size_t last = MAX_RECV_MESSAGES - 1;
+    const uint8_t payload = 0xa5;
+    if (!char_recv(node, char_frames, last * MSG_HEADER_SIZE) ||
+        node->recv_msg_count != last ||
+        !recv_ring_append_byte(node, payload, split) ||
+        node->recv_msg_count != MAX_RECV_MESSAGES)
+        return false;
+
+    const struct net_message *tail = p2p_node_recv_message_at(node, last);
+    if (split && (net_message_complete(tail) || !char_recv(node, &payload, 1)))
+        return false;
+
+    if (!net_message_complete(tail) || tail->data_pos != 1 ||
+        tail->recv_data[0] != payload || atomic_load(&node->disconnect))
+        return false;
+
+    return !char_recv(node, char_frames, MSG_HEADER_SIZE) &&
+           node->recv_msg_count == MAX_RECV_MESSAGES &&
+           atomic_load(&node->framing_offence) == PEER_OFFENCE_NONE;
+}
+
+static int test_net_recv_ring_finish_at_limit(void)
+{
+    for (size_t i = 0; i < MAX_RECV_MESSAGES - 1; i++)
+        char_frame(char_frames + i * MSG_HEADER_SIZE, char_magic, "verack", 0);
+
+    int failures = 0;
+    for (size_t split = 0; split < 2; split++) {
+        struct net_manager nm;
+        struct p2p_node *node = char_recv_node(&nm);
+        bool ok = node && recv_ring_finish_at_limit(node, split != 0);
+        p2p_node_free(node);
+        net_manager_free(&nm);
+        printf("net: receive ring completes final slot (%s frame)... %s\n",
+               split ? "split" : "whole", ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static bool recv_ring_wrap_and_grow(struct p2p_node *node)
+{
+    for (size_t i = 0; i < 16; i++)
+        if (!recv_ring_append_byte(node, i, false))
+            return false;
+    for (size_t i = 0; i < 8; i++)
+        if (!recv_ring_pop_byte(node, (uint8_t)i))
+            return false;
+    for (size_t i = 16; i < 24; i++)
+        if (!recv_ring_append_byte(node, i, i == 23))
+            return false;
+
+    const uint8_t last = 23;
+    if (node->recv_msg_head != 8 ||
+        net_message_complete(p2p_node_recv_message_at(node, 15)) ||
+        !char_recv(node, &last, 1) || !recv_ring_append_byte(node, 24, false) ||
+        node->recv_msg_cap != 32 || node->recv_msg_head != 0)
+        return false;
+    for (size_t i = 8; i < 20; i++)
+        if (!recv_ring_pop_byte(node, (uint8_t)i))
+            return false;
+    return true;
+}
+
+static int test_net_recv_ring_wrap_and_teardown(void)
+{
+    size_t baseline = net_recv_total_bytes();
+    struct net_manager manager;
+    struct p2p_node *node = char_recv_node(&manager);
+    bool ok = node && recv_ring_wrap_and_grow(node);
+    for (size_t i = 25; ok && i < 42; i++)
+        ok = recv_ring_append_byte(node, i, false);
+    ok = ok && node->recv_msg_head == 12 && node->recv_msg_count == 22 &&
+         net_recv_total_bytes() > baseline;
+    p2p_node_free(node);
+    net_manager_free(&manager);
+    ok = ok && net_recv_total_bytes() == baseline;
+    printf("net: receive ring wrap, growth and teardown %s\n", ok ? "OK" : "FAIL");
+    return !ok;
 }
 
 static void char_scoring_defaults(void)
@@ -7440,12 +7542,10 @@ static bool transport_process_message(void *ctx, struct p2p_node *node)
     struct transport_wake_fixture *fx = ctx;
     zcl_mutex_lock(&node->cs_recv);
     bool received = node->recv_msg_count == 1 &&
-                    net_message_complete(&node->recv_msgs[0]) &&
+                    net_message_complete(p2p_node_recv_message_at(node, 0)) &&
                     memcmp(node->recv_msgs[0].hdr.pchCommand, "verack",
                            sizeof("verack")) == 0;
-    for (size_t i = 0; i < node->recv_msg_count; i++)
-        net_message_free(&node->recv_msgs[i]);
-    node->recv_msg_count = 0;
+    p2p_node_clear_recv_messages(node);
     zcl_mutex_unlock(&node->cs_recv);
     if (received)
         atomic_store(&fx->dispatched_us, platform_time_monotonic_us());
@@ -7899,6 +7999,82 @@ static int test_connman_full_receive_queue_wake(void)
     return !received;
 }
 
+static bool scatter_read_equals(platform_socket_t socket, const uint8_t *expected,
+                                size_t length)
+{
+    uint8_t bytes[4096];
+    while (length) {
+        platform_socket_pollfd pollfd = {.fd = socket, .events = PLATFORM_SOCKET_POLL_READ};
+        if (platform_socket_poll(&pollfd, 1, 1000) != 1)
+            return false;
+        size_t chunk = length < sizeof(bytes) ? length : sizeof(bytes);
+        int received = platform_socket_receive(socket, bytes, chunk);
+        if (received <= 0 || memcmp(bytes, expected, (size_t)received) != 0)
+            return false;
+        expected += received;
+        length -= (size_t)received;
+    }
+    return true;
+}
+
+static bool scatter_send_quota(struct p2p_node *node, platform_socket_t remote)
+{
+    const uint8_t first[] = {1, 2, 3};
+    const uint8_t second[] = {4, 5, 6, 7};
+    const uint8_t prefix[] = {1, 2, 3, 4, 5};
+    p2p_node_queue_raw(node, first, sizeof(first));
+    p2p_node_queue_raw(node, second, sizeof(second));
+    size_t sent = socket_send_data_budget(node, sizeof(prefix));
+    return sent == sizeof(prefix) && node->send_offset == 2 &&
+           node->send_head == node->send_tail &&
+           node->send_size == sizeof(second) && node->send_bytes == sizeof(prefix) &&
+           scatter_read_equals(remote, prefix, sizeof(prefix)) &&
+           socket_send_data_budget(node, 64) == 2 &&
+           scatter_read_equals(remote, second + 2, 2) &&
+           !node->send_head && node->send_size == 0 && node->send_offset == 0;
+}
+
+#if defined(__linux__)
+static bool scatter_send_short_write(struct p2p_node *node, platform_socket_t remote)
+{
+    static const uint8_t payload[65536] = {0xab, 0xcd};
+    const uint8_t first = 0x5a;
+    if (platform_socket_set_send_buffer(node->socket, 4096) != 0)
+        return false;
+    p2p_node_queue_raw(node, &first, sizeof(first));
+    p2p_node_queue_raw(node, payload, sizeof(payload));
+    size_t sent = socket_send_data_budget(node, sizeof(payload));
+    uint64_t send_bytes = node->send_bytes;
+    return sent > sizeof(first) && sent < sizeof(payload) &&
+           node->send_head == node->send_tail && node->send_size == sizeof(payload) &&
+           node->send_offset == sent - sizeof(first) &&
+           socket_send_data_budget(node, sizeof(payload)) == 0 &&
+           node->send_offset == sent - sizeof(first) && node->send_bytes == send_bytes &&
+           !node->disconnect && scatter_read_equals(remote, &first, sizeof(first)) &&
+           scatter_read_equals(remote, payload, sent - sizeof(first));
+}
+#endif
+
+static int test_net_scatter_send(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    size_t baseline = net_send_total_bytes();
+    transport_quota_start(1, 1);
+    /* Suppress the inline flush so both segments reach the explicit send. */
+    g_peer_bw.burst_bytes = 0;
+    bool ok = transport_fixture_connect(&fx) && scatter_send_quota(fx.peer, fx.remote);
+#if defined(__linux__)
+    ok = ok && scatter_send_short_write(fx.peer, fx.remote);
+#endif
+    transport_quota_stop();
+    transport_fixture_free(&fx);
+    ok = ok && net_send_total_bytes() == baseline;
+    printf("net: scatter send, quota and queued-segment cleanup %s\n", transport_verdict(ok));
+    return !ok;
+}
+
 static bool transport_pair_handshake(struct transport_wake_fixture *fx,
                                      struct noise_transport_snapshot *snapshot)
 {
@@ -8188,6 +8364,7 @@ int test_net(void)
     failures += test_connman_inline_public_quota();
     failures += test_connman_quota_refill();
     failures += test_connman_full_receive_queue_wake();
+    failures += test_net_scatter_send();
     failures += test_net_noise_send_queue_refusal(false);
     failures += test_net_noise_send_queue_refusal(true);
     failures += test_connman_paired_session_bandwidth();
@@ -8260,6 +8437,8 @@ int test_net(void)
     failures += test_net_char_receive_bytes_recv_budget();
     failures += test_net_char_receive_bytes_partition_window();
     failures += test_net_char_receive_bytes_queue_limit();
+    failures += test_net_recv_ring_finish_at_limit();
+    failures += test_net_recv_ring_wrap_and_teardown();
     failures += test_net_char_peer_misbehaving_noops();
     failures += test_net_char_peer_misbehaving_loopback_and_ingress();
     failures += test_net_char_peer_misbehaving_full_ban();

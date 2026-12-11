@@ -302,6 +302,7 @@ struct p2p_node {
     zcl_mutex_t cs_send;
 
     struct net_message *recv_msgs;
+    size_t recv_msg_head;
     size_t recv_msg_count;
     size_t recv_msg_cap;
     uint64_t recv_bytes;
@@ -841,6 +842,20 @@ bool p2p_node_begin_message_sized(
 void p2p_node_write_message_data(struct p2p_node *node,
                                   const uint8_t *data, size_t len);
 bool p2p_node_end_message(struct p2p_node *node);
+
+/* Logical receive-queue order. Caller holds cs_recv and supplies a valid
+ * logical index within the ring's capacity. */
+static inline struct net_message *p2p_node_recv_message_at(
+    const struct p2p_node *node, size_t index)
+{
+    size_t slot = node->recv_msg_head + index;
+    if (slot >= node->recv_msg_cap)
+        slot -= node->recv_msg_cap;
+    return &node->recv_msgs[slot];
+}
+
+/* Release queued messages under cs_recv, retaining the descriptor allocation. */
+void p2p_node_clear_recv_messages(struct p2p_node *node);
 
 void socket_send_data(struct p2p_node *node);
 /* Caller holds cs_send. Returns actual bytes written, up to budget. */

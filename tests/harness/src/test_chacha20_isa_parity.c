@@ -451,6 +451,146 @@ static int rfc8439_vectors(void)
     return fails;
 }
 
+/* Keep the pre-streaming RFC 8439 construction as an assembly oracle:
+ * concatenate AAD, pad16, ciphertext, pad16 and little-endian lengths,
+ * then invoke the public one-shot MAC. It deliberately shares the tested
+ * primitives, but none of the production AEAD padding/update sequencing. */
+#define AEAD_MATRIX_MAX 65535u
+#define AEAD_MATRIX_GUARD 16u
+static uint8_t aead_matrix_plain[AEAD_MATRIX_MAX];
+static uint8_t aead_matrix_ref[AEAD_MATRIX_MAX + 16u];
+static uint8_t aead_matrix_got[AEAD_MATRIX_MAX + 32u];
+static uint8_t aead_matrix_inplace[AEAD_MATRIX_MAX + 32u];
+static uint8_t aead_matrix_mac[AEAD_MATRIX_MAX + 80u];
+
+static bool aead_matrix_reference(const uint8_t key[32],
+                                   const uint8_t nonce[12],
+                                   const uint8_t *aad, size_t aad_len,
+                                   size_t plen)
+{
+    static const uint8_t zero[32] = {0};
+    uint8_t otk[32];
+    size_t aad_padded = (aad_len + 15u) & ~(size_t)15u;
+    size_t cipher_padded = (plen + 15u) & ~(size_t)15u;
+    size_t lengths = aad_padded + cipher_padded;
+    if (lengths + 16u > sizeof aead_matrix_mac) return false;
+    chacha20_select_impl(CHACHA20_IMPL_PORTABLE);
+    if (!chacha20_encrypt(key, 0u, nonce, zero, sizeof zero, otk) ||
+        !chacha20_encrypt(key, 1u, nonce, aead_matrix_plain, plen,
+                          aead_matrix_ref))
+        return false;
+    memset(aead_matrix_mac, 0, lengths + 16u);
+    memcpy(aead_matrix_mac, aad, aad_len);
+    memcpy(aead_matrix_mac + aad_padded, aead_matrix_ref, plen);
+    for (size_t i = 0; i < 8u; i++) {
+        aead_matrix_mac[lengths + i] = (uint8_t)((uint64_t)aad_len >> (8u * i));
+        aead_matrix_mac[lengths + 8u + i] = (uint8_t)((uint64_t)plen >> (8u * i));
+    }
+    poly1305_mac(aead_matrix_mac, lengths + 16u, otk,
+                 aead_matrix_ref + plen);
+    return true;
+}
+
+static bool aead_matrix_rejects_bad_tags(const uint8_t key[32],
+                                         const uint8_t nonce[12],
+                                         const uint8_t *aad, size_t aad_len,
+                                         size_t plen)
+{
+    size_t sealed_len = plen + POLY1305_TAG_SIZE;
+    size_t checked_len = sealed_len + AEAD_MATRIX_GUARD;
+    /* A failed in-place open must retain the ciphertext and bad tag, too.
+     * Inspect the guard even for the zero-byte payload. */
+    for (size_t tag_byte = 0; tag_byte < POLY1305_TAG_SIZE; tag_byte++) {
+        memcpy(aead_matrix_inplace, aead_matrix_ref, sealed_len);
+        memset(aead_matrix_inplace + sealed_len, 0xa5, AEAD_MATRIX_GUARD);
+        aead_matrix_inplace[plen + tag_byte] ^= 1u;
+        memset(aead_matrix_got, 0xa5, checked_len);
+        if (chacha20poly1305_decrypt(aead_matrix_inplace, sealed_len,
+                                     aad, aad_len, nonce, key, aead_matrix_got) ||
+            !bytes_are(aead_matrix_got, checked_len, 0xa5))
+            return false;
+        if (chacha20poly1305_decrypt(aead_matrix_inplace, sealed_len,
+                                     aad, aad_len, nonce, key,
+                                     aead_matrix_inplace))
+            return false;
+        aead_matrix_inplace[plen + tag_byte] ^= 1u;
+        if (memcmp(aead_matrix_inplace, aead_matrix_ref, sealed_len) != 0 ||
+            !bytes_are(aead_matrix_inplace + sealed_len, AEAD_MATRIX_GUARD, 0xa5))
+            return false;
+    }
+    return true;
+}
+
+static bool aead_matrix_case(const uint8_t key[32], const uint8_t nonce[12],
+                             const uint8_t *aad, size_t aad_len, size_t plen)
+{
+    size_t sealed_len = plen + POLY1305_TAG_SIZE;
+    size_t checked_len = sealed_len + AEAD_MATRIX_GUARD;
+    memset(aead_matrix_got, 0xa5, checked_len);
+    if (!chacha20poly1305_encrypt(aead_matrix_plain, plen, aad, aad_len,
+                                  nonce, key, aead_matrix_got) ||
+        memcmp(aead_matrix_got, aead_matrix_ref, sealed_len) != 0 ||
+        !bytes_are(aead_matrix_got + sealed_len, AEAD_MATRIX_GUARD, 0xa5))
+        return false;
+    memset(aead_matrix_inplace, 0xa5, checked_len);
+    memcpy(aead_matrix_inplace, aead_matrix_plain, plen);
+    if (!chacha20poly1305_encrypt(aead_matrix_inplace, plen, aad, aad_len,
+                                  nonce, key, aead_matrix_inplace) ||
+        memcmp(aead_matrix_inplace, aead_matrix_ref, sealed_len) != 0 ||
+        !bytes_are(aead_matrix_inplace + sealed_len, AEAD_MATRIX_GUARD, 0xa5))
+        return false;
+    if (!chacha20poly1305_decrypt(aead_matrix_inplace, sealed_len,
+                                  aad, aad_len, nonce, key,
+                                  aead_matrix_inplace) ||
+        memcmp(aead_matrix_inplace, aead_matrix_plain, plen) != 0 ||
+        memcmp(aead_matrix_inplace + plen, aead_matrix_ref + plen, 16u) != 0 ||
+        !bytes_are(aead_matrix_inplace + sealed_len, AEAD_MATRIX_GUARD, 0xa5))
+        return false;
+    memset(aead_matrix_got, 0xa5, checked_len);
+    if (!chacha20poly1305_decrypt(aead_matrix_ref, sealed_len, aad, aad_len,
+                                  nonce, key, aead_matrix_got) ||
+        memcmp(aead_matrix_got, aead_matrix_plain, plen) != 0 ||
+        !bytes_are(aead_matrix_got + plen,
+                    checked_len - plen, 0xa5))
+        return false;
+
+    return aead_matrix_rejects_bad_tags(key, nonce, aad, aad_len, plen);
+}
+
+static int aead_streaming_matrix(void)
+{
+    static const size_t aad_lengths[] = {0u, 1u, 15u, 16u, 17u, 32u, 33u};
+    static const size_t payload_lengths[] = {
+        0u, 1u, 15u, 16u, 17u, 63u, 64u, 65u,
+        1535u, 1536u, 4096u, 16384u, 65535u};
+    static const enum chacha20_impl tiers[] = {
+        CHACHA20_IMPL_PORTABLE, CHACHA20_IMPL_VECTOR4, CHACHA20_IMPL_AVX2,
+        CHACHA20_IMPL_AVX512, CHACHA20_IMPL_AUTO};
+    uint8_t key[32], nonce[12], aad[33];
+    chacha_rng_fill(key, sizeof key);
+    chacha_rng_fill(nonce, sizeof nonce);
+    chacha_rng_fill(aad, sizeof aad);
+    chacha_rng_fill(aead_matrix_plain, sizeof aead_matrix_plain);
+    for (size_t a = 0; a < sizeof aad_lengths / sizeof aad_lengths[0]; a++) {
+        for (size_t p = 0; p < sizeof payload_lengths / sizeof payload_lengths[0]; p++) {
+            size_t aad_len = aad_lengths[a], plen = payload_lengths[p];
+            if (!aead_matrix_reference(key, nonce, aad, aad_len, plen)) return 1;
+            for (size_t t = 0; t < sizeof tiers / sizeof tiers[0]; t++) {
+                if (tiers[t] != CHACHA20_IMPL_AUTO &&
+                    !chacha20_tier_available(tiers[t])) continue;
+                if (chacha20_select_impl(tiers[t]) != (int)tiers[t] &&
+                    tiers[t] != CHACHA20_IMPL_AUTO) return 1;
+                if (!aead_matrix_case(key, nonce, aad, aad_len, plen)) {
+                    printf("chacha20_isa_parity: AEAD matrix AAD=%zu payload=%zu tier=%d FAIL\n",
+                           aad_len, plen, (int)tiers[t]);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /* ---- AVX2 / AVX-512F wide-tier parity (ChaCha20 8- and 16-block tiers) ---- */
 
 #define WIDE_BUF 8448u
@@ -1016,6 +1156,8 @@ int test_chacha20_isa_parity(void)
     failures += chacha20_isa_caller_opens(key, nonce);
 
     failures += rfc8439_vectors();
+    printf("chacha20_isa_parity: streaming AEAD vs contiguous RFC 8439 MAC matrix... ");
+    { int f = aead_streaming_matrix(); failures += f; puts(f ? "FAIL" : "OK"); }
 
     failures += chacha20_isa_bench_report(key, nonce);
     failures += chacha20_isa_wide_tiers(key, nonce);

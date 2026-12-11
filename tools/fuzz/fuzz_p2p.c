@@ -214,9 +214,7 @@ static void fuzz_reset_node_for_command(const char *command)
     zcl_mutex_unlock(&node->cs_send);
 
     zcl_mutex_lock(&node->cs_recv);
-    for (size_t i = 0; i < node->recv_msg_count; i++)
-        net_message_free(&node->recv_msgs[i]);
-    node->recv_msg_count = 0;
+    p2p_node_clear_recv_messages(node);
     zcl_mutex_unlock(&node->cs_recv);
 
     free(node->addr_to_send);

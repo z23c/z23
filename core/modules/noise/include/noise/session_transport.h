@@ -23,9 +23,8 @@ enum session_channel {
     SESSION_CH_CTRL = 3,  /* transport control (rekey signal, close) */
 };
 
-/* Frame geometry. The one-shot AEAD MAC scratch caps a single call near 2 KiB;
- * FRAME_MAX_PLAINTEXT stays safely under it (transport-design §4). Callers pass
- * at most SESSION_MAX_PAYLOAD data bytes (1 reserved for the channel tag). */
+/* Legacy frame geometry (transport-design §4). One plaintext byte is reserved
+ * for the channel tag. */
 #define SESSION_FRAME_LEN_BYTES 3
 #define SESSION_FRAME_MAX_PLAINTEXT 1536
 #define SESSION_MAX_PAYLOAD (SESSION_FRAME_MAX_PLAINTEXT - 1)
@@ -53,9 +52,10 @@ void session_transport_init(struct session_transport *t,
 
 /* Seal one record. `channel` becomes the inner tag byte; `plaintext[0..len)` is
  * the payload (len <= SESSION_MAX_PAYLOAD). The complete wire frame (length
- * prefix + ciphertext + tag) is written to out[0..*out_len); out must hold at
- * least SESSION_FRAME_MAX_WIRE bytes. Triggers a send-direction rekey first if a
- * threshold is crossed. Returns false on oversize payload or AEAD failure. */
+ * prefix + ciphertext + tag) is written to out[0..*out_len); out must hold
+ * at least SESSION_FRAME_LEN_BYTES + 1 + len + SESSION_TAG_LEN bytes. Rekeys
+ * before sealing if a threshold is crossed. Returns false on oversize payload
+ * or AEAD failure. */
 bool session_transport_encrypt(struct session_transport *t,
                                enum session_channel channel,
                                const uint8_t *plaintext, size_t len,
@@ -71,6 +71,14 @@ bool session_transport_decrypt(struct session_transport *t,
                                enum session_channel *channel,
                                const uint8_t *in, size_t in_len,
                                uint8_t *out, size_t *out_len);
+
+/* Open a writable frame with the same receive rules. On success the channel
+ * byte is at frame[SESSION_FRAME_LEN_BYTES] and the next *payload_len bytes
+ * are authenticated payload. On authentication failure the bytes are intact. */
+bool session_transport_decrypt_in_place(struct session_transport *t,
+                                        enum session_channel *channel,
+                                        uint8_t *frame, size_t frame_len,
+                                        size_t *payload_len);
 
 /* Zeroize both directional keys. */
 void session_transport_cleanse(struct session_transport *t);
