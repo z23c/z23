@@ -1360,6 +1360,7 @@ ZCL_CAPABILITY_SYMBOL("sqlite3_result_text", CAP_HARMLESS,
 ZCL_CAPABILITY_SYMBOL("sqlite3_set_clientdata", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("sqlite3_sql", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("sqlite3_stmt_busy", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("sqlite3_strnicmp", CAP_HARMLESS, "Bounded SQLite identifier comparison")
 ZCL_CAPABILITY_SYMBOL("sqlite3_stmt_readonly", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("sqlite3_stricmp", CAP_HARMLESS,
     "Compares two caller-supplied strings with SQLite case folding; performs no database or filesystem operation.")

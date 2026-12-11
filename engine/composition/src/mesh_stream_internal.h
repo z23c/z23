@@ -10,10 +10,42 @@
 #include <string.h>
 
 struct db_mesh_pairing;
+struct msg_processor;
+struct net_manager;
+
+struct stream_data_authority {
+    const _Atomic bool *ended;
+    const struct mesh_stream_service *service;
+    const void *db;
+    uint64_t epoch;
+    int64_t changes;
+    int64_t data_version;
+    int64_t checked_at;
+    int64_t expires_at;
+    uint64_t feature_pairing_generation;
+    uint8_t peer_static[32];
+    char feature_pairing_id[65];
+    bool local_initiator;
+    bool paired;
+    bool refused;
+};
+
+bool mesh_stream_peer_pairing_allows(const struct mesh_stream_service *service,
+                                    int64_t now, const uint8_t peer_static[32]);
+struct p2p_node *mesh_stream_find_peer(struct net_manager *nm, const struct mesh_stream *st,
+                                      struct noise_transport_snapshot *snap);
+void mesh_stream_drop_peer(struct net_manager *nm, struct p2p_node *peer);
 
 bool mesh_stream_feature_pairing(const struct mesh_stream *st,
                                  const struct mesh_stream_service *service,
                                  int64_t now, struct db_mesh_pairing *row);
+bool mesh_stream_feature_pairing_current(struct mesh_stream *st,
+                                         const struct mesh_stream_service *service,
+                                         int64_t now);
+void mesh_stream_build_data_authority(const struct mesh_stream *st,
+                                      const struct mesh_stream_service *service,
+                                      struct stream_data_authority *out);
+bool mesh_stream_data_pairing_current(const struct stream_data_authority *authority);
 void mesh_stream_record_feature(struct mesh_stream *st,
                                 const struct db_mesh_pairing *row,
                                 bool awaiting_ack);
@@ -44,7 +76,9 @@ bool mesh_stream_send_open(
     size_t payload_len, const struct noise_transport_snapshot *expected);
 bool mesh_stream_send_data(
     struct msg_processor *mp, struct p2p_node *node, uint64_t id,
-    const uint8_t *payload, size_t payload_len, bool bulk);
+    const uint8_t *payload, size_t payload_len, bool bulk,
+    const struct noise_transport_snapshot *expected,
+    struct stream_data_authority *authority);
 bool mesh_stream_send_u32(
     struct msg_processor *mp, struct p2p_node *node,
     const struct noise_transport_snapshot *snap, uint8_t kind, uint64_t id,
@@ -72,6 +106,21 @@ void mesh_tunnel_credit_ready_locked(const struct mesh_stream *st);
 
 /* Observe the bound peer before a bulk producer takes ownership of bytes. */
 bool mesh_stream_bulk_send_congested_locked(const struct mesh_stream *st);
+
+/* An I/O pin keeps the slot and service state alive through pauses. Close
+ * stops admission immediately and runs its wire send and callback on unpin.
+ * Only the pinned slot's immutable binding and explicitly loaned buffers
+ * may be accessed while unlocked. Unpin returns with the lane lock held. */
+void mesh_stream_io_pin(struct mesh_stream *st);
+void mesh_stream_io_unlock(void);
+void mesh_stream_io_relock(void);
+void mesh_stream_io_unpin(struct mesh_stream *st);
+
+/* The caller owns an I/O pin and a peer reference for this producer turn. */
+bool mesh_stream_send_to_peer_locked(struct mesh_stream *st,
+                                     struct p2p_node *candidate,
+                                     const struct noise_transport_snapshot *session,
+                                     const uint8_t *payload, size_t payload_len);
 
 /* Record sender credit-arrival to next-send delay once a woken stream sends. */
 void mesh_stream_note_credit_send_locked(struct mesh_stream *st);

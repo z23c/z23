@@ -7,6 +7,7 @@
 #include "models/database.h"
 #include "models/ar_after_commit.h"
 #include "models/database_internal.h"
+#include "models/mesh_pairing.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 
@@ -14,14 +15,37 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool sql_touches_mesh_pairings(const char *sql)
+{
+    static const char table[] = "mesh_pairings";
+    if (!sql)
+        return false;
+    for (const char *p = strpbrk(sql, "mM"); p; p = strpbrk(p + 1, "mM")) {
+        if (sqlite3_strnicmp(p, table, sizeof(table) - 1) == 0)
+            return true;
+    }
+    return false;
+}
+
 bool node_db_exec(struct node_db *ndb, const char *sql)
 {
     if (!ndb->open) return false;
     char *err = NULL;
+    sqlite3_mutex *conn = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(conn);
+    bool pairing_write = ndb->pairing_write_pending ||
+                         sql_touches_mesh_pairings(sql);
+    if (pairing_write)
+        mesh_pairing_mutation_begin();
     int rc = sqlite3_exec(ndb->db, sql, NULL, NULL, &err);
+    if (pairing_write) {
+        ndb->pairing_write_pending = !sqlite3_get_autocommit(ndb->db);
+        mesh_pairing_mutation_end();
+    }
     /* Any statement that leaves the handle in autocommit (COMMIT, ROLLBACK,
      * a raw "COMMIT" through here) ends the recorded transaction owner. */
     node_db_tx_owner_settle(ndb, NULL);
+    sqlite3_mutex_leave(conn);
     if (rc != SQLITE_OK) {
         LOG_WARN("db", "db: exec failed: %s", err);
         node_db_note_activity(ndb, sql ? sql : "exec", rc);

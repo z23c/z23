@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Byte scheduling for pull-based mesh DATA producers. The stream lane lock
- * owns every queue, cursor, and producer callback. */
+ * owns every queue and cursor. One producer turn may pause the lane. */
 
 #include "mesh_stream_drr.h"
 
@@ -257,13 +257,16 @@ static bool run_producer(struct mesh_stream_drr *session, struct mesh_stream *st
 bool mesh_stream_drr_turn(void)
 {
     struct mesh_stream_drr *session = g_ready_head;
-    if (!session)
+    if (!session || g_producer)
         return false;
     if (!session->session_turn_active) {
         if (session->session_deficit_bytes < SESSION_QUANTUM)
             session->session_deficit_bytes += SESSION_QUANTUM;
         session->session_turn_active = true;
     }
+    /* CLOSE can detach the last stream while its producer is unlocked.
+     * Keep this scheduler entry from being recycled during the turn. */
+    session->users++;
     bool can_continue = run_producer(session, next_producer(session));
     if (g_ready_head == session && (!can_continue || !session->session_deficit_bytes)) {
         session->session_turn_active = false;
@@ -272,5 +275,7 @@ bool mesh_stream_drr_turn(void)
             session_append(session);
         }
     }
+    if (--session->users == 0)
+        *session = (struct mesh_stream_drr){0};
     return g_ready_head != NULL;
 }

@@ -26,6 +26,8 @@ struct mesh_tunnel_session {
     size_t poll_index;
     bool connecting;
     bool read_hangup; /* drain queued TCP reads on credit before closing */
+    bool write_busy;
+    uint32_t write_reserved;
     uint64_t listener_id;
     char peer[65];
     uint16_t target_port;

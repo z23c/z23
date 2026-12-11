@@ -17,6 +17,7 @@
 
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
+#include "../../../engine/composition/src/mesh_stream_internal.h"
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
@@ -487,5 +488,241 @@ int stream_test_case_verdicts_leave_room(struct mesh_term_fixture *f,
         PASS();
     }
 _test_next:
+    return failures;
+}
+
+static int stream_pairing_trace(unsigned event, void *ctx, void *stmt, void *sql)
+{
+    (void)event;
+    (void)sql;
+    /* Hits run the version fence only. Count every other traced statement. */
+    if (strcmp(sqlite3_sql(stmt), "PRAGMA main.data_version") != 0)
+        (*(size_t *)ctx)++;
+    return 0;
+}
+
+struct stream_pairing_churn {
+    struct node_db *writer;
+    const char *pairing_id;
+    int64_t expires_at;
+    size_t writes;
+    bool failed;
+};
+
+static int stream_pairing_churn_trace(unsigned event, void *ctx, void *stmt, void *detail)
+{
+    (void)event;
+    (void)detail;
+    struct stream_pairing_churn *churn = ctx;
+    if (strstr(sqlite3_sql(stmt), "WHERE peer_noise_pubkey=?") != NULL) {
+        ++churn->writes;
+        if (!db_mesh_pairing_extend(churn->writer, churn->pairing_id, ++churn->expires_at))
+            churn->failed = true;
+    }
+    return 0;
+}
+
+struct stream_pairing_commit_probe {
+    struct mesh_stream *stream;
+    const struct mesh_stream_service *service;
+    int64_t now;
+    bool saw_write;
+    bool saw_commit;
+    bool write_uncached;
+    bool commit_denied;
+};
+
+static int stream_pairing_writer_trace(unsigned event, void *ctx, void *stmt, void *detail)
+{
+    (void)detail;
+    struct stream_pairing_commit_probe *probe = ctx;
+    const char *sql = sqlite3_sql(stmt);
+    if (event == SQLITE_TRACE_STMT && strncmp(sql, "UPDATE mesh_pairings", 20) == 0) {
+        probe->saw_write = true;
+        probe->write_uncached = mesh_pairing_mutation_epoch() == 0 &&
+            mesh_stream_feature_pairing_current(probe->stream, probe->service, probe->now) &&
+            probe->stream->pairing_cache.epoch == 0 &&
+            probe->stream->pairing_cache.expires_at == 0;
+    }
+    if (event == SQLITE_TRACE_PROFILE && strcmp(sql, "COMMIT") == 0) {
+        probe->saw_commit = true;
+        probe->commit_denied = mesh_pairing_mutation_epoch() == 0 &&
+            !mesh_stream_feature_pairing_current(probe->stream, probe->service, probe->now);
+    }
+    return 0;
+}
+
+int stream_test_pairing_cache(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    const int64_t now = STREAM_TEST_PAIRED_AT + 1;
+    const struct mesh_stream_service service = {
+        .priority = MESH_STREAM_PRIO_BULK,
+        .allow_extended_window = true,
+        .required_pairing_capability = MESH_PAIRING_CAP_TERMINAL_EXEC,
+    };
+    uint8_t other_peer[32];
+    struct mesh_stream st = {0};
+    struct db_mesh_pairing row, other_row;
+    struct node_db writer = {0};
+    struct stream_pairing_churn churn = {
+        .writer = &writer, .pairing_id = other_row.pairing_id,
+    };
+    sqlite3 *db = f->ndb.db;
+    size_t statements = 0;
+    TEST("mesh stream pairing cache: no lookup on hits and immediate invalidation") {
+        stream_test_peer_key(st.peer_static, 91);
+        ASSERT(stream_test_pair_stand_in(f, st.peer_static, 91));
+        ASSERT(db_mesh_pairing_find_live_noise(&f->ndb, st.peer_static, now, &row));
+        ASSERT(node_db_open_existing_runtime(&writer, sqlite3_db_filename(db, "main"),
+                                             "mesh stream pairing cache test"));
+        mesh_stream_record_feature(&st, &row, false);
+        ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, stream_pairing_trace,
+                                   &statements), SQLITE_OK);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT(statements > 0);
+        statements = 0;
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT_EQ(statements, (size_t)0);
+
+        ASSERT_EQ(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL), SQLITE_OK);
+        statements = 0;
+        ASSERT(!mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT_EQ(statements, (size_t)0);
+        ASSERT_EQ(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL), SQLITE_OK);
+
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, row.expires_at - 1));
+        ASSERT(!mesh_stream_feature_pairing_current(&st, &service, row.expires_at));
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+
+        /* The other handle's ActiveRecord write leaves this handle's count alone. */
+        int64_t changes = sqlite3_total_changes64(db);
+        statements = 0;
+        ASSERT(db_mesh_pairing_extend(&writer, row.pairing_id, row.expires_at + 100));
+        ASSERT_EQ(sqlite3_total_changes64(db), changes);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT(statements > 0);
+        ASSERT_EQ(st.pairing_cache.expires_at, row.expires_at + 100);
+
+        char sql[256];
+        snprintf(sql, sizeof(sql),
+                 "UPDATE mesh_pairings SET expires_at=%lld WHERE pairing_id='%s'",
+                 (long long)now, row.pairing_id);
+        uint64_t epoch = mesh_pairing_mutation_epoch();
+        ASSERT_EQ(sqlite3_exec(writer.db, sql, NULL, NULL, NULL), SQLITE_OK);
+        ASSERT_EQ(mesh_pairing_mutation_epoch(), epoch);
+        ASSERT_EQ(sqlite3_total_changes64(db), changes);
+        ASSERT(!mesh_stream_feature_pairing_current(&st, &service, now));
+
+        snprintf(sql, sizeof(sql),
+                 "UPDATE \"MeSh_PaIrInGs\" SET expires_at=%lld WHERE pairing_id='%s'",
+                 (long long)row.expires_at, row.pairing_id);
+        ASSERT(node_db_exec(&writer, sql));
+        ASSERT(mesh_pairing_mutation_epoch() != epoch);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+
+        snprintf(sql, sizeof(sql),
+                 "UPDATE mesh_pairings SET expires_at=%lld WHERE pairing_id='%s'",
+                 (long long)now, row.pairing_id);
+        epoch = mesh_pairing_mutation_epoch();
+        ASSERT_EQ(sqlite3_exec(db, sql, NULL, NULL, NULL), SQLITE_OK);
+        ASSERT_EQ(mesh_pairing_mutation_epoch(), epoch);
+        ASSERT(!mesh_stream_feature_pairing_current(&st, &service, now));
+
+        snprintf(sql, sizeof(sql),
+                 "UPDATE mesh_pairings SET expires_at=%lld WHERE pairing_id='%s'",
+                 (long long)row.expires_at, row.pairing_id);
+        ASSERT_EQ(sqlite3_exec(db, sql, NULL, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+
+        stream_test_peer_key(other_peer, 92);
+        ASSERT(stream_test_pair_stand_in(f, other_peer, 92));
+        ASSERT(db_mesh_pairing_find_live_noise(&f->ndb, other_peer, now, &other_row));
+        struct stream_pairing_commit_probe probe = {
+            .stream = &st, .service = &service, .now = now,
+        };
+        ASSERT_EQ(sqlite3_trace_v2(writer.db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE,
+                                   stream_pairing_writer_trace, &probe), SQLITE_OK);
+        ASSERT(db_mesh_pairing_extend(&writer, other_row.pairing_id, other_row.expires_at + 100));
+        ASSERT(probe.saw_write && probe.write_uncached);
+        ASSERT_EQ(sqlite3_trace_v2(writer.db, 0, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_pairing_mutation_epoch() != 0);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT_EQ(st.pairing_cache.epoch, mesh_pairing_mutation_epoch());
+        ASSERT_EQ(st.pairing_cache.expires_at, row.expires_at);
+
+        /* Commit another peer's write during each live lookup. Exercise the
+         * retry and uncached authorization at stream check and send enqueue. */
+        churn.expires_at = other_row.expires_at + 101;
+        ASSERT(db_mesh_pairing_extend(&writer, other_row.pairing_id, churn.expires_at));
+        ASSERT_EQ(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, stream_pairing_churn_trace,
+                                   &churn), SQLITE_OK);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT(!churn.failed);
+        ASSERT_EQ(churn.writes, (size_t)2);
+        ASSERT_EQ(st.pairing_cache.epoch, 0u);
+        ASSERT_EQ(st.pairing_cache.expires_at, 0);
+        struct stream_data_authority authority;
+        mesh_stream_build_data_authority(&st, &service, &authority);
+        ASSERT(mesh_stream_data_pairing_current(&authority));
+        ASSERT(!churn.failed);
+        ASSERT_EQ(churn.writes, (size_t)4);
+        ASSERT_EQ(sqlite3_trace_v2(db, 0, NULL, NULL), SQLITE_OK);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT_EQ(st.pairing_cache.epoch, mesh_pairing_mutation_epoch());
+        ASSERT_EQ(st.pairing_cache.expires_at, row.expires_at);
+
+        changes = sqlite3_total_changes64(db);
+        probe = (struct stream_pairing_commit_probe){
+            .stream = &st, .service = &service, .now = now,
+        };
+        /* Use the native SQL transaction boundary without an AR hook queue.
+         * The statement's immediate callback cannot invalidate a later COMMIT. */
+        ASSERT(node_db_exec(&writer, "BEGIN IMMEDIATE"));
+        ASSERT_EQ(sqlite3_trace_v2(writer.db, SQLITE_TRACE_STMT | SQLITE_TRACE_PROFILE,
+                                   stream_pairing_writer_trace, &probe), SQLITE_OK);
+        ASSERT(db_mesh_pairing_revoke(&writer, row.pairing_id, now));
+        ASSERT(probe.saw_write && probe.write_uncached);
+        ASSERT(mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT(st.pairing_cache.epoch != 0);
+        ASSERT(node_db_commit(&writer));
+        ASSERT(probe.saw_commit && probe.commit_denied);
+        ASSERT_EQ(sqlite3_total_changes64(db), changes);
+        ASSERT(!mesh_stream_feature_pairing_current(&st, &service, now));
+        ASSERT_EQ(st.pairing_cache.expires_at, 0);
+        ASSERT(!mesh_stream_data_pairing_current(&authority));
+        PASS();
+    }
+_test_next:
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+    if (!sqlite3_get_autocommit(db))
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    if (writer.open) {
+        (void)sqlite3_trace_v2(writer.db, 0, NULL, NULL);
+        node_db_close(&writer);
+    }
+    return failures;
+}
+
+int stream_test_memory_data_version(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    TEST("mesh stream pairing cache: in-memory version statement is reused and closed") {
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        int64_t first, second;
+        /* The fixture owns the handle exclusively. */
+        ASSERT(node_db_read_data_version(&ndb, &first));
+        sqlite3_stmt *stmt = ndb.stmt_data_version;
+        ASSERT(stmt && !sqlite3_stmt_busy(stmt));
+        ASSERT(node_db_read_data_version(&ndb, &second));
+        ASSERT_EQ(first, second);
+        ASSERT(ndb.stmt_data_version == stmt && !sqlite3_stmt_busy(stmt));
+        node_db_close(&ndb);
+        ASSERT(ndb.stmt_data_version == NULL);
+        PASS();
+    }
+_test_next:
+    node_db_close(&ndb);
     return failures;
 }

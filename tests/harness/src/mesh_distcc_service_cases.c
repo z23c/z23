@@ -54,6 +54,24 @@ struct distcc_loop_env {
     bool open;
 };
 
+static bool distcc_loop_pair_relay(struct mesh_term_fixture *f,
+                                  struct db_mesh_pairing responder, uint64_t tunnel)
+{
+    if (!mesh_term_pair_row(f, &f->term_peer, tunnel,
+                            INT64_C(1), INT64_C(4102444800)))
+        return false;
+    /* Both loopback legs share this DB. The raw outbound DELIVER leg
+     * also needs live TUNNEL authority when the relay tick rechecks it. */
+    responder.auth_mode = MESH_PAIR_AUTH_ZID_CHAIN;
+    responder.capability_mask = tunnel;
+    memcpy(responder.peer_noise_pubkey, f->resp_noise_pub, 32);
+    return mesh_pairing_id_derive(responder.network_genesis,
+                                  responder.peer_master_pubkey,
+                                  responder.peer_noise_pubkey,
+                                  responder.pairing_id) &&
+           db_mesh_pairing_insert(&f->ndb, &responder);
+}
+
 static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir,
                               bool relay)
 {
@@ -111,8 +129,7 @@ static bool distcc_loop_open(struct distcc_loop_env *e, const char *dir,
         !db_mesh_pairing_insert(&e->f.ndb, &compile_owner))
         return false;
     const uint64_t tunnel = MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_TUNNEL;
-    if (relay && !mesh_term_pair_row(&e->f, &e->f.term_peer, tunnel,
-                                    INT64_C(1), INT64_C(4102444800)))
+    if (relay && !distcc_loop_pair_relay(&e->f, compile_owner, tunnel))
         return false;
     uint64_t status_caps = relay ? tunnel | MESH_PAIRING_CAP_COMPILE :
                                    MESH_PAIRING_CAP_STATUS_READ;

@@ -507,6 +507,9 @@ static bool mesh_session_wanted(const struct noise_transport_snapshot *s,
             s->connection_generation == want->generation);
 }
 
+static void mesh_observe_release(struct net_manager *nm,
+                                 struct p2p_node *held[], size_t count);
+
 static struct p2p_node *mesh_find_session(
     struct net_manager *nm, const struct mesh_session_want *want,
     struct noise_transport_snapshot *session_out);
@@ -594,15 +597,12 @@ static struct p2p_node *mesh_find_session(
             mesh_session_wanted(&snapshot, want)) {
             found = candidates[i];
             *session_out = snapshot;
-        } else {
-            p2p_node_release(candidates[i]);
+            candidates[i] = NULL;
         }
     }
+    mesh_observe_release(nm, candidates, count);
     return found;
 }
-
-static void mesh_observe_release(struct net_manager *nm,
-                                 struct p2p_node *held[], size_t count);
 
 /* This is a per-node userspace queue observation, not a kernel TCP backlog.
  * Capture references first; do not hold cs_nodes while taking cs_send. */
@@ -696,7 +696,8 @@ static void mesh_observe_release(struct net_manager *nm,
 {
     zcl_mutex_lock(&nm->cs_nodes);
     for (size_t i = 0; i < count; i++)
-        p2p_node_release(held[i]);
+        if (held[i])
+            p2p_node_release(held[i]);
     zcl_mutex_unlock(&nm->cs_nodes);
 }
 

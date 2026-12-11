@@ -31,6 +31,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+bool node_db_read_data_version(struct node_db *ndb, int64_t *version)
+{
+    /* A pinned read can hide an external commit even in autocommit mode. */
+    if (!sqlite3_get_autocommit(ndb->db) ||
+        sqlite3_txn_state(ndb->db, "main") != SQLITE_TXN_NONE)
+        return false;
+    if (!ndb->stmt_data_version &&
+        !node_db_prepare_readonly_stmt(ndb->db, "PRAGMA main.data_version",
+                                       &ndb->stmt_data_version))
+        return false;
+
+    sqlite3_stmt *stmt = ndb->stmt_data_version;
+    bool ok = ar_step_checked(stmt, "read data_version", NULL) == ZCL_STEP_ROW;
+    if (ok)
+        *version = sqlite3_column_int64(stmt, 0);
+    return sqlite3_reset(stmt) == SQLITE_OK && ok;
+}
+
+int node_db_close_runtime_handle(struct node_db *ndb)
+{
+    sqlite3_finalize(ndb->stmt_data_version);
+    ndb->stmt_data_version = NULL;
+    return sqlite3_close(ndb->db);
+}
+
 /* ── UTXO Lifecycle ────────────────────────────────────────────── */
 
 bool node_db_wipe_utxos(struct node_db *ndb)

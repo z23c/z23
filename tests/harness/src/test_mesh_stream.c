@@ -1050,6 +1050,8 @@ int test_mesh_stream(void)
     failures += stream_test_grant_retry(&f, a, a_queue);
     const struct stream_test_link drr_link = {&mp, a, a_queue, f.res_term};
     failures += stream_drr_test(&drr_link);
+    failures += stream_test_pairing_cache(&f);
+    failures += stream_test_memory_data_version();
 
 _test_next:
     clock_reset_default();

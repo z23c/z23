@@ -124,8 +124,10 @@ static bool tunnel_relay_test_handshake(struct tunnel_relay_test *t, uint64_t id
         row = f->status_peer.pairing;
         credential.generation = 1;
         memcpy(credential.pairing_id, row.pairing_id, sizeof(credential.pairing_id));
+        uint64_t epoch = mesh_pairing_mutation_epoch();
         ok = rng_host_fill(credential.secret, sizeof(credential.secret)) &&
-             db_mesh_pairing_relay_install(&f->ndb, &row, &credential);
+             db_mesh_pairing_relay_install(&f->ndb, &row, &credential) &&
+             mesh_pairing_mutation_epoch() > epoch;
     }
     uint8_t initial[MESH_RELAY_SERVICE_MAGIC_LEN + MESH_STREAM_E2E_HELLO_SIZE];
     ok = ok && mesh_tunnel_relay_test_client(&t->endpoint, f->status_peer.noise_pub,

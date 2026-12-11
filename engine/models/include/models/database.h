@@ -36,6 +36,8 @@ struct node_db {
     sqlite3 *wallet_db;
     bool open;
     bool board_pq_storage;
+    bool pairing_write_pending; /* guarded by the SQLite connection mutex */
+    sqlite3_stmt *stmt_data_version; /* guarded by the SQLite connection mutex */
     char path[1024];
 
     /* Prepared statements cached for hot paths */
@@ -274,6 +276,9 @@ void node_db_long_op_test_clear(void);
 
 /* Execute raw SQL (for migrations, debugging). */
 bool node_db_exec(struct node_db *ndb, const char *sql);
+/* Read the main DB version from a fresh snapshot. The caller holds the
+ * SQLite connection mutex on an open handle. */
+bool node_db_read_data_version(struct node_db *ndb, int64_t *version);
 bool node_db_prepare_readonly_query(struct node_db *ndb, const char *sql,
                                     sqlite3_stmt **stmt_out);
 

@@ -6,6 +6,7 @@
 #include "jobs/stage_repair.h"
 #include "models/block.h"
 #include "models/database.h"
+#include "models/mesh_pairing.h"
 #include "models/tx_index.h"
 #include "services/chain_activation_service.h"
 #include "storage/block_index_projection.h"
@@ -24,6 +25,7 @@ static bool g_mesh_db_configured;
 void app_runtime_set_current(struct app_runtime_context *runtime)
 {
     g_current_runtime = runtime;
+    mesh_pairing_bump_mutation_epoch();
     if (!runtime)
         g_mesh_db_configured = false;
 }

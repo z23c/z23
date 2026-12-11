@@ -214,6 +214,18 @@ int tunnel_without_pairing_case(struct tunnel_test_wire *wire,
 int tunnel_growth_case(struct tunnel_test_wire *wire, bool pressure);
 int tunnel_initial_reservation_case(struct tunnel_test_wire *wire);
 int tunnel_direct_burst_case(struct tunnel_test_wire *wire);
+
+enum tunnel_enqueue_mutation {
+    TUNNEL_ENQUEUE_EXPIRE,
+    TUNNEL_ENQUEUE_ACTIVE_RECORD,
+    TUNNEL_ENQUEUE_RAW_SAME,
+    TUNNEL_ENQUEUE_RAW_OTHER,
+};
+
+int tunnel_pinned_close_case(struct tunnel_test_wire *wire);
+int tunnel_enqueue_pairing_case(struct tunnel_test_wire *wire,
+    enum tunnel_enqueue_mutation mutation, const char *pairing_id,
+    bool expect_data, const char *name);
 int tunnel_inline_data_case(struct tunnel_test_wire *wire);
 int tunnel_final_data_case(struct tunnel_test_wire *wire, bool backpressure,
                                    size_t prefix_len, const char *description);

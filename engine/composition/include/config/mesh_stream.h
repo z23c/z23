@@ -163,8 +163,14 @@ struct mesh_stream {
     /* Half-closed: on_close has run, no frame passes either way, and the
      * slot lingers only so the side that asked for the stream can still
      * read the verdict. */
-    bool ended;
+    _Atomic bool ended;
     bool remote_closed;   /* the peer sent the CLOSE frame */
+    bool tx_inflight;
+    bool close_pending;
+    bool release_pending;
+    unsigned io_inflight;
+    uint8_t *close_payload;
+    size_t close_payload_len;
     enum mesh_stream_refusal end_reason;
     uint64_t id;           /* initiator parity in bit 0 */
     uint16_t service;      /* index into the service registry */
@@ -186,6 +192,15 @@ struct mesh_stream {
     uint32_t negotiated_features;
     char feature_pairing_id[65];
     uint64_t feature_pairing_generation;
+    /* Positive authorization for this slot's immutable peer and service. */
+    struct {
+        const void *db;
+        uint64_t epoch;
+        int64_t changes;
+        int64_t data_version;
+        int64_t checked_at;
+        int64_t expires_at;
+    } pairing_cache;
     /* 0 = disarmed; >0 = one-shot supervisor wake once send_credit reaches
      * this threshold. Cleared on trigger, close, or release. */
     uint32_t credit_wake_min;
@@ -360,6 +375,8 @@ void mesh_stream_visit(const char *service_name, mesh_stream_visitor visit,
  * reserves one stream bound to the given session exactly as the open path
  * would, without a wire send, so ingress and the session verbs can be
  * driven directly. */
+/* Run a fixture callback after DATA reserves credit and drops the lane lock. */
+void mesh_stream_test_before_data_enqueue(void (*callback)(void *), void *ctx);
 void mesh_stream_test_reset(void);
 size_t mesh_stream_test_live_count(const char *service_name);
 bool mesh_stream_test_inject(const char *service_name,

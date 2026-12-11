@@ -412,16 +412,6 @@ static void tunnel_note_write(struct mesh_tunnel_session *s, uint32_t n)
     s->last_byte_unix = mesh_tunnel_now_unix();
 }
 
-static struct p2p_node *tunnel_bound_peer(const struct mesh_stream *st,
-                                         const struct boot_svc_ctx *svc)
-{
-    if (!svc || !svc->msg_processor)
-        return NULL;
-    struct noise_transport_snapshot snapshot;
-    return boot_mesh_find_session_bound(svc->msg_processor->net_mgr, st->peer_static,
-        st->transcript_hash, st->connection_generation, &snapshot);
-}
-
 static bool tunnel_send_queue_full(struct p2p_node *peer)
 {
     if (p2p_node_bulk_send_congested(peer))
@@ -433,48 +423,89 @@ static bool tunnel_send_queue_full(struct p2p_node *peer)
     return full;
 }
 
-/* Socket reads run under the stream lane lock, including readiness visitors. */
-static uint8_t g_tunnel_read_buffer[MESH_TUNNEL_READ_CHUNK];
+struct tunnel_read_result {
+    int bytes;
+    bool full;
+    bool eof;
+};
+
+static struct tunnel_read_result tunnel_pull(struct p2p_node *peer, platform_socket_t sock,
+                                              uint8_t *buffer, size_t take)
+{
+    if (!peer)
+        return (struct tunnel_read_result){.bytes = -1};
+    if (tunnel_send_queue_full(peer))
+        return (struct tunnel_read_result){.bytes = -1, .full = true};
+    int n = platform_socket_receive(sock, buffer, take);
+    return (struct tunnel_read_result){.bytes = n,
+        .eof = n == 0 || (n < 0 && !mesh_tcp_socket_retry_later())};
+}
+
+static enum mesh_stream_send_state tunnel_read_local(
+    struct mesh_stream *st, struct mesh_tunnel_session *s, struct net_manager *nm,
+    uint32_t allowance)
+{
+    platform_socket_t sock = s->sock;
+    mesh_stream_io_unlock();
+    struct noise_transport_snapshot snap;
+    struct p2p_node *peer = mesh_stream_find_peer(nm, st, &snap);
+    static _Thread_local uint8_t read_buffer[MESH_TUNNEL_READ_CHUNK];
+    size_t take = allowance < sizeof(read_buffer) ? allowance : sizeof(read_buffer);
+    bool found = peer != NULL;
+    struct tunnel_read_result read = tunnel_pull(peer, sock, read_buffer, take);
+    int n = read.bytes;
+    mesh_stream_io_relock();
+    bool sent = n > 0 && mesh_stream_send_to_peer_locked(st, peer, &snap,
+                                                         read_buffer, (size_t)n);
+    if (peer) {
+        mesh_stream_io_unlock();
+        mesh_stream_drop_peer(nm, peer);
+        if (n > 0)
+            memory_cleanse(read_buffer, (size_t)n);
+        mesh_stream_io_relock();
+    }
+    if (sent) {
+        s->bytes_to_peer += (uint64_t)n;
+        s->last_byte_unix = mesh_tunnel_now_unix();
+    }
+    if (st->ended)
+        return MESH_STREAM_SEND_IDLE;
+    if (!found || (n > 0 && !sent)) {
+        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+        return MESH_STREAM_SEND_IDLE;
+    }
+    if (read.eof)
+        mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+    if (read.full) {
+        s->send_retry_ms = platform_time_monotonic_ms() + 1;
+        return MESH_STREAM_SEND_BLOCKED;
+    }
+    return sent ? MESH_STREAM_SEND_READY : MESH_STREAM_SEND_IDLE;
+}
 
 /* Pull only when both the scheduler and the bound peer queue have room.
- * The poll worker retries queue pressure on a bounded timeout. */
+ * CLOSE can stop admission during the turn while the pin owns the socket. */
 enum mesh_stream_send_state mesh_tunnel_drain_socket(
     struct mesh_stream *st, uint32_t allowance, void *ctx)
 {
     struct mesh_tunnel_session *s = st->service_state;
-    struct p2p_node *peer = tunnel_bound_peer(st, ctx);
-    if (!peer) {
-        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
+    const struct boot_svc_ctx *svc = ctx;
+    if (!s || !svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
         return MESH_STREAM_SEND_IDLE;
-    }
-    bool full = tunnel_send_queue_full(peer);
-    p2p_node_release(peer);
-    if (full) {
-        s->send_retry_ms = platform_time_monotonic_ms() + 1;
-        return MESH_STREAM_SEND_BLOCKED;
-    }
-    size_t take = allowance < sizeof(g_tunnel_read_buffer)
-        ? allowance : sizeof(g_tunnel_read_buffer);
-    int n = platform_socket_receive(s->sock, g_tunnel_read_buffer, take);
-    if (n <= 0) {
-        if (n == 0 || !mesh_tcp_socket_retry_later())
-            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-        return MESH_STREAM_SEND_IDLE;
-    }
-    bool sent = mesh_stream_send(st, g_tunnel_read_buffer, (size_t)n);
-    memory_cleanse(g_tunnel_read_buffer, (size_t)n);
-    if (!sent) {
-        mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_UNAVAILABLE);
-        return MESH_STREAM_SEND_IDLE;
-    }
-    s->bytes_to_peer += (uint64_t)n;
-    s->last_byte_unix = mesh_tunnel_now_unix();
-    if (!st->send_credit) {
+    mesh_stream_io_pin(st);
+    enum mesh_stream_send_state state =
+        tunnel_read_local(st, s, svc->msg_processor->net_mgr, allowance);
+    if (state == MESH_STREAM_SEND_READY && !st->send_credit) {
         mesh_stream_arm_credit_wake(st, 1u);
-        return platform_socket_wait_readable(s->sock, 0) > 0
-            ? MESH_STREAM_SEND_BLOCKED : MESH_STREAM_SEND_IDLE;
+        platform_socket_t sock = s->sock;
+        mesh_stream_io_unlock();
+        bool readable = platform_socket_wait_readable(sock, 0) > 0;
+        mesh_stream_io_relock();
+        if (!st->send_credit)
+            state = readable ? MESH_STREAM_SEND_BLOCKED : MESH_STREAM_SEND_IDLE;
     }
-    return MESH_STREAM_SEND_READY;
+    mesh_stream_io_unpin(st);
+    return state;
 }
 
 static bool tunnel_output_pending(const struct mesh_tunnel_session *s)
@@ -482,20 +513,45 @@ static bool tunnel_output_pending(const struct mesh_tunnel_session *s)
     return s->prefix_off < s->prefix_len || s->pending_len > 0;
 }
 
-static int tunnel_flush_output(struct mesh_tunnel_session *s, uint32_t limit)
+/* Live buffers stay pinned while the lane is paused. DATA can append
+ * beyond the outstanding span, while credit growth waits for the writer. */
+static int tunnel_write_span(const struct mesh_stream *st, platform_socket_t sock,
+                             const uint8_t *bytes, size_t len)
+{
+    if (st)
+        mesh_stream_io_unlock();
+    int n = tunnel_write(sock, bytes, len);
+    if (st)
+        mesh_stream_io_relock();
+    return n;
+}
+
+static int tunnel_flush_prefix(const struct mesh_stream *st,
+                               struct mesh_tunnel_session *s)
 {
     while (s->prefix_off < s->prefix_len) {
-        int n = tunnel_write(s->sock, s->prefix + s->prefix_off,
+        int n = tunnel_write_span(st, s->sock, s->prefix + s->prefix_off,
                              s->prefix_len - s->prefix_off);
         if (n <= 0)
             return n;
         memory_cleanse(s->prefix + s->prefix_off, (size_t)n);
         s->prefix_off += (uint32_t)n;
+        if (st && st->ended)
+            return 0;
     }
+    return 1;
+}
+
+static int tunnel_flush_output(const struct mesh_stream *st,
+                               struct mesh_tunnel_session *s, uint32_t limit)
+{
+    int prefix = tunnel_flush_prefix(st, s);
+    if (prefix <= 0)
+        return prefix;
     uint32_t remaining = tunnel_ring_span(s);
     if (remaining == 0)
         return 0;
-    int n = tunnel_write(s->sock, s->pending + s->pending_off,
+    int n = tunnel_write_span(st, s->sock, s->pending + s->pending_off,
                          remaining < limit ? remaining : limit);
     if (n > 0) {
         memory_cleanse(s->pending + s->pending_off, (size_t)n);
@@ -537,12 +593,16 @@ static void tunnel_read_rtt(const struct mesh_stream *st,
     if (now < s->next_rtt_check_ns)
         return;
     s->next_rtt_check_ns = now + TUNNEL_RTT_CHECK_NS;
-    struct p2p_node *peer = tunnel_bound_peer(st, svc);
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
+        return;
+    struct net_manager *nm = svc->msg_processor->net_mgr;
+    struct noise_transport_snapshot snap;
+    struct p2p_node *peer = mesh_stream_find_peer(nm, st, &snap);
     if (!peer)
         return;
     int64_t observed_ns = 0;
     uint64_t rtt = tunnel_rtt_observation(peer, now, &observed_ns);
-    p2p_node_release(peer);
+    mesh_stream_drop_peer(nm, peer);
     if (!rtt)
         return;
     /* Keep the measured minimum until a fresh pong starts a new epoch. */
@@ -612,8 +672,8 @@ static void tunnel_idle_target(struct mesh_tunnel_session *s, int64_t now)
     }
 }
 
-void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
-                              bool flush_remainder)
+static void tunnel_flush_available_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                                          bool flush_remainder)
 {
     if (flush_remainder) {
         tunnel_idle_target(s, clock_now_monotonic_ns());
@@ -643,21 +703,81 @@ void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session
         (void)mesh_stream_grant_retryable(st, credit);
 }
 
+void mesh_tunnel_flush_credit(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                              bool flush_remainder)
+{
+    if (!st->ended && !s->write_busy)
+        tunnel_flush_available_credit(st, s, flush_remainder);
+}
+
 void mesh_tunnel_write_ready(struct mesh_stream *st, struct mesh_tunnel_session *s)
 {
+    if (s->write_busy)
+        return;
+    mesh_stream_io_pin(st);
+    s->write_busy = true;
     int64_t now = clock_now_monotonic_ns();
     tunnel_idle_target(s, now);
-    int n = tunnel_flush_output(s, MESH_TUNNEL_CHUNK);
+    int n = tunnel_flush_output(st, s, MESH_TUNNEL_CHUNK);
+    s->write_busy = false;
     if (n < 0)
         mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
     if (n > 0) {
         s->last_progress_ns = now;
         mesh_tunnel_flush_credit(st, s, false);
     }
+    mesh_stream_io_unpin(st);
 }
 
-/* The stream mutex already serializes writes with the readiness visitor.
- * Try once on an empty queue, then preserve order by appending any remainder. */
+static void tunnel_queue_output(struct mesh_tunnel_session *s, uint32_t at,
+                                const uint8_t *payload, size_t len)
+{
+    size_t span = s->receive_capacity - at;
+    if (span > len)
+        span = len;
+    memcpy(s->pending + at, payload, span);
+    memcpy(s->pending, payload + span, len - span);
+    s->pending_len += (uint32_t)len;
+    mesh_tcp_poll_wake();
+}
+
+static void tunnel_inline_output(struct mesh_stream *st, struct mesh_tunnel_session *s,
+                                 const uint8_t *payload, size_t len, void *ctx)
+{
+    mesh_stream_io_pin(st);
+    s->write_busy = true;
+    s->write_reserved = (uint32_t)len;
+    int64_t now = clock_now_monotonic_ns();
+    int prefix = tunnel_flush_prefix(st, s);
+    int n = prefix > 0 ? tunnel_write_span(st, s->sock, payload, len) : prefix;
+    s->write_reserved = 0;
+    if (n < 0) {
+        mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
+    } else if ((size_t)n == len) {
+        tunnel_note_write(s, (uint32_t)n);
+        if (!st->ended)
+            tunnel_sample_delivery(st, s, (uint32_t)n, ctx, now);
+    } else {
+        if (n > 0) {
+            tunnel_note_write(s, (uint32_t)n);
+            s->last_progress_ns = now;
+        }
+        /* Any DATA admitted during the write belongs after the remainder. */
+        uint32_t left = (uint32_t)(len - (size_t)n);
+        s->pending_off = (s->pending_off + s->receive_capacity - left) % s->receive_capacity;
+        tunnel_queue_output(s, s->pending_off, payload + n, left);
+        tunnel_reset_sample(s);
+        s->rate_Bps = 0;
+    }
+    s->write_busy = false;
+    if (s->pending_len)
+        mesh_tcp_poll_wake();
+    mesh_tunnel_flush_credit(st, s, false);
+    mesh_stream_io_unpin(st);
+}
+
+/* Write directly on an empty queue. A competing reader may append DATA
+ * during a write, but the outstanding buffer retains its place at the head. */
 void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
                               size_t payload_len, void *ctx)
 {
@@ -668,40 +788,19 @@ void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
         mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_MALFORMED);
         return;
     }
-    if (payload_len > s->receive_capacity - s->pending_len) {
+    if (payload_len > s->receive_capacity - s->pending_len - s->write_reserved) {
         mesh_tunnel_end(st, MESH_TUNNEL_REFUSED_CAP);
         return;
     }
-    int64_t now = clock_now_monotonic_ns();
-    tunnel_idle_target(s, now);
-    if (!s->connecting && !s->read_hangup && !tunnel_output_pending(s)) {
-        int n = tunnel_write(s->sock, payload, payload_len);
-        if (n < 0) {
-            mesh_tunnel_end(st, MESH_TUNNEL_ENDED_LOCAL_CLOSE);
-            return;
-        }
-        if (n > 0) {
-            tunnel_note_write(s, (uint32_t)n);
-            if ((size_t)n == payload_len)
-                tunnel_sample_delivery(st, s, (uint32_t)n, ctx, now);
-            else
-                s->last_progress_ns = now;
-            payload += n;
-            payload_len -= (size_t)n;
-        }
+    tunnel_idle_target(s, clock_now_monotonic_ns());
+    if (!s->write_busy && !s->connecting && !s->read_hangup && !s->pending_len) {
+        tunnel_inline_output(st, s, payload, payload_len, ctx);
+        return;
     }
-    if (payload_len) {
-        tunnel_reset_sample(s);
-        s->rate_Bps = 0;
-        uint32_t tail = (s->pending_off + s->pending_len) % s->receive_capacity;
-        size_t span = s->receive_capacity - tail;
-        if (span > payload_len)
-            span = payload_len;
-        memcpy(s->pending + tail, payload, span);
-        memcpy(s->pending, payload + span, payload_len - span);
-        s->pending_len += (uint32_t)payload_len;
-        mesh_tcp_poll_wake();
-    }
+    tunnel_reset_sample(s);
+    s->rate_Bps = 0;
+    uint32_t tail = (s->pending_off + s->pending_len) % s->receive_capacity;
+    tunnel_queue_output(s, tail, payload, payload_len);
     mesh_tunnel_flush_credit(st, s, false);
 }
 
@@ -710,7 +809,7 @@ void mesh_tunnel_service_data(struct mesh_stream *st, const uint8_t *payload,
 static bool tunnel_drain_output(struct mesh_tunnel_session *s)
 {
     while (tunnel_output_pending(s)) {
-        int n = tunnel_flush_output(s, MESH_STREAM_EXTENDED_WINDOW);
+        int n = tunnel_flush_output(NULL, s, MESH_STREAM_EXTENDED_WINDOW);
         if (n < 0)
             return false;
         if (n == 0)
@@ -722,8 +821,6 @@ static bool tunnel_drain_output(struct mesh_tunnel_session *s)
 bool mesh_tunnel_defer_close(struct mesh_tunnel_session *s)
 {
     if (s->sock == PLATFORM_SOCKET_INVALID || !tunnel_output_pending(s))
-        return false;
-    if (!s->connecting && !tunnel_drain_output(s))
         return false;
     receive_lock();
     bool moved = zcl_result_is_ok(mesh_buffer_budget_transfer(

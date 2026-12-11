@@ -359,6 +359,18 @@ int test_mesh_tunnel(void)
     failures += tunnel_stalled_drain_case(&wire, true);
     failures += tunnel_initial_reservation_case(&wire);
     failures += tunnel_direct_burst_case(&wire);
+    failures += tunnel_pinned_close_case(&wire);
+    failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_EXPIRE, NULL, false,
+        "mesh tunnel: pairing expiry after reservation cancels unlocked DATA");
+    failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_ACTIVE_RECORD,
+        f.term_peer.pairing.pairing_id, true,
+        "mesh tunnel: unrelated peer revocation after reservation preserves unlocked DATA");
+    failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_ACTIVE_RECORD, peer_b, false,
+        "mesh tunnel: ActiveRecord revocation after reservation cancels unlocked DATA");
+    failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_RAW_SAME, peer_b, false,
+        "mesh tunnel: same-handle raw revocation after reservation cancels unlocked DATA");
+    failures += tunnel_enqueue_pairing_case(&wire, TUNNEL_ENQUEUE_RAW_OTHER, peer_b, false,
+        "mesh tunnel: cross-connection raw revocation after reservation cancels unlocked DATA");
     failures += tunnel_growth_case(&wire, true);
     failures += tunnel_growth_case(&wire, false);
     failures += tunnel_record_boundary_case(&f);

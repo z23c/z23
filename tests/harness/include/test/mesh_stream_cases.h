@@ -133,4 +133,7 @@ extern enum mesh_stream_refusal g_last_close;
 extern uint8_t g_last_data[512];
 extern size_t g_last_data_len;
 
+int stream_test_pairing_cache(struct mesh_term_fixture *f);
+int stream_test_memory_data_version(void);
+
 #endif

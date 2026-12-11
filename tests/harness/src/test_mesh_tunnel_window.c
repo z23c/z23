@@ -446,3 +446,207 @@ _test_next:
     tunnel_final_drop(wire, &c);
     return failures;
 }
+
+struct tunnel_pinned_close {
+    struct tunnel_test_wire *wire;
+    uint64_t id;
+    bool retained;
+    bool deferred;
+};
+
+static bool tunnel_close_pinned_stream(struct mesh_stream *st, void *ctx)
+{
+    struct tunnel_pinned_close *close = ctx;
+    if (st->id != close->id || !st->local_initiator)
+        return true;
+    void *state = st->service_state;
+    mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, (const uint8_t *)"bye", 3);
+    mesh_stream_release(st);
+    close->retained = st->used && st->ended && st->tx_inflight &&
+        st->io_inflight && st->id == close->id && state && st->service_state == state;
+    close->deferred = st->close_pending && close->wire->a_queue->next == NULL;
+    return false;
+}
+
+static void tunnel_close_during_enqueue(void *ctx)
+{
+    mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_close_pinned_stream, ctx);
+}
+
+int tunnel_pinned_close_case(struct tunnel_test_wire *wire)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    TEST("mesh tunnel: a deferred CLOSE cancels reserved DATA and releases the pinned slot") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_final_open(wire, &c, false, NULL, 0));
+        uint32_t value;
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_OPEN, c.id, &value));
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_FEATURE_OFFER, c.id, &value));
+        ASSERT_EQ(platform_socket_send(c.reader, "x", 1), 1);
+        ASSERT(platform_socket_wait_readable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        struct tunnel_pinned_close close = {.wire = wire, .id = c.id};
+        int refs = p2p_node_get_ref(wire->a);
+        mesh_stream_test_before_data_enqueue(tunnel_close_during_enqueue, &close);
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_drr_mark, NULL);
+        (void)mesh_stream_dispatch_send();
+        mesh_stream_test_before_data_enqueue(NULL, NULL);
+        ASSERT(close.retained && close.deferred);
+        ASSERT_EQ(p2p_node_get_ref(wire->a), refs);
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+        ASSERT(tunnel_budget_matches(0, 0));
+        uint8_t frame[128], kind;
+        uint64_t id;
+        bool more;
+        size_t len = tunnel_take(wire->a, wire->a_queue, wire->f->res_term,
+                                 frame, sizeof(frame), &more);
+        ASSERT(more && mesh_stream_test_read_header(frame, len, &kind, &id));
+        ASSERT_EQ(id, c.id);
+        ASSERT_EQ(kind, MESH_STREAM_KIND_CLOSE);
+        ASSERT_EQ(len, TUNNEL_TEST_CLOSE_PAYLOAD + 3u);
+        ASSERT(memcmp(frame + TUNNEL_TEST_CLOSE_PAYLOAD, "bye", 3) == 0);
+        ASSERT(wire->a_queue->next == NULL);
+        PASS();
+    }
+_test_next:
+    tunnel_final_drop(wire, &c);
+    return failures;
+}
+
+static int64_t tunnel_enqueue_wall(void *ctx)
+{
+    return atomic_load((_Atomic int64_t *)ctx);
+}
+
+struct tunnel_enqueue_pairing_write {
+    struct node_db *ndb;
+    sqlite3 *db;
+    const char *pairing_id;
+    _Atomic int64_t *now;
+    enum tunnel_enqueue_mutation mutation;
+    bool ok;
+    bool changed;
+    bool epoch_unchanged;
+};
+
+static int tunnel_enqueue_set_revoked(struct tunnel_enqueue_pairing_write *write,
+                                       int64_t revoked_at)
+{
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "UPDATE mesh_pairings SET revoked_at=%lld, revocation_generation=%d "
+             "WHERE pairing_id='%s'",
+             (long long)revoked_at, revoked_at != 0, write->pairing_id);
+    return sqlite3_exec(write->db, sql, NULL, NULL, NULL);
+}
+
+static void tunnel_mutate_during_enqueue(void *ctx)
+{
+    struct tunnel_enqueue_pairing_write *write = ctx;
+    if (write->mutation == TUNNEL_ENQUEUE_EXPIRE) {
+        atomic_store(write->now, TUNNEL_TEST_EXPIRES);
+        write->ok = true;
+        return;
+    }
+    uint64_t epoch = mesh_pairing_mutation_epoch();
+    int64_t changes = sqlite3_total_changes64(write->db);
+    int64_t now = atomic_load(write->now);
+    if (write->mutation == TUNNEL_ENQUEUE_ACTIVE_RECORD)
+        write->ok = db_mesh_pairing_revoke(write->ndb, write->pairing_id, now);
+    else
+        write->ok = tunnel_enqueue_set_revoked(write, now) == SQLITE_OK;
+    write->changed = sqlite3_total_changes64(write->db) == changes + 1;
+    write->epoch_unchanged = mesh_pairing_mutation_epoch() == epoch;
+}
+
+static bool tunnel_enqueue_pairing_frame(struct tunnel_test_wire *wire,
+                                         uint64_t id, bool expect_data)
+{
+    uint8_t frame[128], kind;
+    uint64_t received_id;
+    bool more;
+    size_t len = tunnel_take(wire->a, wire->a_queue, wire->f->res_term,
+                             frame, sizeof(frame), &more);
+    if (!more || !mesh_stream_test_read_header(frame, len, &kind, &received_id) ||
+        received_id != id ||
+        wire->a_queue->next != NULL)
+        return false;
+    size_t header = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u;
+    if (expect_data) {
+        return kind == MESH_STREAM_KIND_DATA && len == header + 3u &&
+               zcl_read_u16_le(frame + header) == 1u && frame[header + 2u] == 'x';
+    }
+    return kind == MESH_STREAM_KIND_CLOSE && len == TUNNEL_TEST_CLOSE_PAYLOAD &&
+           frame[header] == MESH_STREAM_REFUSED_PEER_UNPAIRED;
+}
+
+int tunnel_enqueue_pairing_case(struct tunnel_test_wire *wire,
+                                       enum tunnel_enqueue_mutation mutation,
+                                       const char *pairing_id, bool expect_data,
+                                       const char *name)
+{
+    int failures = 0;
+    struct tunnel_final_conn c = {
+        .listener = PLATFORM_SOCKET_INVALID, .sender = PLATFORM_SOCKET_INVALID,
+        .reader = PLATFORM_SOCKET_INVALID, .attached = PLATFORM_SOCKET_INVALID,
+    };
+    _Atomic int64_t now = TUNNEL_TEST_EXPIRES - 1;
+    struct platform_clock_source clock = {
+        .monotonic_us = g_tunnel_relay_credit_clock.monotonic_us,
+        .wall_unix = tunnel_enqueue_wall,
+        .user = &now,
+    };
+    sqlite3 *other = NULL;
+    struct tunnel_enqueue_pairing_write write = {
+        .ndb = &wire->f->ndb, .db = wire->f->ndb.db, .pairing_id = pairing_id,
+        .now = &now, .mutation = mutation,
+    };
+    TEST(name) {
+        mesh_stream_test_reset();
+        if (mutation == TUNNEL_ENQUEUE_RAW_OTHER) {
+            ASSERT_EQ(sqlite3_open_v2(sqlite3_db_filename(write.db, "main"),
+                                     &other, SQLITE_OPEN_READWRITE, NULL), SQLITE_OK);
+            write.db = other;
+        }
+        platform_clock_set_source(&clock);
+        ASSERT(tunnel_final_open(wire, &c, false, NULL, 0));
+        uint32_t feature;
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_OPEN, c.id, &feature));
+        ASSERT(tunnel_take_word(wire, MESH_STREAM_KIND_FEATURE_OFFER, c.id, &feature));
+        ASSERT(tunnel_feature_frame(wire, wire->a, c.id, MESH_STREAM_KIND_FEATURE_ACK,
+                                    feature, false));
+        ASSERT_EQ(tunnel_credit_view().negotiated, (size_t)1);
+        ASSERT_EQ(platform_socket_send(c.reader, "x", 1), 1);
+        ASSERT(platform_socket_wait_readable(c.attached, TUNNEL_TEST_IO_WAIT_MS) > 0);
+        int64_t local_changes = sqlite3_total_changes64(write.ndb->db);
+        mesh_stream_test_before_data_enqueue(tunnel_mutate_during_enqueue, &write);
+        mesh_stream_visit(MESH_TUNNEL_SERVICE_NAME, tunnel_drr_mark, NULL);
+        (void)mesh_stream_dispatch_send();
+        mesh_stream_test_before_data_enqueue(NULL, NULL);
+        ASSERT(write.ok);
+        if (mutation != TUNNEL_ENQUEUE_EXPIRE) {
+            ASSERT(write.changed);
+            ASSERT_EQ(write.epoch_unchanged, mutation != TUNNEL_ENQUEUE_ACTIVE_RECORD);
+            ASSERT_EQ(atomic_load(&now), TUNNEL_TEST_EXPIRES - 1);
+        } else {
+            ASSERT_EQ(atomic_load(&now), TUNNEL_TEST_EXPIRES);
+        }
+        if (other)
+            ASSERT_EQ(sqlite3_total_changes64(write.ndb->db), local_changes);
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)expect_data);
+        ASSERT(expect_data || tunnel_budget_matches(0, 0));
+        ASSERT(tunnel_enqueue_pairing_frame(wire, c.id, expect_data));
+        PASS();
+    }
+_test_next:
+    if (write.changed && tunnel_enqueue_set_revoked(&write, 0) != SQLITE_OK)
+        failures++;
+    if (other && sqlite3_close(other) != SQLITE_OK)
+        failures++;
+    platform_clock_clear_source();
+    tunnel_final_drop(wire, &c);
+    return failures;
+}

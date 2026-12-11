@@ -26,6 +26,9 @@ extern const char node_db_wallet_utxo_spend_sql[];
 extern const char node_db_wallet_balance_sql[];
 bool node_db_prepare_wallet_statements(struct node_db *ndb);
 
+/* Drop the lazy runtime statement and return the SQLite close result. */
+int node_db_close_runtime_handle(struct node_db *ndb);
+
 struct node_db_file_stat {
     bool is_regular;
     int64_t size;

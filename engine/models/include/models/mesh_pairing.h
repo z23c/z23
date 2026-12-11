@@ -12,6 +12,12 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
+/* Zero while any pairing write or pending pairing commit is in flight. */
+uint64_t mesh_pairing_mutation_epoch(void);
+void mesh_pairing_bump_mutation_epoch(void);
+void mesh_pairing_mutation_begin(void);
+void mesh_pairing_mutation_end(void);
+
 #define MESH_PAIRING_ID_HEX 64
 #define MESH_PAIRING_ENDPOINT_SIZE 71
 #define MESH_PAIRING_CAP_STATUS_READ UINT64_C(1)

@@ -907,7 +907,7 @@ static bool tunnel_poll_stream(struct mesh_stream *st, void *ctx)
         return true;
     s->poll_index = 0;
     short events = 0;
-    if (!s->read_hangup && (s->connecting || s->prefix_off < s->prefix_len ||
+    if (!s->write_busy && !s->read_hangup && (s->connecting || s->prefix_off < s->prefix_len ||
                            s->pending_len > 0))
         events |= PLATFORM_SOCKET_POLL_WRITE;
     if (!s->connecting && st->send_credit && tunnel_poll_read_allowed(s, visit))

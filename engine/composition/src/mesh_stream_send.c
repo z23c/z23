@@ -2,6 +2,8 @@
  * Outbound ZSTRM frame encoding and transport writes. */
 
 #include "mesh_stream_internal.h"
+#include "boot_mesh_status_internal.h"
+#include "services/p2p_node_noise.h"
 
 #include "base/serialize_le.h"
 #include "net/msgprocessor.h"
@@ -100,13 +102,35 @@ bool mesh_stream_send_open(
 
 bool mesh_stream_send_data(
     struct msg_processor *mp, struct p2p_node *node, uint64_t id,
-    const uint8_t *payload, size_t payload_len, bool bulk)
+    const uint8_t *payload, size_t payload_len, bool bulk,
+    const struct noise_transport_snapshot *expected,
+    struct stream_data_authority *authority)
 {
     uint8_t header[STREAM_HDR_MAX];
     size_t n = stream_put_prefix(header, MESH_STREAM_KIND_DATA, id);
     zcl_write_u16_le(header + n, (uint16_t)payload_len);
     n += 2u;
-    return stream_write_frame(mp, node, header, n, payload, payload_len, bulk);
+
+    if (expected) {
+        struct noise_transport_snapshot now;
+        if (atomic_load(&node->disconnect) ||
+            atomic_load(&node->state) < PEER_HANDSHAKE_COMPLETE ||
+            !p2p_node_noise_snapshot(node, &now) ||
+            !mesh_stream_same_session(&now, expected))
+            return false;
+    }
+
+    /* Pairing admits DATA under cs_send after waiting for the queue. The
+     * builder recursively takes cs_send; pairing only takes the DB mutex.
+     * The stream's I/O pin defers any concurrent CLOSE until send returns. */
+    zcl_mutex_lock(&node->cs_send);
+    authority->refused = authority->paired &&
+                         !mesh_stream_data_pairing_current(authority);
+    bool sent = !authority->refused &&
+                !atomic_load_explicit(authority->ended, memory_order_acquire) &&
+                stream_write_frame(mp, node, header, n, payload, payload_len, bulk);
+    zcl_mutex_unlock(&node->cs_send);
+    return sent;
 }
 
 bool mesh_stream_send_u32(
@@ -141,3 +165,18 @@ bool mesh_stream_test_write_frame(struct msg_processor *mp, struct p2p_node *nod
     return stream_write_frame(mp, node, header, header_len, payload, payload_len, false);
 }
 #endif
+
+struct p2p_node *mesh_stream_find_peer(struct net_manager *nm,
+                                      const struct mesh_stream *st,
+                                      struct noise_transport_snapshot *snap)
+{
+    return boot_mesh_find_session_bound(nm, st->peer_static, st->transcript_hash,
+                                        st->connection_generation, snap);
+}
+
+void mesh_stream_drop_peer(struct net_manager *nm, struct p2p_node *peer)
+{
+    zcl_mutex_lock(&nm->cs_nodes);
+    p2p_node_release(peer);
+    zcl_mutex_unlock(&nm->cs_nodes);
+}

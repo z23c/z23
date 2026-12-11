@@ -5,36 +5,207 @@
 
 #include "config/runtime.h"
 #include "models/mesh_pairing.h"
+#include "platform/time_compat.h"
 
 #include <string.h>
 
-bool mesh_stream_feature_pairing(const struct mesh_stream *st,
-                                 const struct mesh_stream_service *service,
-                                 int64_t now, struct db_mesh_pairing *row)
+static bool stream_feature_pairing(const uint8_t peer_static[32],
+                                   const char *pairing_id, uint64_t generation,
+                                   bool local_initiator,
+                                   const struct mesh_stream_service *service,
+                                   struct node_db *ndb, int64_t now,
+                                   struct db_mesh_pairing *row)
 {
     if (!service->allow_extended_window ||
         service->priority != MESH_STREAM_PRIO_BULK ||
-        !db_mesh_pairing_find_live_noise(app_runtime_node_db(), st->peer_static,
-                                        now, row))
+        !db_mesh_pairing_find_live_noise(ndb, peer_static, now, row))
         return false;
     uint64_t cap = service->required_pairing_capability;
     if (row->auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
         service->owner_key_pairing_capability)
         cap = service->owner_key_pairing_capability;
-    if (st->local_initiator && service->outbound_pairing_capability)
+    if (local_initiator && service->outbound_pairing_capability)
         cap = service->outbound_pairing_capability;
     if (cap == 0)
         cap = MESH_PAIRING_CAP_STATUS_READ;
     return mesh_pairing_allows(row, cap, now) &&
-           (!st->feature_pairing_id[0] ||
-            (strcmp(st->feature_pairing_id, row->pairing_id) == 0 &&
-             st->feature_pairing_generation == row->revocation_generation));
+           (!pairing_id[0] ||
+            (strcmp(pairing_id, row->pairing_id) == 0 &&
+             generation == row->revocation_generation));
+}
+
+bool mesh_stream_feature_pairing(const struct mesh_stream *st,
+                                 const struct mesh_stream_service *service,
+                                 int64_t now, struct db_mesh_pairing *row)
+{
+    return stream_feature_pairing(st->peer_static, st->feature_pairing_id,
+                                  st->feature_pairing_generation, st->local_initiator,
+                                  service, app_runtime_node_db(), now, row);
+}
+
+struct stream_pairing_snapshot {
+    uint64_t epoch;
+    int64_t changes;
+    int64_t data_version;
+};
+
+/* Called with the connection mutex held. Fence writes on this handle with
+ * total_changes and commits on other handles with data_version. */
+static bool stream_pairing_snapshot_read(struct node_db *ndb,
+                                         struct stream_pairing_snapshot *snapshot)
+{
+    snapshot->epoch = mesh_pairing_mutation_epoch();
+    snapshot->changes = sqlite3_total_changes64(ndb->db);
+    return node_db_read_data_version(ndb, &snapshot->data_version);
+}
+
+static bool stream_pairing_snapshot_stable(struct node_db *ndb,
+                                           const struct stream_pairing_snapshot *before)
+{
+    int64_t data_version;
+    return before->epoch != 0 &&
+           node_db_read_data_version(ndb, &data_version) &&
+           before->data_version == data_version &&
+           before->changes == sqlite3_total_changes64(ndb->db) &&
+           before->epoch == mesh_pairing_mutation_epoch();
+}
+
+/* An unrelated write can invalidate a cache snapshot while the grant is live.
+ * Retry once to catch a concurrent revocation and give the cache a stable read. */
+static bool stream_pairing_recheck(const struct stream_data_authority *authority,
+                                   struct node_db *ndb, int64_t now,
+                                   struct stream_pairing_snapshot *snapshot,
+                                   int64_t *cache_expiry)
+{
+    *cache_expiry = 0;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        struct db_mesh_pairing row;
+        if (!stream_feature_pairing(authority->peer_static, authority->feature_pairing_id,
+                                    authority->feature_pairing_generation,
+                                    authority->local_initiator, authority->service,
+                                    ndb, now, &row))
+            return false;
+        if (stream_pairing_snapshot_stable(ndb, snapshot)) {
+            *cache_expiry = row.expires_at;
+            return true;
+        }
+        if (attempt == 0 && !stream_pairing_snapshot_read(ndb, snapshot))
+            break;
+    }
+    return true;
+}
+
+static bool stream_pairing_refresh_locked(struct mesh_stream *st,
+                                          const struct mesh_stream_service *service,
+                                          struct node_db *ndb, int64_t now)
+{
+    struct stream_pairing_snapshot snapshot;
+    if (!stream_pairing_snapshot_read(ndb, &snapshot)) {
+        st->pairing_cache.expires_at = 0;
+        return false;
+    }
+    if (snapshot.epoch != 0 && st->pairing_cache.epoch == snapshot.epoch &&
+        st->pairing_cache.db == ndb->db &&
+        st->pairing_cache.changes == snapshot.changes &&
+        st->pairing_cache.data_version == snapshot.data_version &&
+        now >= st->pairing_cache.checked_at &&
+        now < st->pairing_cache.expires_at &&
+        snapshot.epoch == mesh_pairing_mutation_epoch())
+        return true;
+
+    struct stream_data_authority authority;
+    mesh_stream_build_data_authority(st, service, &authority);
+    st->pairing_cache.expires_at = 0;
+    st->pairing_cache.epoch = 0;
+    int64_t expires_at;
+    if (!stream_pairing_recheck(&authority, ndb, now, &snapshot, &expires_at))
+        return false;
+    /* Bind enqueue-time rechecks to the handle even without a cache entry. */
+    st->pairing_cache.db = ndb->db;
+    if (expires_at != 0) {
+        st->pairing_cache.epoch = snapshot.epoch;
+        st->pairing_cache.changes = snapshot.changes;
+        st->pairing_cache.data_version = snapshot.data_version;
+        st->pairing_cache.checked_at = now;
+        st->pairing_cache.expires_at = expires_at;
+    }
+    return true;
+}
+
+bool mesh_stream_feature_pairing_current(struct mesh_stream *st,
+                                         const struct mesh_stream_service *service,
+                                         int64_t now)
+{
+    if (!st->negotiated_features)
+        return true;
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open || !ndb->db)
+        return false;
+
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    bool ok = stream_pairing_refresh_locked(st, service, ndb, now);
+    sqlite3_mutex_leave(lock);
+    return ok;
+}
+
+static bool stream_data_pairing_locked(const struct stream_data_authority *authority,
+                                       struct node_db *ndb)
+{
+    struct stream_pairing_snapshot snapshot;
+    /* A pinned SQLite transaction can hide an external revocation. */
+    if (!stream_pairing_snapshot_read(ndb, &snapshot))
+        return false;
+
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    if (authority->epoch != 0 && now >= authority->checked_at &&
+        now < authority->expires_at &&
+        snapshot.changes == authority->changes &&
+        snapshot.data_version == authority->data_version &&
+        snapshot.epoch == authority->epoch && mesh_pairing_mutation_epoch() == snapshot.epoch)
+        return true;
+
+    int64_t expires_at;
+    return authority->feature_pairing_id[0] &&
+           stream_pairing_recheck(authority, ndb, now, &snapshot, &expires_at);
+}
+
+void mesh_stream_build_data_authority(const struct mesh_stream *st,
+                                      const struct mesh_stream_service *service,
+                                      struct stream_data_authority *out)
+{
+    *out = (struct stream_data_authority){
+        .ended = &st->ended, .paired = st->negotiated_features != 0,
+        .service = service, .local_initiator = st->local_initiator,
+        .feature_pairing_generation = st->feature_pairing_generation,
+        .epoch = st->pairing_cache.epoch, .expires_at = st->pairing_cache.expires_at,
+        .checked_at = st->pairing_cache.checked_at,
+        .db = st->pairing_cache.db, .changes = st->pairing_cache.changes,
+        .data_version = st->pairing_cache.data_version,
+    };
+    memcpy(out->peer_static, st->peer_static, sizeof(out->peer_static));
+    memcpy(out->feature_pairing_id, st->feature_pairing_id,
+           sizeof(out->feature_pairing_id));
+}
+
+bool mesh_stream_data_pairing_current(const struct stream_data_authority *authority)
+{
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open || !ndb->db || ndb->db != authority->db)
+        return false;
+
+    sqlite3_mutex *lock = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(lock);
+    bool ok = stream_data_pairing_locked(authority, ndb);
+    sqlite3_mutex_leave(lock);
+    return ok;
 }
 
 void mesh_stream_record_feature(struct mesh_stream *st,
                                 const struct db_mesh_pairing *row,
                                 bool awaiting_ack)
 {
+    st->pairing_cache.expires_at = 0;
     memcpy(st->feature_pairing_id, row->pairing_id, sizeof(st->feature_pairing_id));
     st->feature_pairing_generation = row->revocation_generation;
     st->feature_offer_pending = awaiting_ack;
@@ -47,4 +218,35 @@ void mesh_stream_clear_features(struct mesh_stream *st)
     st->negotiated_features = 0;
     st->feature_pairing_id[0] = '\0';
     st->feature_pairing_generation = 0;
+    st->pairing_cache.expires_at = 0;
+}
+
+/* The peer's live pairing row for this Noise static, when one grants the
+ * capability the service asked for. Unbounded DB lookup covers regular
+ * pairings; OWNER_KEY-gated fallback preserves shell's stricter rule. */
+bool mesh_stream_peer_pairing_allows(const struct mesh_stream_service *service,
+                                       int64_t now_unix,
+                                       const uint8_t peer_static[32])
+{
+    if (service->required_pairing_capability == 0)
+        return true; /* the service owns its own, stronger decision */
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb)
+        return false;
+    if (db_mesh_pairing_noise_allows(ndb, peer_static, now_unix,
+                                     service->required_pairing_capability))
+        return true;
+    if (service->owner_key_pairing_capability == 0)
+        return false;
+    struct db_mesh_pairing rows[64];
+    int count = db_mesh_pairing_list(ndb, rows, sizeof(rows) / sizeof(rows[0]));
+    for (int i = 0; i < count; i++) {
+        if (rows[i].auth_mode == MESH_PAIR_AUTH_OWNER_KEY &&
+            memcmp(rows[i].peer_noise_pubkey, peer_static, 32) == 0 &&
+            mesh_pairing_allows(&rows[i],
+                                service->owner_key_pairing_capability,
+                                now_unix))
+            return true;
+    }
+    return false;
 }

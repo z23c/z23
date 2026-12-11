@@ -25,6 +25,7 @@
 #include "models/database_owner_lease.h"
 #include "models/database_internal.h"
 #include "models/database_validators.h"
+#include "models/mesh_pairing.h"
 #include "models/model_fields.h"
 /* The transactions-table column order lives with the model that binds it, so
  * the cached INSERT below and tx_index.c's binder cannot disagree. */
@@ -112,12 +113,9 @@ static void node_db_state_init(struct node_db *ndb)
 {
     if (!ndb)
         return;
+    /* All open paths zero the connection before initializing its state. */
     zcl_mutex_init(&ndb->state_mutex);
     ndb->state_mutex_init = true;
-    ndb->tx_open = false;
-    ndb->tx_owner_set = false;
-    ndb->tx_owner_since = 0;
-    ndb->turbo_mode = false;
     ndb->last_activity_time = db_now_seconds();
     ndb->last_sqlite_rc = SQLITE_OK;
     snprintf(ndb->last_op, sizeof(ndb->last_op), "%s", "open");
@@ -1110,6 +1108,7 @@ static bool db_finish_open(struct node_db *ndb, const char *path, bool boot_cere
     ndb->open = true;
     db_register_all_validators();
     zcl_db_txn_trace_register(ndb->db, "node_db");
+    mesh_pairing_bump_mutation_epoch();
     node_db_note_activity(ndb, "open", SQLITE_OK);
     if (db_register_memory_profile(ndb)) return true;
     node_db_close(ndb);
@@ -1300,6 +1299,7 @@ bool node_db_open_existing_runtime(struct node_db *ndb, const char *path,
 
     db_register_all_validators();
     zcl_db_txn_trace_register(ndb->db, reason);
+    mesh_pairing_bump_mutation_epoch();
     node_db_note_activity(ndb, "open_existing_runtime", SQLITE_OK);
     db_lifetime_scope_leave(&open_scope);
     return true;
@@ -1330,7 +1330,7 @@ void node_db_close(struct node_db *ndb)
         ndb->lifetime_backing_owner ? DB_LIFETIME_BACKING_OWNER
                                     : DB_LIFETIME_HANDLE_OWNER,
         ndb->lifetime_generation);
-    int close_rc = sqlite3_close(ndb->db);
+    int close_rc = node_db_close_runtime_handle(ndb);
     if (close_rc == SQLITE_BUSY) {
         int leaked = 0;
         sqlite3_stmt *s;
@@ -1361,7 +1361,7 @@ void node_db_test_fail_next_checked_close(void)
 }
 #endif
 
-/* Checked teardown for a handle that owns no cached statements (a
+/* Checked teardown for a handle that owns no cached write statements (a
  * node_db_open_existing_runtime writer whose caller finalized its own). The
  * handle, state and lease are released ONLY when sqlite3_close returned
  * SQLITE_OK; otherwise the handle stays live and the caller must treat the
@@ -1391,7 +1391,7 @@ bool node_db_close_checked(struct node_db *ndb)
         close_rc = SQLITE_BUSY;
     else
 #endif
-        close_rc = sqlite3_close(ndb->db);
+        close_rc = node_db_close_runtime_handle(ndb);
     db_lifetime_scope_leave(&close_scope);
     if (close_rc != SQLITE_OK) {
         if (profiled) (void)db_register_memory_profile(ndb);
@@ -1464,6 +1464,7 @@ static bool mesh_open_handle(struct node_db *mdb, const char *path, bool create)
         return node_db_open_abort(mdb);
     }
     mdb->open = true;
+    mesh_pairing_bump_mutation_epoch();
     return true;
 }
 bool mesh_db_open_writer(struct node_db *mdb, const char *path)
