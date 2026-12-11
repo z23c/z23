@@ -1,7 +1,11 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: Prove real Makefile depfile selection and header invalidation.
  */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -12,6 +16,12 @@
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
+#ifndef _WIN32
+#include <ftw.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#endif
 #include "make_depfile_scope_process.h"
 
 static const char *root, *work;
@@ -42,11 +52,13 @@ static char *text(const char *format, ...)
 }
 
 /* Phase-local paths and argv expire only after every child is reaped. */
+#ifdef _WIN32
 static void text_rewind(size_t mark)
 {
     if (probe_count) fail("cannot reuse fixture strings with outstanding probes");
     text_used = mark;
 }
+#endif
 
 /* Make syntax needs escaping even though process arguments use no shell. */
 static char *make_path(const char *path)
@@ -168,6 +180,19 @@ static void profile_rebuild_assert(const char *name, unsigned mask, const char *
     }
 }
 
+static void profile_assert_output(const char *name, unsigned mask, const char *epoch,
+                                  const char *data)
+{
+    if (epoch && !strstr(data, text("ZCL_EPOCH_PROBE=[%s]", epoch))) {
+        fprintf(stderr, "%s\n", data);
+        fail(text("probe=%s epoch expected=[%s]", name, epoch));
+    }
+    if (profile_bundle_query(name))
+        profile_bundle_dep_assert(name, mask, data);
+    else
+        profile_rebuild_assert(name, mask, data);
+}
+
 static void profile_probes(void)
 {
     static const struct {const char *name; unsigned mask; const char *goals[4]; const char *epoch;} probes[] = {
@@ -252,16 +277,7 @@ static void profile_probes(void)
     if (failed) fail("Make profile probe failed");
     for (size_t i = 0; i < count; ++i) {
         char *data = output(logs[i]);
-        if (probes[i].epoch && !strstr(data, text("ZCL_EPOCH_PROBE=[%s]", probes[i].epoch))) {
-            fprintf(stderr, "%s\n", data);
-            fail(text("probe=%s epoch expected=[%s]", probes[i].name, probes[i].epoch));
-        }
-        if (profile_bundle_query(probes[i].name)) {
-            profile_bundle_dep_assert(probes[i].name, probes[i].mask, data);
-            free(data);
-            continue;
-        }
-        profile_rebuild_assert(probes[i].name, probes[i].mask, data);
+        profile_assert_output(probes[i].name, probes[i].mask, probes[i].epoch, data);
         free(data);
     }
     probe_count = 0; /* all profile children were reaped; reuse the bounded slots */
@@ -371,7 +387,6 @@ static void consistency_probes(void)
         "$(info ZCL_EPOCH_PROFILES := $(ZCL_EPOCH_PROFILES))\n"
         "$(info ZCL_DEPFILE_PROFILES := $(ZCL_DEPFILE_PROFILES))\n", make_path(root));
     enum { count = sizeof(goals) / sizeof(goals[0]) };
-    size_t children[count];
     const char *logs[count];
     for (size_t i = 0; i < count; ++i) {
         /* Query parsed profile selection without printing or running recipes.
@@ -383,11 +398,10 @@ static void consistency_probes(void)
                               "SPEC_SRCS=tools/dev/make_depfile_scope_selftest.c",
                               "CHAOS_SIM_SRCS=tools/dev/make_depfile_scope_selftest.c", goals[i], NULL};
         logs[i] = text("%s/consistency.%s", work, goals[i]);
-        children[i] = probe_start(argv, logs[i], true);
+        /* Use the checkout build directory and serialize these queries.
+         * Stale targets may give a nonzero status; the records are authoritative. */
+        (void)probe_wait(probe_start(argv, logs[i], true));
     }
-    /* Query status may report stale targets or missing unrelated prerequisites.
-     * The computed variable records remain the authority, as for the old -pn. */
-    for (size_t i = 0; i < count; ++i) (void)probe_wait(children[i]);
     for (size_t i = 0; i < count; ++i) {
         char *data = output(logs[i]);
         char *epoch = NULL, *depfiles = NULL;
@@ -401,6 +415,7 @@ static void consistency_probes(void)
         }
         free(data);
     }
+    probe_count = 0;
 }
 
 static const char *const tor_header_goals[] = {
@@ -477,6 +492,7 @@ static void tor_guard_probes(void)
         free(data);
     }
     if (failed) fail("Tor bootstrap guard probe failed");
+    probe_count = 0;
 }
 
 struct prime_case {
@@ -532,11 +548,14 @@ static void prime_guard_probes(void)
     const char *logs[2][count];
     put(text("%s/prime-view-sentinel.mk", work), 0, "%s\n", "$(error PRIME_VIEW_SENTINEL)");
     probe_count = 0; /* all previous probes were reaped */
-    for (size_t mode = 0; mode < 2; mode++)
+    for (size_t mode = 0; mode < 2; mode++) {
         for (size_t i = 0; i < count; i++) {
             logs[mode][i] = text("%s/prime-guard-%zu-%zu.out", work, mode, i);
             children[mode][i] = prime_probe_start(i, mode != 0, logs[mode][i]);
         }
+        /* Both modes use the same per-case build directory. */
+        for (size_t i = 0; i < count; i++) (void)probe_wait(children[mode][i]);
+    }
     bool failed = false;
     for (size_t mode = 0; mode < 2; mode++)
         for (size_t i = 0; i < count; i++) {
@@ -553,6 +572,7 @@ static void prime_guard_probes(void)
             free(data);
         }
     if (failed) fail("worktree-prime parse guard probe failed");
+    probe_count = 0;
 }
 
 /* These probes own their Make argv. A parent test build freezes its source
@@ -592,12 +612,19 @@ struct engine_probe_case {
     const char *epoch, *dep;
 };
 
-static size_t release_probe_args(const struct engine_probe_case *c, const char **argv, size_t n)
+static size_t engine_source_args(const char *name, const char **argv, size_t n)
 {
     const char *path = NULL;
-    if (!strcmp(c->name, "release-bootstrap-source")) path = "tools/install/z23_bootstrap.c";
-    if (!strcmp(c->name, "release-install-source")) path = "tools/install/install_selftest.c";
-    if (!strcmp(c->name, "release-install-header")) path = "tools/install/install_selftest.h";
+    if (!strcmp(name, "alias")) path = "tools/engine_unit.c";
+    if (!strcmp(name, "registry-source")) path = "tools/zcode_package_registry_check.c";
+    if (!strcmp(name, "release-bootstrap-source")) path = "tools/install/z23_bootstrap.c";
+    if (!strcmp(name, "release-install-source")) path = "tools/install/install_selftest.c";
+    if (!strcmp(name, "release-install-header")) path = "tools/install/install_selftest.h";
+    if (!strcmp(name, "vendor-source") || !strcmp(name, "vendor-header")) {
+        argv[n++] = "HOST_CC=VENDOR_HOST_CC_SENTINEL";
+        path = !strcmp(name, "vendor-source") ? "tools/dep_audit.c" :
+               "platform/modules/util/src/spawn_binary_internal.h";
+    }
     if (path) { argv[n++] = "-W"; argv[n++] = path; }
     return n;
 }
@@ -638,21 +665,7 @@ static size_t engine_probe_start(const struct engine_probe_case *c, const char *
     }
     argv[n++] = c->capture ? "ZCL_SOURCE_IDENTITY_SESSION=$(error ENGINE_CAPTURE_SENTINEL)" :
         "BUILD_SOURCE_RECORD=1111111111111111111111111111111111111111111111111111111111111111 1 2222222222222222222222222222222222222222222222222222222222222222";
-    if (!strcmp(c->name, "alias")) {
-        argv[n++] = "-W";
-        argv[n++] = "tools/engine_unit.c";
-    }
-    if (!strcmp(c->name, "registry-source")) {
-        argv[n++] = "-W";
-        argv[n++] = "tools/zcode_package_registry_check.c";
-    }
-    if (!strcmp(c->name, "vendor-source") || !strcmp(c->name, "vendor-header")) {
-        argv[n++] = "HOST_CC=VENDOR_HOST_CC_SENTINEL";
-        argv[n++] = "-W";
-        argv[n++] = !strcmp(c->name, "vendor-source") ? "tools/dep_audit.c" :
-                    "platform/modules/util/src/spawn_binary_internal.h";
-    }
-    n = release_probe_args(c, argv, n);
+    n = engine_source_args(c->name, argv, n);
     if (extra_arg) argv[n++] = extra_arg;
     if (c->first) argv[n++] = c->first;
     if (c->second) argv[n++] = c->second;
@@ -773,7 +786,6 @@ static void engine_scope_probes(void)
         {"release-bootstrap-capture", "z23-bootstrap", NULL, false, false, true, 0, "", ""},
         {"release-install-capture", "install-selftest", NULL, false, false, true, 0, "", ""},
     };
-    engine_probe_setup();
     directory(text("%s/engine-bin", work));
     put(text("%s/engine-bin/dep_audit", work), 0, "fixture\n");
     put(text("%s/engine-bin/z23-bootstrap", work), 0, "fixture\n");
@@ -962,30 +974,357 @@ static void handler_generator_probes(void)
     free(added);
 }
 
+enum { PROFILE_FIXTURE = 1, ENGINE_FIXTURE = 2, CHECKOUT_BOOTSTRAP = 4 };
+
+static const struct probe_suite {
+    const char *name;
+    void (*run)(void);
+    unsigned flags;
+} suites[] = {
+    {"consistency", consistency_probes, CHECKOUT_BOOTSTRAP},
+    {"handlers", handler_generator_probes, 0},
+    {"profiles", profile_probes, PROFILE_FIXTURE | CHECKOUT_BOOTSTRAP},
+    {"engine", engine_scope_probes, PROFILE_FIXTURE | ENGINE_FIXTURE},
+    {"prime", prime_guard_probes, PROFILE_FIXTURE},
+    {"tor", tor_guard_probes, PROFILE_FIXTURE | CHECKOUT_BOOTSTRAP},
+    {"timings", timings_scope_probes, PROFILE_FIXTURE | ENGINE_FIXTURE},
+    {"registry", registry_scope_probes, PROFILE_FIXTURE | ENGINE_FIXTURE},
+    {"binding", binding_probes, 0},
+};
+
+enum { suite_count = sizeof suites / sizeof suites[0] };
+
+static void run_suite(size_t index)
+{
+    if (suites[index].flags & PROFILE_FIXTURE) setup();
+    if (suites[index].flags & ENGINE_FIXTURE) engine_probe_setup();
+    suites[index].run();
+    if (probe_count) fail("suite left outstanding Make probes");
+    if (probe_signal) fail("fixture interrupted");
+}
+
+#ifndef _WIN32
+struct suite_worker {
+    pid_t pid;
+    const char *dir;
+    const char *log;
+    bool started;
+    bool passed;
+};
+
+static int remove_entry(const char *path, const struct stat *st, int type, struct FTW *position)
+{
+    (void)st;
+    (void)type;
+    (void)position;
+    return remove(path);
+}
+
+static bool remove_suite(const char *dir)
+{
+    if (nftw(dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0) return true;
+    fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot clean %s: %s\n",
+            dir, strerror(errno));
+    return false;
+}
+
+static void suite_child(size_t index, const char *dir, int log)
+{
+    if (dup2(log, STDERR_FILENO) < 0) _exit(1);
+    if (log != STDERR_FILENO) close(log);
+    if (setpgid(0, 0) != 0) fail("cannot contain suite processes");
+    if (probe_signal) fail("fixture interrupted");
+    work = dir;
+    /* Only one Make at a time should try to bootstrap the view marker. */
+    if ((suites[index].flags & CHECKOUT_BOOTSTRAP) &&
+        access("build/identity/view-inputs-ready.mk", F_OK) != 0)
+        probe_window = 1;
+    run_suite(index);
+    _exit(0);
+}
+
+static bool start_suite(size_t index, struct suite_worker *worker)
+{
+    worker->started = true;
+    char *dir = text("%s/%s.XXXXXX", work, suites[index].name);
+    if (!mkdtemp(dir)) {
+        fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot create %s: %s\n",
+                dir, strerror(errno));
+        return false;
+    }
+    worker->dir = dir;
+    const char *path = text("%s/stderr.log", dir);
+    int log = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (log >= 0) {
+        worker->pid = fork();
+        if (worker->pid == 0) suite_child(index, worker->dir, log);
+        int saved = errno;
+        close(log);
+        errno = saved;
+    }
+    if (worker->pid > 0) {
+        worker->log = path;
+        (void)setpgid(worker->pid, worker->pid);
+        return true;
+    }
+    fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot start %s: %s\n",
+            suites[index].name, strerror(errno));
+    worker->pid = 0;
+    return false;
+}
+
+static bool replay_suite_log(const char *path)
+{
+    FILE *log = fopen(path, "rb");
+    if (!log) return false;
+    char buffer[8192];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buffer, 1, sizeof buffer, log)) != 0) {
+        if (fwrite(buffer, 1, n, stderr) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(log)) ok = false;
+    return fclose(log) == 0 && ok;
+}
+
+static bool suite_passed(int status)
+{
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void suite_pause(void)
+{
+    struct timespec slice = {.tv_nsec = 10000000};
+    while (nanosleep(&slice, &slice) != 0 && errno == EINTR) {}
+}
+
+static pid_t wait_suite(int *status)
+{
+    while (!probe_signal) {
+        pid_t pid = waitpid(-1, status, WNOHANG);
+        if (pid > 0 || (pid < 0 && errno != EINTR)) return pid;
+        suite_pause();
+    }
+    return 0;
+}
+
+static size_t find_suite(const struct suite_worker workers[], pid_t pid)
+{
+    for (size_t i = 0; i < suite_count; ++i)
+        if (workers[i].pid == pid) return i;
+    return suite_count;
+}
+
+static void signal_suite(pid_t pid, int signal_number)
+{
+    if (kill(-pid, signal_number) != 0 && waitpid(pid, NULL, WNOHANG) == 0)
+        (void)kill(pid, signal_number);
+}
+
+static bool suite_stopped(pid_t pid)
+{
+    pid_t child = waitpid(pid, NULL, WNOHANG);
+    if (child == 0 || (child < 0 && errno != ECHILD)) return false;
+    /* On Linux, reap descendants orphaned into the fixture subreaper. */
+    while (waitpid(-pid, NULL, WNOHANG) > 0) {}
+    return kill(-pid, 0) == -1 && errno == ESRCH;
+}
+
+static void terminate_suite(pid_t pid)
+{
+    /* Give the worker 300 ms to handle TERM and reap its Make children. */
+    for (unsigned i = 0; i < 30; ++i) {
+        suite_pause();
+        if (suite_stopped(pid)) return;
+    }
+    signal_suite(pid, SIGKILL);
+    /* Even after KILL, descendants may still be exiting or awaiting reap. */
+    while (!suite_stopped(pid)) suite_pause();
+}
+
+static void settle_suite(struct suite_worker *worker, bool terminating)
+{
+    if (!suite_stopped(worker->pid)) {
+        worker->passed = false;
+        if (!terminating) signal_suite(worker->pid, SIGTERM);
+        terminate_suite(worker->pid);
+    }
+    worker->pid = 0;
+}
+
+static bool suites_any_running(struct suite_worker workers[])
+{
+    bool running = false;
+    for (size_t i = 0; i < suite_count; ++i) {
+        if (!workers[i].pid) continue;
+        if (suite_stopped(workers[i].pid)) workers[i].pid = 0;
+        else running = true;
+    }
+    return running;
+}
+
+static void stop_suites(struct suite_worker workers[])
+{
+    for (size_t i = 0; i < suite_count; ++i) {
+        if (!workers[i].pid) continue;
+        workers[i].passed = false;
+        signal_suite(workers[i].pid, SIGTERM);
+    }
+    /* One shared 300 ms grace window from the initial SIGTERM for all suites. */
+    for (unsigned i = 0; i < 30 && suites_any_running(workers); ++i) suite_pause();
+    for (size_t i = 0; i < suite_count; ++i)
+        if (workers[i].pid) signal_suite(workers[i].pid, SIGKILL);
+    while (suites_any_running(workers)) suite_pause();
+}
+
+static size_t fill_suite_slots(struct suite_worker workers[], size_t active, size_t jobs)
+{
+    bool checkout_busy = false;
+    for (size_t i = 0; i < suite_count; ++i)
+        if (workers[i].pid && (suites[i].flags & CHECKOUT_BOOTSTRAP)) checkout_busy = true;
+
+    /* GNU Make can remake included files with -n or -q. Take turns on the
+     * checkout bootstrap while the independent suites use other slots. */
+    for (size_t i = 0; i < suite_count && active < jobs && !probe_signal; ++i) {
+        bool checkout = (suites[i].flags & CHECKOUT_BOOTSTRAP) != 0;
+        if (workers[i].started || (checkout && checkout_busy)) continue;
+        if (start_suite(i, &workers[i])) {
+            ++active;
+            if (checkout) checkout_busy = true;
+        }
+    }
+    return active;
+}
+
+static bool report_suites(const struct suite_worker workers[])
+{
+    bool ok = !probe_signal;
+    for (size_t i = 0; i < suite_count; ++i) {
+        if (workers[i].passed) continue;
+        ok = false;
+        if (!workers[i].log) continue;
+        if (!replay_suite_log(workers[i].log))
+            fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot replay %s\n", workers[i].log);
+        fprintf(stderr, "make-depfile-scope-selftest: FAIL: %s suite\n", suites[i].name);
+    }
+    for (size_t i = 0; i < suite_count; ++i)
+        if (workers[i].dir && !remove_suite(workers[i].dir)) ok = false;
+    return ok;
+}
+
+static bool run_suites(bool serial)
+{
+#ifdef __linux__
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) != 0)
+        fail("cannot adopt orphaned suite processes");
+#endif
+    size_t jobs = serial ? 1 : 6;
+    /* Keep the total Make fan-out within the old 32-child ceiling. */
+    probe_window = serial ? 1 : probe_capacity / jobs;
+    struct suite_worker workers[suite_count] = {0};
+    size_t active = 0;
+    while (!probe_signal) {
+        active = fill_suite_slots(workers, active, jobs);
+        if (!active) break;
+        int status;
+        pid_t pid = wait_suite(&status);
+        if (pid <= 0) {
+            if (pid < 0)
+                fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot reap suite workers: %s\n",
+                        strerror(errno));
+            break;
+        }
+        size_t index = find_suite(workers, pid);
+        if (index == suite_count) continue;
+        --active;
+        workers[index].passed = suite_passed(status);
+        settle_suite(&workers[index], false);
+    }
+    stop_suites(workers);
+    return report_suites(workers);
+}
+#else
+static const char *windows_suite_dir;
+
+static bool remove_windows_tree(const char *path);
+
+static bool remove_windows_children(const char *path)
+{
+    char child[8192];
+    int n = snprintf(child, sizeof child, "%s/*", path);
+    if (n < 0 || (size_t)n >= sizeof child) return false;
+    WIN32_FIND_DATAA entry;
+    HANDLE cursor = FindFirstFileA(child, &entry);
+    if (cursor == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool ok = true;
+    do {
+        if (!strcmp(entry.cFileName, ".") || !strcmp(entry.cFileName, "..")) continue;
+        n = snprintf(child, sizeof child, "%s/%s", path, entry.cFileName);
+        ok = n >= 0 && (size_t)n < sizeof child && remove_windows_tree(child);
+    } while (ok && FindNextFileA(cursor, &entry));
+    ok = ok && GetLastError() == ERROR_NO_MORE_FILES;
+    return FindClose(cursor) && ok;
+}
+
+static bool remove_windows_tree(const char *path)
+{
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileA(path) != 0;
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT) && !remove_windows_children(path))
+        return false;
+    return RemoveDirectoryA(path) != 0;
+}
+
+static bool remove_windows_suite(void)
+{
+    if (!windows_suite_dir) return true;
+    bool ok = remove_windows_tree(windows_suite_dir);
+    if (!ok)
+        fprintf(stderr, "make-depfile-scope-selftest: FAIL: cannot clean %s\n", windows_suite_dir);
+    windows_suite_dir = NULL;
+    return ok;
+}
+
+static void cleanup_windows_suite(void)
+{
+    (void)remove_windows_suite();
+}
+
+static bool run_suites(bool serial)
+{
+    (void)serial; /* The native Windows fixture runs suites serially. */
+    const char *scratch = work;
+    size_t persistent = text_used; /* Windows environment strings stay alive. */
+    for (size_t i = 0; i < suite_count; ++i) {
+        work = text("%s/%s-%lu", scratch, suites[i].name, (unsigned long)GetCurrentProcessId());
+        if (_mkdir(work) != 0) fail(text("cannot create directory %s: %s", work, strerror(errno)));
+        windows_suite_dir = work;
+        run_suite(i);
+        if (!remove_windows_suite()) return false;
+        text_rewind(persistent);
+    }
+    return !probe_signal;
+}
+#endif
+
 int main(int argc, char **argv)
 {
-    if (argc != 3) fail("usage: make-depfile-scope-selftest ROOT WORK\n"
+    bool serial = argc == 4 && strcmp(argv[3], "--serial") == 0;
+    if (argc != 3 && !serial) fail("usage: make-depfile-scope-selftest ROOT WORK [--serial]\n"
                         "Provide the repository root and a separate directory for generated test fixtures.");
     root = argv[1]; work = argv[2];
     if (chdir(root) != 0) fail("cannot enter repository root; check that ROOT names an accessible checkout directory");
     isolate_make_options();
-    size_t persistent = text_used; /* Windows environment strings stay alive. */
+#ifdef _WIN32
+    /* On failure, reap Make children before removing their fixtures. */
+    if (atexit(cleanup_windows_suite) != 0) fail("cannot register suite cleanup");
+#endif
     probe_install_cleanup();
-    setup();
-    handler_generator_probes();
-    text_rewind(persistent);
-    profile_probes();
-    text_rewind(persistent);
-    engine_scope_probes();
-    text_rewind(persistent);
-    timings_scope_probes();
-    text_rewind(persistent);
-    registry_scope_probes();
-    text_rewind(persistent);
-    binding_probes();
-    consistency_probes();
-    tor_guard_probes();
-    prime_guard_probes();
+    if (!run_suites(serial)) return 1;
     puts("make-depfile-scope-selftest: PASS header_rebuild=true single_goal_scoped=true node_c23_scoped=true hot_module_scoped=true mixed_unknown_all=true default_node_c23=true epoch_depfile_consistent=true tunnel_binding_scoped=true engine_scoped=true engine_source_capture=true");
     return 0;
 }

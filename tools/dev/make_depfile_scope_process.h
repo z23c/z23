@@ -19,12 +19,17 @@ extern char **environ;
 
 static void fail(const char *message);
 static volatile sig_atomic_t probe_signal;
+enum { probe_capacity = 32 };
 #ifdef _WIN32
-static intptr_t probe_children[32];
+static intptr_t probe_children[probe_capacity];
 #else
-static pid_t probe_children[32];
+static pid_t probe_children[probe_capacity];
 #endif
 static size_t probe_count;
+static size_t probe_window = 1;
+static int probe_status[probe_capacity];
+
+static int probe_wait(size_t index);
 
 static void probe_interrupted(int number)
 {
@@ -33,14 +38,21 @@ static void probe_interrupted(int number)
 
 static void probe_cleanup(void)
 {
+    /* Stop every outstanding Make before waiting for any of them. */
     for (size_t i = 0; i < probe_count; ++i) {
         if (!probe_children[i]) continue;
 #ifdef _WIN32
         (void)TerminateProcess((HANDLE)probe_children[i], 1);
+#else
+        (void)kill(probe_children[i], SIGKILL);
+#endif
+    }
+    for (size_t i = 0; i < probe_count; ++i) {
+        if (!probe_children[i]) continue;
+#ifdef _WIN32
         int status;
         (void)_cwait(&status, probe_children[i], 0);
 #else
-        (void)kill(probe_children[i], SIGKILL);
         while (waitpid(probe_children[i], NULL, 0) < 0 && errno == EINTR) {}
 #endif
         probe_children[i] = 0;
@@ -150,8 +162,11 @@ static pid_t probe_posix_start(const char *const argv[], const char *log, bool q
 static size_t probe_start(const char *const argv[], const char *log, bool quiet_error)
 {
     if (probe_signal) fail("fixture interrupted");
-    if (probe_count == 32) fail("too many fixture children");
+    if (probe_count == probe_capacity) fail("too many fixture children");
     size_t index = probe_count++;
+    /* Keep the status for the later assertion loop while freeing a slot
+     * in the live window before another Make process starts. */
+    if (index >= probe_window) (void)probe_wait(index - probe_window);
 #ifdef _WIN32
     probe_children[index] = probe_windows_start(index, argv, log, quiet_error);
 #else
@@ -160,35 +175,43 @@ static size_t probe_start(const char *const argv[], const char *log, bool quiet_
     return index;
 }
 
-static int probe_wait(size_t index)
-{
-    if (probe_signal) fail("fixture interrupted");
 #ifdef _WIN32
+static int probe_wait_child(intptr_t child)
+{
     DWORD result;
-    while ((result = WaitForSingleObject((HANDLE)probe_children[index], 100)) == WAIT_TIMEOUT)
+    while ((result = WaitForSingleObject((HANDLE)child, 100)) == WAIT_TIMEOUT)
         if (probe_signal) fail("fixture interrupted");
     if (result != WAIT_OBJECT_0) fail("Make probe wait failed");
     int status = 0;
-    if (_cwait(&status, probe_children[index], 0) == -1) fail("Make probe reap failed");
-    probe_children[index] = 0;
+    if (_cwait(&status, child, 0) == -1) fail("Make probe reap failed");
     return status;
+}
 #else
+static int probe_wait_child(pid_t child)
+{
     int status;
     for (;;) {
         if (probe_signal) fail("fixture interrupted");
-        pid_t result = waitpid(probe_children[index], &status, WNOHANG);
-        if (result == probe_children[index]) {
-            probe_children[index] = 0;
-            if (probe_signal) fail("fixture interrupted");
-            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-        }
+        pid_t result = waitpid(child, &status, WNOHANG);
+        if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         if (result < 0 && errno != EINTR) fail("Make probe reap failed");
         /* A signal immediately before this sleep delays cancellation by at
          * most one slice; it cannot race into a blocking child wait. */
-        const struct timespec slice = {0, 100000000};
+        const struct timespec slice = {0, 10000000};
         if (nanosleep(&slice, NULL) != 0 && errno != EINTR)
             fail("Make probe wait sleep failed");
     }
+}
 #endif
+
+static int probe_wait(size_t index)
+{
+    if (probe_signal) fail("fixture interrupted");
+    if (probe_children[index]) {
+        probe_status[index] = probe_wait_child(probe_children[index]);
+        probe_children[index] = 0;
+        if (probe_signal) fail("fixture interrupted");
+    }
+    return probe_status[index];
 }
 #endif
