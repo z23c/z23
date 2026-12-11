@@ -127,15 +127,22 @@ static enum media_hw_status probe_host(void *self, struct media_hw_capability_ro
     return media_hw_collect(collect, self, rows, capacity, result);
 }
 
+#ifndef _WIN32
 static void destroy_host(void **self)
 {
     if (self)
         *self = NULL;
 }
+#endif
 
 struct media_hw_port media_hw_default(void)
 {
+#ifdef _WIN32
+    return (struct media_hw_port){.self = media_hw_windows_retain(), .probe = probe_host,
+        .destroy = media_hw_windows_destroy};
+#else
     return (struct media_hw_port){.probe = probe_host, .destroy = destroy_host};
+#endif
 }
 
 #define MEDIA_HW_NAME(value, ...) \

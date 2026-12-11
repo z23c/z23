@@ -23,6 +23,11 @@ void media_hw_record(struct media_hw_probe *probe, enum media_backend backend,
 
 void media_hw_linux(void *self, struct media_hw_probe *probe);
 void media_hw_macos(void *self, struct media_hw_probe *probe);
+void *media_hw_windows_retain(void);
+void media_hw_windows_destroy(void **self);
+#ifdef ZCL_TESTING
+void media_hw_windows_lifecycle_counts(uint64_t *starts, uint64_t *shutdowns);
+#endif
 void media_hw_windows(void *self, struct media_hw_probe *probe);
 void media_hw_android(void *self, struct media_hw_probe *probe);
 

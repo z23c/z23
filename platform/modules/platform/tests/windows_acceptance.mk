@@ -62,6 +62,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	hotswap_elf_probe_refusal \
 	logical_cpu \
 	log_level \
+	media_hw \
 	mesh_distcc_toolchain \
 	mesh_status_compute \
 	mesh_terminal_hub_key \
@@ -858,6 +859,13 @@ ZCL_WINDOWS_ACCEPTANCE_hotswap_elf_probe_refusal_SOURCES := \
 	tests/harness/src/hotswap_elf_probe_refusal_acceptance.c \
 	engine/modules/hotswap/src/hotswap_elf_probe.c \
 	engine/modules/hotswap/src/hotswap_elf_probe_windows.c
+ZCL_WINDOWS_ACCEPTANCE_media_hw_SOURCES := \
+	platform/modules/platform/tests/media_hw_windows_acceptance.c \
+	platform/adapters/outbound/media/src/media_hw.c \
+	platform/adapters/outbound/media/src/media_hw_windows.c
+ZCL_WINDOWS_ACCEPTANCE_media_hw_FLAGS := -Iplatform/adapters/outbound/media/include -Iplatform/adapters/outbound/media/src -DZCL_TESTING
+ZCL_WINDOWS_ACCEPTANCE_media_hw_LIBS := -lole32
+
 ZCL_WINDOWS_ACCEPTANCE_logical_cpu_SOURCES := \
 	platform/modules/platform/tests/logical_cpu_windows_acceptance.c \
 	platform/modules/platform/src/logical_cpu.c \
