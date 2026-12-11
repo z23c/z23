@@ -3,8 +3,11 @@
  * Purpose: Bounded direct route acquisition and established mesh session selection. */
 
 #include "config/boot_mesh_route.h"
+#include "boot_mesh_invite_private.h"
 #include "boot_mesh_status_internal.h"
 
+#include "adapters/outbound/network/network_change.h"
+#include "base/safe_alloc.h"
 #include "config/boot_internal.h"
 #include "config/boot_zcode_dht_reachability.h"
 #include "config/db_service.h"
@@ -23,6 +26,7 @@
 #include "util/sync.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ROUTE_BACKOFF_BASE_MS UINT64_C(1000)
@@ -71,6 +75,13 @@ struct mesh_session_route {
 static struct mesh_session_route g_session_routes[MESH_SESSION_ROUTE_MAX];
 static _Atomic uint64_t g_session_capture_order;
 static uint64_t g_session_reset_order;
+
+struct mesh_network_watch {
+    struct network_change_port port;
+    struct mesh_network_watch *next;
+};
+static struct mesh_network_watch *g_network_change;
+static struct mesh_network_watch *g_network_retired;
 
 static void route_lock(void)
 {
@@ -468,13 +479,108 @@ static uint64_t mesh_session_next_order(void)
     return atomic_fetch_add_explicit(&g_session_capture_order, 1, memory_order_relaxed) + 1;
 }
 
+static void mesh_session_routes_reset_locked(void)
+{
+    g_session_reset_order = mesh_session_next_order();
+    memset(g_session_routes, 0, sizeof(g_session_routes));
+}
+
 void boot_mesh_session_routes_reset(void)
 {
     route_lock();
-    g_session_reset_order = mesh_session_next_order();
-    memset(g_session_routes, 0, sizeof(g_session_routes));
+    mesh_session_routes_reset_locked();
     zcl_mutex_unlock(&g_route_lock);
 }
+
+void boot_mesh_route_on_network_change(uint64_t generation, uint32_t events, void *ctx)
+{
+    (void)ctx;
+    const uint32_t refresh = ZCL_NET_CHANGE_INTERFACE | ZCL_NET_CHANGE_ROUTE |
+                             ZCL_NET_CHANGE_ADDRESS | ZCL_NET_CHANGE_POWER_RESUME;
+    if (generation == 0 || !(events & refresh))
+        return;
+
+    route_lock();
+    for (size_t i = 0; i < BOOT_MESH_ROUTE_MAX; i++) {
+        struct mesh_route_slot *slot = &g_routes[i];
+        /* Identity and downgrade refusals still bind across a network change. */
+        if (!slot->terminal || slot->terminal_result == BOOT_MESH_ROUTE_EXHAUSTED)
+            memset(slot, 0, sizeof(*slot));
+    }
+    mesh_session_routes_reset_locked();
+    zcl_mutex_unlock(&g_route_lock);
+    boot_mesh_redial_wake();
+}
+
+static bool mesh_network_close(struct mesh_network_watch *watch)
+{
+    struct network_change_error error;
+    if (watch->port.close(&watch->port.self, &error)) {
+        free(watch);
+        return true;
+    }
+    LOG_WARN("net.mesh_route", "%s failed (%lu)", error.operation, error.native_code);
+    return false;
+}
+
+static void mesh_network_retire(struct mesh_network_watch *watch)
+{
+    watch->next = g_network_retired;
+    g_network_retired = watch;
+}
+
+static void mesh_network_retry_cleanup(void)
+{
+    struct mesh_network_watch **link = &g_network_retired;
+    while (*link) {
+        struct mesh_network_watch *watch = *link;
+        struct mesh_network_watch *next = watch->next;
+        if (mesh_network_close(watch))
+            *link = next;
+        else
+            link = &watch->next;
+    }
+}
+
+void boot_mesh_route_network_stop(void)
+{
+    mesh_network_retry_cleanup();
+    struct mesh_network_watch *watch = g_network_change;
+    g_network_change = NULL;
+    if (watch && !mesh_network_close(watch))
+        mesh_network_retire(watch);
+}
+
+void boot_mesh_route_network_start(void)
+{
+    if (g_network_change)
+        return;
+    mesh_network_retry_cleanup();
+    struct network_change_port port = network_change_default();
+    if (!port.open)
+        return;
+    struct mesh_network_watch *watch = zcl_calloc(1, sizeof(*watch), "mesh network watch");
+    if (!watch)
+        return;
+    watch->port = port;
+    struct network_change_error error;
+    if (port.open(&watch->port.self, boot_mesh_route_on_network_change, NULL, &error)) {
+        g_network_change = watch;
+        return;
+    }
+    LOG_WARN("net.mesh_route", "%s failed (%lu)", error.operation, error.native_code);
+    if (watch->port.self)
+        mesh_network_retire(watch);
+    else
+        free(watch);
+}
+
+#ifdef ZCL_NETWORK_CHANGE_ACCEPTANCE
+void *boot_mesh_route_network_acceptance_watch(void)
+{
+    return g_network_change ? g_network_change->port.self : NULL;
+}
+#endif
 
 #ifdef ZCL_TESTING
 static _Thread_local uint64_t g_session_test_mono_ms;

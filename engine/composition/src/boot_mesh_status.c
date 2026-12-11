@@ -1236,10 +1236,15 @@ void boot_mesh_status_wire(struct boot_svc_ctx *svc)
     zcl_mutex_unlock(&g_mesh_lock);
     boot_mesh_status_refresh_start(svc);
     boot_mesh_redial_start(svc);
+    if (svc)
+        boot_mesh_route_network_start();
+    else
+        boot_mesh_route_network_stop();
 }
 
 void boot_mesh_status_shutdown(void)
 {
+    boot_mesh_route_network_stop();
     boot_mesh_redial_shutdown();
     boot_mesh_status_refresh_shutdown();
     mesh_status_compute_set_workspace_path(NULL);

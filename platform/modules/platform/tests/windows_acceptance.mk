@@ -74,6 +74,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	nat_gateway \
 	native_optimal \
 	package_checkout \
+	network_change \
 	package_lifecycle_store_refusal \
 	package_prepare \
 	path_replace \
@@ -909,6 +910,17 @@ ZCL_WINDOWS_ACCEPTANCE_nat_gateway_FLAGS := \
 ZCL_WINDOWS_ACCEPTANCE_nat_gateway_LIBS := \
 	-Wl,--gc-sections -ladvapi32 -lws2_32 -liphlpapi \
 	$(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+
+ZCL_WINDOWS_ACCEPTANCE_network_change_SOURCES := \
+	platform/modules/platform/tests/network_change_windows_acceptance.c \
+	platform/adapters/outbound/network/src/network_change_win.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c \
+	engine/composition/src/boot_mesh_route.c
+ZCL_WINDOWS_ACCEPTANCE_network_change_FLAGS := \
+	-DNTDDI_VERSION=0x0A000000 -DZCL_NETWORK_CHANGE_ACCEPTANCE -DZCL_TESTING \
+	-flto -ffunction-sections -fdata-sections
+ZCL_WINDOWS_ACCEPTANCE_network_change_LIBS := -Wl,--gc-sections -liphlpapi -lpowrprof
 
 # Shipped Noise_XXhfs over a real WinSock loopback pair, plus the production
 # block, datadir, RPC-cookie, and RPC-client opens on short, long, and

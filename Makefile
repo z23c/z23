@@ -203,7 +203,7 @@ ZCL_LTO_FLAG = $(if $(ZCL_CROSS_TRIPLE),-flto=thin,-flto=auto)
 # fails by name, which is the outcome to want.
 ZCL_PLATFORM_NODE_LIBS = \
 	$(if $(ZCL_CROSS_TRIPLE),,-l:libregex.a -l:libtre.a -l:libintl.a -l:libiconv.a) \
-	-lws2_32 -liphlpapi -lbcrypt -lshlwapi \
+	-lws2_32 -liphlpapi -lpowrprof -lbcrypt -lshlwapi \
 	-luserenv -lcrypt32 -lshell32 -lole32 -luuid -lpsapi -lgdi32
 # LevelDB remains a static C++ archive behind its C API in development and
 # test builds.  Select the matching runtime archive explicitly: a plain

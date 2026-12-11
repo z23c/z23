@@ -1617,6 +1617,7 @@ ZCL_CAPABILITY_SYMBOL("vm_deallocate", CAP_HARMLESS, "")
  * These are the WinSock and IP Helper spellings of the already-classified
  * POSIX socket boundary. MinGW's __imp_ pointer decoration is normalized by
  * check-capability-closure; this table records the API once. */
+ZCL_CAPABILITY_SYMBOL("CancelMibChangeNotify2", CAP_NETWORK, "Cancels an IP Helper network state subscription.")
 ZCL_CAPABILITY_SYMBOL("closesocket", CAP_NETWORK, "WinSock close family.")
 ZCL_CAPABILITY_SYMBOL("FreeAddrInfoW", CAP_NETWORK, "WinSock resolver family.")
 ZCL_CAPABILITY_SYMBOL("GetAddrInfoW", CAP_NETWORK, "WinSock resolver family.")
@@ -1626,6 +1627,9 @@ ZCL_CAPABILITY_SYMBOL("htonl", CAP_NETWORK, "Socket byte-order family.")
 ZCL_CAPABILITY_SYMBOL("htons", CAP_NETWORK, "Socket byte-order family.")
 ZCL_CAPABILITY_SYMBOL("ioctlsocket", CAP_NETWORK,
     "The request code is not visible in the object symbol.")
+ZCL_CAPABILITY_SYMBOL("NotifyIpInterfaceChange", CAP_NETWORK, "Observes changes to local IP interfaces.")
+ZCL_CAPABILITY_SYMBOL("NotifyRouteChange2", CAP_NETWORK, "Observes changes to the local routing table.")
+ZCL_CAPABILITY_SYMBOL("NotifyUnicastIpAddressChange", CAP_NETWORK, "Observes changes to local unicast IP addresses.")
 ZCL_CAPABILITY_SYMBOL("ntohl", CAP_NETWORK, "Socket byte-order family.")
 ZCL_CAPABILITY_SYMBOL("ntohs", CAP_NETWORK, "Socket byte-order family.")
 ZCL_CAPABILITY_SYMBOL("select", CAP_NETWORK,
@@ -1936,6 +1940,8 @@ ZCL_CAPABILITY_SYMBOL("GetKeyboardLayout", CAP_HARMLESS, "Local input state.")
 ZCL_CAPABILITY_SYMBOL("GetKeyboardState", CAP_HARMLESS, "Local input state.")
 ZCL_CAPABILITY_SYMBOL("GetKeyState", CAP_HARMLESS, "Local input state.")
 ZCL_CAPABILITY_SYMBOL("GetLastError", CAP_HARMLESS, "Per-thread error slot.")
+ZCL_CAPABILITY_SYMBOL("PowerRegisterSuspendResumeNotification", CAP_HARMLESS, "Registers a local observer of system power transitions.")
+ZCL_CAPABILITY_SYMBOL("PowerUnregisterSuspendResumeNotification", CAP_HARMLESS, "Removes a local power transition observer.")
 ZCL_CAPABILITY_SYMBOL("GetLayeredWindowAttributes", CAP_HARMLESS, "Local window state.")
 ZCL_CAPABILITY_SYMBOL("GetLogicalProcessorInformationEx", CAP_HARMLESS,
     "Static host inventory.")

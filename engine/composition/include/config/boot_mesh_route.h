@@ -52,6 +52,13 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
     struct noise_transport_snapshot *session_out);
 
 void boot_mesh_route_reset(void);
+void boot_mesh_route_network_start(void);
+void boot_mesh_route_network_stop(void);
+#ifdef ZCL_NETWORK_CHANGE_ACCEPTANCE
+void *boot_mesh_route_network_acceptance_watch(void);
+#endif
+/* Network-change port subscriber. May be called off the mesh service thread. */
+void boot_mesh_route_on_network_change(uint64_t generation, uint32_t events, void *ctx);
 
 /* Inspect the route for a new STATUS_READ stream using a copy of the
  * tracker. On success, session_out describes the selected Noise session. */

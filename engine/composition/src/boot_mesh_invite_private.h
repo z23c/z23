@@ -24,6 +24,7 @@ struct boot_mesh_redial_status {
 
 struct boot_mesh_redial_status boot_mesh_redial_snapshot(void);
 void boot_mesh_redial_start(struct boot_svc_ctx *svc);
+void boot_mesh_redial_wake(void);
 void boot_mesh_redial_shutdown(void);
 bool boot_mesh_join_in_progress(void);
 

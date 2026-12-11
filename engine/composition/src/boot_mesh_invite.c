@@ -12,6 +12,7 @@
 #include "config/mesh_vpn.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
+#include "net/connman.h"
 #include "net/net.h"
 #include "net/netbase.h"
 #include "net/onion_stream.h"
@@ -35,6 +36,7 @@
 #define JOIN_REPLY_WAIT_MS INT64_C(4000)
 #define JOIN_ONION_DIAL_MS 20000
 #define JOIN_DIRECT_DIAL_MS 3000
+#define REDIAL_CONNECT_WAIT_MS 50
 #define REDIAL_INTERVAL_MS 1000
 #define REDIAL_BACKOFF_MAX_MS 60000
 #define REDIAL_SLOTS 32u
@@ -364,27 +366,57 @@ void boot_mesh_invite_frame(struct msg_processor *mp, struct p2p_node *peer,
         exchange_receive(peer, &session, wire);
 }
 
+static atomic_bool redial_stop;
+static _Atomic uint64_t redial_generation;
+
 static bool join_dial_cancelled(void *ctx)
 {
-    atomic_bool *stop = ctx;
-    return stop && atomic_load_explicit(stop, memory_order_acquire);
+    const uint64_t *generation = ctx;
+    return generation && (atomic_load_explicit(&redial_stop, memory_order_acquire) ||
+           *generation != atomic_load_explicit(&redial_generation, memory_order_acquire));
+}
+
+/* Compose the shared nonblocking connector with the redial generation fence. */
+static bool redial_connect_direct(const struct net_service *target,
+                                  zcl_socket_t *sock, uint64_t *generation)
+{
+    enum zcl_connect_start started = connect_socket_start(target, sock);
+    if (started != ZCL_CONNECT_START_IN_PROGRESS)
+        return started == ZCL_CONNECT_START_CONNECTED;
+    const int64_t deadline = platform_time_monotonic_ms() + JOIN_DIRECT_DIAL_MS;
+    platform_socket_pollfd wait = {.fd = *sock, .events = PLATFORM_SOCKET_POLL_WRITE};
+    while (!join_dial_cancelled(generation)) {
+        int64_t remaining = deadline - platform_time_monotonic_ms();
+        if (remaining <= 0)
+            break;
+        int timeout = remaining < REDIAL_CONNECT_WAIT_MS ? (int)remaining : REDIAL_CONNECT_WAIT_MS;
+        int ready = platform_socket_poll(&wait, 1, timeout);
+        if (ready == 0)
+            continue;
+        if (ready > 0 && connect_socket_check(*sock))
+            return true;
+        break;
+    }
+    close_socket(sock);
+    return false;
 }
 
 static struct p2p_node *join_dial(struct net_manager *nm,
                                   const struct net_address *target,
-                                  int onion_timeout_ms, atomic_bool *stop, bool *created)
+                                  int onion_timeout_ms, uint64_t *generation, bool *created)
 {
     struct net_address endpoint = *target;
-    if (!netbase_clearnet_dial_allowed(&endpoint.svc))
+    if (join_dial_cancelled(generation) || !netbase_clearnet_dial_allowed(&endpoint.svc))
         return NULL;
     zcl_socket_t sock = ZCL_INVALID_SOCKET;
     bool connected = net_addr_is_tor(&endpoint.svc.addr)
         ? onion_stream_connect_cancelable(&endpoint.svc, &sock, onion_timeout_ms,
-                                          join_dial_cancelled, stop)
-        : connect_socket_directly(&endpoint.svc, &sock, JOIN_DIRECT_DIAL_MS);
+                                          join_dial_cancelled, generation)
+        : generation ? redial_connect_direct(&endpoint.svc, &sock, generation)
+                     : connect_socket_directly(&endpoint.svc, &sock, JOIN_DIRECT_DIAL_MS);
     if (!connected)
         return NULL;
-    if (join_dial_cancelled(stop)) {
+    if (join_dial_cancelled(generation)) {
         close_socket(&sock);
         return NULL;
     }
@@ -394,11 +426,11 @@ static struct p2p_node *join_dial(struct net_manager *nm,
 
 static bool join_session(struct p2p_node *peer,
                          struct noise_transport_snapshot *session,
-                         const atomic_bool *stop)
+                         uint64_t *generation)
 {
     int64_t deadline = platform_time_monotonic_ms() + JOIN_NOISE_WAIT_MS;
     while (!peer->disconnect && platform_time_monotonic_ms() < deadline) {
-        if (stop && atomic_load_explicit(stop, memory_order_acquire))
+        if (join_dial_cancelled(generation))
             return false;
         if (atomic_load_explicit(&peer->state, memory_order_acquire) >=
             PEER_HANDSHAKE_COMPLETE)
@@ -519,7 +551,8 @@ struct redial_slot {
 };
 
 static struct redial_slot redial_slots[REDIAL_SLOTS];
-static atomic_bool redial_stop;
+static pthread_mutex_t redial_wake_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t redial_wake_cond = PTHREAD_COND_INITIALIZER;
 static atomic_bool redial_running;
 static atomic_int_fast64_t redial_attempts;
 static atomic_int_fast64_t redial_connected;
@@ -561,8 +594,27 @@ static bool redial_have_capacity(struct net_manager *nm)
     return capacity;
 }
 
+void boot_mesh_redial_wake(void)
+{
+    pthread_mutex_lock(&redial_wake_lock);
+    atomic_fetch_add_explicit(&redial_generation, 1, memory_order_release);
+    pthread_cond_signal(&redial_wake_cond);
+    pthread_mutex_unlock(&redial_wake_lock);
+}
+
+static void redial_wait(uint64_t generation)
+{
+    struct timespec deadline;
+    (void)platform_time_realtime_timespec(&deadline);
+    deadline.tv_sec += REDIAL_INTERVAL_MS / 1000;
+    pthread_mutex_lock(&redial_wake_lock);
+    if (!join_dial_cancelled(&generation))
+        (void)pthread_cond_timedwait(&redial_wake_cond, &redial_wake_lock, &deadline);
+    pthread_mutex_unlock(&redial_wake_lock);
+}
+
 static const char *redial_connect(struct net_manager *nm, struct node_db *ndb,
-                                  const struct db_mesh_pairing *row)
+                                  const struct db_mesh_pairing *row, uint64_t generation)
 {
     struct net_address target = {0};
     char canonical[ENDPOINT_SIZE];
@@ -570,11 +622,11 @@ static const char *redial_connect(struct net_manager *nm, struct node_db *ndb,
         return "invalid_endpoint";
     bool created = false;
     struct p2p_node *peer = join_dial(nm, &target, ONION_STREAM_CONNECT_TIMEOUT_MS,
-                                      &redial_stop, &created);
+                                      &generation, &created);
     if (!peer)
         return "unreachable";
     struct noise_transport_snapshot session;
-    bool pinned = join_session(peer, &session, &redial_stop) &&
+    bool pinned = join_session(peer, &session, &generation) &&
                   memcmp(session.remote_static, row->peer_noise_pubkey, 32) == 0;
     struct db_mesh_pairing current;
     bool active = pinned && db_mesh_pairing_find(ndb, row->pairing_id, &current) &&
@@ -589,23 +641,38 @@ static const char *redial_connect(struct net_manager *nm, struct node_db *ndb,
     return active ? NULL : "pairing_inactive";
 }
 
-static void redial_pairing(struct net_manager *nm, struct node_db *ndb,
-                           const struct db_mesh_pairing *row)
+static void redial_disconnect_stale(struct net_manager *nm, struct p2p_node *peer)
 {
+    if (p2p_node_request_disconnect(peer, P2P_DISCONNECT_APPLICATION,
+            P2P_DISCONNECT_SOURCE_APPLICATION, peer->endpoint_generation))
+        connman_wake_socket_handler(nm->owner);
+}
+
+static void redial_pairing(struct net_manager *nm, struct node_db *ndb,
+                           const struct db_mesh_pairing *row, uint64_t generation,
+                           bool refreshing)
+{
+    if (join_dial_cancelled(&generation))
+        return;
     struct redial_slot *slot = redial_slot_for(row->pairing_id);
     if (slot->retry_at > platform_time_monotonic_ms())
         return;
     struct noise_transport_snapshot session;
     struct p2p_node *live = boot_mesh_find_session_peer(nm, row->peer_noise_pubkey, &session);
     if (live) {
+        if (refreshing)
+            redial_disconnect_stale(nm, live);
         join_release(nm, live);
         slot->delay_ms = 0;
-        return;
+        if (!refreshing)
+            return;
     }
     if (!redial_have_capacity(nm))
         return;
     atomic_fetch_add(&redial_attempts, 1);
-    const char *failure = redial_connect(nm, ndb, row);
+    const char *failure = redial_connect(nm, ndb, row, generation);
+    if (join_dial_cancelled(&generation))
+        return;
     if (!failure) {
         slot->delay_ms = 0;
         slot->retry_at = 0;
@@ -625,19 +692,30 @@ static void *redial_main(void *arg)
 {
     struct boot_svc_ctx *svc = arg;
     char cursor[MESH_PAIRING_ID_HEX + 1] = {0};
+    uint64_t seen_generation = 0;
+    bool refreshing = false;
     atomic_store(&redial_running, true);
     while (!atomic_load_explicit(&redial_stop, memory_order_acquire)) {
+        uint64_t generation = atomic_load_explicit(&redial_generation, memory_order_acquire);
+        if (generation != seen_generation) {
+            seen_generation = generation;
+            memset(redial_slots, 0, sizeof(redial_slots));
+            cursor[0] = '\0';
+            refreshing = true;
+        }
         struct net_manager *nm = boot_running(svc) ? invite_manager(svc) : NULL;
         struct node_db *ndb = nm ? boot_node_db(svc) : NULL;
         struct db_mesh_pairing row;
         int64_t now = (int64_t)platform_time_wall_time_t();
         if (db_mesh_pairing_next_endpoint(ndb, cursor, now, &row)) {
             memcpy(cursor, row.pairing_id, sizeof(cursor));
-            redial_pairing(nm, ndb, &row);
+            redial_pairing(nm, ndb, &row, generation, refreshing);
         } else {
             cursor[0] = '\0';
+            refreshing = false;
         }
-        platform_sleep_ms(REDIAL_INTERVAL_MS);
+        if (!refreshing)
+            redial_wait(generation);
     }
     atomic_store(&redial_running, false);
     return NULL;
@@ -651,6 +729,7 @@ void boot_mesh_redial_start(struct boot_svc_ctx *svc)
     atomic_store(&redial_attempts, 0);
     atomic_store(&redial_connected, 0);
     atomic_store(&redial_failures, 0);
+    atomic_store_explicit(&redial_generation, 0, memory_order_release);
     atomic_store_explicit(&redial_stop, false, memory_order_release);
     if (!boot_start_thread_service(&redial_thread, &redial_started, redial_main, svc))
         LOG_ERROR("net.mesh_redial", "Could not start pairing redial worker");
@@ -661,6 +740,7 @@ void boot_mesh_redial_shutdown(void)
     if (!redial_started)
         return;
     atomic_store_explicit(&redial_stop, true, memory_order_release);
+    boot_mesh_redial_wake();
     (void)boot_join_thread_bounded(redial_thread, "mesh redial", 8);
     redial_started = false;
 }
