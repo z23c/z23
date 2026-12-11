@@ -605,7 +605,7 @@ ZCL_GIT_HOOK_GOALS := git-hook git-hook-selftest install-hooks
 # Keep configured values (including deferred variable references) conservative:
 # the packer links zlib. Mixed node goals still require normal bootstrap.
 ZCL_GUEST_STUB_GOALS := $(if $(strip $(value Z23_GUEST_KERNEL)),,build/gen/guest_kernel_data.c)
-ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe,$(MAKECMDGOALS))),,1),))
+ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe net_perf_lab,$(MAKECMDGOALS))),,1),))
 ifneq ($(ZCL_STANDALONE_CLEAN),1)
 ifneq ($(ZCL_WORKTREE_PRIME_ONLY),1)
 ifneq ($(ZCL_PORTABLE_FRONTDOOR_ONLY),1)
@@ -2123,7 +2123,7 @@ TOR_MISSING_ARCHIVES := $(filter-out $(wildcard $(TOR_ARCHIVE_PATHS)),$(TOR_ARCH
 ZCL_TOR_SKIP_GOALS := clean distclean clean-% help tor-full tor-ready c3-mutex-probe c3-speed-bench c3-tip-seam build/bin/c3-mutex-probe.so \
 	vendor vendor-force vendor-ready vendor-provenance worktree-prime \
 	worktree-prime-selftest $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) setup \
-	check-% lint lint-% %-selftest docs docs-% $(ZCL_WINDOWS_LAUNCHER_GOALS) game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe \
+	check-% lint lint-% %-selftest docs docs-% $(ZCL_WINDOWS_LAUNCHER_GOALS) game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe net_perf_lab \
 	$(ZCL_SUB_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GENERATED_HEADER_GOALS) $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY),$(MAKECMDGOALS))
 ZCL_TOR_LINK_REQUESTED := $(if $(strip $(MAKECMDGOALS)),\
 	$(strip $(filter-out $(ZCL_TOR_SKIP_GOALS),$(MAKECMDGOALS))),default-goal)
@@ -4217,6 +4217,8 @@ TEST_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(filter-out $(SKYCOMBAT_ABSENT_TEST_SRCS),$(wildcard tests/harness/src/*.c)))
 TEST_SRCS += contexts/commons/packages/zmap/src/zmap.c
 TEST_SRCS += $(GUI_TEST_SRCS) $(Z23WALLET_TEST_SRCS)
+NET_PERF_LAB_LIB_SRCS = tools/net_perf_lab_crypto.c tools/net_perf_lab_sched.c tools/net_perf_lab_bdp.c
+TEST_SRCS += $(NET_PERF_LAB_LIB_SRCS)
 # test_skycombat_macho_loader.c already includes the actual zsha256 source.
 TEST_DEV_EXECUTOR_SRCS = tools/contrib_inbox_process.c tools/dev/devloop_cycle.c tools/dev/dev_failure_store.c \
 	tools/dev/component_receiver.c \
@@ -13205,6 +13207,30 @@ bench-simd: $(BIN_DIR)/simd_bench
 	    $(if $(CHACHA_ONLY),--chacha-only) \
 	    $(if $(ALLOW_PROMOTED_AUTO),--allow-promoted-auto) \
 	    $(if $(REQUIRE_CHACHA_WINS),--require-chacha-wins)
+
+# Standalone network measurements and deterministic transport models.
+NET_PERF_LAB_BIN = $(BIN_DIR)/net_perf_lab$(ZCL_HOST_EXEEXT)
+NET_PERF_LAB_SRCS = tools/net_perf_lab.c $(NET_PERF_LAB_LIB_SRCS) \
+	core/modules/crypto/src/chacha20poly1305.c core/modules/crypto/src/simd_dispatch.c \
+	core/modules/noise/src/session_transport.c engine/services/src/mesh_buffer_budget.c \
+	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
+	platform/modules/base/src/result.c platform/modules/base/src/safe_alloc.c \
+	platform/modules/platform/src/clock.c platform/modules/support/src/log_throttle.c
+NET_PERF_LAB_INCLUDES = -Icore/modules/crypto/include -Icore/modules/noise/include \
+	-Iengine/services/include -Iplatform/modules/base/include -Iplatform/modules/util/include \
+	-Iplatform/modules/platform/include -Iplatform/modules/support/include
+
+.PHONY: net_perf_lab
+net_perf_lab: $(NET_PERF_LAB_BIN)
+$(NET_PERF_LAB_BIN): $(NET_PERF_LAB_SRCS) tools/net_perf_lab.h \
+		core/modules/crypto/include/crypto/chacha20poly1305.h \
+		core/modules/noise/include/noise/session_transport.h \
+		engine/services/include/services/mesh_buffer_budget.h
+	@mkdir -p $(dir $@)
+	$(CC) $(REPRO_CFLAGS) -std=c23 -O3 $(ZCL_ARCH_CFLAGS) -Wall -Wextra -Werror -pedantic \
+	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) $(NET_PERF_LAB_INCLUDES) \
+	    $(ZCL_WINDOWS_CLANG_LINKER) -o $@ $(NET_PERF_LAB_SRCS) \
+	    $(if $(ZCL_HOST_WINDOWS),-static -lwinpthread,-pthread)
 
 # Block-body deserialization microbenchmark (tools/serial_bench.c). Drives the
 # SAME real chain bytes through the parser once per allocation variant —

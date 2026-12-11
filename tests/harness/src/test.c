@@ -1520,6 +1520,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_mesh_pairing_controller(); }
     { extern int test_mesh_status_proto(void);
       *failures += test_mesh_status_proto(); }
+    { extern int test_net_perf_lab(void);
+      *failures += test_net_perf_lab(); }
     { extern int test_mesh_status_compute(void);
       *failures += test_mesh_status_compute(); }
     { extern int test_state_offer(void);
