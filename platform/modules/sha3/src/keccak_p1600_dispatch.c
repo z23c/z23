@@ -29,7 +29,7 @@ static unsigned probe_cpu(void)
 
 unsigned keccak_p1600_cpu_features(void)
 {
-    enum { probing = 1u << 30, ready = 1u << 31 };
+    static const unsigned probing = 1u << 30, ready = 1u << 31;
     static atomic_uint cached;
     unsigned value = atomic_load_explicit(&cached, memory_order_acquire);
     if (!(value & ready)) {
