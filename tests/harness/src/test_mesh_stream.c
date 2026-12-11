@@ -17,6 +17,7 @@
 
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
+#include "../../../engine/composition/src/mesh_stream_internal.h"
 #include "../../../engine/composition/src/boot_mesh_status_internal.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
@@ -34,7 +35,9 @@
 #include "net/v2_identity.h"
 #include "platform/clock.h"
 #include "platform/private_directory.h"
+#include "services/mesh_buffer_budget.h"
 #include "services/p2p_node_noise.h"
+#include "util/supervisor.h"
 #include "vcs/zcode_dht_service.h"
 
 #include <stdio.h>
@@ -58,6 +61,400 @@ static size_t g_data_frames;
 static size_t g_data_bytes;
 enum mesh_stream_refusal g_last_close;
 static uint8_t g_big[STREAM_TEST_WINDOW];
+
+/* A WINDOW arrives at the start of each possible bulk callback in turn.
+ * Measure completed bulk callbacks until dispatch. Each represents 250 us
+ * of virtual service time. No scheduler sleeps or wall-clock thresholds. */
+enum { QOS_BULK = 8, QOS_SAMPLES = 128, QOS_BYTES = 1024 };
+
+struct stream_qos {
+    const struct stream_test_link *link;
+    unsigned pass, turns, arrival, samples;
+    unsigned delay[QOS_BULK + 1];
+    unsigned bytes[QOS_BULK];
+    bool waiting, failed, revoke, released;
+    unsigned interactive_ticks, pair_mask, first_id;
+    bool dual, pin_refill;
+    struct mesh_stream *interactive;
+    const struct mesh_stream_service *service;
+    struct mesh_buffer_budget *budget;
+    struct mesh_buffer_lease lease;
+};
+
+static void stream_qos_interactive(struct mesh_stream *st, int64_t now, void *ctx)
+{
+    (void)now;
+    struct stream_qos *q = ctx;
+    q->interactive_ticks++;
+    if (st->id >= 50) /* idle interactive peers filling the tick budget */
+        return;
+    if (st->id == 2u * QOS_BULK)
+        q->interactive = st;
+    if (!st->send_credit)
+        return;
+    if (st->send_credit != 1 || !mesh_stream_send(st, g_big, 1) || st->send_credit)
+        q->failed = true;
+    if (q->pin_refill) {
+        mesh_stream_io_pin(st);
+        q->pin_refill = false;
+    }
+    if (!q->waiting)
+        return;
+    if (q->dual) {
+        unsigned bit = st->id == 2u * QOS_BULK ? 1u : 2u;
+        if (q->turns != q->arrival + 1u)
+            q->failed = true;
+        if (!q->pair_mask)
+            q->first_id = (unsigned)st->id;
+        q->pair_mask |= bit;
+        if (q->pair_mask != 3u)
+            return;
+    }
+    unsigned delay = q->turns - q->arrival;
+    if (delay > QOS_BULK)
+        q->failed = true;
+    else
+        q->delay[delay]++;
+    q->samples++;
+    q->waiting = false;
+}
+
+static void stream_qos_close(struct mesh_stream *st, enum mesh_stream_refusal reason,
+                             const uint8_t *payload, size_t len, void *ctx)
+{
+    (void)payload;
+    (void)len;
+    struct stream_qos *q = ctx;
+    if (q->revoke && st == q->interactive) {
+        if (!q->waiting || q->turns != q->arrival + 1u || !st->ended ||
+            st->send_credit || st->recv_credit || st->send_schedule ||
+            reason != MESH_STREAM_REFUSED_PEER_UNPAIRED ||
+            st->end_reason != reason || q->released)
+            q->failed = true;
+        q->released = mesh_buffer_budget_release_all(q->budget, &q->lease).ok;
+    }
+}
+
+/* Recheck the service grant while the WINDOW refill is pending. */
+static void stream_qos_revoke(struct stream_qos *q, int64_t now)
+{
+    mesh_stream_io_relock();
+    struct mesh_stream *st = q->interactive;
+    struct db_mesh_pairing row;
+    struct node_db *db = app_runtime_node_db();
+    if (!st || st->send_credit != 1 ||
+        !mesh_stream_peer_pairing_allows(q->service, now, st->peer_static) ||
+        !db_mesh_pairing_find_live_noise(db, st->peer_static, now, &row) ||
+        !db_mesh_pairing_revoke(db, row.pairing_id, now) ||
+        mesh_stream_peer_pairing_allows(q->service, now, st->peer_static)) {
+        q->failed = true;
+        mesh_stream_io_unlock();
+        return;
+    }
+    mesh_stream_io_unlock();
+}
+
+static void stream_qos_bulk(struct mesh_stream *st, int64_t now, void *ctx)
+{
+    struct stream_qos *q = ctx;
+    unsigned i = (unsigned)(st->id / 2u);
+    if (i >= QOS_BULK) {
+        q->failed = true;
+        return;
+    }
+    if (q->pass < QOS_SAMPLES && i == q->pass % QOS_BULK) {
+        uint8_t window[32];
+        size_t len = stream_test_window_frame(2u * QOS_BULK, 1, window, sizeof(window));
+        if (q->waiting)
+            q->failed = true;
+        q->arrival = q->turns;
+        q->waiting = true;
+        mesh_stream_io_pin(st);
+        mesh_stream_io_unlock();
+        if (!len || !mesh_stream_frame(q->link->mp, q->link->node, window, len, NULL))
+            q->failed = true;
+        if (q->dual) {
+            len = stream_test_window_frame(2u * QOS_BULK + 2u, 1, window, sizeof(window));
+            if (!len || !mesh_stream_frame(q->link->mp, q->link->node, window, len, NULL))
+                q->failed = true;
+        }
+        if (q->revoke)
+            stream_qos_revoke(q, now);
+        mesh_stream_io_relock();
+        mesh_stream_io_unpin(st);
+    }
+    if (!mesh_stream_send(st, g_big, QOS_BYTES))
+        q->failed = true;
+    q->turns++;
+    q->bytes[i] += QOS_BYTES;
+    if (st->send_credit != MESH_STREAM_INITIAL_WINDOW - q->bytes[i] ||
+        st->recv_credit != MESH_STREAM_INITIAL_WINDOW)
+        q->failed = true;
+}
+
+/* Refill the same two slots in fixed order. First choice must rotate. */
+static bool stream_qos_pair(struct stream_qos *q, const struct noise_transport_snapshot *snap,
+                            const char *name)
+{
+    if (!mesh_stream_test_inject(name, snap->remote_static, snap->transcript_hash,
+            snap->connection_generation, true, 2u * QOS_BULK + 2u, 1, NULL))
+        return false;
+    q->dual = true;
+    for (q->pass = 0; q->pass < QOS_BULK; q->pass++) {
+        unsigned previous = q->first_id;
+        q->pair_mask = 0;
+        if (mesh_stream_test_pump_tick() || q->failed || q->waiting ||
+            q->pair_mask != 3u || q->first_id == previous ||
+            q->turns != (QOS_SAMPLES + 2u + q->pass) * QOS_BULK)
+            return false;
+        mesh_loop_discard(q->link->node, q->link->queue, q->link->peer_transport);
+    }
+    q->dual = false;
+    return true;
+}
+
+static int stream_test_outside_pump(const struct stream_test_link *link)
+{
+    int failures = 0;
+    struct boot_svc_ctx *svc = mesh_stream_test_context();
+    struct stream_qos q = {.link = link};
+    const struct mesh_stream_service interactive = {
+        .name = "qos_interactive", .priority = MESH_STREAM_PRIO_INTERACTIVE,
+        .on_tick = stream_qos_interactive, .ctx = &q,
+    };
+    TEST("mesh stream: unarmed interactive WINDOW wakes the idle pump immediately") {
+        mesh_stream_test_reset();
+        mesh_stream_test_bind(NULL);
+        mesh_stream_wire(svc);
+        struct noise_transport_snapshot snap;
+        ASSERT(p2p_node_noise_snapshot(link->node, &snap));
+        ASSERT(mesh_stream_service_register(&interactive));
+        ASSERT(mesh_stream_test_inject(interactive.name, snap.remote_static,
+            snap.transcript_hash, snap.connection_generation, true, 2u * QOS_BULK, 1u, NULL));
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT(q.interactive && !q.failed);
+        ASSERT(!q.interactive->send_credit && !q.interactive->credit_wake_min);
+        /* Run only requested ticks, without a periodic supervisor sweep. */
+        supervisor_run_due_ticks_for_testing();
+        ASSERT_EQ(q.interactive_ticks, 1u);
+        uint8_t window[32];
+        size_t len = stream_test_window_frame(2u * QOS_BULK, 1, window, sizeof(window));
+        ASSERT(len && mesh_stream_frame(link->mp, link->node, window, len, NULL));
+        ASSERT_EQ(q.interactive->send_credit, 1u);
+        ASSERT_EQ(mesh_stream_test_credit_wakes(), UINT64_C(0));
+        supervisor_run_due_ticks_for_testing();
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        ASSERT(!q.failed && !q.interactive->send_credit);
+        supervisor_run_due_ticks_for_testing();
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        mesh_stream_io_relock();
+        mesh_stream_io_pin(q.interactive);
+        mesh_stream_io_unlock();
+        bool received = mesh_stream_frame(link->mp, link->node, window, len, NULL);
+        supervisor_run_due_ticks_for_testing();
+        bool more = mesh_stream_test_pump_tick();
+        mesh_stream_io_relock();
+        mesh_stream_io_unpin(q.interactive);
+        mesh_stream_io_unlock();
+        ASSERT(received && !more && q.interactive_ticks == 2u && q.interactive->send_credit == 1u);
+        supervisor_run_due_ticks_for_testing();
+        ASSERT(q.interactive_ticks == 3u && !q.failed && !q.interactive->send_credit);
+        supervisor_run_due_ticks_for_testing();
+        ASSERT_EQ(q.interactive_ticks, 3u);
+        PASS();
+    }
+_test_next:
+    mesh_stream_shutdown();
+    mesh_stream_service_unregister(interactive.name);
+    mesh_stream_test_bind(svc);
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
+static int stream_test_during_pump(const struct stream_test_link *link, bool pinned)
+{
+    int failures = 0;
+    struct boot_svc_ctx *svc = mesh_stream_test_context();
+    struct stream_qos q = {.link = link, .pin_refill = pinned};
+    const struct mesh_stream_service bulk = {
+        .name = "qos_bulk", .on_tick = stream_qos_bulk, .ctx = &q,
+    };
+    const struct mesh_stream_service interactive = {
+        .name = "qos_interactive", .priority = MESH_STREAM_PRIO_INTERACTIVE,
+        .on_tick = stream_qos_interactive, .ctx = &q,
+    };
+    TEST(pinned ? "mesh stream: final unpin wakes a deferred WINDOW exactly once" :
+                  "mesh stream: WINDOW consumed during a supervisor tick leaves no extra tick") {
+        mesh_stream_test_reset();
+        mesh_stream_test_bind(NULL);
+        mesh_stream_wire(svc);
+        struct noise_transport_snapshot snap;
+        ASSERT(p2p_node_noise_snapshot(link->node, &snap));
+        ASSERT(mesh_stream_service_register(&interactive));
+        ASSERT(mesh_stream_service_register(&bulk));
+        ASSERT(mesh_stream_test_inject(interactive.name, snap.remote_static,
+            snap.transcript_hash, snap.connection_generation, true, 2u * QOS_BULK, 1u, NULL));
+        ASSERT(mesh_stream_test_inject(bulk.name, snap.remote_static,
+            snap.transcript_hash, snap.connection_generation, true, 0, MESH_STREAM_INITIAL_WINDOW, NULL));
+        /* Drain one byte, then refill it inside bulk callback zero. */
+        mesh_stream_request_tick();
+        supervisor_run_due_ticks_for_testing();
+        if (pinned) {
+            q.pass = QOS_SAMPLES; /* No new WINDOW on the resumed bulk turn. */
+            supervisor_run_due_ticks_for_testing();
+            bool deferred = q.waiting && q.turns == 1u && q.interactive_ticks == 1u;
+            mesh_stream_io_relock();
+            if (q.interactive && q.interactive->io_inflight)
+                mesh_stream_io_unpin(q.interactive);
+            mesh_stream_io_unlock();
+            ASSERT(deferred);
+            supervisor_run_due_ticks_for_testing();
+        }
+        ASSERT(!q.failed && !q.waiting && q.interactive);
+        ASSERT_EQ(q.interactive->send_credit, 0u);
+        ASSERT_EQ(q.samples, 1u);
+        ASSERT_EQ(q.turns, pinned ? 2u : 1u);
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        supervisor_run_due_ticks_for_testing();
+        ASSERT_EQ(q.turns, pinned ? 2u : 1u);
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        PASS();
+    }
+_test_next:
+    mesh_stream_shutdown();
+    mesh_stream_service_unregister(bulk.name);
+    mesh_stream_service_unregister(interactive.name);
+    mesh_stream_test_bind(svc);
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
+static int stream_test_qos(const struct stream_test_link *link)
+{
+    int failures = 0;
+    struct stream_qos q = {.link = link};
+    struct mesh_buffer_budget budget = {0};
+    const struct mesh_stream_service bulk = {
+        .name = "qos_bulk", .on_tick = stream_qos_bulk, .ctx = &q,
+    };
+    const struct mesh_stream_service interactive = {
+        .name = "qos_interactive", .priority = MESH_STREAM_PRIO_INTERACTIVE,
+        .required_pairing_capability = MESH_PAIRING_CAP_TERMINAL_EXEC,
+        .on_close = stream_qos_close,
+        .on_tick = stream_qos_interactive, .ctx = &q,
+    };
+    TEST("mesh stream: WINDOW dispatch under continuous bulk load") {
+        mesh_stream_test_reset();
+        struct noise_transport_snapshot snap;
+        ASSERT(p2p_node_noise_snapshot(link->node, &snap));
+        ASSERT(mesh_stream_service_register(&bulk));
+        ASSERT(mesh_stream_service_register(&interactive));
+        for (unsigned i = 0; i <= QOS_BULK; i++)
+            ASSERT(mesh_stream_test_inject(i == QOS_BULK ? interactive.name : bulk.name,
+                snap.remote_static, snap.transcript_hash, snap.connection_generation,
+                true, 2u * i, i == QOS_BULK ? 1u : MESH_STREAM_INITIAL_WINDOW, NULL));
+
+        unsigned received[QOS_BULK + 1] = {0};
+        for (q.pass = 0; q.pass <= QOS_SAMPLES; q.pass++) {
+            ASSERT(!mesh_stream_test_pump_tick());
+            ASSERT(!q.failed);
+            bool more;
+            do {
+                uint8_t frame[MESH_LOOP_WIRE_MAX], kind;
+                uint64_t id;
+                size_t n = mesh_loop_take(link->node, link->queue, link->peer_transport,
+                                          frame, sizeof(frame), &more);
+                if (!more)
+                    break;
+                ASSERT(mesh_stream_test_read_header(frame, n, &kind, &id));
+                ASSERT_EQ(kind, MESH_STREAM_KIND_DATA);
+                ASSERT(id <= 2u * QOS_BULK && !(id & 1u));
+                size_t header = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u + 2u;
+                ASSERT_EQ(n, header + (id == 2u * QOS_BULK ? 1u : QOS_BYTES));
+                received[id / 2u] += (unsigned)(n - header);
+            } while (more);
+            for (unsigned i = 0; i < QOS_BULK; i++)
+                ASSERT_EQ(received[i], (q.pass + 1u) * QOS_BYTES);
+        }
+        ASSERT_EQ(q.samples, QOS_SAMPLES);
+        ASSERT_EQ(received[QOS_BULK], QOS_SAMPLES + 1u);
+        fprintf(stderr, "mesh qos: bulk=%u bytes turns=%u delay histogram 0..8:",
+                received[0] * QOS_BULK, q.turns);
+        for (unsigned i = 0; i <= QOS_BULK; i++)
+            fprintf(stderr, " %u", q.delay[i]);
+        fprintf(stderr, "\n");
+        ASSERT_EQ(q.delay[1], QOS_SAMPLES);
+
+        ASSERT(stream_qos_pair(&q, &snap, interactive.name));
+        q.pass = 0;
+        q.service = &interactive;
+        q.budget = &budget;
+        struct mesh_buffer_budget_stats baseline, stats;
+        size_t granted = 0;
+        ASSERT(mesh_buffer_budget_init(&budget, NULL).ok);
+        ASSERT(mesh_buffer_budget_stats(&budget, &baseline).ok);
+        ASSERT(mesh_buffer_budget_reserve(&budget, &q.lease, 1,
+            MESH_BUFFER_CLASS_INTERACTIVE, MESH_BUFFER_TIER_PAIRED,
+            QOS_BYTES, QOS_BYTES, &granted).ok);
+        ASSERT_EQ(granted, (size_t)QOS_BYTES);
+        ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+        ASSERT_EQ(stats.active_leases, baseline.active_leases + 1u);
+        ASSERT_EQ(stats.interactive_reserved_bytes, baseline.interactive_reserved_bytes + granted);
+        q.revoke = true;
+        q.interactive_ticks = 0;
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT(q.released && !q.failed);
+        ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+        ASSERT_EQ(stats.active_leases, baseline.active_leases);
+        ASSERT_EQ(stats.interactive_reserved_bytes, baseline.interactive_reserved_bytes);
+        ASSERT_EQ(stats.bulk_reserved_bytes, baseline.bulk_reserved_bytes);
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        ASSERT(q.waiting);
+        ASSERT_EQ(mesh_stream_test_live_count(interactive.name), (size_t)1);
+        q.waiting = false;
+        q.revoke = false;
+        q.pass = QOS_SAMPLES;
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT_EQ(q.interactive_ticks, 2u);
+        ASSERT_EQ(mesh_stream_test_live_count(interactive.name), (size_t)0);
+        ASSERT(!q.failed);
+
+        /* Recreate the original id, then spend all 16 interactive turns. */
+        mesh_stream_test_reset();
+        mesh_stream_service_unregister(interactive.name);
+        struct mesh_stream_service ungated = interactive;
+        ungated.required_pairing_capability = 0;
+        ASSERT(mesh_stream_service_register(&ungated));
+        for (unsigned i = 0; i < 16; i++)
+            ASSERT(mesh_stream_test_inject(interactive.name, snap.remote_static,
+                snap.transcript_hash, snap.connection_generation, true,
+                i ? 50u + 2u * i : 2u * QOS_BULK, 1, NULL));
+        ASSERT(mesh_stream_test_inject(bulk.name, snap.remote_static,
+            snap.transcript_hash, snap.connection_generation, true, 0,
+            MESH_STREAM_INITIAL_WINDOW, NULL));
+        q = (struct stream_qos){.link = link};
+        ASSERT(mesh_stream_test_pump_tick());
+        ASSERT(q.waiting && !q.failed);
+        ASSERT_EQ(q.interactive_ticks, 16u);
+        ASSERT_EQ(q.turns, 1u);
+        q.pass = QOS_SAMPLES;
+        ASSERT(!mesh_stream_test_pump_tick());
+        ASSERT(!q.waiting);
+        ASSERT_EQ(q.delay[1], 1u);
+        ASSERT_EQ(q.samples, 1u);
+        ASSERT_EQ(q.turns, 2u);
+        ASSERT(!q.failed);
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_buffer_budget_destroy(&budget);
+    mesh_stream_service_unregister(interactive.name);
+    mesh_stream_service_unregister(bulk.name);
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
 uint8_t g_last_data[512];
 size_t g_last_data_len;
 
@@ -407,9 +804,27 @@ _test_next:
     return failures;
 }
 
-int test_mesh_stream(void)
+static int stream_test_standalone_close(void)
 {
     int failures = 0;
+    TEST("mesh stream: close and release a standalone stream without a refill slot") {
+        struct mesh_stream st = {.used = true, .service = MESH_STREAM_SERVICES_MAX - 1u};
+        mesh_stream_io_relock();
+        mesh_stream_close(&st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
+        bool closed = st.ended && st.end_reason == MESH_STREAM_CLOSED_BY_SERVICE;
+        mesh_stream_release(&st);
+        mesh_stream_io_unlock();
+        ASSERT(closed);
+        ASSERT(!st.used);
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
+int test_mesh_stream(void)
+{
+    int failures = stream_test_standalone_close();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "mesh_stream", "loopback");
     struct mesh_term_fixture f;
@@ -1049,6 +1464,10 @@ int test_mesh_stream(void)
     failures += stream_test_case_tick_idle(a);
     failures += stream_test_grant_retry(&f, a, a_queue);
     const struct stream_test_link drr_link = {&mp, a, a_queue, f.res_term};
+    failures += stream_test_outside_pump(&tier_link);
+    failures += stream_test_during_pump(&tier_link, false);
+    failures += stream_test_during_pump(&tier_link, true);
+    failures += stream_test_qos(&tier_link);
     failures += stream_drr_test(&drr_link);
     failures += stream_test_pairing_cache(&f);
     failures += stream_test_memory_data_version();
