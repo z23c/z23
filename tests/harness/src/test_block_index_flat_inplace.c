@@ -8,12 +8,15 @@
  * only the changed rows, with the full proof's verdict. */
 
 #include "test/test_core.h"
+#include "config/boot.h"
+#include "config/boot_blkidx_ladder.h"
 #include "services/block_index_loader.h"
 #include "services/block_index_integrity.h"
 #include "services/block_index_flat_anchor.h"
 #include "../../../engine/services/src/block_index_flat_internal.h"
 #include "base/serialize_le.h"
 #include "chain/checkpoints.h"
+#include "chain/chainparams.h"
 #include "storage/block_index_projection.h"
 #include "storage/event_log.h"
 #include "storage/event_log_payloads.h"
@@ -265,6 +268,61 @@ static int bfip_roundtrip_no_ext(const char *dir)
     for (size_t i = 0; i < N; i++)
         f.arena[i].ext = NULL;
     bfip_close(&f);
+    return failures;
+}
+
+static bool bfip_ladder_matches(const char *dir, struct node_db *db,
+                               struct bfip_fixture *fixture)
+{
+    struct main_state ms = {0};
+    main_state_init(&ms);
+    struct app_context app = {.datadir = dir};
+    struct boot_blkidx_load_ctx load = {
+        .ctx = &app, .st = &ms, .ndb = db, .params = chain_params_get(),
+    };
+    boot_blkidx_run_ladder(&load);
+    bool ok = load.loaded && !load.genesis_failed &&
+              ms.map_block_index.size == fixture->total &&
+              bfip_roundtrip_tuples_match(&fixture->ms, &ms, fixture->total);
+    main_state_free(&ms);
+    return ok;
+}
+
+static bool bfip_damage_flat(const char *path, bool truncate)
+{
+    FILE *flat = fopen(path, truncate ? "wb" : "r+b");
+    if (!flat) return false;
+    bool wrote = truncate
+        ? fwrite(BII_EMBEDDED_MAGIC, 1, 4, flat) == 4
+        : fseek(flat, BII_EMBEDDED_HEADER_BYTES + 8, SEEK_SET) == 0 &&
+          fputc(0xff, flat) != EOF;
+    return fclose(flat) == 0 && wrote;
+}
+
+static int bfip_boot_fallback(const char *dir)
+{
+    int failures = 0;
+    enum { N = 1024 };
+    struct bfip_fixture fixture;
+    struct node_db db = {0};
+    bool ok = bfip_open(&fixture, N) && bfip_insert_to(&fixture, N) &&
+              save_block_index_flat_identity(dir, &fixture.ms, NULL).ok;
+    BFIP_CHECK("boot ladder warms from the flat file",
+               ok && bfip_ladder_matches(dir, &db, &fixture));
+    ok = ok && node_db_open(&db, ":memory:");
+    if (ok) save_block_index_recent(&db, &fixture.ms);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/block_index.bin", dir);
+    bool damaged = ok && bfip_damage_flat(path, false);
+    BFIP_CHECK("boot ladder falls back to SQLite after checksum failure",
+               damaged && !bfip_loads(dir, N) && bfip_ladder_matches(dir, &db, &fixture));
+
+    bool truncated = ok && bfip_damage_flat(path, true);
+    BFIP_CHECK("boot ladder falls back to SQLite after truncation",
+               truncated && !bfip_loads(dir, N) && bfip_ladder_matches(dir, &db, &fixture));
+    if (db.open) node_db_close(&db);
+    bfip_close(&fixture);
     return failures;
 }
 
@@ -794,5 +852,6 @@ int test_block_index_flat_inplace(void)
     failures += bfip_anchor_invalid_candidate();
     failures += bfip_overlong_datadir(da);
     failures += bfip_rebind(de);
+    failures += bfip_boot_fallback(dd);
     return failures;
 }

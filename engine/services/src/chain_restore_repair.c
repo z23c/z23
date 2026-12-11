@@ -582,6 +582,46 @@ static bool chain_restore_backfill_entry_eligible(const struct block_index *p)
     return (p->nStatus & BLOCK_HAVE_DATA) != 0;
 }
 
+struct backfill_scan_state {
+    size_t index;
+    size_t capacity;
+    const void *buckets;
+};
+
+/* Scan buckets in the same order as block_map_next, amortizing its read lock
+ * across non-candidates. Bound each hold even across empty buckets, restart
+ * from bucket 0 if a concurrent grow/reserve rehashes the table between holds,
+ * and release the lock before any disk read or index repair. */
+static struct block_index *chain_restore_backfill_next(
+    struct block_map *map, struct backfill_scan_state *scan)
+{
+    enum { BUCKET_BATCH = 4096 };
+    while (!thread_registry_shutdown_requested()) {
+        pthread_rwlock_rdlock(&map->rwlock);
+        if (scan->capacity != map->capacity || scan->buckets != map->buckets) {
+            scan->index = 0;
+            scan->capacity = map->capacity;
+            scan->buckets = map->buckets;
+        }
+        size_t end = map->capacity;
+        if (scan->index < end && end - scan->index > BUCKET_BATCH)
+            end = scan->index + BUCKET_BATCH;
+        struct block_index *candidate = NULL;
+        while (scan->index < end) {
+            struct block_index *p = map->buckets[scan->index++].index;
+            if (chain_restore_backfill_entry_eligible(p)) {
+                candidate = p;
+                break;
+            }
+        }
+        bool exhausted = scan->index >= map->capacity;
+        pthread_rwlock_unlock(&map->rwlock);
+        if (candidate || exhausted)
+            return candidate;
+    }
+    return NULL;
+}
+
 static void chain_restore_backfill_record_read_miss(
     struct main_state *ms,
     int tip_h,
@@ -642,16 +682,11 @@ int chain_restore_backfill_nbits_from_disk(struct main_state *ms,
     int fixed = 0, read_errors = 0, invalidated_off_chain = 0;
     struct block_index **fixed_items = NULL;
     size_t fixed_count = 0, fixed_cap = 0;
-    size_t iter = 0;
+    struct backfill_scan_state scan = {0};
     struct block_index *p;
-    /* Shutdown poll per map entry: entries with nBits==0 cost a pread
-     * apiece; the atomic load is noise against that and keeps the
-     * zcl_chain_fix join from hanging on a heavily-corrupt index. */
-    while (!thread_registry_shutdown_requested() &&
-           block_map_next(&ms->map_block_index, &iter, NULL, &p)) {
-        if (!chain_restore_backfill_entry_eligible(p))
-            continue;
-
+    /* Poll between batches and before starting each candidate's disk read. */
+    while ((p = chain_restore_backfill_next(&ms->map_block_index, &scan)) &&
+           !thread_registry_shutdown_requested()) {
         struct block blk;
         if (!read_block_from_disk_index_pread(&blk, p, datadir)) {
             chain_restore_backfill_record_read_miss(

@@ -25,6 +25,8 @@
 #include "services/chain_restore_repair.h"
 #include "validation/main_state.h"
 #include "chain/chain.h"
+#include "chain/pow.h"
+#include "base/serialize_le.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "storage/disk_block_io.h"
@@ -1451,8 +1453,9 @@ static int test_backfill_nbits_recomputes_chainwork_by_height(void) {
         struct uint256 parent_key, child_key;
         uint256_set_null(&parent_key);
         uint256_set_null(&child_key);
-        parent_key.data[0] = 0xf0; /* later block-map bucket */
-        child_key.data[0] = 0x01;  /* earlier block-map bucket */
+        ASSERT(block_map_reserve(&ms.map_block_index, 8192));
+        zcl_write_u64_le(parent_key.data, 12288); /* past empty bucket batches */
+        child_key.data[0] = 0x01;
 
         struct block_index *parent = chainstate_insert_block_index(
             (struct chainstate *)&ms, &parent_key);
@@ -1479,6 +1482,23 @@ static int test_backfill_nbits_recomputes_chainwork_by_height(void) {
         child->nDataPos = pos[1].nPos;
         arith_uint256_set_zero(&child->nChainWork);
 
+        struct uint256 fork_key = {0}, placeholder_key = {0};
+        zcl_write_u64_le(fork_key.data, 4096);
+        zcl_write_u64_le(placeholder_key.data, 8191);
+        struct block_index *fork = chainstate_insert_block_index(
+            (struct chainstate *)&ms, &fork_key);
+        struct block_index *placeholder = chainstate_insert_block_index(
+            (struct chainstate *)&ms, &placeholder_key);
+        ASSERT(fork && placeholder);
+        fork->nHeight = child->nHeight;
+        fork->pprev = parent;
+        fork->nStatus = BLOCK_VALID_SCRIPTS | BLOCK_HAVE_DATA;
+        fork->nFile = 7; /* detached fork with a missing body */
+        fork->nDataPos = pos[1].nPos;
+        placeholder->nHeight = child->nHeight + 1;
+        placeholder->pprev = child;
+        ASSERT(active_chain_move_window_tip(&ms.chain_active, placeholder));
+
         size_t iter = 0;
         struct block_index *first = NULL;
         ASSERT(block_map_next(&ms.map_block_index, &iter, NULL, &first));
@@ -1488,11 +1508,17 @@ static int test_backfill_nbits_recomputes_chainwork_by_height(void) {
         ASSERT(fixed == 2);
         ASSERT(parent->nBits == 0x1e14f400);
         ASSERT(child->nBits == 0x1e14f401);
-        struct arith_uint256 zero;
-        arith_uint256_set_zero(&zero);
-        ASSERT(arith_uint256_compare(&parent->nChainWork, &zero) > 0);
-        ASSERT(arith_uint256_compare(&child->nChainWork,
-                                     &parent->nChainWork) > 0);
+        struct arith_uint256 parent_work = GetBlockProof(parent);
+        struct arith_uint256 child_proof = GetBlockProof(child);
+        struct arith_uint256 child_work;
+        arith_uint256_add(&child_work, &parent_work, &child_proof);
+        ASSERT(memcmp(&parent->nChainWork, &parent_work, sizeof(parent_work)) == 0);
+        ASSERT(memcmp(&child->nChainWork, &child_work, sizeof(child_work)) == 0);
+        ASSERT(fork->nStatus == BLOCK_VALID_SCRIPTS && fork->nBits == 0);
+        ASSERT(placeholder->nStatus == 0 && placeholder->nBits == 0);
+        ASSERT(active_chain_cached_tip(&ms.chain_active) == placeholder);
+        ASSERT(active_chain_at(&ms.chain_active, child->nHeight) == child);
+        ASSERT(chain_restore_backfill_nbits_from_disk(&ms, tmpdir) == 0);
 
         block_map_free(&ms.map_block_index);
         active_chain_free(&ms.chain_active);
