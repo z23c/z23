@@ -18,6 +18,7 @@
 #define ZCL_NET_NOISE_TRANSPORT_H
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -49,7 +50,8 @@ enum noise_hs_state {
 #define NOISE_HANDSHAKE_TIMEOUT_US (15LL * 1000000)
 
 struct noise_transport {
-    enum noise_hs_state state;
+    _Atomic enum noise_hs_state state;
+    _Atomic size_t send_payload_limit; /* reservation limit, increases after ACK */
     bool is_initiator;
     unsigned char magic[4];             /* network magic, for the DETECT classifier */
 
@@ -104,7 +106,7 @@ bool noise_transport_write(struct noise_transport *t, const uint8_t *buf, size_t
                         uint8_t **out, size_t *out_len);
 
 /* Wire-byte reservation for a bounded P2P frame queued before sealing. */
-size_t noise_transport_send_size(struct noise_transport *t, size_t plain_size);
+size_t noise_transport_send_size(const struct noise_transport *t, size_t plain_size);
 
 /* Plaintext bytes buffered until the handshake completes. */
 size_t noise_transport_pending_bytes(struct noise_transport *t);

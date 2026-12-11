@@ -209,6 +209,10 @@ struct connman_message_cycle_stats {
     uint64_t wakes;
 };
 
+#ifdef ZCL_TESTING
+struct connman_test_send_vectors;
+#endif
+
 struct connman {
     struct net_manager manager;
     const struct chain_params *params;
@@ -225,6 +229,8 @@ struct connman {
     void (*before_socket_wake_for_test)(struct connman *);
     void (*before_socket_poll_for_test)(struct connman *);
     void (*before_message_wait_for_test)(struct connman *);
+    int (*socket_send_vector_for_test)(struct connman *, zcl_socket_t,
+                                       const struct connman_test_send_vectors *);
 #endif
     struct p2p_node **deferred_free;
     size_t num_deferred_free;
@@ -354,6 +360,9 @@ bool connman_sweep_handshake_deadline(struct connman *cm, struct p2p_node *n,
  * one controlled reconnect.  Returns true only for the first upgrade request
  * (the dial target did not already carry the capability). */
 bool connman_request_noise_upgrade(struct connman *cm, struct p2p_node *node);
+bool connman_request_noise_upgrade_for_services(struct connman *cm,
+                                                struct p2p_node *node,
+                                                uint64_t services);
 
 bool connman_init(struct connman *cm, const struct chain_params *params,
                    struct node_signals *signals);
@@ -697,6 +706,10 @@ void connman_note_addnode_prehandshake_disconnect(
     struct connman *cm,
     const struct p2p_node *node,
     const char *reason);
+/* Apply the same backoff for a protocol refusal regardless of peer state. */
+void connman_note_addnode_protocol_disconnect(struct connman *cm,
+                                              const struct p2p_node *node,
+                                              const char *reason);
 
 /* True if `node` matches a configured -addnode entry. Inbound and feeler
  * nodes are never addnodes by construction. Cheap: O(MAX_ADDNODES). */

@@ -13,6 +13,7 @@
 #include "net/fast_sync.h"
 #include "net/addrman.h"
 #include "net/peer_bandwidth.h"
+#include "net/noise_transport.h"
 #include "bloom/bloom.h"
 #include "core/uint256.h"
 #include "event/event.h"
@@ -309,6 +310,7 @@ struct p2p_node {
     uint64_t next_bulk_sequence;
     size_t send_size;
     size_t send_offset;
+    uint64_t reactor_send_oldest_ns; /* detached wire/plain batch, under cs_send */
     uint64_t drain_sample_start_ns, drain_sample_bytes, drain_rate_Bps;
     size_t bulk_hi_bytes, bulk_lo_bytes;
     bool bulk_send_paused;
@@ -350,7 +352,7 @@ struct p2p_node {
      * IP; consumers may then resolve reciprocal-dial ownership exactly. */
     struct net_service advertised_service;
     bool advertised_service_valid;
-    int version;
+    _Atomic int version; /* May arrive after a legacy peer's verack. */
     char sub_ver[MAX_SUBVERSION_LENGTH];
     char clean_sub_ver[MAX_SUBVERSION_LENGTH];
     bool whitelisted;
@@ -377,7 +379,7 @@ struct p2p_node {
     node_id_t id;
 
     struct uint256 hash_continue;
-    int starting_height;
+    _Atomic int starting_height; /* May arrive after a legacy peer's verack. */
     /* The highest block height this peer has shown us: its announced start height, raised to the height of the last
      * header of every batch we accepted from it. -1 until known. Bookkeeping for getpeerinfo only; no validation,
      * acceptance or scoring reads it. Written by the message thread, read under cs_nodes by the RPC. */
@@ -610,11 +612,11 @@ struct p2p_node {
     uint32_t blk_bitmap_len;      /* bytes in bitmap */
     int32_t blk_peer_height;      /* peer's manifest end_height */
 
-    /* Noise-encrypted transport. NULL = plaintext path (every zclassicd
-     * peer, and every zcl23 peer until -noisetransport negotiates). Owned by this
-     * node; freed in p2p_node_free. Opaque here — only core/modules/net/src/noise_transport.c
-     * and the two seams (net.c write, connman.c recv) touch its fields. */
+    /* The live reactor owns transport I/O. Plaintext fallback detaches under
+     * cs_recv then cs_send. Final node destruction frees the transport. */
     struct noise_transport *transport;
+    struct noise_transport_snapshot established_noise_snap;
+    _Atomic bool noise_snap_ready;
     bool noise_large_records_advertised; /* local version queued by message handler */
     bool noise_large_records_peer;       /* peer advertised during pre-handshake version */
     /* Grant belongs to this exact authenticated Noise transport. Read the
@@ -627,6 +629,11 @@ struct p2p_node {
     int64_t paired_bw_retry_us;
     struct peer_bw_credit paired_bw_credit;
 };
+
+/* The caller holds a node reference. Managed peers publish once at Noise
+ * establishment. Detached callers that drive Noise directly use its lock. */
+bool p2p_node_noise_snapshot(const struct p2p_node *node,
+                             struct noise_transport_snapshot *out);
 
 /* Raises the peer's best shown height to height. It never falls, and a negative height (no accepted header) changes
  * nothing. */

@@ -1487,3 +1487,7 @@ later lane flips it HARD.
 - 2026-12-11T14:19:42Z — REASON: Owner-authorized Wave 6D: prioritize mesh receive lanes and batch reactor socket work for sub-millisecond interactive LAN latency under saturated bulk. Zero consensus predicate changes.
   old ROOT: 95c2d5a87a01f2f01cd020a52509b38d617ce5f506236522d84a5421599dc838
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T14:45:16Z — REASON: Owner-authorized Wave 7A: lock-free immutable post-handshake noise_transport_snapshot publication and decoupled reactor-private Noise staging outside queue locks. Zero consensus predicate changes.
+  old ROOT: d8f356cb61167c9daa2d1448fc8a651e93840df3980741e3330f70e2da5b9037
+  by: owner unseal ritual (make core-unseal)

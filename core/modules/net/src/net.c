@@ -180,7 +180,11 @@ bool send_queue_would_exceed_hard_cap(const struct p2p_node *node, size_t add)
 {
     if (!node || node->whitelisted)
         return false;              /* explicit operator trust — never capped */
-    size_t pending = node->transport ? noise_transport_pending_bytes(node->transport) : 0;
+    /* Publication follows the handshake flush and raw enqueue. Established
+     * transports never acquire pending plaintext again. */
+    size_t pending = node->transport &&
+                     !atomic_load_explicit(&node->noise_snap_ready, memory_order_acquire)
+        ? noise_transport_pending_bytes(node->transport) : 0;
     if (node->send_size == 0 && pending == 0)
         return false;              /* always room for one message */
     size_t cap = net_send_peer_bytes_hard_cap();
@@ -370,8 +374,10 @@ struct p2p_node *p2p_node_create(struct net_manager *nm, zcl_socket_t sock,
                           memory_order_relaxed);
     atomic_store_explicit(&node->last_activity_monotonic_us, connected_us,
                           memory_order_relaxed);
-    node->starting_height = -1;
+    atomic_init(&node->version, 0);
+    atomic_init(&node->starting_height, -1);
     atomic_init(&node->best_height, -1);
+    atomic_init(&node->noise_snap_ready, false);
     uint256_set_null(&node->hash_continue);
     net_service_init(&node->addr_local);
     zcl_mutex_init(&node->cs_send);
@@ -506,7 +512,7 @@ void p2p_log_peer_close(const struct p2p_node *node, const char *event,
               (unsigned long long)node->endpoint_generation);
 }
 
-static bool p2p_node_grow_recv_queue(struct p2p_node *node)
+bool p2p_node_grow_recv_queue(struct p2p_node *node)
 {
     size_t new_cap = node->recv_msg_cap ? node->recv_msg_cap * 2 : 16;
     if (new_cap > MAX_RECV_MESSAGES)
@@ -521,46 +527,6 @@ static bool p2p_node_grow_recv_queue(struct p2p_node *node)
     node->recv_msg_cap = new_cap;
     node->recv_msg_head = 0;
     return true;
-}
-
-/* Tags a framing-layer parse failure for peer scoring and prints the parse
- * dump. The caller logs the failure and refuses the frame. */
-static void p2p_recv_record_parse_fail(struct p2p_node *node,
-                                       const struct net_message *msg,
-                                       int msg_idx, unsigned int nbytes,
-                                       unsigned int orig_nbytes,
-                                       const char *data, int handled)
-{
-    /* Tag the framing offence for peer scoring. The parse functions
-     * have no net_manager back-pointer, so classification happens here
-     * from the message phase: read_header returns -1 BEFORE setting
-     * msg->in_data (bad start-magic / size > MAX_SIZE => a header-level
-     * offence, weight 50), whereas read_data returns -1 with in_data
-     * already set (payload over MAX_PROTOCOL_MESSAGE_LENGTH => a
-     * payload offence, weight 20). The connman receive caller drains +
-     * scores this exactly once.
-     *
-     * NET_FRAME_ERR_LOCAL is deliberately NOT tagged: the recv budget
-     * is shared process-wide and realloc answers to the whole machine,
-     * so those two failures say something about this box, not about
-     * this peer. Previously they were folded in here, and a node under
-     * memory pressure — or simply one with many busy connections —
-     * handed INVALID_PAYLOAD to whichever honest peers happened to be
-     * mid-message. The frame is still refused either way. */
-    if (handled != NET_FRAME_ERR_LOCAL)
-        atomic_store(&node->framing_offence,
-                     msg->in_data ? (int)PEER_OFFENCE_INVALID_PAYLOAD
-                                  : (int)PEER_OFFENCE_INVALID_HEADER);
-    printf("  PARSE FAIL at msg_idx=%d offset=%u/%u in_data=%d "
-           "hdr_pos=%u data_pos=%u nMessageSize=%u "
-           "next4: %02x%02x%02x%02x\n",
-           msg_idx, orig_nbytes - nbytes, orig_nbytes,
-           msg->in_data, msg->hdr_pos, msg->data_pos,
-           msg->hdr.nMessageSize,
-           (unsigned char)data[0],
-           nbytes>1?(unsigned char)data[1]:0,
-           nbytes>2?(unsigned char)data[2]:0,
-           nbytes>3?(unsigned char)data[3]:0);
 }
 
 bool p2p_node_receive_bytes(struct p2p_node *node, const char *data,
@@ -586,30 +552,9 @@ bool p2p_node_receive_bytes(struct p2p_node *node, const char *data,
             node->recv_msg_count++;
         }
 
-        int handled;
-        if (!msg->in_data)
-            handled = net_message_read_header(msg, data, nbytes);
-        else
-            handled = net_message_read_data(msg, data, nbytes);
-
-        if (handled < 0) {
-            p2p_recv_record_parse_fail(node, msg, msg_idx, nbytes,
-                                       orig_nbytes, data, handled);
-            LOG_FAIL("net", "message parse failed at msg_idx=%d offset=%u/%u", msg_idx, orig_nbytes - nbytes, orig_nbytes);
-        }
-
-        if (msg->in_data && msg->hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
-            /* Belt-and-suspenders post-parse oversize check: the payload
-             * exceeds the 2 MB protocol cap. Tag it as a payload offence so
-             * the connman drain scores the peer before we drop the frame. */
-            atomic_store(&node->framing_offence, (int)PEER_OFFENCE_INVALID_PAYLOAD);
-            char dcmd[COMMAND_SIZE + 1];
-            msg_header_get_command(&msg->hdr, dcmd, sizeof(dcmd));
-            printf("Dropped oversized '%s' message: %u bytes > %u\n",
-                   dcmd, msg->hdr.nMessageSize, MAX_PROTOCOL_MESSAGE_LENGTH);
-            LOG_FAIL("net", "oversized message '%s': %u bytes > %u", dcmd, msg->hdr.nMessageSize, MAX_PROTOCOL_MESSAGE_LENGTH);
-        }
-
+        int handled = p2p_recv_read_frame(node, msg, data, nbytes, orig_nbytes, msg_idx);
+        if (handled < 0)
+            return false;
         data += handled;
         nbytes -= (unsigned int)handled;
         msg_idx++;
@@ -961,6 +906,29 @@ static bool reactor_owns_send(const struct p2p_node *node)
     return node->owner && atomic_load(&node->owner->reactor_owns_send);
 }
 
+bool p2p_node_noise_snapshot(const struct p2p_node *node,
+                             struct noise_transport_snapshot *out)
+{
+    if (!out)
+        return false;
+    if (node && !atomic_load_explicit(&node->disconnect, memory_order_acquire)) {
+        if (atomic_load_explicit(&node->noise_snap_ready, memory_order_acquire)) {
+            *out = node->established_noise_snap;
+            return true;
+        }
+        if (!reactor_owns_send(node)) {
+            zcl_mutex_t *lock = (zcl_mutex_t *)&node->cs_recv;
+            zcl_mutex_lock(lock);
+            bool ready = node->transport && noise_transport_snapshot(node->transport, out);
+            zcl_mutex_unlock(lock);
+            if (ready)
+                return true;
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    return false;
+}
+
 /* With cs_send held, enqueue and wake on the transition to pending output. */
 static void p2p_node_enqueue_segment(struct p2p_node *node, struct send_segment *seg,
                                      struct send_segment **head, struct send_segment **tail,
@@ -1177,8 +1145,7 @@ bool p2p_node_end_stream_close(struct p2p_node *node, uint64_t stream_id)
 
 /* Queue raw bytes (handshake messages, or records already sealed by the Noise
  * transport) verbatim onto the node's send stream. Mirrors the tail of
- * p2p_node_end_message but performs no framing/sealing. Lock order: callers on
- * the recv path hold cs_recv first, then this acquires cs_send. */
+ * p2p_node_end_message but performs no framing/sealing. */
 static void p2p_node_queue_raw_bytes(struct p2p_node *node,
                                      const uint8_t *bytes, size_t len,
                                      uint8_t *owned)

@@ -196,6 +196,8 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
     if (!t)
         LOG_NULL("net", "noise_transport_begin: calloc failed");
     zcl_mutex_init(&t->lock);
+    atomic_init(&t->state, NOISE_DETECT);
+    atomic_init(&t->send_payload_limit, SESSION_MAX_PAYLOAD);
     t->acc = t->legacy_acc;
     t->acc_cap = sizeof(t->legacy_acc);
     t->is_initiator = is_initiator;
@@ -247,12 +249,9 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
 
 /* ── write seam ───────────────────────────────────────────────────── */
 
-size_t noise_transport_send_size(struct noise_transport *t, size_t plain_size)
+size_t noise_transport_send_size(const struct noise_transport *t, size_t plain_size)
 {
-    zcl_mutex_lock(&t->lock);
-    size_t limit = t->state == NOISE_ESTABLISHED
-                   ? t->rec.tx_max_payload : SESSION_MAX_PAYLOAD;
-    zcl_mutex_unlock(&t->lock);
+    size_t limit = atomic_load_explicit(&t->send_payload_limit, memory_order_relaxed);
     size_t records = plain_size / limit + (plain_size % limit != 0);
     return plain_size + records * SESSION_RECORD_OVERHEAD;
 }
@@ -579,6 +578,7 @@ bool noise_transport_accept_record_control(struct noise_transport *t,
             accepted = arm_record_receive_locked(t, payload);
         } else if (payload == t->record_offer) {
             t->rec.tx_max_payload = payload;
+            atomic_store_explicit(&t->send_payload_limit, payload, memory_order_relaxed);
             t->record_offer = 0;
             accepted = true;
         }
@@ -668,11 +668,16 @@ bool noise_transport_dump_peer(struct json_value *out, const struct noise_transp
         json_push_kv_str(out, "mode", "plaintext");
         return true;
     }
-    json_push_kv_str(out, "mode",
-                     t->state == NOISE_ESTABLISHED ? "noise_xx" : "handshaking");
-    json_push_kv_str(out, "state", noise_state_str(t->state));
+    zcl_mutex_t *lock = (zcl_mutex_t *)&t->lock;
+    zcl_mutex_lock(lock);
+    enum noise_hs_state state = t->state;
+    int64_t send_frames = (int64_t)t->send_frames;
+    int64_t recv_frames = (int64_t)t->recv_frames;
+    zcl_mutex_unlock(lock);
+    json_push_kv_str(out, "mode", state == NOISE_ESTABLISHED ? "noise_xx" : "handshaking");
+    json_push_kv_str(out, "state", noise_state_str(state));
     json_push_kv_bool(out, "is_initiator", t->is_initiator);
-    json_push_kv_int(out, "send_frames", (int64_t)t->send_frames);
-    json_push_kv_int(out, "recv_frames", (int64_t)t->recv_frames);
+    json_push_kv_int(out, "send_frames", send_frames);
+    json_push_kv_int(out, "recv_frames", recv_frames);
     return true;
 }

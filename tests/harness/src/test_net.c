@@ -30,6 +30,7 @@
 #include "net/download.h"
 #include "net/net_fault.h"
 #include "net/noise_transport.h"
+#include "net/msg_internal.h"
 #include "../../../core/modules/net/src/connman_internal.h"
 #include "../../../core/modules/net/src/net_internal.h"
 #include "controllers/event_healthcheck_controller.h"
@@ -8780,6 +8781,386 @@ static int test_net_noise_send_queue_refusal(bool fail_segment_alloc)
     return !ok;
 }
 
+static bool transport_snapshot_equal(const struct noise_transport_snapshot *a,
+                                      const struct noise_transport_snapshot *b)
+{
+    return a->established == b->established &&
+           a->connection_generation == b->connection_generation &&
+           a->connection_serial == b->connection_serial &&
+           memcmp(a->remote_static, b->remote_static, 32) == 0 &&
+           memcmp(a->transcript_hash, b->transcript_hash, 32) == 0;
+}
+
+static bool transport_feed_late_version(struct msg_processor *mp,
+                                         struct p2p_node *node)
+{
+    struct version_message ver;
+    version_message_init(&ver);
+    ver.protocol_version = PROTOCOL_VERSION;
+    ver.services = NODE_NETWORK | NODE_NOISE_HYBRID | NODE_NOISE_LARGE_RECORDS;
+    ver.nonce = mp->net_mgr->local_host_nonce + 1;
+    ver.start_height = 7;
+    struct byte_stream payload, input;
+    stream_init(&payload, 256);
+    bool ok = version_message_serialize(&ver, &payload);
+    stream_init_from_data(&input, payload.data, payload.size);
+    ok = ok && process_verack(mp, node) &&
+         node->state == PEER_HANDSHAKE_COMPLETE && node->version == 0 &&
+         process_version(mp, node, &input) &&
+         node->version == PROTOCOL_VERSION && node->starting_height == 7;
+    stream_free(&payload);
+    return ok;
+}
+
+static bool transport_reject_late_record_offer(struct msg_processor *mp,
+                                                struct p2p_node *node)
+{
+    uint8_t body[3] = {0};
+    zcl_write_u16_le(body + 1, SESSION_LARGE_MAX_PAYLOAD);
+    struct byte_stream input;
+    stream_init_from_data(&input, body, sizeof(body));
+    return !node->disconnect && !process_noiserec(mp, node, &input) &&
+           node->disconnect && node->disconnect_reason == P2P_DISCONNECT_PROTOCOL_VIOLATION;
+}
+
+static bool transport_late_noise_quarantine(struct connman *cm, struct p2p_node *node)
+{
+    const int64_t since = atomic_load(&node->noise_quarantine_since);
+    const int64_t deadline = since + P2P_NOISE_QUARANTINE_SECS;
+    return since > 0 && !node->disconnect && p2p_node_processing_halted(node) &&
+           !connman_sweep_handshake_deadline(cm, node, deadline, false, 0) &&
+           connman_sweep_handshake_deadline(cm, node, deadline + 1, false, 0) &&
+           node->disconnect;
+}
+
+enum late_noise_case {
+    LATE_NOISE_RECORD_OFFER,
+    LATE_NOISE_OUTBOUND_UPGRADE,
+    LATE_NOISE_OUTBOUND_BACKOFF,
+    LATE_NOISE_INBOUND_QUARANTINE,
+};
+
+static bool transport_late_noise_outbound(const struct transport_wake_fixture *fx,
+                                          bool known_noise)
+{
+    const struct p2p_node *node = fx->peer;
+    enum p2p_disconnect_source source = known_noise ? P2P_DISCONNECT_SOURCE_MESSAGE_HANDLER
+                                                   : P2P_DISCONNECT_SOURCE_DIAL_SCHEDULER;
+    return node->disconnect && node->disconnect_reason == P2P_DISCONNECT_NOISE_UPGRADE &&
+           node->disconnect_source == (int)source &&
+           (fx->cm.addnodes[0].nServices & NODE_NOISE_HYBRID) != 0 &&
+           fx->cm.addnode_protocol_failures[0] == (known_noise ? 1 : 0) &&
+           (fx->cm.addnode_backoff_sec[0] > 0) == known_noise;
+}
+
+static int test_net_noise_version_after_verack(enum late_noise_case test_case)
+{
+    const char *const descriptions[] = {
+        [LATE_NOISE_RECORD_OFFER] = "record capability",
+        [LATE_NOISE_OUTBOUND_UPGRADE] = "outbound Noise reconnect",
+        [LATE_NOISE_OUTBOUND_BACKOFF] = "outbound Noise backoff",
+        [LATE_NOISE_INBOUND_QUARANTINE] = "inbound quarantine",
+    };
+    const bool plaintext = test_case != LATE_NOISE_RECORD_OFFER;
+    const bool inbound = test_case == LATE_NOISE_INBOUND_QUARANTINE;
+    const bool known_noise = test_case == LATE_NOISE_OUTBOUND_BACKOFF;
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    bool ok = transport_fixture_connect(&fx);
+    if (ok) {
+        struct p2p_node *node = fx.peer;
+        struct msg_processor mp = {.net_mgr = &fx.cm.manager, .params = chain_params_get()};
+        fx.cm.manager.noise_enabled = true;
+        /* A verack can complete the state transition after our version was sent. */
+        node->state = PEER_VERSION_SENT;
+        node->inbound = inbound;
+        node->services = NODE_NETWORK;
+        if (!plaintext) {
+            struct noise_transport_snapshot session;
+            ok = transport_pair_handshake(&fx, &session, NULL);
+            node->noise_large_records_advertised = true;
+        } else if (!inbound) {
+            net_addr_set_ipv4(&node->addr.svc.addr, (const uint8_t[]){127, 0, 0, 1});
+            node->addr.svc.port = 8033;
+            if (known_noise)
+                node->addr.nServices = NODE_NOISE_HYBRID;
+            fx.cm.addnodes[0] = node->addr;
+            fx.cm.num_addnodes = 1;
+        }
+        ok = ok && transport_feed_late_version(&mp, node) &&
+             node->services == NODE_NETWORK && !node->noise_large_records_peer;
+        if (!plaintext)
+            ok = ok && transport_reject_late_record_offer(&mp, node);
+        else if (inbound)
+            ok = ok && transport_late_noise_quarantine(&fx.cm, node);
+        else
+            ok = ok && transport_late_noise_outbound(&fx, known_noise);
+    }
+    transport_fixture_free(&fx);
+    printf("net: version after verack preserves negotiated services and enforces %s %s\n",
+           descriptions[test_case], transport_verdict(ok));
+    return !ok;
+}
+
+static int test_net_noise_plaintext_fallback_snapshot(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    const uint8_t key[32] = {29};
+    const uint8_t *magic = fx.cm.manager.message_start;
+    struct msg_header hdr;
+    msg_header_init_full(&hdr, magic, "verack", 0);
+    struct noise_transport_snapshot snap;
+    memset(&snap, 0xa5, sizeof(snap));
+    bool ok = transport_fixture_connect(&fx);
+    if (ok) {
+        atomic_store(&fx.cm.reactor_owns_send, true);
+        fx.peer->transport = noise_transport_begin(false, key, magic, NULL, NULL);
+        ok = fx.peer->transport && !p2p_node_noise_snapshot(fx.peer, &snap) &&
+             platform_socket_send(fx.remote, &hdr, MSG_HEADER_SIZE) == MSG_HEADER_SIZE;
+    }
+    if (ok) {
+        platform_socket_pollfd ready = {
+            .fd = fx.peer->socket, .revents = PLATFORM_SOCKET_POLL_READ,
+        };
+        struct connman_reactor_node_fd peer = {
+            .fd = fx.peer->socket, .node_idx = 0, .node_id = fx.peer->id,
+        };
+        connman_reactor_dispatch_ready(&fx.cm, &ready, 1, &peer, 1, 0);
+        struct noise_transport_snapshot empty;
+        memset(&empty, 0, sizeof(empty));
+        memset(&snap, 0xa5, sizeof(snap));
+        ok = !fx.peer->transport && !fx.peer->disconnect &&
+             !atomic_load(&fx.peer->noise_snap_ready) &&
+             !p2p_node_noise_snapshot(fx.peer, &snap) &&
+             memcmp(&snap, &empty, sizeof(snap)) == 0 &&
+             p2p_node_recv_queue_count(fx.peer) == 1;
+    }
+    transport_fixture_free(&fx);
+    printf("net: plaintext fallback detaches Noise without publishing a snapshot %s\n",
+           transport_verdict(ok));
+    return !ok;
+}
+
+static bool transport_publish_session(struct transport_wake_fixture *fx,
+                                       struct noise_transport_snapshot *session)
+{
+    struct noise_transport *remote = NULL;
+    if (!transport_pair_handshake(fx, session, &remote))
+        return false;
+    struct msg_header hdr;
+    msg_header_init_full(&hdr, fx->cm.manager.message_start, "verack", 0);
+    uint8_t hash[32];
+    hash256((const uint8_t *)"", 0, hash);
+    memcpy(&hdr.nChecksum, hash, sizeof(hdr.nChecksum));
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    bool ok = noise_transport_write(remote, (const uint8_t *)&hdr, MSG_HEADER_SIZE,
+                                    &wire, &wire_len);
+    ok = ok && platform_socket_send(fx->remote, wire, wire_len) == (int64_t)wire_len;
+    free(wire);
+    noise_transport_free(remote);
+    if (!ok)
+        return false;
+    platform_socket_pollfd ready = {
+        .fd = fx->peer->socket, .revents = PLATFORM_SOCKET_POLL_READ,
+    };
+    struct connman_reactor_node_fd peer = {
+        .fd = fx->peer->socket, .node_idx = 0, .node_id = fx->peer->id,
+    };
+    connman_reactor_dispatch_ready(&fx->cm, &ready, 1, &peer, 1, 0);
+    struct noise_transport_snapshot observed = {0};
+    return atomic_load_explicit(&fx->peer->noise_snap_ready, memory_order_acquire) &&
+           p2p_node_noise_snapshot(fx->peer, &observed) &&
+           transport_snapshot_equal(&observed, session);
+}
+
+struct transport_pinned_reader {
+    pthread_mutex_t mutex;
+    pthread_cond_t condition;
+    struct p2p_node *node;
+    struct noise_transport_snapshot before;
+    bool paused, resume, ok;
+};
+
+static void *transport_pinned_reader_worker(void *arg)
+{
+    struct transport_pinned_reader *reader = arg;
+    reader->ok = p2p_node_noise_snapshot(reader->node, &reader->before);
+    pthread_mutex_lock(&reader->mutex);
+    reader->paused = true;
+    pthread_cond_signal(&reader->condition);
+    while (!reader->resume)
+        pthread_cond_wait(&reader->condition, &reader->mutex);
+    pthread_mutex_unlock(&reader->mutex);
+    struct noise_transport_snapshot disconnected;
+    memset(&disconnected, 0xa5, sizeof(disconnected));
+    struct noise_transport_snapshot zero;
+    memset(&zero, 0, sizeof(zero));
+    reader->ok = reader->ok &&
+        !p2p_node_noise_snapshot(reader->node, &disconnected) &&
+        memcmp(&disconnected, &zero, sizeof(zero)) == 0 &&
+        transport_snapshot_equal(&reader->before, &reader->node->established_noise_snap);
+    return NULL;
+}
+
+static bool transport_detach_pinned(struct transport_wake_fixture *fx)
+{
+    struct p2p_node *old = fx->peer;
+    static const uint8_t queued[] = {1, 2, 3};
+    p2p_node_queue_raw(old, queued, sizeof(queued));
+    bool ok = old->send_size == sizeof(queued) && p2p_node_recv_queue_count(old) == 1;
+    (void)p2p_node_request_disconnect(old, P2P_DISCONNECT_IO_ERROR,
+                         P2P_DISCONNECT_SOURCE_SOCKET, old->endpoint_generation);
+    connman_reactor_close_flagged_node(old);
+    uint64_t leaked = 0;
+    zcl_mutex_lock(&fx->cm.manager.cs_nodes);
+    enum connman_reactor_park parked = connman_reactor_unlink_node(&fx->cm, 0, old, &leaked);
+    connman_run_deferred_free_sweep(&fx->cm);
+    ok = ok && parked == CONNMAN_REACTOR_PARK_DONE && !leaked &&
+         old->send_size == 0 && p2p_node_recv_queue_count(old) == 0 &&
+         fx->cm.num_deferred_free == 1 && p2p_node_get_ref(old) == 1;
+    zcl_mutex_unlock(&fx->cm.manager.cs_nodes);
+    close_socket(&fx->remote);
+    return ok;
+}
+
+static bool transport_reconnect_endpoint(struct transport_wake_fixture *fx,
+                                          const struct net_address *endpoint)
+{
+    zcl_socket_t pair[2];
+    if (!platform_socket_pair(pair))
+        return false;
+    fx->remote = pair[1];
+    fx->peer = platform_socket_set_nonblocking(pair[0], true)
+        ? p2p_node_create(&fx->cm.manager, pair[0], endpoint, "transport-test", true) : NULL;
+    if (!fx->peer) {
+        close_socket(&pair[0]);
+        return false;
+    }
+    p2p_node_add_ref(fx->peer);
+    fx->cm.manager.nodes[0] = fx->peer;
+    fx->cm.manager.num_nodes = 1;
+    fx->peer->state = PEER_HANDSHAKE_COMPLETE;
+    return true;
+}
+
+static bool transport_reject_stale_work(struct transport_wake_fixture *fx,
+                                        const struct p2p_node *old)
+{
+    /* This work would drain if stale readiness were applied to the new node. */
+    if (!p2p_node_begin_message_sized(fx->peer, "verack", fx->cm.manager.message_start, 0) ||
+        !p2p_node_end_message(fx->peer))
+        return false;
+    /* Model descriptor reuse explicitly with the old identity and new fd. */
+    platform_socket_pollfd stale = {
+        .fd = fx->peer->socket,
+        .revents = PLATFORM_SOCKET_POLL_READ | PLATFORM_SOCKET_POLL_WRITE,
+    };
+    struct connman_reactor_node_fd stale_peer = {
+        .fd = fx->peer->socket, .node_idx = 0, .node_id = old->id,
+    };
+    uint64_t sent = fx->peer->send_bytes, received = fx->peer->recv_bytes;
+    size_t queued = fx->peer->send_size;
+    connman_reactor_dispatch_ready(&fx->cm, &stale, 1, &stale_peer, 1, 0);
+    bool rejected = !p2p_node_request_disconnect(fx->peer, P2P_DISCONNECT_IO_ERROR,
+                          P2P_DISCONNECT_SOURCE_SOCKET, old->endpoint_generation);
+    bool untouched = queued && fx->peer->send_size == queued &&
+                     fx->peer->send_bytes == sent && fx->peer->recv_bytes == received;
+    stale_peer.node_id = fx->peer->id;
+    stale.revents = PLATFORM_SOCKET_POLL_WRITE;
+    connman_reactor_dispatch_ready(&fx->cm, &stale, 1, &stale_peer, 1, 0);
+    return rejected && untouched && !fx->peer->disconnect &&
+           !fx->peer->send_size && fx->peer->send_bytes == sent + queued;
+}
+
+static bool transport_free_pinned_session(struct p2p_node *node,
+                                          const struct noise_transport_snapshot *session)
+{
+    zcl_mutex_lock(&node->cs_recv);
+    struct noise_transport *transport = node->transport;
+    node->transport = NULL;
+    zcl_mutex_unlock(&node->cs_recv);
+    if (!transport)
+        return false;
+    noise_transport_free(transport);
+
+    struct noise_transport_snapshot observed = {0};
+    return p2p_node_noise_snapshot(node, &observed) &&
+           transport_snapshot_equal(&observed, session);
+}
+
+static bool transport_pinned_replace(struct transport_wake_fixture *fx,
+                                      const struct p2p_node *old,
+                                      const struct noise_transport_snapshot *session)
+{
+    struct net_address endpoint = old->addr;
+    bool detached = transport_detach_pinned(fx);
+    if (!transport_reconnect_endpoint(fx, &endpoint))
+        return false;
+    struct noise_transport_snapshot replacement = {0};
+    bool published = transport_publish_session(fx, &replacement);
+    bool stale = transport_reject_stale_work(fx, old);
+    return detached && published && stale &&
+           fx->peer->endpoint_generation != old->endpoint_generation &&
+           replacement.connection_generation != session->connection_generation &&
+           replacement.connection_serial != session->connection_serial;
+}
+
+static int test_net_noise_pinned_reader_reconnect(void)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    atomic_store(&fx.cm.reactor_owns_send, true);
+    struct noise_transport_snapshot session = {0};
+    bool ok = transport_fixture_connect(&fx) && transport_publish_session(&fx, &session);
+    struct transport_pinned_reader reader = {
+        .mutex = PTHREAD_MUTEX_INITIALIZER,
+        .condition = PTHREAD_COND_INITIALIZER,
+        .node = fx.peer,
+    };
+    pthread_t thread;
+    bool started = false;
+    if (ok) {
+        p2p_node_add_ref(fx.peer);
+        started = pthread_create(&thread, NULL, transport_pinned_reader_worker, &reader) == 0;
+        if (!started) {
+            zcl_mutex_lock(&fx.cm.manager.cs_nodes);
+            p2p_node_release(fx.peer);
+            zcl_mutex_unlock(&fx.cm.manager.cs_nodes);
+        }
+        ok = started;
+    }
+    if (started) {
+        pthread_mutex_lock(&reader.mutex);
+        while (!reader.paused)
+            pthread_cond_wait(&reader.condition, &reader.mutex);
+        pthread_mutex_unlock(&reader.mutex);
+        ok = transport_free_pinned_session(reader.node, &session) && ok;
+        ok = transport_pinned_replace(&fx, reader.node, &session) && ok;
+        pthread_mutex_lock(&reader.mutex);
+        reader.resume = true;
+        pthread_cond_signal(&reader.condition);
+        pthread_mutex_unlock(&reader.mutex);
+        pthread_join(thread, NULL);
+        ok = reader.ok && ok;
+        zcl_mutex_lock(&fx.cm.manager.cs_nodes);
+        p2p_node_release(reader.node);
+        connman_run_deferred_free_sweep(&fx.cm);
+        ok = ok && fx.cm.num_deferred_free == 0;
+        zcl_mutex_unlock(&fx.cm.manager.cs_nodes);
+    }
+    pthread_cond_destroy(&reader.condition);
+    pthread_mutex_destroy(&reader.mutex);
+    transport_fixture_free(&fx);
+    printf("net: pinned published Noise reader survives detach and same-endpoint reconnect %s\n",
+           transport_verdict(ok));
+    return !ok;
+}
+
 static struct node_db *transport_pairing_db;
 
 static int64_t transport_pairing_expiry(const uint8_t remote_static[32])
@@ -8989,6 +9370,12 @@ int test_net(void)
     failures += test_connman_noise_priority(false, true);
     failures += test_connman_noise_priority(true, false);
     failures += test_connman_noise_priority(true, true);
+    failures += test_net_noise_pinned_reader_reconnect();
+    failures += test_net_noise_version_after_verack(LATE_NOISE_RECORD_OFFER);
+    failures += test_net_noise_version_after_verack(LATE_NOISE_OUTBOUND_UPGRADE);
+    failures += test_net_noise_version_after_verack(LATE_NOISE_OUTBOUND_BACKOFF);
+    failures += test_net_noise_version_after_verack(LATE_NOISE_INBOUND_QUARANTINE);
+    failures += test_net_noise_plaintext_fallback_snapshot();
     failures += test_connman_inline_public_quota();
     failures += test_connman_quota_refill();
     failures += test_connman_full_receive_queue_wake();

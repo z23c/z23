@@ -9,9 +9,7 @@
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "util/log_macros.h"
-#include "util/sync.h"
 
-#include <stdatomic.h>
 #include <string.h>
 
 /* Frame header bounds. OPEN is the widest: id, credit, name length, the
@@ -71,14 +69,9 @@ static bool stream_write_bound_frame(
     const struct noise_transport_snapshot *expected)
 {
     struct noise_transport_snapshot now;
-    zcl_mutex_lock(&node->cs_recv);
-    bool sent = node->transport && !atomic_load(&node->disconnect) &&
-                noise_transport_snapshot(node->transport, &now) &&
-                mesh_stream_same_session(&now, expected) &&
-                stream_write_frame(mp, node, header, header_len, payload,
-                                   payload_len, false);
-    zcl_mutex_unlock(&node->cs_recv);
-    return sent;
+    return p2p_node_noise_snapshot(node, &now) &&
+           mesh_stream_same_session(&now, expected) &&
+           stream_write_frame(mp, node, header, header_len, payload, payload_len, false);
 }
 
 bool mesh_stream_send_open(

@@ -945,18 +945,26 @@ void connman_note_addnode_prehandshake_disconnect(
     const struct p2p_node *node,
     const char *reason)
 {
+    if (node && node->state < PEER_HANDSHAKE_COMPLETE)
+        connman_note_addnode_protocol_disconnect(cm, node, reason);
+}
+
+void connman_note_addnode_protocol_disconnect(struct connman *cm,
+                                              const struct p2p_node *node,
+                                              const char *reason)
+{
     size_t addnode_index = SIZE_MAX;
 
-    if (!cm || !node || node->inbound ||
-        node->state >= PEER_HANDSHAKE_COMPLETE)
+    if (!cm || !node || node->inbound)
         return;
     if (!connman_find_addnode_index(cm, &node->addr, &addnode_index))
         return;
     connman_mutual_dial_learn(cm, node);
     connman_record_addnode_failure(cm, addnode_index,
                                    CONNMAN_ADDNODE_FAILURE_PROTOCOL);
-    printf("Addnode %s: protocol failure before handshake (%s, state=%s)\n",
+    printf("Addnode %s: protocol failure%s (%s, state=%s)\n",
            node->addr_name,
+           node->state < PEER_HANDSHAKE_COMPLETE ? " before handshake" : "",
            reason ? reason : "disconnect",
            peer_state_name(node->state));
 }
@@ -1555,13 +1563,11 @@ static void connman_refresh_paired_bandwidth(struct net_manager *nm,
     int64_t now = platform_time_monotonic_us();
     struct noise_transport_snapshot session;
     zcl_mutex_lock(&node->cs_recv);
-    bool refresh = node->transport &&
-        (node->paired_bw_revision != revision ||
+    bool refresh = node->paired_bw_revision != revision ||
          node->paired_bw_serial == 0 ||
-         (node->paired_bw_expires_at == 0 && now >= node->paired_bw_retry_us)) &&
-        noise_transport_snapshot(node->transport, &session);
+         (node->paired_bw_expires_at == 0 && now >= node->paired_bw_retry_us);
     zcl_mutex_unlock(&node->cs_recv);
-    if (!refresh)
+    if (!refresh || !p2p_node_noise_snapshot(node, &session))
         return;
 
     int64_t expires_at = nm->pairing_expiry(session.remote_static);

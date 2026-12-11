@@ -18,6 +18,7 @@
 #include "platform/thread_compat.h"
 #include "platform/socket_compat.h"
 #include "connman_internal.h"
+#include "net_internal.h"
 #include "net/connman.h"
 #include "net/noise_transport.h"
 #include "event/event.h"
@@ -214,8 +215,7 @@ static bool connman_reactor_noise_feed(struct p2p_node *node,
             node->endpoint_generation);
         noise_dropped = true;
     } else {
-        /* Handshake replies / flushed sealed pending go out
-         * unmodified; cs_recv held, this takes cs_send. */
+        /* Handshake replies and already-sealed pending bytes go out unchanged. */
         p2p_node_queue_owned_raw(node, wire, wire_len);
         wire = NULL;
         *plain = (const char *)*dec;
@@ -225,20 +225,27 @@ static bool connman_reactor_noise_feed(struct p2p_node *node,
          * raw bytes to replay through the parser. */
         if (node->transport->state ==
             NOISE_PLAINTEXT_FALLBACK) {
+            zcl_mutex_lock(&node->cs_recv);
             zcl_mutex_lock(&node->cs_send);
             noise_transport_free(node->transport);
             node->transport = NULL;
             zcl_mutex_unlock(&node->cs_send);
+            zcl_mutex_unlock(&node->cs_recv);
+        } else if (!atomic_load_explicit(&node->noise_snap_ready, memory_order_relaxed) &&
+                   node->transport->state == NOISE_ESTABLISHED &&
+                   noise_transport_snapshot(node->transport, &node->established_noise_snap)) {
+            /* Publish before delivering any decrypted version/verack. */
+            atomic_store_explicit(&node->noise_snap_ready, true, memory_order_release);
         }
     }
     free(wire);
     return noise_dropped;
 }
 
-/* `n` > 0 bytes arrived in `buf`; cs_recv is held by the caller. */
+/* The reactor owns decrypt and frame assembly for this peer. */
 static const char *connman_reactor_recv_bytes(struct connman *cm,
                                        struct p2p_node *node,
-                                       const char *buf, int n)
+                                       const char *buf, int n, bool *wake)
 {
     /* Noise transport seam: decrypt below the message layer. The
      * plaintext path (transport == NULL) is the UNCHANGED else
@@ -250,8 +257,8 @@ static const char *connman_reactor_recv_bytes(struct connman *cm,
     if (node->transport && connman_reactor_noise_feed(node, buf, n,
                                                       &plain, &plain_n, &dec)) {
         failure = "noise-transport";
-    } else if (plain_n && !p2p_node_receive_bytes(node, plain, plain_n,
-                                                 cm->manager.message_start)) {
+    } else if (plain_n && !p2p_node_stage_receive(node, plain, plain_n,
+                                                 cm->manager.message_start, wake)) {
         failure = "message-parse";
         (void)p2p_node_request_disconnect(
             node, P2P_DISCONNECT_MESSAGE_PARSE,
@@ -298,42 +305,31 @@ static void connman_reactor_note_failure(struct connman *cm,
     zcl_mutex_unlock(&cm->manager.cs_nodes);
 }
 
-/* The parser counts a frame as soon as it allocates a slot, so finishing
- * that frame on a later recv may leave recv_msg_count unchanged. */
-static bool connman_reactor_partial_message(const struct p2p_node *node)
-{
-    size_t count = node->recv_msg_count;
-    return count > 0 && !net_message_complete(p2p_node_recv_message_at(node, count - 1));
-}
-
-/* Under cs_recv, discard frames on disconnect or report new message work. */
-static bool connman_reactor_finish_receive(struct p2p_node *node,
-                                            size_t queued_before,
-                                            bool had_partial, bool noise_pending)
+static bool connman_reactor_receive_ready(struct p2p_node *node, bool wake,
+                                           bool noise_pending)
 {
     if (node->disconnect) {
+        zcl_mutex_lock(&node->cs_recv);
         p2p_node_clear_recv_messages(node);
+        zcl_mutex_unlock(&node->cs_recv);
         return false;
     }
-    return p2p_node_recv_queue_count(node) > queued_before ||
-           (had_partial && !connman_reactor_partial_message(node)) ||
-           (noise_pending && node->transport &&
-            node->transport->state == NOISE_ESTABLISHED);
+    return wake || (noise_pending && node->transport &&
+                    node->transport->state == NOISE_ESTABLISHED);
 }
 
 static bool connman_reactor_recv_chunk(struct connman *cm,
                                       struct p2p_node *node,
                                       zcl_socket_t target_fd)
 {
-    zcl_mutex_lock(&node->cs_recv);
-    zcl_mutex_lock(&node->cs_send);
-    if (node->disconnect || node->socket != target_fd) {
-        zcl_mutex_unlock(&node->cs_send);
-        zcl_mutex_unlock(&node->cs_recv);
+    /* The reactor owns the live descriptor through this socket turn. */
+    if (node->disconnect || node->socket != target_fd)
         return false;
-    }
+    zcl_mutex_lock(&node->cs_recv);
     struct net_pairing_state *pairing =
         connman_reactor_lock_pairing(&cm->manager, node);
+    size_t queued_before = p2p_node_recv_queue_count(node);
+    zcl_mutex_unlock(&node->cs_recv);
     int delay;
     size_t bw_avail = connman_reactor_bandwidth(node, pairing != NULL, PEER_BW_DOWN,
                                                &delay);
@@ -341,7 +337,6 @@ static bool connman_reactor_recv_chunk(struct connman *cm,
      * until the processing thread drains it. This prevents
      * disconnecting fast senders (e.g. snapshot serving over
      * localhost) just because we can't parse fast enough. */
-    size_t queued_before = p2p_node_recv_queue_count(node);
     char buf[REACTOR_IO_CHUNK];
     /* Cap recv size to bandwidth budget and remaining queue
      * space. If a fast peer is close to filling the complete
@@ -351,7 +346,6 @@ static bool connman_reactor_recv_chunk(struct connman *cm,
     size_t recv_cap = connman_recv_cap_for_queue(queued_before,
                                                  sizeof(buf));
     if (bw_avail < recv_cap) recv_cap = bw_avail;
-    bool had_partial = connman_reactor_partial_message(node);
     bool noise_pending = node->transport &&
                          node->transport->state != NOISE_ESTABLISHED;
     int n = recv_cap ? platform_socket_receive(target_fd, buf, recv_cap) : 0;
@@ -360,16 +354,12 @@ static bool connman_reactor_recv_chunk(struct connman *cm,
         connman_reactor_charge(node, pairing != NULL, PEER_BW_DOWN, (size_t)n);
     if (pairing)
         zcl_mutex_unlock(&pairing->lock);
-    zcl_mutex_unlock(&node->cs_send);
-    if (recv_cap == 0) {
-        zcl_mutex_unlock(&node->cs_recv);
+    if (recv_cap == 0)
         return false;
-    }
-    const char *failure = n > 0 ? connman_reactor_recv_bytes(cm, node, buf, n)
+    bool wake_msg = false;
+    const char *failure = n > 0 ? connman_reactor_recv_bytes(cm, node, buf, n, &wake_msg)
                                 : connman_reactor_recv_closed(node, n, err);
-    bool wake_msg = connman_reactor_finish_receive(node, queued_before,
-                                                   had_partial, noise_pending);
-    zcl_mutex_unlock(&node->cs_recv);
+    wake_msg = connman_reactor_receive_ready(node, wake_msg, noise_pending);
     connman_reactor_note_failure(cm, node, failure);
     /* The scoring path can inspect the peer table. Run it after cs_recv. */
     p2p_node_score_framing_offence(&cm->manager, node);
@@ -390,15 +380,15 @@ static void connman_reactor_recv_node(struct connman *cm,
 
 /* --- queued socket writes --- */
 
+/* Handback and inline producers own cs_send for the whole flush. */
 void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *node)
 {
     struct net_pairing_state *pairing = connman_reactor_lock_pairing(nm, node);
-
     int delay;
     size_t budget = connman_reactor_bandwidth(node, pairing != NULL, PEER_BW_UP, &delay);
-    size_t sent = node->disconnect ? 0 : socket_send_reactor_budget(node, budget);
-    /* A paired read or write can also spend the shared burst. Charge before
-     * releasing the pairing lock so the next probe sees these bytes. */
+    if (budget > REACTOR_IO_BATCH * REACTOR_IO_CHUNK)
+        budget = REACTOR_IO_BATCH * REACTOR_IO_CHUNK;
+    size_t sent = node->disconnect ? 0 : socket_send_data_budget(node, budget);
     connman_reactor_charge(node, pairing != NULL, PEER_BW_UP, sent);
     if (pairing)
         zcl_mutex_unlock(&pairing->lock);
@@ -407,12 +397,36 @@ void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *no
 static void connman_reactor_send_node(struct connman *cm, struct p2p_node *node,
                                       zcl_socket_t target_fd)
 {
-    zcl_mutex_lock(&node->cs_recv);
     zcl_mutex_lock(&node->cs_send);
-    if (node->socket == target_fd)
-        connman_flush_send_budget(&cm->manager, node);
+    if (node->disconnect || node->socket != target_fd ||
+        !p2p_node_send_pending_locked(node)) {
+        zcl_mutex_unlock(&node->cs_send);
+        return;
+    }
+    struct net_pairing_state *pairing = connman_reactor_lock_pairing(&cm->manager, node);
+    int delay;
+    size_t budget = connman_reactor_bandwidth(node, pairing != NULL, PEER_BW_UP, &delay);
+    if (budget > REACTOR_IO_BATCH * REACTOR_IO_CHUNK)
+        budget = REACTOR_IO_BATCH * REACTOR_IO_CHUNK;
+    if (!budget) {
+        if (pairing)
+            zcl_mutex_unlock(&pairing->lock);
+        zcl_mutex_unlock(&node->cs_send);
+        return;
+    }
+
+    struct reactor_send_batch batch = socket_take_send_batch(node, budget);
     zcl_mutex_unlock(&node->cs_send);
-    zcl_mutex_unlock(&node->cs_recv);
+    socket_seal_send_batch(node, &batch);
+    if (!node->disconnect)
+        socket_write_send_batch(cm, &batch, target_fd, budget);
+    /* Charge before releasing the shared burst and taking cs_send again. */
+    connman_reactor_charge(node, pairing != NULL, PEER_BW_UP, batch.written);
+    if (pairing)
+        zcl_mutex_unlock(&pairing->lock);
+    zcl_mutex_lock(&node->cs_send);
+    socket_commit_send_batch(node, &batch);
+    zcl_mutex_unlock(&node->cs_send);
 }
 
 struct reactor_ready_peer {

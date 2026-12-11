@@ -10,9 +10,17 @@
 
 bool connman_request_noise_upgrade(struct connman *cm, struct p2p_node *node)
 {
+    return node && connman_request_noise_upgrade_for_services(cm, node,
+                                                              node->services);
+}
+
+bool connman_request_noise_upgrade_for_services(struct connman *cm,
+                                                struct p2p_node *node,
+                                                uint64_t services)
+{
     if (!cm || !node || node->inbound || node->transport ||
         !cm->manager.noise_enabled ||
-        (node->services & NODE_NOISE_HYBRID) == 0)
+        (services & NODE_NOISE_HYBRID) == 0)
         return false;
 
     /* node->addr is the dial-time capability snapshot.  If it already knew
@@ -72,11 +80,11 @@ bool connman_handshake_overdue(const struct p2p_node *n, int64_t now_check)
 {
     const int64_t quarantined_since = atomic_load_explicit(
         &n->noise_quarantine_since, memory_order_acquire);
-    return n->state < PEER_HANDSHAKE_COMPLETE &&
-           ((n->time_connected > 0 && now_check - n->time_connected > 90) ||
-            noise_transport_handshake_expired(n->transport, GetTimeMicros()) ||
-            (quarantined_since > 0 &&
-             now_check - quarantined_since > P2P_NOISE_QUARANTINE_SECS));
+    return (quarantined_since > 0 &&
+            now_check - quarantined_since > P2P_NOISE_QUARANTINE_SECS) ||
+           (n->state < PEER_HANDSHAKE_COMPLETE &&
+            ((n->time_connected > 0 && now_check - n->time_connected > 90) ||
+             noise_transport_handshake_expired(n->transport, GetTimeMicros())));
 }
 
 /* A node stops processing messages once it is disconnecting or while its

@@ -33,6 +33,8 @@
 #include "net/v2_identity.h"
 #include "net/noise_transport.h"
 #include "net/msg_internal.h"
+#include "../../../core/modules/net/src/connman_internal.h"
+#include "../../../core/modules/net/src/net_internal.h"
 #include "chain/chainparams.h"
 #include "util/safe_alloc.h"
 
@@ -44,6 +46,7 @@
 #include "noise/noise_handshake.h"
 #include "crypto/chacha20poly1305.h"
 #include "crypto/simd_dispatch.h"
+#include "support/cleanse.h"
 
 /* The portable implementation is the byte oracle, including the RFC AEAD
  * padding boundaries and the final short Poly1305 fold. */
@@ -1030,12 +1033,342 @@ static bool record_version_case(int modern)
     return ok;
 }
 
+enum {
+    STAGED_RECORD_BYTES = MSG_HEADER_SIZE + 1 + SESSION_RECORD_OVERHEAD,
+    STAGED_SHORT_BYTES = SESSION_FRAME_LEN_BYTES + 1,
+};
+
+struct staged_noise_pair {
+    struct connman cm;
+    unsigned writes;
+};
+
+static const uint8_t *staged_vector_bytes(const platform_socket_send_buffer *buffer)
+{
+#ifdef _WIN32
+    return (const uint8_t *)buffer->buf;
+#else
+    return buffer->iov_base;
+#endif
+}
+
+static size_t staged_vector_length(const platform_socket_send_buffer *buffer)
+{
+#ifdef _WIN32
+    return buffer->len;
+#else
+    return buffer->iov_len;
+#endif
+}
+
+static int staged_noise_send(struct connman *cm, zcl_socket_t fd,
+                             const struct connman_test_send_vectors *vectors)
+{
+    struct staged_noise_pair *pair = (struct staged_noise_pair *)cm;
+    platform_socket_send_buffer *buffers = vectors->buffers;
+    size_t count = vectors->count;
+    switch (++pair->writes) {
+    case 1:
+        if (count && staged_vector_length(buffers) > STAGED_SHORT_BYTES)
+            return platform_socket_send(fd, staged_vector_bytes(buffers), STAGED_SHORT_BYTES);
+        return 0;
+    case 2:
+#ifdef _WIN32
+        WSASetLastError(WSAEWOULDBLOCK);
+#else
+        errno = EAGAIN;
+#endif
+        return -1;
+    case 4: {
+        uint8_t corrupted[STAGED_RECORD_BYTES];
+        if (count != 1 || staged_vector_length(buffers) != sizeof(corrupted))
+            return 0;
+        memcpy(corrupted, staged_vector_bytes(buffers), sizeof(corrupted));
+        corrupted[sizeof(corrupted) - 1] ^= 1;
+        return platform_socket_send(fd, corrupted, sizeof(corrupted));
+    }
+    default:
+        return platform_socket_send_vector(fd, buffers, count);
+    }
+}
+
+static bool staged_noise_connect(struct staged_noise_pair *pair)
+{
+    struct net_manager *nm = &pair->cm.manager;
+    struct net_address addr;
+    net_address_init(&addr);
+    zcl_socket_t sockets[2];
+    nm->nodes = zcl_calloc(2, sizeof(*nm->nodes), "staged_noise_nodes");
+    if (!nm->nodes || !platform_socket_pair(sockets))
+        return false;
+    for (size_t i = 0; i < 2; i++) {
+        struct p2p_node *node = p2p_node_create(nm, sockets[i], &addr, "staged-noise", true);
+        if (node) {
+            nm->nodes[nm->num_nodes++] = node;
+            p2p_node_add_ref(node);
+        } else {
+            close_socket(&sockets[i]);
+        }
+    }
+    nm->nodes_cap = 2;
+    if (nm->num_nodes != 2 || !platform_socket_set_nonblocking(sockets[0], true) ||
+        !platform_socket_set_nonblocking(sockets[1], true))
+        return false;
+    atomic_store(&pair->cm.reactor_owns_send, true);
+    pair->cm.socket_send_vector_for_test = staged_noise_send;
+    memcpy(nm->message_start, pair->cm.params->pchMessageStart, MESSAGE_START_SIZE);
+    return run_handshake(&nm->nodes[0]->transport, &nm->nodes[1]->transport);
+}
+
+/* Drive the real reactor turn with explicit readiness and no worker clock. */
+static void staged_noise_turn(struct staged_noise_pair *pair, size_t index, short events)
+{
+    const struct p2p_node *node = pair->cm.manager.nodes[index];
+    platform_socket_pollfd ready = {.fd = node->socket, .revents = events};
+    struct connman_reactor_node_fd peer = {
+        .fd = node->socket, .node_id = node->id, .node_idx = index,
+    };
+    connman_reactor_dispatch_ready(&pair->cm, &ready, 1, &peer, 1, 0);
+}
+
+static bool staged_noise_queue(struct staged_noise_pair *pair, uint8_t marker)
+{
+    struct p2p_node *node = pair->cm.manager.nodes[0];
+    if (!p2p_node_begin_message_sized(node, "ping", pair->cm.manager.message_start, 1))
+        return false;
+    p2p_node_write_message_data(node, &marker, 1);
+    return p2p_node_end_message(node);
+}
+
+static int staged_noise_refuse_send(struct connman *cm, zcl_socket_t fd,
+                                    const struct connman_test_send_vectors *vectors)
+{
+    (void)fd;
+    struct staged_noise_pair *pair = (struct staged_noise_pair *)cm;
+    struct p2p_node *sender = cm->manager.nodes[0];
+    if (!zcl_mutex_trylock(&sender->cs_send))
+        return 0;
+    bool reserved = !sender->send_head && !sender->prio_plain.head &&
+                    sender->send_size == 2 * STAGED_RECORD_BYTES &&
+                    vectors->count == 2;
+    zcl_mutex_unlock(&sender->cs_send);
+    if (reserved && !staged_noise_queue(pair, 3))
+        pair->writes++;
+    return 0;
+}
+
+static bool staged_noise_cap_refusal(struct staged_noise_pair *pair, size_t baseline)
+{
+    if (!staged_noise_queue(pair, 1) || !staged_noise_queue(pair, 2))
+        return false;
+    pair->cm.socket_send_vector_for_test = staged_noise_refuse_send;
+    staged_noise_turn(pair, 0, PLATFORM_SOCKET_POLL_WRITE);
+    const struct p2p_node *sender = pair->cm.manager.nodes[0];
+    return pair->writes == 1 && sender->disconnect &&
+           sender->disconnect_reason == P2P_DISCONNECT_RESOURCE_LIMIT &&
+           sender->transport->send_frames == 2 && !sender->send_bytes &&
+           !sender->send_head && !sender->send_tail && !sender->send_offset &&
+           !sender->send_size && net_send_total_bytes() == baseline;
+}
+
+static int test_staged_noise_send_cap_cleanup(void)
+{
+    struct node_signals signals = {0};
+    struct staged_noise_pair *pair = zcl_calloc(1, sizeof(*pair), "staged_noise_cap");
+    if (!pair)
+        return 1;
+    size_t baseline = net_send_total_bytes();
+    bool initialized = connman_init(&pair->cm, chain_params_get(), &signals);
+    bool ok = initialized && staged_noise_connect(pair);
+    char cap[32];
+    snprintf(cap, sizeof(cap), "%u", (unsigned)STAGED_RECORD_BYTES);
+    bool capped = ok && setenv("ZCL_MAX_SENDBUFFER_PEER_BYTES", cap, 1) == 0;
+    ok = capped && staged_noise_cap_refusal(pair, baseline);
+    if (capped)
+        unsetenv("ZCL_MAX_SENDBUFFER_PEER_BYTES");
+    if (initialized)
+        connman_free(&pair->cm);
+    free(pair);
+    printf("noise reactor: staged bytes count toward send cap and disconnect frees them %s\n",
+           ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static bool staged_noise_sealed(const struct send_segment *segment,
+                               const uint8_t expected[STAGED_RECORD_BYTES])
+{
+    return segment && segment->size == STAGED_RECORD_BYTES &&
+           memcmp(segment->data, expected, STAGED_RECORD_BYTES) == 0;
+}
+
+/* The serial record API is an oracle for the exact two sealed vectors. */
+static bool staged_noise_oracle(const struct p2p_node *sender,
+                                uint8_t expected[2][STAGED_RECORD_BYTES])
+{
+    struct session_transport oracle = sender->transport->rec;
+    const struct send_segment *plain = sender->prio_plain.head;
+    bool ok = true;
+    for (size_t i = 0; i < 2; i++, plain = plain->next) {
+        size_t length = 0;
+        if (!plain || !session_transport_encrypt(&oracle, SESSION_CH_DATA,
+                                                plain->data, plain->plain_size,
+                                                expected[i], &length) ||
+            length != sizeof(expected[i])) {
+            ok = false;
+            break;
+        }
+    }
+    session_transport_cleanse(&oracle);
+    return ok;
+}
+
+static bool staged_noise_retry(struct staged_noise_pair *pair)
+{
+    struct p2p_node *sender = pair->cm.manager.nodes[0], *receiver = pair->cm.manager.nodes[1];
+    struct noise_transport *tx = sender->transport, *rx = receiver->transport;
+    uint8_t expected[2][STAGED_RECORD_BYTES];
+    tx->rec.send_n = rx->rec.recv_n = SESSION_REKEY_FRAME_LIMIT - 1;
+    if (!staged_noise_queue(pair, 1) || !staged_noise_queue(pair, 2) ||
+        tx->send_frames || !staged_noise_oracle(sender, expected))
+        return false;
+
+    staged_noise_turn(pair, 0, PLATFORM_SOCKET_POLL_WRITE);
+    staged_noise_turn(pair, 1, PLATFORM_SOCKET_POLL_READ);
+    struct send_segment *sealed = sender->send_head;
+    return pair->writes == 1 && tx->send_frames == 2 &&
+           tx->rec.send_epoch == 1 && tx->rec.send_n == 1 &&
+           sender->send_offset == STAGED_SHORT_BYTES &&
+           staged_noise_sealed(sealed, expected[0]) &&
+           staged_noise_sealed(sealed->next, expected[1]) &&
+           rx->recv_frames == 0 && rx->rec.recv_n == SESSION_REKEY_FRAME_LIMIT - 1;
+}
+
+static bool staged_noise_fifo(struct staged_noise_pair *pair)
+{
+    struct p2p_node *sender = pair->cm.manager.nodes[0], *receiver = pair->cm.manager.nodes[1];
+    if (!staged_noise_retry(pair) || !staged_noise_queue(pair, 3))
+        return false;
+    struct send_segment *first = sender->send_head;
+    struct send_segment *second = first->next;
+    staged_noise_turn(pair, 0, PLATFORM_SOCKET_POLL_WRITE);
+    if (pair->writes != 2 || sender->send_head != first || first->next != second ||
+        sender->send_offset != STAGED_SHORT_BYTES || sender->transport->send_frames != 3)
+        return false;
+    staged_noise_turn(pair, 0, PLATFORM_SOCKET_POLL_WRITE);
+    staged_noise_turn(pair, 1, PLATFORM_SOCKET_POLL_READ);
+    return pair->writes == 3 && !sender->send_head && !sender->send_size &&
+           sender->transport->send_frames == 3 && sender->transport->rec.send_n == 2 &&
+           receiver->transport->recv_frames == 3 && receiver->transport->rec.recv_n == 2 &&
+           receiver->transport->rec.recv_epoch == 1;
+}
+
+static bool staged_noise_received_markers(struct p2p_node *node, uint8_t count)
+{
+    for (unsigned expected = 1; expected <= count; expected++) {
+        struct net_message msg;
+        if (!p2p_node_pop_complete_message(node, &msg))
+            return false;
+        bool ok = msg.data_pos == 1 && msg.recv_data[0] == expected;
+        net_message_free(&msg);
+        if (!ok)
+            return false;
+    }
+    return p2p_node_recv_queue_count(node) == 0;
+}
+
+static bool staged_noise_join_handback(struct staged_noise_pair *pair)
+{
+    if (!staged_noise_retry(pair) || !staged_noise_queue(pair, 3))
+        return false;
+    struct p2p_node *sender = pair->cm.manager.nodes[0];
+    struct p2p_node *receiver = pair->cm.manager.nodes[1];
+    connman_join(&pair->cm);
+    bool flushed = !atomic_load(&pair->cm.reactor_owns_send) && pair->writes == 1 &&
+                   !sender->send_head && !sender->prio_plain.head && !sender->send_size &&
+                   sender->transport->send_frames == 3;
+    if (!flushed || !staged_noise_queue(pair, 4))
+        return false;
+    staged_noise_turn(pair, 1, PLATFORM_SOCKET_POLL_READ);
+    return !receiver->disconnect && sender->transport->send_frames == 4 &&
+           receiver->transport->recv_frames == 4 &&
+           staged_noise_received_markers(receiver, 4);
+}
+
+static int test_staged_noise_join_handback(void)
+{
+    struct node_signals signals = {0};
+    struct staged_noise_pair *pair = zcl_calloc(1, sizeof(*pair), "staged_noise_handback");
+    if (!pair)
+        return 1;
+    bool initialized = connman_init(&pair->cm, chain_params_get(), &signals);
+    bool ok = initialized && staged_noise_connect(pair) && staged_noise_join_handback(pair);
+    if (initialized)
+        connman_free(&pair->cm);
+    free(pair);
+    printf("noise reactor: connman_join flushes staged ciphertext before inline sends %s\n",
+           ok ? "PASS" : "FAIL");
+    return !ok;
+}
+
+static bool staged_noise_bad_tag(struct staged_noise_pair *pair, bool rekey)
+{
+    struct p2p_node *sender = pair->cm.manager.nodes[0], *receiver = pair->cm.manager.nodes[1];
+    struct noise_transport *rx = receiver->transport;
+    if (rekey)
+        sender->transport->rec.send_n = rx->rec.recv_n = SESSION_REKEY_FRAME_LIMIT;
+    uint64_t nonce = rx->rec.recv_n, bytes = rx->rec.recv_bytes_epoch;
+    uint32_t epoch = rx->rec.recv_epoch;
+    uint8_t key[sizeof(rx->rec.recv_key)];
+    if (!staged_noise_queue(pair, 4))
+        return false;
+    memcpy(key, rx->rec.recv_key, sizeof(key));
+    staged_noise_turn(pair, 0, PLATFORM_SOCKET_POLL_WRITE);
+    staged_noise_turn(pair, 1, PLATFORM_SOCKET_POLL_READ);
+    bool unchanged = rx->rec.recv_n == nonce && rx->rec.recv_epoch == epoch &&
+                     rx->rec.recv_bytes_epoch == bytes &&
+                     memcmp(rx->rec.recv_key, key, sizeof(key)) == 0;
+    memory_cleanse(key, sizeof(key));
+    return unchanged && pair->writes == 4 && receiver->disconnect &&
+           receiver->disconnect_reason == P2P_DISCONNECT_TRANSPORT_ERROR &&
+           rx->state == NOISE_FAILED && rx->recv_frames == 3 &&
+           p2p_node_recv_queue_count(receiver) == 0;
+}
+
+static bool staged_noise_case(bool rekey)
+{
+    struct node_signals signals = {0};
+    struct staged_noise_pair *pair = zcl_calloc(1, sizeof(*pair), "staged_noise_pair");
+    if (!pair)
+        return false;
+    bool initialized = connman_init(&pair->cm, chain_params_get(), &signals);
+    bool ok = initialized && staged_noise_connect(pair) && staged_noise_fifo(pair) &&
+              staged_noise_received_markers(pair->cm.manager.nodes[1], 3) &&
+              staged_noise_bad_tag(pair, rekey);
+    if (initialized)
+        connman_free(&pair->cm);
+    free(pair);
+    return ok;
+}
+
+static int test_staged_noise_records(void)
+{
+    int failures = 0;
+    TEST_CASE("noise reactor: short write and EAGAIN preserve FIFO across rekey") {
+        ASSERT(staged_noise_case(false));
+        ASSERT(staged_noise_case(true));
+    } TEST_END
+    return failures;
+}
+
 int test_noise_transport_parity(void)
 {
     chain_params_select(CHAIN_MAIN);
     int failures = test_noiserec_rejection() + test_noiserec_offer_failure();
     failures += test_noiserec_bad_checksum();
     failures += test_noiserec_duplicate_version();
+    failures += test_staged_noise_records();
+    failures += test_staged_noise_send_cap_cleanup();
+    failures += test_staged_noise_join_handback();
 
     TEST_CASE("noise_transport: differential plaintext/noise + hostile-input parity") {
         ASSERT(aead_backend_parity());

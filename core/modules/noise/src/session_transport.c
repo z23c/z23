@@ -60,16 +60,6 @@ static bool rekey_direction(uint8_t key[32], uint32_t *epoch,
     return true;
 }
 
-/* Rekey the receive direction when a rekey threshold is crossed. */
-static bool recv_rekey_if_needed(struct session_transport *t)
-{
-    if (t->recv_n >= SESSION_REKEY_FRAME_LIMIT ||
-        t->recv_bytes_epoch >= SESSION_REKEY_BYTE_LIMIT)
-        return rekey_direction(t->recv_key, &t->recv_epoch, &t->recv_n,
-                               &t->recv_bytes_epoch);
-    return true;
-}
-
 void session_transport_init(struct session_transport *t,
                             const uint8_t send_key[32], const uint8_t recv_key[32])
 {
@@ -126,6 +116,38 @@ bool session_transport_encrypt(struct session_transport *t,
     return true;
 }
 
+static bool recv_authenticate(const uint8_t key[32], uint32_t epoch,
+                              uint64_t counter, const uint8_t *ciphertext,
+                              uint32_t wire_len, uint8_t *inner)
+{
+    uint8_t nonce[12]; frame_nonce(counter, nonce);
+    uint8_t aad[7];    frame_aad(epoch, wire_len, aad);
+    return chacha20poly1305_decrypt(ciphertext, wire_len, aad, sizeof(aad),
+                                   nonce, key, inner);
+}
+
+/* The first record under a new key must authenticate before the receiver
+ * commits the epoch, key, or nonce reset. */
+static bool recv_authenticate_rekeyed(struct session_transport *t,
+                                      const uint8_t *ciphertext,
+                                      uint32_t wire_len, uint8_t *inner)
+{
+    uint8_t key[32];
+    memcpy(key, t->recv_key, sizeof(key));
+    uint32_t epoch = t->recv_epoch;
+    uint64_t counter = t->recv_n, bytes = t->recv_bytes_epoch;
+    bool ok = rekey_direction(key, &epoch, &counter, &bytes) &&
+              recv_authenticate(key, epoch, counter, ciphertext, wire_len, inner);
+    if (ok) {
+        memcpy(t->recv_key, key, sizeof(key));
+        t->recv_epoch = epoch;
+        t->recv_n = counter;
+        t->recv_bytes_epoch = bytes;
+    }
+    memory_cleanse(key, sizeof(key));
+    return ok;
+}
+
 static bool session_transport_open_inner(struct session_transport *t,
                                          const uint8_t *in, size_t in_len,
                                          uint8_t *inner, size_t *inner_len_out)
@@ -143,17 +165,14 @@ static bool session_transport_open_inner(struct session_transport *t,
         inner_len - 1 > SESSION_LARGE_MAX_PAYLOAD)
         LOG_FAIL("session", "decrypt: inner length %zu out of range", inner_len);
 
-    /* Rekey the recv direction in lockstep with the sender (same thresholds). */
-    if (!recv_rekey_if_needed(t))
-        LOG_FAIL("session", "decrypt: recv rekey failed; refusing frame");
-
-    uint8_t nonce[12]; frame_nonce(t->recv_n, nonce);
-    uint8_t aad[7];    frame_aad(t->recv_epoch, wire_len, aad);
-
-    if (!chacha20poly1305_decrypt(in + SESSION_FRAME_LEN_BYTES, wire_len, aad, sizeof(aad),
-                                  nonce, t->recv_key, inner)) {
-        /* tamper OR replay/reorder (counter is bound into the nonce). Drop. */
-        LOG_FAIL("session", "decrypt: AEAD auth failed (tamper/replay/reorder) at n=%llu",
+    const uint8_t *ciphertext = in + SESSION_FRAME_LEN_BYTES;
+    bool rekey = t->recv_n >= SESSION_REKEY_FRAME_LIMIT ||
+                 t->recv_bytes_epoch >= SESSION_REKEY_BYTE_LIMIT;
+    bool ok = rekey ? recv_authenticate_rekeyed(t, ciphertext, wire_len, inner)
+                    : recv_authenticate(t->recv_key, t->recv_epoch, t->recv_n,
+                                        ciphertext, wire_len, inner);
+    if (!ok) {
+        LOG_FAIL("session", "decrypt: record authentication failed at n=%llu",
                  (unsigned long long)t->recv_n);
     }
 

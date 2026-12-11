@@ -30,15 +30,31 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
+#ifdef ZCL_TESTING
+struct connman_test_send_vectors {
+    platform_socket_send_buffer *buffers;
+    size_t count;
+};
+#endif
+
 /* Shared P2P-thread shutdown flag. Set false at connman_start(), true by
  * connman_signal_stop(); every long-running loop in both files polls it. */
 extern _Atomic bool g_stop;
 
-/* Output queue transitions, all under cs_send. Plaintext draining is for
- * handback after the reactor has stopped. */
+/* Take and commit hold cs_send. Seal and write use a reactor-owned batch. */
+struct reactor_send_batch {
+    struct send_segment *head, *tail, *plain;
+    size_t offset, released, written;
+    bool io_error;
+};
+
+struct reactor_send_batch socket_take_send_batch(struct p2p_node *node, size_t budget);
+void socket_seal_send_batch(struct p2p_node *node, struct reactor_send_batch *batch);
+void socket_write_send_batch(struct connman *owner, struct reactor_send_batch *batch,
+                              zcl_socket_t fd, size_t budget);
+void socket_commit_send_batch(struct p2p_node *node, struct reactor_send_batch *batch);
 bool send_queue_would_exceed_hard_cap(const struct p2p_node *node, size_t add);
 bool p2p_node_send_pending_locked(const struct p2p_node *node);
-size_t socket_send_reactor_budget(struct p2p_node *node, size_t budget);
 bool p2p_node_drain_plain_locked(struct p2p_node *node);
 void p2p_node_clear_send_locked(struct p2p_node *node);
 void send_segment_reduce_size(struct send_segment *seg, size_t size);

@@ -539,11 +539,18 @@ static int64_t peer_time_offset(int64_t peer_ts, int64_t now)
 /* A plaintext link to a peer that advertises NODE_NOISE_HYBRID is refused
  * while our own Noise transport is enabled: the link must be rebuilt over
  * Noise.  Links already carrying a Noise transport are not affected. */
+static bool msg_version_plaintext_services_refused(const struct net_manager *nm,
+                                                    const struct p2p_node *node,
+                                                    uint64_t services)
+{
+    return nm && node && nm->noise_enabled && !node->transport &&
+           (services & NODE_NOISE_HYBRID) != 0;
+}
+
 bool msg_version_plaintext_link_refused(const struct net_manager *nm,
                                         const struct p2p_node *node)
 {
-    return nm && node && nm->noise_enabled && !node->transport &&
-           (node->services & NODE_NOISE_HYBRID) != 0;
+    return node && msg_version_plaintext_services_refused(nm, node, node->services);
 }
 
 /* Runs after our version and verack are queued.  Requests the one-shot
@@ -553,12 +560,12 @@ bool msg_version_plaintext_link_refused(const struct net_manager *nm,
  * quarantined so the dialer can read our version and upgrade itself.  True
  * when the link was refused. */
 static bool msg_version_enforce_noise(struct msg_processor *mp,
-                                      struct p2p_node *node)
+                                      struct p2p_node *node, uint64_t services)
 {
     struct connman *cm = mp->net_mgr ? mp->net_mgr->owner : NULL;
     const bool upgrade_requested =
-        cm && connman_request_noise_upgrade(cm, node);
-    if (!msg_version_plaintext_link_refused(mp->net_mgr, node))
+        cm && connman_request_noise_upgrade_for_services(cm, node, services);
+    if (!msg_version_plaintext_services_refused(mp->net_mgr, node, services))
         return false;
     if (node->inbound) {
         /* Our version is queued and must reach the dialer: an immediate close
@@ -574,8 +581,7 @@ static bool msg_version_enforce_noise(struct msg_processor *mp,
          * this plaintext fallback must back off like any pre-handshake
          * failure instead of redialing at once. */
         if (cm && !upgrade_requested)
-            connman_note_addnode_prehandshake_disconnect(cm, node,
-                                                         "noise-required");
+            connman_note_addnode_protocol_disconnect(cm, node, "noise-required");
     }
     LOG_INFO("net", "peer %s advertises Noise; plaintext link refused",
              node->addr_name);
@@ -733,6 +739,22 @@ static void msg_version_complete_inbound(struct msg_processor *mp,
                                                     node);
 }
 
+/* The duplicate check has already ruled out a second version. A first
+ * version after verack can fill in the peer's basic metadata, but it must
+ * not change negotiated services or restart the handshake. */
+static bool msg_version_record_after_verack(struct msg_processor *mp,
+                                             struct p2p_node *node,
+                                             const struct version_message *ver)
+{
+    if (!node->disconnect) {
+        node->starting_height = ver->start_height;
+        p2p_node_note_best_height(node, ver->start_height);
+        node->version = ver->protocol_version;
+        (void)msg_version_enforce_noise(mp, node, ver->services);
+    }
+    return true;
+}
+
 bool process_version(struct msg_processor *mp, struct p2p_node *node,
                      struct byte_stream *s)
 {
@@ -786,6 +808,9 @@ bool process_version(struct msg_processor *mp, struct p2p_node *node,
         LOG_FAIL("net", "self-connection detected for %s", node->addr_name);
     }
 
+    if (node->state >= PEER_HANDSHAKE_COMPLETE)
+        return msg_version_record_after_verack(mp, node, &ver);
+
     msg_version_apply_peer_fields(node, &ver);
 
     event_emitf(EV_PEER_VERSION, (uint32_t)node->id,
@@ -800,12 +825,6 @@ bool process_version(struct msg_processor *mp, struct p2p_node *node,
                node->addr_name, learned);
     }
 
-    /* Ignore duplicate version messages from peers already past handshake */
-    if (node->state >= PEER_HANDSHAKE_COMPLETE) {
-        printf("Peer %s: ignoring duplicate version (already %s)\n",
-               node->addr_name, peer_state_name(node->state));
-        return true;
-    }
     peer_set_state_checked((uint32_t)node->id, &node->state,
                            PEER_VERSION_RECEIVED, "version msg received");
 
@@ -839,7 +858,7 @@ bool process_version(struct msg_processor *mp, struct p2p_node *node,
      * in its version message.  Remember that authenticated capability in the
      * existing dial sources and reconnect exactly once; the next connect sees
      * the bit before any bytes are sent and net.c starts Noise XX. */
-    if (msg_version_enforce_noise(mp, node))
+    if (msg_version_enforce_noise(mp, node, node->services))
         return true;
 
     node->noise_large_records_peer =

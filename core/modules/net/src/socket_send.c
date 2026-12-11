@@ -91,6 +91,7 @@ void p2p_node_clear_send_locked(struct p2p_node *node)
     node->bulk_plain.tail = NULL;
     node->send_size = 0;
     node->send_offset = 0;
+    node->reactor_send_oldest_ns = 0;
     node->bulk_send_paused = false;
 }
 
@@ -122,24 +123,34 @@ static struct send_segment *p2p_node_pop_plain_locked(struct p2p_node *node)
     return seg;
 }
 
+static bool socket_seal_plain(struct p2p_node *node, struct send_segment *seg,
+                              size_t *size)
+{
+    *size = seg->plain_size;
+    if (!node->transport)
+        return true;
+    uint8_t *wire = NULL;
+    if (!noise_transport_write(node->transport, seg->data, seg->plain_size,
+                               &wire, size)) {
+        free(wire);
+        (void)p2p_node_request_disconnect(
+            node, P2P_DISCONNECT_TRANSPORT_ERROR,
+            P2P_DISCONNECT_SOURCE_SOCKET, node->endpoint_generation);
+        LOG_FAIL("net", "Noise queued send failed for node id=%d", (int)node->id);
+    }
+    free(seg->data);
+    seg->data = wire;
+    return true;
+}
+
 static bool p2p_node_seal_plain_locked(struct p2p_node *node,
                                        struct send_segment *seg)
 {
-    uint8_t *wire = NULL;
-    size_t size = seg->plain_size;
-    if (node->transport) {
-        if (!noise_transport_write(node->transport, seg->data, seg->plain_size,
-                                   &wire, &size)) {
-            node->send_size -= seg->size;
-            send_segment_free(seg);
-            free(wire);
-            (void)p2p_node_request_disconnect(
-                node, P2P_DISCONNECT_TRANSPORT_ERROR,
-                P2P_DISCONNECT_SOURCE_SOCKET, node->endpoint_generation);
-            LOG_FAIL("net", "Noise queued send failed for node id=%d", (int)node->id);
-        }
-        free(seg->data);
-        seg->data = wire;
+    size_t size;
+    if (!socket_seal_plain(node, seg, &size)) {
+        node->send_size -= seg->size;
+        send_segment_free(seg);
+        return false;
     }
     /* Negotiation or plaintext fallback can reduce the wire reservation. */
     node->send_size -= seg->size - size;
@@ -187,7 +198,8 @@ static uint64_t send_sojourn_locked(const struct p2p_node *node, uint64_t now_ns
     const struct send_segment *heads[] = {
         node->send_head, node->prio_plain.head, node->bulk_plain.head,
     };
-    uint64_t oldest = now_ns;
+    uint64_t oldest = node->reactor_send_oldest_ns
+                    ? node->reactor_send_oldest_ns : now_ns;
     for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
         if (heads[i] && heads[i]->enqueued_ns < oldest)
             oldest = heads[i]->enqueued_ns;
@@ -272,16 +284,30 @@ static void socket_consume_sent_segments(struct p2p_node *node, size_t sent)
         node->send_tail = NULL;
 }
 
-static size_t socket_send_segment_batch(struct p2p_node *node, size_t budget,
-                                        size_t *offered)
+static int socket_send_vectors(struct connman *owner, zcl_socket_t fd,
+                               platform_socket_send_buffer *buffers, size_t count)
+{
+#ifdef ZCL_TESTING
+    if (owner && owner->socket_send_vector_for_test) {
+        const struct connman_test_send_vectors vectors = {buffers, count};
+        return owner->socket_send_vector_for_test(owner, fd, &vectors);
+    }
+#else
+    (void)owner;
+#endif
+    return platform_socket_send_vector(fd, buffers, count);
+}
+
+static int socket_send_segment_batch(struct connman *owner, zcl_socket_t fd,
+                                      const struct send_segment *head,
+                                      size_t offset, size_t budget, size_t *offered)
 {
     platform_socket_send_buffer buffers[SOCKET_SEND_IOVECS];
     size_t count = 0;
-    size_t offset = node->send_offset;
     *offered = 0;
     if (budget > SOCKET_SEND_BATCH_BYTES)
         budget = SOCKET_SEND_BATCH_BYTES;
-    for (struct send_segment *segment = node->send_head;
+    for (const struct send_segment *segment = head;
          segment && count < sizeof(buffers) / sizeof(buffers[0]) && *offered < budget;
          segment = segment->next) {
         size_t len = segment->size - offset;
@@ -292,16 +318,16 @@ static size_t socket_send_segment_batch(struct p2p_node *node, size_t budget,
         offset = 0;
     }
 
-    int sent = platform_socket_send_vector(node->socket, buffers, count);
+    int sent = socket_send_vectors(owner, fd, buffers, count);
     if (sent < 0) {
         int error = platform_socket_last_error();
         if (!platform_socket_error_would_block(error) &&
             !platform_socket_error_interrupted(error) &&
             !platform_socket_error_in_progress(error))
-            p2p_node_close_socket(node);
+            return -1;
         return 0;
     }
-    return (size_t)sent;
+    return sent;
 }
 
 size_t socket_send_data_budget(struct p2p_node *node, size_t budget)
@@ -312,12 +338,15 @@ size_t socket_send_data_budget(struct p2p_node *node, size_t budget)
     size_t written = 0;
     while (node->send_head && written < budget) {
         size_t offered;
-        size_t sent = socket_send_segment_batch(node, budget - written, &offered);
-        if (sent == 0)
+        int sent = socket_send_segment_batch(NULL, node->socket, node->send_head,
+                                              node->send_offset, budget - written, &offered);
+        if (sent < 0)
+            p2p_node_close_socket(node);
+        if (sent <= 0)
             break;
-        socket_consume_sent_segments(node, sent);
-        written += sent;
-        if (sent < offered)
+        socket_consume_sent_segments(node, (size_t)sent);
+        written += (size_t)sent;
+        if ((size_t)sent < offered)
             break;
     }
     if (written)
@@ -330,10 +359,16 @@ void socket_send_data(struct p2p_node *node)
     (void)socket_send_data_budget(node, SIZE_MAX);
 }
 
-/* Seal only what this turn can offer to the kernel. Already sealed frames
- * retain their nonce order, and each new frame uses the priority dequeue. */
-static void socket_stage_send_batch_locked(struct p2p_node *node, size_t budget)
+/* Reservations stay in send_size until the socket turn commits. */
+struct reactor_send_batch socket_take_send_batch(struct p2p_node *node,
+                                                  size_t budget)
 {
+    struct reactor_send_batch batch = {
+        .head = node->send_head, .tail = node->send_tail, .offset = node->send_offset,
+    };
+    uint64_t now_ns = platform_time_monotonic_ns();
+    p2p_node_update_bulk_congestion_locked(node, now_ns);
+    node->reactor_send_oldest_ns = now_ns - send_sojourn_locked(node, now_ns);
     size_t queued = 0, offset = node->send_offset;
     unsigned int count = 0;
     for (const struct send_segment *seg = node->send_head;
@@ -342,24 +377,85 @@ static void socket_stage_send_batch_locked(struct p2p_node *node, size_t budget)
         queued += seg->size - offset;
         offset = 0;
     }
-    for (unsigned int i = 0; i < SOCKET_SEND_BATCH_FRAMES &&
-         count < SOCKET_SEND_IOVECS && queued < budget &&
-         p2p_node_plain_pending_locked(node); i++, count++) {
-        const struct send_segment *tail = node->send_tail;
+    struct send_segment **next = &batch.plain;
+    for (unsigned int i = 0; i < SOCKET_SEND_BATCH_FRAMES && count < SOCKET_SEND_IOVECS &&
+         queued < budget && p2p_node_plain_pending_locked(node); i++, count++) {
         struct send_segment *seg = p2p_node_pop_plain_locked(node);
-        if (!p2p_node_seal_plain_locked(node, seg) || node->send_tail == tail)
-            break;
-        queued += node->send_tail->size;
+        *next = seg;
+        next = &seg->next;
+        queued += seg->size;
+    }
+    node->send_head = node->send_tail = NULL;
+    return batch;
+}
+
+void socket_seal_send_batch(struct p2p_node *node, struct reactor_send_batch *batch)
+{
+    while (batch->plain) {
+        struct send_segment *seg = batch->plain;
+        batch->plain = seg->next;
+        seg->next = NULL;
+        size_t size;
+        if (!node->disconnect && socket_seal_plain(node, seg, &size) && size) {
+            /* A noiserec ACK or plaintext fallback can reduce the reservation. */
+            batch->released += seg->size - size;
+            send_segment_reduce_size(seg, size);
+            seg->plain_size = 0;
+            if (batch->tail)
+                batch->tail->next = seg;
+            else
+                batch->head = seg;
+            batch->tail = seg;
+        } else {
+            batch->released += seg->size;
+            send_segment_free(seg);
+        }
     }
 }
 
-size_t socket_send_reactor_budget(struct p2p_node *node, size_t budget)
+void socket_write_send_batch(struct connman *owner, struct reactor_send_batch *batch,
+                              zcl_socket_t fd, size_t budget)
 {
-    if (!budget)
-        return 0;
-    /* Give other ready peers a turn even when this peer has a full burst. */
-    if (budget > SOCKET_SEND_BATCH_BYTES)
-        budget = SOCKET_SEND_BATCH_BYTES;
-    socket_stage_send_batch_locked(node, budget);
-    return node->disconnect ? 0 : socket_send_data_budget(node, budget);
+    const struct send_segment *head = batch->head;
+    size_t offset = batch->offset;
+    while (head && batch->written < budget) {
+        size_t offered;
+        int sent = socket_send_segment_batch(owner, fd, head, offset, budget - batch->written,
+                                              &offered);
+        if (sent <= 0) {
+            batch->io_error = sent < 0;
+            break;
+        }
+        batch->written += (size_t)sent;
+        if ((size_t)sent < offered)
+            break;
+        offset += (size_t)sent;
+        while (head && offset >= head->size) {
+            offset -= head->size;
+            head = head->next;
+        }
+    }
+}
+
+void socket_commit_send_batch(struct p2p_node *node,
+                               struct reactor_send_batch *batch)
+{
+    node->reactor_send_oldest_ns = 0;
+    node->send_size -= batch->released;
+    if (batch->tail) {
+        batch->tail->next = node->send_head;
+        node->send_head = batch->head;
+        if (!node->send_tail)
+            node->send_tail = batch->tail;
+    }
+    if (batch->written) {
+        socket_consume_sent_segments(node, batch->written);
+        p2p_node_note_send_drain_locked(node, batch->written);
+    }
+    if (batch->io_error)
+        (void)p2p_node_request_disconnect(
+            node, P2P_DISCONNECT_IO_ERROR, P2P_DISCONNECT_SOURCE_SOCKET,
+            node->endpoint_generation);
+    if (node->disconnect)
+        p2p_node_clear_send_locked(node);
 }

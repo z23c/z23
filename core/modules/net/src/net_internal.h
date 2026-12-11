@@ -17,6 +17,13 @@ bool nm_add_node(struct net_manager *nm, struct p2p_node *node);
 /* Transfers the first complete message into msg and wakes a blocked reader. */
 bool p2p_node_pop_complete_message(struct p2p_node *node, struct net_message *msg);
 bool p2p_node_prioritize_received(struct p2p_node *node, struct net_message *msg);
+bool p2p_node_grow_recv_queue(struct p2p_node *node);
+int p2p_recv_read_frame(struct p2p_node *node, struct net_message *msg,
+                        const char *data, unsigned int nbytes,
+                        unsigned int orig_nbytes, int msg_idx);
+bool p2p_node_stage_receive(struct p2p_node *node, const char *data,
+                            unsigned int nbytes, const unsigned char *msgstart,
+                            bool *wake);
 
 /* Refresh send queue congestion under cs_send. */
 void p2p_node_update_bulk_congestion_locked(struct p2p_node *node, uint64_t now_ns);

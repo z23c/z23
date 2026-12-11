@@ -7,6 +7,11 @@
 #include "net/p2p_message.h"
 #include "net_internal.h"
 #include "net/connman.h"
+#include "net/net_fault.h"
+#include "net/peer_lifecycle.h"
+#include "net/peer_scoring.h"
+#include "core/utiltime.h"
+#include "platform/time_compat.h"
 #include "base/serialize_le.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
@@ -119,6 +124,164 @@ bool p2p_node_prioritize_received(struct p2p_node *node, struct net_message *msg
     if (--node->recv_msg_count == 0)
         node->recv_msg_head = 0;
     return true;
+}
+
+/* Tags a framing-layer parse failure for peer scoring and prints the parse
+ * dump. The caller logs the failure and refuses the frame. */
+static void p2p_recv_record_parse_fail(struct p2p_node *node,
+                                       const struct net_message *msg,
+                                       int msg_idx, unsigned int nbytes,
+                                       unsigned int orig_nbytes,
+                                       const char *data, int handled)
+{
+    /* Tag the framing offence for peer scoring. The parse functions
+     * have no net_manager back-pointer, so classification happens here
+     * from the message phase: read_header returns -1 BEFORE setting
+     * msg->in_data (bad start-magic / size > MAX_SIZE => a header-level
+     * offence, weight 50), whereas read_data returns -1 with in_data
+     * already set (payload over MAX_PROTOCOL_MESSAGE_LENGTH => a
+     * payload offence, weight 20). The connman receive caller drains +
+     * scores this exactly once.
+     *
+     * NET_FRAME_ERR_LOCAL is deliberately NOT tagged: the recv budget
+     * is shared process-wide and realloc answers to the whole machine,
+     * so those two failures say something about this box, not about
+     * this peer. Previously they were folded in here, and a node under
+     * memory pressure — or simply one with many busy connections —
+     * handed INVALID_PAYLOAD to whichever honest peers happened to be
+     * mid-message. The frame is still refused either way. */
+    if (handled != NET_FRAME_ERR_LOCAL)
+        atomic_store(&node->framing_offence,
+                     msg->in_data ? (int)PEER_OFFENCE_INVALID_PAYLOAD
+                                  : (int)PEER_OFFENCE_INVALID_HEADER);
+    printf("  PARSE FAIL at msg_idx=%d offset=%u/%u in_data=%d "
+           "hdr_pos=%u data_pos=%u nMessageSize=%u "
+           "next4: %02x%02x%02x%02x\n",
+           msg_idx, orig_nbytes - nbytes, orig_nbytes,
+           msg->in_data, msg->hdr_pos, msg->data_pos,
+           msg->hdr.nMessageSize,
+           (unsigned char)data[0],
+           nbytes>1?(unsigned char)data[1]:0,
+           nbytes>2?(unsigned char)data[2]:0,
+           nbytes>3?(unsigned char)data[3]:0);
+}
+
+int p2p_recv_read_frame(struct p2p_node *node, struct net_message *msg,
+                        const char *data, unsigned int nbytes,
+                        unsigned int orig_nbytes, int msg_idx)
+{
+    int handled;
+    if (!msg->in_data)
+        handled = net_message_read_header(msg, data, nbytes);
+    else
+        handled = net_message_read_data(msg, data, nbytes);
+
+    if (handled < 0) {
+        p2p_recv_record_parse_fail(node, msg, msg_idx, nbytes,
+                                   orig_nbytes, data, handled);
+        LOG_RETURN(-1, "net", "message parse failed at msg_idx=%d offset=%u/%u", msg_idx, orig_nbytes - nbytes, orig_nbytes);
+    }
+
+    if (msg->in_data && msg->hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+        /* Belt-and-suspenders post-parse oversize check: the payload
+         * exceeds the 2 MB protocol cap. Tag it as a payload offence so
+         * the connman drain scores the peer before we drop the frame. */
+        atomic_store(&node->framing_offence, (int)PEER_OFFENCE_INVALID_PAYLOAD);
+        char dcmd[COMMAND_SIZE + 1];
+        msg_header_get_command(&msg->hdr, dcmd, sizeof(dcmd));
+        printf("Dropped oversized '%s' message: %u bytes > %u\n",
+               dcmd, msg->hdr.nMessageSize, MAX_PROTOCOL_MESSAGE_LENGTH);
+        LOG_RETURN(-1, "net", "oversized message '%s': %u bytes > %u", dcmd, msg->hdr.nMessageSize, MAX_PROTOCOL_MESSAGE_LENGTH);
+    }
+
+    return handled;
+}
+
+static bool recv_publish_batch(struct p2p_node *node, struct net_message *batch,
+                               size_t count, bool had_partial, bool *wake)
+{
+    size_t i = 0;
+    bool ok = true;
+    zcl_mutex_lock(&node->cs_recv);
+    if (had_partial)
+        node->recv_msg_count--;
+    for (; i < count && !node->disconnect; i++) {
+        if (node->recv_msg_count == node->recv_msg_cap &&
+            !p2p_node_grow_recv_queue(node)) {
+            ok = false;
+            break;
+        }
+        struct net_message *slot = p2p_node_recv_message_at(node, node->recv_msg_count++);
+        *slot = batch[i];
+        if (net_message_complete(slot)) {
+            *wake = true;
+            if (!p2p_node_prioritize_received(node, slot)) {
+                LOG_WARN("net", "could not grow recv_prio: count=%zu", node->recv_prio_count);
+                ok = false;
+                i++; /* the receive ring owns this payload */
+                break;
+            }
+        }
+    }
+    if (!ok)
+        (void)p2p_node_request_disconnect(node, P2P_DISCONNECT_MESSAGE_PARSE,
+                                          P2P_DISCONNECT_SOURCE_SOCKET,
+                                          node->endpoint_generation);
+    if (i > (size_t)had_partial)
+        *wake = true;
+    zcl_mutex_unlock(&node->cs_recv);
+    for (; i < count; i++)
+        net_message_free(&batch[i]);
+    return ok;
+}
+
+/* The reactor is the sole producer. A partial frame's ring slot stays
+ * reserved, with an incomplete descriptor, while the reactor owns its data. */
+bool p2p_node_stage_receive(struct p2p_node *node, const char *data,
+                            unsigned int nbytes, const unsigned char *msgstart,
+                            bool *wake)
+{
+    if (net_partition_active_at((int64_t)platform_time_wall_time_t()))
+        return true;
+
+    struct net_message batch[MAX_RECV_MESSAGES];
+    zcl_mutex_lock(&node->cs_recv);
+    size_t queued = p2p_node_recv_queue_count(node);
+    struct net_message *tail = node->recv_msg_count
+        ? p2p_node_recv_message_at(node, node->recv_msg_count - 1) : NULL;
+    bool had_partial = tail && !net_message_complete(tail);
+    if (had_partial) {
+        batch[0] = *tail;
+        *tail = (struct net_message){0};
+    }
+    zcl_mutex_unlock(&node->cs_recv);
+
+    unsigned int remaining = nbytes;
+    size_t count = had_partial;
+    int msg_idx = 0;
+    while (remaining) {
+        if (count == 0 || net_message_complete(&batch[count - 1])) {
+            if (queued + count - (size_t)had_partial >= MAX_RECV_MESSAGES) {
+                LOG_WARN("net", "recv queue full: max=%d", MAX_RECV_MESSAGES);
+                break;
+            }
+            net_message_init(&batch[count++], msgstart);
+        }
+        struct net_message *msg = &batch[count - 1];
+        int handled = p2p_recv_read_frame(node, msg, data, remaining, nbytes, msg_idx++);
+        if (handled < 0)
+            break;
+        if (net_message_complete(msg))
+            msg->time_usec = GetTimeMicros();
+        remaining -= (unsigned int)handled;
+        data += handled;
+    }
+    if (remaining == 0)
+        return recv_publish_batch(node, batch, count, had_partial, wake);
+
+    for (size_t i = 0; i < count; i++)
+        net_message_free(&batch[i]);
+    return false;
 }
 
 void p2p_node_clear_recv_messages(struct p2p_node *node)
