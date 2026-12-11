@@ -115,6 +115,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_proc_mem.c", CAP_CLOCK|C
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_proc_foreign_writer.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_sandbox_stub.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/positioned_file.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Resolves optional kernel file APIs and applies handle and ACL controls.")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/positioned_io.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves NtQueryObject to validate descriptor access rights before overlapped positioned I/O.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_acl_internal.c", CAP_FS_READ|CAP_PRIVILEGE, "Reads retained file metadata and queries the process token to cache private ACL descriptors.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/positioned_file.c", CAP_CLOCK|CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Resolves optional kernel file APIs, waits on pending reads and applies handle and ACL controls.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_acl_internal.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Reads and writes Windows ownership and DACL state.")
