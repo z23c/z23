@@ -11,6 +11,8 @@
 #include "net/p2p_message.h"
 #include "config/boot_snapshot_offer.h"
 #include "config/boot.h"
+#include "config/mesh_stream.h"
+#include "base/serialize_le.h"
 #include "primitives/transaction.h"
 #include "chain/chainparams.h"
 #include "net/version.h"
@@ -7494,6 +7496,7 @@ struct transport_wake_fixture {
     struct p2p_node *peer;
     _Atomic bool hold_scan;
     _Atomic bool hold_poll;
+    _Atomic int64_t hold_at_poll;
     _Atomic bool hold_wake;
     _Atomic int64_t wake_calls;
     _Atomic int64_t empty_scans;
@@ -7517,8 +7520,8 @@ static void transport_before_message_wait(struct connman *cm)
 static void transport_before_socket_poll(struct connman *cm)
 {
     struct transport_wake_fixture *fx = cm->manager.signals.ctx;
-    atomic_fetch_add(&fx->pollsets, 1);
-    while (atomic_load(&fx->hold_poll))
+    int64_t turn = atomic_fetch_add(&fx->pollsets, 1) + 1;
+    while (atomic_load(&fx->hold_poll) || atomic_load(&fx->hold_at_poll) == turn)
         platform_sleep_ms(1); /* real-clock: test rendezvous with the stale poll set */
 }
 
@@ -7811,15 +7814,13 @@ static bool transport_read_bytes(zcl_socket_t fd, size_t bytes)
     return true;
 }
 
-static size_t transport_queue_partial(struct p2p_node *peer,
-                                      const uint8_t *payload, size_t size)
+static bool transport_partial_sent(struct p2p_node *peer, size_t size)
 {
-    p2p_node_queue_raw(peer, payload, size);
     zcl_mutex_lock(&peer->cs_send);
     size_t sent = (size_t)peer->send_bytes;
     bool partial = sent > 0 && sent < size && peer->send_size > 0;
     zcl_mutex_unlock(&peer->cs_send);
-    return partial ? sent : 0;
+    return partial;
 }
 
 static int test_connman_partial_send_wake(void)
@@ -7835,28 +7836,33 @@ static int test_connman_partial_send_wake(void)
     bool started = connected &&
         pthread_create(&socket_thread, NULL, transport_socket_worker, &fx) == 0;
     static const uint8_t payload[256 * 1024];
-    size_t sent = 0;
-    if (started && transport_wait_nonzero(&fx.pollsets))
-        sent = transport_queue_partial(fx.peer, payload, sizeof(payload));
-    /* Remove the optimistic write before releasing the stale read-only poll
-     * set. The next readable byte must come from the reactor's write path. */
-    bool ready = sent > 0 && transport_read_bytes(fx.remote, sent);
+    bool producer_queued = false;
+    if (started && transport_wait_nonzero(&fx.pollsets)) {
+        p2p_node_queue_raw(fx.peer, payload, sizeof(payload));
+        zcl_mutex_lock(&fx.peer->cs_send);
+        producer_queued = fx.peer->send_bytes == 0 &&
+                          fx.peer->send_size == sizeof(payload);
+        zcl_mutex_unlock(&fx.peer->cs_send);
+    }
+    /* The wake must retire the stale read-only poll and let the reactor
+     * make the first, partial write itself. */
     platform_socket_pollfd pfd = {.fd = fx.remote, .events = PLATFORM_SOCKET_POLL_READ};
     int64_t before = platform_time_monotonic_us();
     atomic_store(&fx.hold_poll, false);
-    bool woke = ready && platform_socket_poll(&pfd, 1, WAKE_TEST_LIMIT_US / 1000) == 1 &&
+    bool woke = producer_queued && platform_socket_poll(&pfd, 1, WAKE_TEST_LIMIT_US / 1000) == 1 &&
                 (pfd.revents & PLATFORM_SOCKET_POLL_READ);
     int64_t elapsed = platform_time_monotonic_us() - before;
     woke = woke && elapsed < WAKE_TEST_LIMIT_US;
-    bool drained = woke && transport_read_bytes(fx.remote, sizeof(payload) - sent);
+    bool partial = woke && transport_partial_sent(fx.peer, sizeof(payload));
+    bool drained = partial && transport_read_bytes(fx.remote, sizeof(payload));
     connman_signal_stop(&fx.cm);
     if (started)
         pthread_join(socket_thread, NULL);
     printf("connman: partial write %s, reactor wake %s (%lld us), queue drain %s\n",
-           transport_verdict(sent > 0), transport_verdict(woke), (long long)elapsed,
+           transport_verdict(partial), transport_verdict(woke), (long long)elapsed,
            transport_verdict(drained));
     transport_fixture_free(&fx);
-    return !(sent > 0 && woke && drained);
+    return !(partial && woke && drained);
 }
 
 static void transport_quota_start(int64_t up_bps, int64_t down_bps)
@@ -8169,7 +8175,8 @@ static int test_net_bulk_send_sojourn(void)
 }
 
 static bool transport_pair_handshake(struct transport_wake_fixture *fx,
-                                     struct noise_transport_snapshot *snapshot)
+                                     struct noise_transport_snapshot *snapshot,
+                                     struct noise_transport **remote_out)
 {
     const uint8_t keys[2][32] = {{17}, {29}};
     const uint8_t *magic = fx->cm.manager.message_start;
@@ -8191,8 +8198,233 @@ static bool transport_pair_handshake(struct transport_wake_fixture *fx,
         len = reply_len;
     }
     free(wire);
+    ok = ok && noise_transport_snapshot(fx->peer->transport, snapshot);
+    if (ok && remote_out)
+        *remote_out = remote;
+    else
+        noise_transport_free(remote);
+    return ok;
+}
+
+enum {
+    PRIORITY_TEST_DATA_SIZE = 32768,
+    PRIORITY_TEST_DATA_COUNT = 32,
+    PRIORITY_TEST_PING = -1,
+    PRIORITY_TEST_CLOSE = -2,
+};
+
+static size_t priority_test_payload(uint8_t payload[PRIORITY_TEST_DATA_SIZE],
+                                    int frame)
+{
+    if (frame == PRIORITY_TEST_PING) {
+        zcl_write_u64_le(payload, UINT64_C(0x123456789abcdef));
+        return 8;
+    }
+    memcpy(payload, MESH_STREAM_FRAME_PREFIX, MESH_STREAM_FRAME_PREFIX_LEN);
+    size_t off = MESH_STREAM_FRAME_PREFIX_LEN;
+    payload[off++] = frame == PRIORITY_TEST_CLOSE ? MESH_STREAM_KIND_CLOSE
+                                                 : MESH_STREAM_KIND_DATA;
+    zcl_write_u64_le(payload + off, frame < 2 ? 1 : 2);
+    off += 8;
+    if (frame == PRIORITY_TEST_CLOSE) {
+        payload[off++] = MESH_STREAM_CLOSED_BY_SERVICE;
+        zcl_write_u16_le(payload + off, 0);
+        return off + 2;
+    }
+    zcl_write_u16_le(payload + off, PRIORITY_TEST_DATA_SIZE - off - 2);
+    off += 2;
+    memset(payload + off, frame, PRIORITY_TEST_DATA_SIZE - off);
+    return PRIORITY_TEST_DATA_SIZE;
+}
+
+static bool priority_test_enqueue(struct transport_wake_fixture *fx, int frame)
+{
+    uint8_t payload[PRIORITY_TEST_DATA_SIZE];
+    size_t len = priority_test_payload(payload, frame);
+    struct p2p_node *node = fx->peer;
+    if (!p2p_node_begin_message_sized(node, frame == PRIORITY_TEST_PING ? "ping" : "zpkgswm",
+                                      fx->cm.manager.message_start, len))
+        return false;
+    p2p_node_write_message_data(node, payload, len);
+    if (frame == PRIORITY_TEST_PING)
+        return p2p_node_end_message(node);
+    if (frame == PRIORITY_TEST_CLOSE)
+        return p2p_node_end_stream_close(node, 1);
+    return p2p_node_end_bulk_message(node, frame < 2 ? 1 : 2);
+}
+
+static bool priority_test_read(struct transport_wake_fixture *fx,
+                               struct noise_transport *remote,
+                               struct byte_stream *decoded, size_t expected)
+{
+    uint8_t buf[8192];
+    int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_SETUP_US;
+    while (!decoded->error && decoded->size < expected &&
+           platform_time_monotonic_us() < deadline) {
+        platform_socket_pollfd pfd = {.fd = fx->remote, .events = PLATFORM_SOCKET_POLL_READ};
+        if (platform_socket_poll(&pfd, 1, 100) != 1)
+            continue;
+        int n = platform_socket_receive(fx->remote, buf, sizeof(buf));
+        if (n <= 0)
+            return false;
+        uint8_t *reply = NULL, *plain = NULL;
+        size_t reply_len = 0, plain_len = 0;
+        bool ok = noise_transport_feed(remote, buf, (size_t)n, &reply, &reply_len,
+                                       &plain, &plain_len) && !reply_len;
+        if (ok && plain_len)
+            stream_write(decoded, plain, plain_len);
+        free(reply);
+        free(plain);
+        if (!ok)
+            return false;
+    }
+    return !decoded->error && decoded->size == expected;
+}
+
+static bool priority_test_expect(const struct transport_wake_fixture *fx,
+                                 const struct byte_stream *decoded,
+                                 size_t *off, int frame)
+{
+    uint8_t payload[PRIORITY_TEST_DATA_SIZE], hash[32];
+    size_t len = priority_test_payload(payload, frame);
+    const uint8_t *wire = decoded->data + *off;
+    const char *command = frame == PRIORITY_TEST_PING ? "ping" : "zpkgswm";
+    struct msg_header header;
+    msg_header_init_full(&header, fx->cm.manager.message_start, command, (unsigned int)len);
+    hash256(payload, len, hash);
+    *off += MSG_HEADER_SIZE + len;
+    return *off <= decoded->size &&
+           memcmp(wire, &header, MSG_HEADER_SIZE - 4) == 0 &&
+           memcmp(wire + MSG_HEADER_SIZE - 4, hash, 4) == 0 &&
+           memcmp(wire + MSG_HEADER_SIZE, payload, len) == 0;
+}
+
+static bool priority_test_wire(struct transport_wake_fixture *fx,
+                               struct noise_transport *remote)
+{
+    uint8_t payload[PRIORITY_TEST_DATA_SIZE];
+    size_t expected = PRIORITY_TEST_DATA_COUNT * (PRIORITY_TEST_DATA_SIZE + MSG_HEADER_SIZE) +
+                      2 * MSG_HEADER_SIZE + priority_test_payload(payload, PRIORITY_TEST_PING) +
+                      priority_test_payload(payload, PRIORITY_TEST_CLOSE);
+    struct byte_stream decoded;
+    stream_init(&decoded, expected);
+    size_t off = 0;
+    bool ok = priority_test_read(fx, remote, &decoded, expected) &&
+              priority_test_expect(fx, &decoded, &off, 0) &&
+              priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_PING) &&
+              priority_test_expect(fx, &decoded, &off, 1) &&
+              priority_test_expect(fx, &decoded, &off, PRIORITY_TEST_CLOSE);
+    for (int i = 2; ok && i < PRIORITY_TEST_DATA_COUNT; i++)
+        ok = priority_test_expect(fx, &decoded, &off, i);
+    stream_free(&decoded);
+    return ok && off == expected;
+}
+
+static bool priority_test_queue_bulk(struct transport_wake_fixture *fx)
+{
+    for (int i = 0; i < PRIORITY_TEST_DATA_COUNT; i++) {
+        if (!priority_test_enqueue(fx, i))
+            return false;
+    }
+    struct p2p_node *node = fx->peer;
+    zcl_mutex_lock(&node->cs_send);
+    bool pending = node->bulk_plain.head && !node->send_head &&
+                   !node->transport->send_frames && node->send_size > 1024u * 1024u;
+    zcl_mutex_unlock(&node->cs_send);
+    return pending;
+}
+
+static bool priority_test_upgrade_records(struct transport_wake_fixture *fx,
+                                          struct noise_transport *remote)
+{
+    struct p2p_node *node = fx->peer;
+    zcl_mutex_lock(&node->cs_send);
+    uint16_t limit = noise_transport_offer_records(node->transport);
+    bool ok = limit == SESSION_LARGE_MAX_PAYLOAD &&
+              noise_transport_accept_record_control(remote, false, limit) &&
+              noise_transport_accept_record_control(node->transport, true, limit);
+    zcl_mutex_unlock(&node->cs_send);
+    return ok;
+}
+
+static bool priority_test_queue_control(struct transport_wake_fixture *fx,
+                                        size_t record_limit)
+{
+    /* Poll 1 has the stale read-only set, poll 2 seals the first bulk
+     * message, and poll 3 parks the reactor before it can seal another. */
+    int64_t deadline = platform_time_monotonic_us() + WAKE_TEST_SETUP_US;
+    while (atomic_load(&fx->pollsets) < 3 && platform_time_monotonic_us() < deadline)
+        platform_sleep_ms(1); /* real-clock: bounded poll rendezvous */
+    if (atomic_load(&fx->pollsets) != 3)
+        return false;
+    struct p2p_node *node = fx->peer;
+    zcl_mutex_lock(&node->cs_send);
+    bool first_sealed = node->transport->send_frames ==
+                            (PRIORITY_TEST_DATA_SIZE + MSG_HEADER_SIZE +
+                             record_limit - 1) / record_limit &&
+                        node->bulk_plain.head &&
+                        (!node->send_head || node->send_head == node->send_tail);
+    zcl_mutex_unlock(&node->cs_send);
+    return first_sealed && priority_test_enqueue(fx, PRIORITY_TEST_CLOSE) &&
+           priority_test_enqueue(fx, PRIORITY_TEST_PING);
+}
+
+static bool priority_test_close_remote(struct transport_wake_fixture *fx)
+{
+    struct p2p_node *node = fx->peer;
+    zcl_mutex_lock(&node->cs_send);
+    bool pending = node->prio_plain.head && node->bulk_plain.head;
+    zcl_mutex_unlock(&node->cs_send);
+    close_socket(&fx->remote);
+    return pending;
+}
+
+static bool priority_test_run(struct transport_wake_fixture *fx,
+                              struct noise_transport *remote,
+                              size_t record_limit, bool disconnect_queued)
+{
+    bool ok = transport_wait_nonzero(&fx->pollsets) && priority_test_queue_bulk(fx);
+    /* Upgrade after reserving space for legacy records, before the first seal. */
+    if (ok && record_limit == SESSION_LARGE_MAX_PAYLOAD)
+        ok = priority_test_upgrade_records(fx, remote);
+    atomic_store(&fx->hold_poll, false);
+
+    ok = ok && priority_test_queue_control(fx, record_limit);
+    if (ok && disconnect_queued)
+        ok = priority_test_close_remote(fx);
+    atomic_store(&fx->hold_at_poll, 0);
+    return ok && (disconnect_queued ? transport_peer_removed(&fx->cm)
+                                    : priority_test_wire(fx, remote));
+}
+
+static int test_connman_noise_priority(bool disconnect_queued, bool large_records)
+{
+    struct transport_wake_fixture fx = {0};
+    if (!transport_fixture_init(&fx))
+        return 1;
+    struct noise_transport_snapshot session;
+    struct noise_transport *remote = NULL;
+    bool ready = transport_fixture_connect(&fx) &&
+                 transport_pair_handshake(&fx, &session, &remote) &&
+                 platform_socket_set_send_buffer(fx.peer->socket, 4096) == 0;
+    fx.cm.before_socket_poll_for_test = transport_before_socket_poll;
+    atomic_store(&fx.hold_poll, true);
+    atomic_store(&fx.hold_at_poll, 3);
+    pthread_t thread;
+    bool started = ready && pthread_create(&thread, NULL, transport_socket_worker, &fx) == 0;
+    size_t baseline = net_send_total_bytes();
+    size_t record_limit = large_records ? SESSION_LARGE_MAX_PAYLOAD : SESSION_MAX_PAYLOAD;
+    bool ok = started && priority_test_run(&fx, remote, record_limit, disconnect_queued);
+    connman_signal_stop(&fx.cm);
+    if (started)
+        pthread_join(thread, NULL);
+    ok = ok && net_send_total_bytes() == baseline;
     noise_transport_free(remote);
-    return ok && noise_transport_snapshot(fx->peer->transport, snapshot);
+    transport_fixture_free(&fx);
+    printf("connman: live Noise (%zu-byte records) %s %s\n", record_limit,
+           disconnect_queued ? "disconnect with both queues populated" : "priority dequeue",
+           transport_verdict(ok));
+    return !ok;
 }
 
 static bool transport_noise_send_refuses(struct transport_wake_fixture *fx,
@@ -8225,7 +8457,7 @@ static int test_net_noise_send_queue_refusal(bool fail_segment_alloc)
         return 1;
     struct noise_transport_snapshot session;
     bool ready = transport_fixture_connect(&fx) &&
-                 transport_pair_handshake(&fx, &session);
+                 transport_pair_handshake(&fx, &session, NULL);
     setenv("ZCL_MAX_SENDBUFFER_PEER_BYTES", "4096", 1);
     transport_quota_start(1, 1);
     if (ready) {
@@ -8256,7 +8488,7 @@ static bool transport_pair_install(struct transport_wake_fixture *fx,
                                     struct db_mesh_pairing *row)
 {
     struct noise_transport_snapshot session;
-    if (!transport_pair_handshake(fx, &session))
+    if (!transport_pair_handshake(fx, &session, NULL))
         return false;
     row->network_genesis[0] = 1;
     row->peer_master_pubkey[0] = 2;
@@ -8454,6 +8686,10 @@ int test_net(void)
     failures += test_connman_stop_overtakes_socket_wake();
     failures += test_connman_inbound_wake();
     failures += test_connman_partial_send_wake();
+    failures += test_connman_noise_priority(false, false);
+    failures += test_connman_noise_priority(false, true);
+    failures += test_connman_noise_priority(true, false);
+    failures += test_connman_noise_priority(true, true);
     failures += test_connman_inline_public_quota();
     failures += test_connman_quota_refill();
     failures += test_connman_full_receive_queue_wake();

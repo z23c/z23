@@ -21,7 +21,8 @@
 /* Write the ZSTRM header and payload without a frame-sized copy. */
 static bool stream_write_frame(struct msg_processor *mp, struct p2p_node *node,
                                const uint8_t *header, size_t header_len,
-                               const uint8_t *payload, size_t payload_len)
+                               const uint8_t *payload, size_t payload_len,
+                               bool bulk)
 {
     if (!mp || !mp->params || !node)
         LOG_FAIL("net.mesh_stream", "send: composition incomplete");
@@ -37,7 +38,18 @@ static bool stream_write_frame(struct msg_processor *mp, struct p2p_node *node,
     p2p_node_write_message_data(node, header, header_len);
     if (payload_len)
         p2p_node_write_message_data(node, payload, payload_len);
-    if (!p2p_node_end_message(node))
+    bool queued;
+    if (header_len >= MESH_STREAM_FRAME_PREFIX_LEN + 9u &&
+        header[MESH_STREAM_FRAME_PREFIX_LEN] == MESH_STREAM_KIND_CLOSE) {
+        uint64_t id = zcl_read_u64_le(header + MESH_STREAM_FRAME_PREFIX_LEN + 1u);
+        queued = p2p_node_end_stream_close(node, id);
+    } else if (bulk) {
+        uint64_t id = zcl_read_u64_le(header + MESH_STREAM_FRAME_PREFIX_LEN + 1u);
+        queued = p2p_node_end_bulk_message(node, id);
+    } else {
+        queued = p2p_node_end_message(node);
+    }
+    if (!queued)
         LOG_FAIL("net.mesh_stream", "end_message failed for peer %lld",
                  (long long)node->id);
     return true;
@@ -62,7 +74,7 @@ static bool stream_write_bound_frame(
                 noise_transport_snapshot(node->transport, &now) &&
                 mesh_stream_same_session(&now, expected) &&
                 stream_write_frame(mp, node, header, header_len, payload,
-                                   payload_len);
+                                   payload_len, false);
     zcl_mutex_unlock(&node->cs_recv);
     return sent;
 }
@@ -88,13 +100,13 @@ bool mesh_stream_send_open(
 
 bool mesh_stream_send_data(
     struct msg_processor *mp, struct p2p_node *node, uint64_t id,
-    const uint8_t *payload, size_t payload_len)
+    const uint8_t *payload, size_t payload_len, bool bulk)
 {
     uint8_t header[STREAM_HDR_MAX];
     size_t n = stream_put_prefix(header, MESH_STREAM_KIND_DATA, id);
     zcl_write_u16_le(header + n, (uint16_t)payload_len);
     n += 2u;
-    return stream_write_frame(mp, node, header, n, payload, payload_len);
+    return stream_write_frame(mp, node, header, n, payload, payload_len, bulk);
 }
 
 bool mesh_stream_send_u32(
@@ -118,7 +130,7 @@ bool mesh_stream_send_close(
     header[n++] = (uint8_t)reason;
     zcl_write_u16_le(header + n, (uint16_t)payload_len);
     n += 2u;
-    return stream_write_frame(mp, node, header, n, payload, payload_len);
+    return stream_write_frame(mp, node, header, n, payload, payload_len, false);
 }
 
 #if defined(ZCL_TESTING) || defined(ZCL_FUZZ_SEAMS)
@@ -126,6 +138,6 @@ bool mesh_stream_test_write_frame(struct msg_processor *mp, struct p2p_node *nod
                                    const uint8_t *header, size_t header_len,
                                    const uint8_t *payload, size_t payload_len)
 {
-    return stream_write_frame(mp, node, header, header_len, payload, payload_len);
+    return stream_write_frame(mp, node, header, header_len, payload, payload_len, false);
 }
 #endif

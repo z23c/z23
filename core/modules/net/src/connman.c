@@ -1757,10 +1757,47 @@ static void *thread_message_handler(void *arg)
     return NULL;
 }
 
+static void connman_claim_reactor_send(struct connman *cm)
+{
+    zcl_mutex_lock(&cm->manager.cs_nodes);
+    atomic_store(&cm->reactor_owns_send, true);
+    /* Each cs_send acquire waits for any producer that saw false to finish
+     * its inline write. Those writes happen before the first reactor turn. */
+    for (size_t i = 0; i < cm->manager.num_nodes; i++) {
+        struct p2p_node *node = cm->manager.nodes[i];
+        zcl_mutex_lock(&node->cs_send);
+        zcl_mutex_unlock(&node->cs_send);
+    }
+    zcl_mutex_unlock(&cm->manager.cs_nodes);
+}
+
+static void connman_release_reactor_send(struct connman *cm)
+{
+    zcl_mutex_lock(&cm->manager.cs_nodes);
+    /* The inline path drains under cs_send too, so it can take over a
+     * peer before this sweep reaches it without passing queued plaintext. */
+    atomic_store(&cm->reactor_owns_send, false);
+    for (size_t i = 0; i < cm->manager.num_nodes; i++) {
+        struct p2p_node *node = cm->manager.nodes[i];
+        zcl_mutex_lock(&node->cs_send);
+        (void)p2p_node_drain_plain_locked(node);
+        if (!node->disconnect && node->socket != ZCL_INVALID_SOCKET && node->send_head) {
+            if (g_peer_bw_active)
+                connman_flush_send_budget(&cm->manager, node);
+            else
+                socket_send_data(node);
+        }
+        zcl_mutex_unlock(&node->cs_send);
+    }
+    zcl_mutex_unlock(&cm->manager.cs_nodes);
+}
+
 #ifdef ZCL_TESTING
 void *connman_socket_handler_for_test(void *arg)
 {
-    return thread_socket_handler(arg);
+    struct connman *cm = arg;
+    connman_claim_reactor_send(cm);
+    return thread_socket_handler(cm);
 }
 
 void *connman_message_handler_for_test(void *arg)
@@ -1802,6 +1839,7 @@ bool connman_init(struct connman *cm, const struct chain_params *params,
     peer_scoring_init();
 
     memset(cm, 0, sizeof(*cm));
+    atomic_init(&cm->reactor_owns_send, false);
     cm->wake_fd[0] = cm->wake_fd[1] = ZCL_INVALID_SOCKET;
     atomic_init(&cm->dial_bounded_wait.deadline_us, 0);
     net_manager_init(&cm->manager);
@@ -1993,6 +2031,10 @@ bool connman_start(struct connman *cm)
         }
     }
 
+    /* Claim send ownership before starting any producers. If startup
+     * fails, keep queued plaintext owned by the reactor lifecycle until
+     * teardown (or a retry) instead of allowing inline writes past it. */
+    connman_claim_reactor_send(cm);
     g_stop = false;
 
     if (thread_registry_spawn("zcl_dns_seed", thread_dns_seed, cm,
@@ -2092,7 +2134,7 @@ void connman_join(struct connman *cm)
     /* Five seconds is the diagnostic join deadline. A late worker remains
      * owned and is joined before teardown; external shutdown watchdogs remain
      * responsible for a genuinely wedged process. */
-    if (cm->started || cm->dns_seed_thread_started || cm->socket_thread_started ||
+    if (cm->dns_seed_thread_started || cm->socket_thread_started ||
         cm->open_thread_started || cm->message_thread_started) {
         if (cm->dns_seed_thread_started) {
             if (!timed_join(g_thread_dns_seed, 5))
@@ -2102,7 +2144,7 @@ void connman_join(struct connman *cm)
         }
         if (cm->socket_thread_started) {
             if (!timed_join(g_thread_socket, 5))
-                LOG_WARN("connman", "socket thread join timed out");
+                LOG_WARN("connman", "socket thread exceeded join deadline but was retained until exit");
             cm->socket_thread_started = false;
             thread_liveness_retire(&g_sock_liveness);
         }
@@ -2119,8 +2161,9 @@ void connman_join(struct connman *cm)
             cm->message_thread_started = false;
             thread_liveness_retire(&g_msg_liveness);
         }
-        cm->started = false;
     }
+    cm->started = false;
+    connman_release_reactor_send(cm);
     printf("P2P threads stopped.\n");
 }
 

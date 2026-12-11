@@ -185,6 +185,13 @@ struct send_segment {
     size_t size;
     struct send_segment *next;
     uint64_t enqueued_ns;
+    size_t plain_size; /* queued P2P frame, before conversion to wire bytes */
+    uint64_t stream_id;
+    uint64_t bulk_sequence; /* DATA sequence, or the last DATA before CLOSE */
+};
+
+struct send_plain_queue {
+    struct send_segment *head, *tail;
 };
 
 /* Free a send_segment AND release its bytes from the process-wide send
@@ -297,6 +304,9 @@ struct p2p_node {
 
     struct send_segment *send_head;
     struct send_segment *send_tail;
+    struct send_plain_queue prio_plain;
+    struct send_plain_queue bulk_plain;
+    uint64_t next_bulk_sequence;
     size_t send_size;
     size_t send_offset;
     uint64_t drain_sample_start_ns, drain_sample_bytes, drain_rate_Bps;
@@ -848,6 +858,10 @@ bool p2p_node_begin_message_sized(
 void p2p_node_write_message_data(struct p2p_node *node,
                                   const uint8_t *data, size_t len);
 bool p2p_node_end_message(struct p2p_node *node);
+/* Only bulk mesh DATA is queued below ordinary P2P messages. A stream CLOSE
+ * remains high priority but must follow previously accepted DATA for its ID. */
+bool p2p_node_end_bulk_message(struct p2p_node *node, uint64_t stream_id);
+bool p2p_node_end_stream_close(struct p2p_node *node, uint64_t stream_id);
 
 /* Logical receive-queue order. Caller holds cs_recv and supplies a valid
  * logical index within the ring's capacity. */

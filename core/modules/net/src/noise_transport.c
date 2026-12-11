@@ -247,6 +247,24 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
 
 /* ── write seam ───────────────────────────────────────────────────── */
 
+size_t noise_transport_send_size(struct noise_transport *t, size_t plain_size)
+{
+    zcl_mutex_lock(&t->lock);
+    size_t limit = t->state == NOISE_ESTABLISHED
+                   ? t->rec.tx_max_payload : SESSION_MAX_PAYLOAD;
+    zcl_mutex_unlock(&t->lock);
+    size_t records = plain_size / limit + (plain_size % limit != 0);
+    return plain_size + records * SESSION_RECORD_OVERHEAD;
+}
+
+size_t noise_transport_pending_bytes(struct noise_transport *t)
+{
+    zcl_mutex_lock(&t->lock);
+    size_t pending = t->pending_len;
+    zcl_mutex_unlock(&t->lock);
+    return pending;
+}
+
 bool noise_transport_write(struct noise_transport *t, const uint8_t *buf, size_t total,
                         uint8_t **out, size_t *out_len)
 {

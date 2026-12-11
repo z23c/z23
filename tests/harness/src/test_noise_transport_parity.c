@@ -42,6 +42,96 @@
 #include <unistd.h>
 #include <pthread.h>
 #include "noise/noise_handshake.h"
+#include "crypto/chacha20poly1305.h"
+#include "crypto/simd_dispatch.h"
+
+/* The portable implementation is the byte oracle, including the RFC AEAD
+ * padding boundaries and the final short Poly1305 fold. */
+struct aead_parity_fixture {
+    uint8_t key[32], nonce[12], aad[33];
+    size_t aad_len;
+    uint8_t *plain, *oracle, *sealed, *opened;
+};
+
+static bool aead_parity_disjoint(struct aead_parity_fixture *f, size_t len)
+{
+    return chacha20poly1305_encrypt(f->plain, len, f->aad, f->aad_len,
+                                    f->nonce, f->key, f->sealed) &&
+           memcmp(f->oracle, f->sealed, len + 16) == 0 &&
+           chacha20poly1305_decrypt(f->oracle, len + 16, f->aad, f->aad_len,
+                                    f->nonce, f->key, f->opened) &&
+           memcmp(f->plain, f->opened, len) == 0;
+}
+
+static bool aead_parity_in_place(struct aead_parity_fixture *f, size_t len)
+{
+    /* Exact in-place operation must retain the same wire bytes. */
+    memcpy(f->sealed, f->plain, len);
+    return chacha20poly1305_encrypt(f->sealed, len, f->aad, f->aad_len,
+                                    f->nonce, f->key, f->sealed) &&
+           memcmp(f->oracle, f->sealed, len + 16) == 0 &&
+           chacha20poly1305_decrypt(f->sealed, len + 16, f->aad, f->aad_len,
+                                    f->nonce, f->key, f->sealed) &&
+           memcmp(f->plain, f->sealed, len) == 0;
+}
+
+static bool aead_parity_tampered(struct aead_parity_fixture *f, size_t len)
+{
+    memcpy(f->sealed, f->oracle, len + 16);
+    f->sealed[len + 15] ^= 0x80;
+    memset(f->opened, 0xa5, len);
+    if (chacha20poly1305_decrypt(f->sealed, len + 16, f->aad, f->aad_len,
+                                f->nonce, f->key, f->opened)) return false;
+    for (size_t i = 0; i < len; i++)
+        if (f->opened[i] != 0xa5) return false;
+    return true;
+}
+
+static bool aead_parity_length(struct aead_parity_fixture *f, size_t len)
+{
+    chacha20_select_impl(CHACHA20_IMPL_PORTABLE);
+    if (!chacha20poly1305_encrypt(f->plain, len, f->aad, f->aad_len,
+                                 f->nonce, f->key, f->oracle)) return false;
+    for (int tier = CHACHA20_IMPL_PORTABLE; tier <= CHACHA20_IMPL_AVX512; tier++) {
+        if (!chacha20_tier_available((enum chacha20_impl)tier)) continue;
+#ifdef ZCL_TESTING
+        if (tier >= CHACHA20_IMPL_AVX2 && simd_host_has_avx2() &&
+            !poly1305_test_avx2_available()) return false;
+#endif
+        if (chacha20_select_impl((enum chacha20_impl)tier) != tier) return false;
+        if (!aead_parity_disjoint(f, len)) return false;
+        if (!aead_parity_in_place(f, len)) return false;
+        if (!aead_parity_tampered(f, len)) return false;
+    }
+    return true;
+}
+
+static bool aead_backend_parity(void)
+{
+    static const size_t lengths[] = {
+        0, 1, 63, 64, 65, 255, 256, 257, 512, 1024, 1535, 4096, 16383, 65280
+    };
+    static const size_t empty_aad_lengths[] = {0, 16, 256, 257, 1024};
+    struct aead_parity_fixture f = {
+        .plain = malloc(65280), .oracle = malloc(65296),
+        .sealed = malloc(65296), .opened = malloc(65280)
+    };
+    bool ok = f.plain && f.oracle && f.sealed && f.opened;
+    f.aad_len = sizeof f.aad;
+    for (size_t i = 0; i < sizeof f.key; i++) f.key[i] = (uint8_t)(i * 3 + 1);
+    for (size_t i = 0; i < sizeof f.nonce; i++) f.nonce[i] = (uint8_t)(i * 5 + 2);
+    for (size_t i = 0; i < sizeof f.aad; i++) f.aad[i] = (uint8_t)(i * 7 + 3);
+    if (ok)
+        for (size_t i = 0; i < 65280; i++) f.plain[i] = (uint8_t)(i * 11 + 4);
+    for (size_t n = 0; ok && n < sizeof lengths / sizeof lengths[0]; n++)
+        ok = aead_parity_length(&f, lengths[n]);
+    f.aad_len = 0;
+    for (size_t n = 0; ok && n < sizeof empty_aad_lengths / sizeof empty_aad_lengths[0]; n++)
+        ok = aead_parity_length(&f, empty_aad_lengths[n]);
+    chacha20_select_impl(CHACHA20_IMPL_AUTO);
+    free(f.plain); free(f.oracle); free(f.sealed); free(f.opened);
+    return ok;
+}
 
 /* Empty-payload message lengths of Noise XXhfs. */
 #define HS_MSG1_LEN 1216
@@ -948,6 +1038,7 @@ int test_noise_transport_parity(void)
     failures += test_noiserec_duplicate_version();
 
     TEST_CASE("noise_transport: differential plaintext/noise + hostile-input parity") {
+        ASSERT(aead_backend_parity());
         ASSERT(record_version_case(-1));
         ASSERT(record_version_case(0));
         ASSERT(record_version_case(1));

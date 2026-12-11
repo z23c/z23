@@ -145,7 +145,7 @@ size_t connman_reactor_build_pollset(struct connman *cm, size_t listen_count,
         struct p2p_node *node = cm->manager.nodes[i];
         zcl_mutex_lock(&node->cs_send);
         zcl_socket_t fd = node->socket;
-        bool pending = node->send_size > 0;
+        bool pending = p2p_node_send_pending_locked(node);
         zcl_mutex_unlock(&node->cs_send);
         if (fd == ZCL_INVALID_SOCKET) continue;
         short events = connman_reactor_peer_events(&cm->manager, node, pending,
@@ -380,7 +380,7 @@ void connman_flush_send_budget(const struct net_manager *nm, struct p2p_node *no
     /* Give other ready peers a turn even when this peer has a full burst. */
     if (budget > 0x10000)
         budget = 0x10000;
-    size_t sent = node->disconnect ? 0 : socket_send_data_budget(node, budget);
+    size_t sent = node->disconnect ? 0 : socket_send_reactor_budget(node, budget);
     /* A paired read or write can also spend the shared burst. Charge before
      * releasing the pairing lock so the next probe sees these bytes. */
     connman_reactor_charge(node, pairing != NULL, PEER_BW_UP, sent);
@@ -608,18 +608,7 @@ void connman_reactor_close_flagged_node(struct p2p_node *node)
     zcl_mutex_lock(&node->cs_send);
     p2p_node_close_socket(node);
 
-    /* Clean send queue while holding cs_nodes. Use
-     * send_segment_free (not a raw free) so each segment's
-     * bytes are returned to the process-wide send budget;
-     * otherwise g_send_total_bytes leaks on forced disconnect. */
-    while (node->send_head) {
-        struct send_segment *seg = node->send_head;
-        node->send_head = seg->next;
-        send_segment_free(seg);
-    }
-    node->send_tail = NULL;
-    node->send_size = 0;
-    node->send_offset = 0;
+    p2p_node_clear_send_locked(node);
     zcl_mutex_unlock(&node->cs_send);
 
     /* Clean recv messages */

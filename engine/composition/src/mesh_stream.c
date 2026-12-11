@@ -462,8 +462,9 @@ bool mesh_stream_send(struct mesh_stream *st, const uint8_t *payload,
                   (unsigned long long)st->id);
         return false;
     }
+    bool bulk = g_services[st->service].priority == MESH_STREAM_PRIO_BULK;
     bool ok = mesh_stream_send_data(svc->msg_processor, peer, st->id, payload,
-                               payload_len);
+                                    payload_len, bulk);
     p2p_node_release(peer);
     if (!ok)
         return false;

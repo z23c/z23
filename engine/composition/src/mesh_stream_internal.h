@@ -44,7 +44,7 @@ bool mesh_stream_send_open(
     size_t payload_len, const struct noise_transport_snapshot *expected);
 bool mesh_stream_send_data(
     struct msg_processor *mp, struct p2p_node *node, uint64_t id,
-    const uint8_t *payload, size_t payload_len);
+    const uint8_t *payload, size_t payload_len, bool bulk);
 bool mesh_stream_send_u32(
     struct msg_processor *mp, struct p2p_node *node,
     const struct noise_transport_snapshot *snap, uint8_t kind, uint64_t id,

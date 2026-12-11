@@ -478,9 +478,9 @@ static void offer_noise_records(struct msg_processor *mp, struct p2p_node *node)
     zcl_mutex_lock(&node->cs_send);
     uint16_t payload = node->transport ? noise_transport_offer_records(node->transport) : 0;
     zcl_mutex_unlock(&node->cs_send);
-    /* Enqueue may flush immediately under cs_send. The reactor can queue a
-     * reply, but only zcl_connman_msg dispatches it, after this call returns.
-     * Transport helpers take its lock under cs_send. */
+    /* The reactor can receive a reply, but only zcl_connman_msg dispatches
+     * it, after this call returns. Transport helpers take its lock under
+     * cs_send. */
     if (!payload || push_noiserec(mp, node, false, payload))
         return;
     zcl_mutex_lock(&node->cs_send);

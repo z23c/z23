@@ -690,7 +690,7 @@ static void poly1305_init(struct poly1305_state *st, const uint8_t key[32])
     st->pad[3] = load32_le(key + 28);
 }
 
-static void poly1305_blocks(struct poly1305_state *st,
+static void poly1305_blocks_scalar(struct poly1305_state *st,
                              const uint8_t *data, size_t len, uint32_t hibit)
 {
     uint32_t r0 = st->r[0], r1 = st->r[1], r2 = st->r[2];
@@ -734,6 +734,156 @@ static void poly1305_blocks(struct poly1305_state *st,
     st->h[2] = h2;
     st->h[3] = h3;
     st->h[4] = h4;
+}
+
+#if ZCL_CHACHA20_X86_WIDE
+/* Four independent radix-2^26 accumulators. Products fit in 64 bits:
+ * five terms, each below 5 * 2^54, even with the input-block addition. */
+CC_TGT_AVX2 static void poly1305_mul4(__m256i h[5], const __m256i r[5])
+{
+    __m256i d[5], mask = _mm256_set1_epi64x(0x3ffffff);
+    for (int i = 0; i < 5; i++) {
+        d[i] = _mm256_setzero_si256();
+        for (int j = 0; j < 5; j++) {
+            int k = (i - j + 5) % 5;
+            __m256i factor = r[k];
+            if (j > i)
+                factor = _mm256_add_epi64(factor, _mm256_slli_epi64(factor, 2));
+            d[i] = _mm256_add_epi64(d[i], _mm256_mul_epu32(h[j], factor));
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        d[i + 1] = _mm256_add_epi64(d[i + 1], _mm256_srli_epi64(d[i], 26));
+        h[i] = _mm256_and_si256(d[i], mask);
+    }
+    __m256i c = _mm256_srli_epi64(d[4], 26);
+    h[4] = _mm256_and_si256(d[4], mask);
+    h[0] = _mm256_add_epi64(h[0], _mm256_add_epi64(c, _mm256_slli_epi64(c, 2)));
+    h[1] = _mm256_add_epi64(h[1], _mm256_srli_epi64(h[0], 26));
+    h[0] = _mm256_and_si256(h[0], mask);
+    memory_cleanse(d, sizeof d);
+}
+
+CC_TGT_AVX2 static size_t poly1305_blocks4(struct poly1305_state *st,
+                                          const uint8_t *data, size_t len,
+                                          uint32_t hibit)
+{
+    uint32_t powers[4][5];
+    __m256i r[5], h[5];
+    memcpy(powers[0], st->r, sizeof st->r);
+    /* Obtain r^2, r^3, r^4 with the same bounded multiplication. */
+    for (int i = 0; i < 5; i++) {
+        r[i] = _mm256_set1_epi64x(st->r[i]);
+        h[i] = r[i];
+    }
+    for (int p = 1; p < 4; p++) {
+        poly1305_mul4(h, r);
+        for (int i = 0; i < 5; i++)
+            powers[p][i] = (uint32_t)_mm256_extract_epi64(h[i], 0);
+    }
+    for (int i = 0; i < 5; i++) {
+        h[i] = _mm256_set_epi64x(0, 0, 0, st->h[i]);
+        r[i] = _mm256_set1_epi64x(powers[3][i]);
+    }
+    size_t used = len & ~(size_t)63;
+    for (size_t off = 0; off < used; off += 64) {
+        uint64_t m[5][4];
+        for (int lane = 0; lane < 4; lane++) {
+            const uint8_t *b = data + off + (size_t)lane * 16;
+            m[0][lane] = load32_le(b) & 0x3ffffff;
+            m[1][lane] = (load32_le(b + 3) >> 2) & 0x3ffffff;
+            m[2][lane] = (load32_le(b + 6) >> 4) & 0x3ffffff;
+            m[3][lane] = (load32_le(b + 9) >> 6) & 0x3ffffff;
+            m[4][lane] = (load32_le(b + 12) >> 8) | hibit;
+        }
+        for (int i = 0; i < 5; i++) {
+            h[i] = _mm256_add_epi64(h[i], _mm256_loadu_si256((const __m256i *)(const void *)m[i]));
+            if (off + 64 == used)
+                r[i] = _mm256_set_epi64x(powers[0][i], powers[1][i], powers[2][i], powers[3][i]);
+        }
+        poly1305_mul4(h, r);
+        memory_cleanse(m, sizeof m);
+    }
+    /* Tail fold: lane weights r^4,r^3,r^2,r restore the serial order. */
+    uint64_t sum[5];
+    for (int i = 0; i < 5; i++) {
+        uint64_t lanes[4];
+        _mm256_storeu_si256((__m256i *)(void *)lanes, h[i]);
+        sum[i] = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+        memory_cleanse(lanes, sizeof lanes);
+    }
+    for (int i = 0; i < 4; i++) { sum[i + 1] += sum[i] >> 26; sum[i] &= 0x3ffffff; }
+    sum[0] += (sum[4] >> 26) * 5; sum[4] &= 0x3ffffff;
+    sum[1] += sum[0] >> 26; sum[0] &= 0x3ffffff;
+    for (int i = 0; i < 5; i++) st->h[i] = (uint32_t)sum[i];
+    memory_cleanse(sum, sizeof sum);
+    memory_cleanse(powers, sizeof powers);
+    memory_cleanse(h, sizeof h);
+    memory_cleanse(r, sizeof r);
+    return used;
+}
+
+static void poly1305_finish(struct poly1305_state *st, uint8_t tag[16]);
+static pthread_once_t g_poly1305_avx2_once = PTHREAD_ONCE_INIT;
+static bool g_poly1305_avx2_usable = false;
+
+static void poly1305_avx2_init(void)
+{
+    if (!simd_host_has_avx2()) return;
+    uint8_t key[32], input[320], scalar_tag[16], vector_tag[16];
+    bool ok = true;
+    for (unsigned trial = 0; trial < 4; trial++) {
+        for (size_t i = 0; i < sizeof key; i++) key[i] = (uint8_t)(i * 29u + trial * 71u);
+        for (size_t i = 0; i < sizeof input; i++) input[i] = (uint8_t)(i * 113u + trial);
+        struct poly1305_state scalar, vector;
+        poly1305_init(&scalar, key);
+        /* A scalar prefix exercises nonzero initial state and a scalar tail
+         * after a fold exercises the representation's lazy carry bound. */
+        poly1305_blocks_scalar(&scalar, input, 16, 1u << 24);
+        vector = scalar;
+        poly1305_blocks_scalar(&scalar, input, sizeof input, 1u << 24);
+        size_t used = poly1305_blocks4(&vector, input, sizeof input - 16, 1u << 24);
+        poly1305_blocks_scalar(&vector, input + used, sizeof input - used, 1u << 24);
+        poly1305_finish(&scalar, scalar_tag);
+        poly1305_finish(&vector, vector_tag);
+        ok = ok && memcmp(scalar_tag, vector_tag, sizeof scalar_tag) == 0;
+        memory_cleanse(&scalar, sizeof scalar);
+        memory_cleanse(&vector, sizeof vector);
+    }
+    memory_cleanse(key, sizeof key);
+    memory_cleanse(scalar_tag, sizeof scalar_tag);
+    memory_cleanse(vector_tag, sizeof vector_tag);
+    g_poly1305_avx2_usable = ok;
+    if (!ok) LOG_ERROR("poly1305", "AVX2 four-block portable-oracle KAT failed; tier disabled");
+}
+#endif
+
+#ifdef ZCL_TESTING
+bool poly1305_test_avx2_available(void)
+{
+#if ZCL_CHACHA20_X86_WIDE
+    pthread_once(&g_poly1305_avx2_once, poly1305_avx2_init);
+    return g_poly1305_avx2_usable;
+#else
+    return false;
+#endif
+}
+#endif
+
+static void poly1305_blocks(struct poly1305_state *st,
+                             const uint8_t *data, size_t len, uint32_t hibit)
+{
+#if ZCL_CHACHA20_X86_WIDE
+    if (len >= 256 && chacha20_effective_impl() >= CHACHA20_IMPL_AVX2) {
+        pthread_once(&g_poly1305_avx2_once, poly1305_avx2_init);
+        if (g_poly1305_avx2_usable) {
+            size_t used = poly1305_blocks4(st, data, len, hibit);
+            data += used;
+            len -= used;
+        }
+    }
+#endif
+    poly1305_blocks_scalar(st, data, len, hibit);
 }
 
 static void poly1305_finish(struct poly1305_state *st, uint8_t tag[16])

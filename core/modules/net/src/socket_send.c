@@ -10,8 +10,171 @@
 #include "connman_internal.h"
 #include "core/utiltime.h"
 #include "net/net.h"
+#include "net/noise_transport.h"
 #include "net_internal.h"
 #include "platform/time_compat.h"
+#include "util/log_macros.h"
+
+#include <stdlib.h>
+
+/* Raw handshake flights go first. P2P frames wait for Noise establishment
+ * (or legacy fallback) in the plaintext queues. Called by the reactor. */
+bool p2p_node_send_pending_locked(const struct p2p_node *node)
+{
+    return node->send_head ||
+           ((node->prio_plain.head || node->bulk_plain.head) &&
+            (!node->transport || node->transport->state == NOISE_ESTABLISHED));
+}
+
+/* Hard ceiling on ONE peer's queued send bytes — the backstop under the
+ * advisory cap above.
+ *
+ * net_send_over_budget() is ADVISORY: a serve path has to remember to ask.
+ * Exactly one path in the tree does (process_getdata for blocks), so every
+ * other thing we serve — headers, addr, inv, snapshot chunks, block pieces
+ * — appended to node->send_size unconditionally. A peer that pipelines
+ * requests and then stops reading its socket therefore made us retain
+ * arbitrary memory: the queue only shrinks as fast as the kernel drains it,
+ * and upload is additionally throttled per peer, so it grows faster than it
+ * drains for as long as the attacker keeps asking.
+ *
+ * This ceiling is enforced at the two places bytes actually enter the queue,
+ * so no serve path can opt out of it. It is deliberately a MULTIPLE of the
+ * advisory cap rather than equal to it, for two reasons:
+ *
+ *  - the advisory cap must still be the first thing that trips, so the
+ *    paths that do consult it keep pausing politely (in protocol, the rest
+ *    is served when the peer reads again) instead of being cut off; and
+ *  - the headroom is what separates "serving a peer that reads slowly" from
+ *    "holding memory for a peer that is not reading at all". A peer on a
+ *    7200rpm box, or on a long Tor circuit, is slow — it is not a peer with
+ *    2× its whole 32 MiB budget outstanding and still asking for more.
+ *
+ * This is a bound on RESOURCES, not on time: there is no deadline anywhere
+ * in it, so an honest peer that takes as long as it likes to drain what it
+ * asked for is never punished. Overridable with the same env knob that sets
+ * the advisory cap. */
+size_t net_send_peer_bytes_hard_cap(void)
+{
+    size_t cap = net_send_peer_bytes_cap();
+    if (cap > SIZE_MAX / 2)
+        return SIZE_MAX;
+    return cap * 2;
+}
+
+static void send_segments_clear(struct send_segment **head)
+{
+    while (*head) {
+        struct send_segment *seg = *head;
+        *head = seg->next;
+        send_segment_free(seg);
+    }
+}
+
+void p2p_node_clear_send_locked(struct p2p_node *node)
+{
+    send_segments_clear(&node->send_head);
+    send_segments_clear(&node->prio_plain.head);
+    send_segments_clear(&node->bulk_plain.head);
+    node->send_tail = NULL;
+    node->prio_plain.tail = NULL;
+    node->bulk_plain.tail = NULL;
+    node->send_size = 0;
+    node->send_offset = 0;
+    node->bulk_send_paused = false;
+}
+
+static struct send_segment *p2p_node_pop_plain_locked(struct p2p_node *node)
+{
+    struct send_plain_queue *queue = &node->prio_plain;
+    struct send_segment *prev = NULL;
+    struct send_segment *seg = queue->head;
+    const struct send_segment *bulk = node->bulk_plain.head;
+    /* Independent control can pass a CLOSE waiting for its own DATA. */
+    while (seg && bulk && bulk->bulk_sequence <= seg->bulk_sequence) {
+        prev = seg;
+        seg = seg->next;
+    }
+    if (!seg) {
+        queue = &node->bulk_plain;
+        prev = NULL;
+        seg = queue->head;
+    }
+    if (!seg)
+        return NULL;
+    if (prev)
+        prev->next = seg->next;
+    else
+        queue->head = seg->next;
+    if (seg == queue->tail)
+        queue->tail = prev;
+    seg->next = NULL;
+    return seg;
+}
+
+static bool p2p_node_seal_plain_locked(struct p2p_node *node,
+                                       struct send_segment *seg)
+{
+    uint8_t *wire = NULL;
+    size_t size = seg->plain_size;
+    if (node->transport) {
+        if (!noise_transport_write(node->transport, seg->data, seg->plain_size,
+                                   &wire, &size)) {
+            node->send_size -= seg->size;
+            send_segment_free(seg);
+            free(wire);
+            (void)p2p_node_request_disconnect(
+                node, P2P_DISCONNECT_TRANSPORT_ERROR,
+                P2P_DISCONNECT_SOURCE_SOCKET, node->endpoint_generation);
+            LOG_FAIL("net", "Noise queued send failed for node id=%d", (int)node->id);
+        }
+        free(seg->data);
+        seg->data = wire;
+    }
+    /* Negotiation or plaintext fallback can reduce the wire reservation. */
+    node->send_size -= seg->size - size;
+    if (!size) {
+        /* During handback an unfinished handshake can buffer the frame. */
+        send_segment_free(seg);
+        if (send_queue_would_exceed_hard_cap(node, 0)) {
+            (void)p2p_node_request_disconnect(
+                node, P2P_DISCONNECT_RESOURCE_LIMIT,
+                P2P_DISCONNECT_SOURCE_RESOURCE_GOVERNOR, node->endpoint_generation);
+            return false;
+        }
+        return true;
+    }
+    send_segment_reduce_size(seg, size);
+    seg->plain_size = 0;
+    if (node->send_tail)
+        node->send_tail->next = seg;
+    else
+        node->send_head = seg;
+    node->send_tail = seg;
+    return true;
+}
+
+static bool p2p_node_stage_send_locked(struct p2p_node *node)
+{
+    if (node->send_head)
+        return true;
+    if (!p2p_node_send_pending_locked(node))
+        return false;
+    return p2p_node_seal_plain_locked(node, p2p_node_pop_plain_locked(node));
+}
+
+bool p2p_node_drain_plain_locked(struct p2p_node *node)
+{
+    while (!node->disconnect) {
+        struct send_segment *seg = p2p_node_pop_plain_locked(node);
+        if (!seg)
+            return true;
+        if (!p2p_node_seal_plain_locked(node, seg))
+            break;
+    }
+    p2p_node_clear_send_locked(node);
+    return false;
+}
 
 #define BULK_SOJOURN_TARGET_NS 500000u
 #define BULK_FLOOR_BYTES (2u * 65536u)
@@ -20,9 +183,15 @@
 
 static uint64_t send_sojourn_locked(const struct p2p_node *node, uint64_t now_ns)
 {
-    if (!node->send_head || now_ns <= node->send_head->enqueued_ns)
-        return 0;
-    return now_ns - node->send_head->enqueued_ns;
+    const struct send_segment *heads[] = {
+        node->send_head, node->prio_plain.head, node->bulk_plain.head,
+    };
+    uint64_t oldest = now_ns;
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        if (heads[i] && heads[i]->enqueued_ns < oldest)
+            oldest = heads[i]->enqueued_ns;
+    }
+    return now_ns - oldest;
 }
 
 static bool bulk_send_congested_locked(const struct p2p_node *node, uint64_t now_ns)
@@ -158,4 +327,11 @@ size_t socket_send_data_budget(struct p2p_node *node, size_t budget)
 void socket_send_data(struct p2p_node *node)
 {
     (void)socket_send_data_budget(node, SIZE_MAX);
+}
+
+size_t socket_send_reactor_budget(struct p2p_node *node, size_t budget)
+{
+    if (!budget || !p2p_node_stage_send_locked(node))
+        return 0;
+    return socket_send_data_budget(node, budget);
 }

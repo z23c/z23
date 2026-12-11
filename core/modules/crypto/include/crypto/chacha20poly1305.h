@@ -60,6 +60,13 @@ const char *chacha20_implementation(void);
 void poly1305_mac(const uint8_t *message, size_t len,
                    const uint8_t key[32], uint8_t tag[16]);
 
+#ifdef ZCL_TESTING
+/* True only when the four-way Poly1305 kernel passed its own oracle KAT.
+ * Independent of ChaCha's tier verdict, so differential tests cannot silently
+ * accept a disabled Poly1305 kernel's scalar fallback. */
+bool poly1305_test_avx2_available(void);
+#endif
+
 bool chacha20poly1305_encrypt(const uint8_t *plaintext, size_t plen,
                                 const uint8_t *aad, size_t aad_len,
                                 const uint8_t nonce[12],

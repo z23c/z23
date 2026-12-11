@@ -36,7 +36,7 @@
 
 /* Root node digest over the whole sealed set (dirpath ""). */
 #define ZCL_CORE_SEAL_TREE \
-    "6af024f6b3622cd61d15f905da220af3e488229fb8e89bedadca72e8b0d822f2"
+    "7281124d19bcfaedaba2eead96faf5c7ec2073b4d3f49b1c5be60627d91c5d8e"
 
 /* SECTION lines in core/MANIFEST.sha3 at generation time. */
 #define ZCL_CORE_SEAL_SECTION_COUNT 80u
@@ -45,7 +45,7 @@
  * hotswap/hotswap_module.h defines it as an initializer element. */
 #define ZCL_CORE_SEAL_SECTION_ROWS \
     ZCL_HOTSWAP_SECTION_ROW("core", \
-        "2a78841e7e6dfca46fc26552cc8173b81943e8755116d0acd5ed52ac908b1dee") \
+        "dc3ab4b164fb2f9e2ec57b1900fa4caabac077a164149f41203c558538e91772") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams", \
         "d49f04946b2b4e2c6af6a275644179b2f10827d153a7dcd956300d57bd5ffea9") \
     ZCL_HOTSWAP_SECTION_ROW("core/chainparams/include", \
@@ -73,7 +73,7 @@
     ZCL_HOTSWAP_SECTION_ROW("core/math/src", \
         "b6203b36cb3dd3128ce5645e3cdfd52fb03f5c3fc6e7f7cb117a0ab1446dacc5") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules", \
-        "b4595fd7681120d7bcbdfd8616197b9bb4b435a5be6cf1ae904655f4fd6c708d") \
+        "c91b7b4d9786606d1316d312cfef8e6f0c46e38f290b7518afe1eadbea28010b") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom", \
         "20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/bloom/include", \
@@ -107,13 +107,13 @@
     ZCL_HOTSWAP_SECTION_ROW("core/modules/core/src", \
         "549a6085d3be922026f17bfe86e1192b090ee8b18c8cccd272c941c9007750ab") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto", \
-        "6e151ebdc7f8805618d6c1e094556832b17ccf8071a2c81ebd74d19f9a039100") \
+        "c7fb96759314a515b7676e3cddaa4d2aceafe0f4401763284342d0596e563a78") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto/include", \
-        "bc80b33f7dcaad7d880309cac1e33cfc922909ca8a43d21948c8db58e7a3d5e1") \
+        "1bc19d75e3ccb75e0231c005abdd81d37fac4901e183a03f01ea7e54d986ae87") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto/include/crypto", \
-        "69734677dd121f96a5d6a6e61b51060095dd4488fabcd9b48c17213069b476cd") \
+        "e9718108ec8e0d4324d07cb79633a0a89fa1ed47037ffd7a5d9a537146efbba9") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto/src", \
-        "3aa727c83bd6e541fa77b379e911ee38e6f6b3816de5e1726f6f6901a4dea1a3") \
+        "80f8ac807cc68718f64ff88429a21ec22deba8ddcc6b6ee0576ee27237b3a278") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto/tests", \
         "dfc69c2fd31658d73e5f5669e33138fcc7338b62f805b8682b0f854df9fbb152") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/crypto_registry", \
@@ -133,13 +133,13 @@
     ZCL_HOTSWAP_SECTION_ROW("core/modules/mining/src", \
         "8d6630f19af89a1b3ba4ffccc3f9b0f62cd838a7d7eca2a1f5a439d5cf6c5486") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net", \
-        "b01a35759bbd6ce300cfd0159df74a0928c1f48f41d25211669969d14dc8e8dc") \
+        "f1afaafcb5cda6e4d934b4a1d28cf00fcc425f655d6c7238ad99eb41c313fc30") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/include", \
-        "467c40ba2258dbe5c98897f7a589d66d98902e12ce6fa3797aafd7dbc197d01f") \
+        "ab5700b644a345deb952e1844c0f0cbca8243a4b2285380d69c50e16ecf988b8") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/include/net", \
-        "c60816ec8f88a0e74c35eae96bca33704870f80180cdcd2de661a613dff6f20b") \
+        "235524927e2aa3d22157ed552dc284ec0969a098bb377e46055616b68ff72c17") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/net/src", \
-        "3c48efa8c9a85158cdf837562df7142af8381a4a9d8743a78d570e5870ebccf1") \
+        "7601a6c3c3f90b89fd9030722602c04c3ef369d8779160f8ef6b7299fc8b84d8") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/noise", \
         "26da55ab06bf1644b74ac650cf7ca5005f005e3b1080d7a43edf17e7ab9e33bd") \
     ZCL_HOTSWAP_SECTION_ROW("core/modules/noise/include", \

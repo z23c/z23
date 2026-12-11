@@ -34,6 +34,15 @@
  * connman_signal_stop(); every long-running loop in both files polls it. */
 extern _Atomic bool g_stop;
 
+/* Output queue transitions, all under cs_send. Plaintext draining is for
+ * handback after the reactor has stopped. */
+bool send_queue_would_exceed_hard_cap(const struct p2p_node *node, size_t add);
+bool p2p_node_send_pending_locked(const struct p2p_node *node);
+size_t socket_send_reactor_budget(struct p2p_node *node, size_t budget);
+bool p2p_node_drain_plain_locked(struct p2p_node *node);
+void p2p_node_clear_send_locked(struct p2p_node *node);
+void send_segment_reduce_size(struct send_segment *seg, size_t size);
+
 /* -connect mode: only connect to specified peers, no seeds. Defined
  * (non-static) in connman.c; declared here for connman_dialer.c. */
 extern bool g_connect_only;

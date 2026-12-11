@@ -103,6 +103,12 @@ struct noise_transport *noise_transport_begin(bool is_initiator,
 bool noise_transport_write(struct noise_transport *t, const uint8_t *buf, size_t total,
                         uint8_t **out, size_t *out_len);
 
+/* Wire-byte reservation for a bounded P2P frame queued before sealing. */
+size_t noise_transport_send_size(struct noise_transport *t, size_t plain_size);
+
+/* Plaintext bytes buffered until the handshake completes. */
+size_t noise_transport_pending_bytes(struct noise_transport *t);
+
 /* READ seam. Feed raw recv bytes in[0..n). Drives the handshake while state <
  * NOISE_ESTABLISHED, queuing reply bytes (+ any flushed sealed pending) to
  * *wire_out (heap, caller frees, send verbatim). Once ESTABLISHED, peels

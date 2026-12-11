@@ -215,6 +215,8 @@ struct connman {
     bool started;
     bool dns_seed_thread_started;
     bool socket_thread_started;
+    /* Producers only enqueue from the reactor's send claim through join. */
+    _Atomic bool reactor_owns_send;
     bool open_thread_started;
     bool message_thread_started;
     /* Initialized before peer publication and closed after workers join. */

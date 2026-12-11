@@ -1479,3 +1479,7 @@ later lane flips it HARD.
   old ROOT: b3b775075d3e9d01b09544cb51e060038436bda221f44de045d83e4965888a47
   new ROOT: the final ROOT row in core/MANIFEST.sha3 (this log is a sealed input)
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T05:33:40Z — REASON: Wave 5 reactor-owned Noise priority dequeue and SIMD ChaCha20-Poly1305 with synchronized send ownership; preserve wire and checksums
+  old ROOT: a9d44ad8f742bbacda0a1da08fb6852e951f09361c2c54a879c4c3b3627ca1e6
+  by: owner unseal ritual (make core-unseal)
