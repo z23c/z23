@@ -28,6 +28,7 @@
 #include "command/native_command.h"
 #include "command/native_code_packet_priv.h"
 #include "kernel/command_registry.h"
+#include "platform/clock.h"
 #include "json/json.h"
 #include "test_group_catalog.h"
 
@@ -175,17 +176,24 @@ static bool pkt_index_build(void)
     return true;
 }
 
-static void pkt_run_budget(const char *root, struct json_value *input,
-                           size_t budget, struct zcl_command_reply *reply)
+static void pkt_run_cursor(const char *root, struct json_value *input, size_t budget,
+                           const char *cursor, struct zcl_command_reply *reply)
 {
     struct zcl_command_context ctx = { .source_root = root };
     struct zcl_command_request request = {
-        .input = input, .context = &ctx, .view = "normal",
+        .input = input, .context = &ctx, .view = cursor ? "full" : "normal",
+        .cursor = cursor,
         .invoked_name = "code.packet",
         .budget_bytes = budget,
     };
     zcl_command_reply_init(reply, "zcl.code_packet.v1");
     zcl_native_handle_code_packet(&request, reply);
+}
+
+static void pkt_run_budget(const char *root, struct json_value *input,
+                           size_t budget, struct zcl_command_reply *reply)
+{
+    pkt_run_cursor(root, input, budget, NULL, reply);
 }
 
 static void pkt_run(const char *root, struct json_value *input,
@@ -743,7 +751,11 @@ static int test_code_packet_markdown_fields(void)
         ASSERT(strstr(md, "git add -A") == NULL);
         ASSERT(strstr(md, "Stage only intended owned paths") != NULL);
         ASSERT(strstr(md, "devbuild --wait make lint\n") == NULL);
-        ASSERT_EQ(json_size(json_get(&reply.data, "gates")), 2u);
+        ASSERT(json_get_bool(json_get(&reply.data, "dependencies_incomplete")));
+        ASSERT_EQ(json_size(json_get(&reply.data, "gates")), 3u);
+        ASSERT_STR_EQ(json_get_str(json_at(json_get(&reply.data, "gates"), 2)),
+                      "devbuild --wait make test-parallel");
+        ASSERT(strstr(md, "devbuild --wait make test-parallel") != NULL);
         const char *acceptance = strstr(md, "\nACCEPTANCE:\n");
         const char *authority = strstr(md, "\nAUTHORITY:\n");
         ASSERT(acceptance != NULL && authority != NULL && acceptance < authority);
@@ -775,15 +787,31 @@ static int test_code_packet_markdown_fields(void)
                        "%s", "test_make_lint_gates");
         ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
         ASSERT_STR_EQ(gates[0], "devbuild --wait make -j8 t-fast-exact ONLY=test_make_lint_gates");
+        facts.ngroup = 3;
+        (void)snprintf(facts.group[1].plan, sizeof(facts.group[1].plan), "%s", "test_code_packet");
+        (void)snprintf(facts.group[2].plan, sizeof(facts.group[2].plan), "%s", "test_codeindex");
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[0],
+            "devbuild --wait make -j8 t-fast-exact ONLY=test_make_lint_gates,test_code_packet,test_codeindex");
+        facts.group_inventory_truncated = true;
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 3u);
+        ASSERT_STR_EQ(gates[2], "devbuild --wait make test-parallel");
+        facts.group_inventory_truncated = false;
+        facts.ngroup = 1;
         (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
                        "%s", "missing_group");
-        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 3u);
         ASSERT_STR_EQ(gates[0], "devbuild --wait make -j8 agent-verify ONLY=@changed");
         ASSERT_STR_EQ(gates[1], "devbuild --wait make lint-preflight # conservative for C sources");
+        ASSERT_STR_EQ(gates[2], "devbuild --wait make test-parallel");
         facts.ngroup = 0;
-        ASSERT_EQ(pk_gate_lines(&facts, gates), 1u);
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[1], "devbuild --wait make test-parallel");
         ASSERT_STR_EQ(gates[0],
             "devbuild --wait make lint-fast-preflight # conservative for C sources");
+        facts.test_guidance_incomplete = true;
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[1], "devbuild --wait make test-parallel");
         zcl_command_reply_free(&reply);
         PASS();
     } _test_next:;
@@ -1133,9 +1161,11 @@ static int test_code_packet_tail_failure(void)
         ASSERT(zcl_packet_test_tail(&out));
         const struct json_value *gates = json_get(&out, "gates");
         ASSERT(gates != NULL && gates->type == JSON_ARR);
-        ASSERT_EQ(gates->num_children, 1);
+        ASSERT_EQ(gates->num_children, 2);
         ASSERT_STR_EQ(json_get_str(json_at(gates, 0)),
             "devbuild --wait make lint-fast");
+        ASSERT_STR_EQ(json_get_str(json_at(gates, 1)),
+            "devbuild --wait make test-parallel");
         json_free(&out);
         ASSERT_EQ(json_test_live_blocks(), before);
         PASS();
@@ -1802,12 +1832,44 @@ static int test_code_packet_group_inventory_bound(void)
     return failures;
 }
 
-static void pkt_call_markdown(int mode, struct zcl_command_reply *reply)
+static int test_code_packet_unmatched(void)
+{
+    int failures = 0;
+    struct zcl_command_reply reply = {0};
+    TEST("code_packet: complete includes cannot substitute for missing test rules") {
+        test_rm_rf_recursive(PKT_FIX);
+        const char *files[] = {"platform/modules/packet/src/isolated.c"};
+        ASSERT(pkt_write(files[0], "int isolated(void) { return 0; }\n"));
+        ASSERT(pkt_write("platform/modules/packet/include/local.h", "int isolated(void);\n"));
+        ASSERT(pkt_write("build/obj/isolated.d",
+                         "build/obj/isolated.o: platform/modules/packet/src/isolated.c "
+                         "platform/modules/packet/include/local.h\n"));
+        ASSERT(pkt_index_build());
+        pkt_call("Check isolated file", NULL, 0, files, 1, 20, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(pkt_first(&reply, "impact"), "include_dimension")), "complete");
+        ASSERT(!json_get_bool(json_get(&reply.data, "dependencies_incomplete")));
+        const struct json_value *row = pkt_first(&reply, "tests");
+        ASSERT(row && !json_get_bool(json_get(row, "matched")));
+        ASSERT_EQ(json_size(json_get(row, "test_groups")), 0u);
+        ASSERT(json_get_bool(json_get(&reply.data, "test_guidance_incomplete")));
+        const struct json_value *gates = json_get(&reply.data, "gates");
+        ASSERT_STR_EQ(json_get_str(json_at(gates, json_size(gates) - 1)),
+                      "devbuild --wait make test-parallel");
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&reply);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static void pkt_call_target(int mode, const char *symbol, const char *cursor,
+                            struct zcl_command_reply *reply)
 {
     struct json_value in, symbols;
     json_init(&in); json_set_object(&in);
     json_init(&symbols); json_set_array(&symbols);
-    pkt_push_str(&symbols, "pk_small_add");
+    pkt_push_str(&symbols, symbol);
     (void)json_push_kv_str(&in, "goal", "Inspect fixture");
     (void)json_push_kv(&in, "symbols", &symbols);
     (void)json_push_kv_int(&in, "max_lines", 20);
@@ -1815,8 +1877,18 @@ static void pkt_call_markdown(int mode, struct zcl_command_reply *reply)
         (void)json_push_kv_bool(&in, "include_markdown", mode == 1);
     if (mode == 3)
         (void)json_push_kv_str(&in, "include_markdown", "false");
-    pkt_run(PKT_FIX, &in, reply);
+    pkt_run_cursor(PKT_FIX, &in, 0, cursor, reply);
     json_free(&symbols); json_free(&in);
+}
+
+static void pkt_call_format(int mode, const char *cursor, struct zcl_command_reply *reply)
+{
+    pkt_call_target(mode, "pk_small_add", cursor, reply);
+}
+
+static void pkt_call_markdown(int mode, struct zcl_command_reply *reply)
+{
+    pkt_call_format(mode, NULL, reply);
 }
 
 static bool pkt_same_value(const struct json_value *a, const struct json_value *b)
@@ -1879,6 +1951,134 @@ static int test_code_packet_structured_only(void)
     } _test_next:;
     zcl_command_reply_free(&normal); zcl_command_reply_free(&explicit_true);
     zcl_command_reply_free(&structured); zcl_command_reply_free(&invalid);
+    return failures;
+}
+
+static int test_code_packet_saturated(void)
+{
+    int failures = 0;
+    struct zcl_command_reply reply = {0};
+    TEST("code_packet: direct overflow requires full verification without a second traversal") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture());
+        for (int i = 0; i <= CODE_IMPACT_CAP; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "tests/harness/src/test_pk_caller_%d.c", i);
+            ASSERT(pkt_write(path, "#include \"net/pk_small.h\"\n"
+                                   "static int caller(void)\n{\n    return pk_small_add(0);\n}\n"));
+        }
+        ASSERT(pkt_index_build());
+        zcl_alloc_fault_fail_nth("ci_closure_refbuf", 2);
+        pkt_call_markdown(0, &reply);
+        bool skipped = zcl_alloc_fault_armed_label() != NULL;
+        zcl_alloc_fault_clear();
+        ASSERT(skipped && reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *impact = pkt_first(&reply, "impact");
+        ASSERT(impact && json_get_bool(json_get(impact, "truncated")));
+        ASSERT(json_get_int(json_get(impact, "direct_dependents")) >= CODE_IMPACT_CAP - 1);
+        ASSERT(pkt_same_value(json_get(impact, "direct_dependents"),
+                              json_get(impact, "transitive_dependents")));
+        const struct json_value *gates = json_get(&reply.data, "gates");
+        ASSERT(gates && json_size(gates) > 0);
+        ASSERT_STR_EQ(json_get_str(json_at(gates, json_size(gates) - 1)),
+                      "devbuild --wait make test-parallel");
+        PASS();
+    } _test_next:;
+    zcl_alloc_fault_clear();
+    zcl_command_reply_free(&reply);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static bool pkt_full_pair(const struct zcl_command_reply *reply)
+{
+    return reply->status == ZCL_COMMAND_STATUS_PASSED &&
+           json_get(&reply->data, "context") && json_get(&reply->data, "excerpts") &&
+           !json_get_bool(json_get(&reply->data, "excerpts_unchanged")) &&
+           !json_get_bool(json_get(&reply->data, "context_unchanged"));
+}
+
+static int test_code_packet_delta(void)
+{
+    int failures = 0;
+    struct zcl_command_reply base = {0}, first = {0}, next = {0};
+    TEST("code_packet: unchanged sections, revision invalidation and full verification") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture());
+        ASSERT(pkt_index_build());
+        pkt_call_markdown(0, &base);
+        pkt_call_format(0, "packet-v1", &first);
+        ASSERT(base.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(first.status == ZCL_COMMAND_STATUS_PASSED);
+        const char *cursor = json_get_str(json_get(&first.data, "packet_cursor"));
+        ASSERT(cursor && strlen(cursor) == 64 && strspn(cursor, "0123456789abcdef") == 64);
+        ASSERT(pkt_full_pair(&first));
+        const struct json_value *context = json_get(&first.data, "context");
+        ASSERT(context && context->num_children > 0);
+        for (size_t i = 0; i < context->num_children; i++)
+            ASSERT(pkt_same_value(&context->children[i], json_get(&base.data, context->keys[i])));
+        ASSERT(pkt_same_value(json_get(&base.data, "excerpts"), json_get(&first.data, "excerpts")));
+        /* Nearest-rank p95 over 20 warm calls, using the same thread CPU
+         * budget as codeindex_scale so scheduler delays cannot fail CI. */
+        int over_budget = 0;
+        for (int i = 0; i < 20; i++) {
+            int64_t start = clock_thread_cpu_ns();
+            pkt_call_format(0, cursor, &next);
+            if (clock_thread_cpu_ns() - start >= 50000000) over_budget++;
+            ASSERT(next.status == ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_STR_EQ(json_get_str(json_get(&next.data, "packet_cursor")), cursor);
+            ASSERT(json_get_bool(json_get(&next.data, "context_unchanged")));
+            ASSERT(json_get_bool(json_get(&next.data, "excerpts_unchanged")));
+            ASSERT(!json_get(&next.data, "context") && !json_get(&next.data, "excerpts"));
+            ASSERT(json_get_bool(json_get(&next.data, "dependencies_incomplete")));
+            ASSERT(pkt_same_value(json_get(&base.data, "gates"), json_get(&next.data, "gates")));
+            ASSERT(json_write(&next.data, NULL, 0) * 2 <= json_write(&base.data, NULL, 0));
+            zcl_command_reply_free(&next);
+        }
+        ASSERT(over_budget <= 1);
+        char flipped[65], upper[65], extended[66];
+        memcpy(flipped, cursor, 65);
+        flipped[63] = cursor[63] == '0' ? '1' : '0';
+        memcpy(upper, cursor, 65);
+        upper[0] = 'A';
+        (void)snprintf(extended, sizeof(extended), "%s0", cursor);
+        const char *invalid[] = {cursor + 1, extended, upper, "packet-v1.bad", flipped};
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            pkt_call_format(0, invalid[i], &next);
+            ASSERT(pkt_full_pair(&next));
+            ASSERT(pkt_same_value(context, json_get(&next.data, "context")));
+            ASSERT(pkt_same_value(json_get(&first.data, "excerpts"), json_get(&next.data, "excerpts")));
+            zcl_command_reply_free(&next);
+        }
+        pkt_call_target(0, "pk_long", cursor, &next);
+        ASSERT(pkt_full_pair(&next));
+        ASSERT(!pkt_same_value(json_get(&first.data, "excerpts"), json_get(&next.data, "excerpts")));
+        zcl_command_reply_free(&next);
+        ASSERT(pkt_write("core/modules/net/src/pk_peer.c", "int pk_peer(void) { return 1; }\n"));
+        pkt_call_format(0, cursor, &next);
+        ASSERT_STR_EQ(next.error.code, "CODEINDEX_STALE");
+        zcl_command_reply_free(&next);
+        ASSERT(pkt_index_build());
+        pkt_call_format(0, cursor, &next);
+        ASSERT(next.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(pkt_full_pair(&next));
+        ASSERT(pkt_same_value(json_get(&first.data, "excerpts"), json_get(&next.data, "excerpts")));
+        ASSERT(!pkt_same_value(json_get(&first.data, "source_root_sha3"),
+                               json_get(&next.data, "source_root_sha3")));
+        zcl_command_reply_free(&next);
+        ASSERT(pkt_write("core/modules/net/src/pk_small.c",
+                         "int pk_small_add(int x) { return x + 42; }\n"));
+        ASSERT(pkt_index_build());
+        pkt_call_format(0, cursor, &next);
+        ASSERT(next.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(pkt_full_pair(&next));
+        ASSERT(!pkt_same_value(json_get(&first.data, "excerpts"), json_get(&next.data, "excerpts")));
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&base);
+    zcl_command_reply_free(&first);
+    zcl_command_reply_free(&next);
+    test_rm_rf_recursive(PKT_FIX);
     return failures;
 }
 
@@ -1952,5 +2152,8 @@ int test_code_packet(void)
     failures += test_code_packet_reverse_impact_failure();
     failures += test_code_packet_previous_failure();
     failures += test_code_packet_index_recovery();
+    failures += test_code_packet_saturated();
+    failures += test_code_packet_delta();
+    failures += test_code_packet_unmatched();
     return failures;
 }

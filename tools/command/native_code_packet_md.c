@@ -46,17 +46,23 @@ const char *pk_size_class(int max_dependents)
     return "L";
 }
 
-static void pk_focused_gate(const struct pk_facts *f, const char *groups,
-                            char *out)
+static bool pk_focused_gate(const struct pk_facts *f, char *out)
 {
-    (void)snprintf(out, PK_GATE_LEN, "devbuild --wait make -j8 %s ONLY=%s",
-                   f->auto_seed ? "agent-verify" : "t-fast-exact", groups);
+    int prefix = snprintf(out, PK_GATE_LEN, "devbuild --wait make -j8 %s ONLY=",
+                          f->auto_seed ? "agent-verify" : "t-fast-exact");
+    if (prefix < 0 || prefix >= PK_GATE_LEN) return false;
+    size_t used = (size_t)prefix;
+    for (int i = 0; i < f->ngroup; i++) {
+        if (i) out[used++] = ',';
+        if (!zcl_test_group_family_csv(f->group[i].plan, out + used, PK_GATE_LEN - used))
+            return false;
+        used += strlen(out + used);
+    }
+    return true;
 }
 
-size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
+static bool pk_needs_preflight(const struct pk_facts *f)
 {
-    size_t n = 0;
-    bool preflight = false;
     for (int i = 0; i < f->nroute; i++) {
         const char *path = f->route[i].file;
         size_t len = strlen(path);
@@ -64,26 +70,32 @@ size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
             strncmp(path, "engine/", 7) == 0 ||
             (len > 2 && strcmp(path + len - 2, ".c") == 0) ||
             (len > 4 && strcmp(path + len - 4, ".def") == 0)) {
-            preflight = true;
-            break;
+            return true;
         }
     }
+    return false;
+}
+
+size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
+{
+    size_t n = 0;
+    bool preflight = pk_needs_preflight(f);
     bool verify = false;
     if (f->ngroup > 0) {
-        char groups[PK_GATE_LEN - 64];
-        if (zcl_test_group_family_csv(f->group[0].plan, groups, sizeof(groups)))
-            pk_focused_gate(f, groups, out[n++]);
-        else {
-            verify = true;
-            (void)snprintf(out[n++], PK_GATE_LEN,
+        verify = !pk_focused_gate(f, out[n]);
+        if (verify)
+            (void)snprintf(out[n], PK_GATE_LEN,
                            "devbuild --wait make -j8 agent-verify ONLY=@changed");
-        }
+        n++;
     }
     if (preflight || !verify)
         (void)snprintf(out[n++], PK_GATE_LEN, "devbuild --wait make %s%s",
                        preflight ? (verify ? "lint-preflight" : "lint-fast-preflight")
                                  : "lint-fast",
                        preflight ? " # conservative for C sources" : "");
+    if (verify || !f->ngroup || f->group_inventory_truncated ||
+        f->dependencies_incomplete || f->test_guidance_incomplete)
+        (void)snprintf(out[n++], PK_GATE_LEN, "devbuild --wait make test-parallel");
     return n;
 }
 
@@ -141,8 +153,8 @@ static void pk_md_acceptance(struct pk_sb *sb, const struct pk_facts *f)
 {
     pk_sb_add(sb, "ACCEPTANCE:\n  Listed registered groups (catalog "
                   "tools/dev/test_group_catalog.def):\n");
-    if (f->test_guidance_incomplete)
-        pk_sb_add(sb, "  Test guidance is incomplete; use the committed agent-verify ONLY=@changed gate below.\n");
+    if (f->test_guidance_incomplete || f->dependencies_incomplete)
+        pk_sb_add(sb, "  Test guidance is incomplete. Run the full test suite after focused checks.\n");
     if (f->ngroup == 0)
         pk_sb_add(sb, "    (no test groups found; review the route above and choose focused checks before editing)\n");
     for (int i = 0; i < f->ngroup; i++) {

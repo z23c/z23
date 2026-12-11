@@ -128,6 +128,7 @@ bool pk_git_head(const struct pk_ctx *ctx, char *out, size_t cap);
 struct pk_input {
     const char *goal;
     const char *change;
+    const char *packet_cursor;
     char symbols[PK_SYMBOLS_MAX][128];
     int nsym;
     char files[PK_FILES_MAX][256];
@@ -159,6 +160,7 @@ struct pk_facts {
     struct pk_route_line route[PK_TOUCH_MAX];
     int ngroup;
     bool test_guidance_incomplete;
+    bool dependencies_incomplete;
     bool group_inventory_truncated;
     struct pk_group_line group[PK_GROUPS_MAX];
     int excerpt_lines;

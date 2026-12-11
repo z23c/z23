@@ -22,6 +22,8 @@
 #include "command/native_command.h"
 
 #include "base/frame.h"
+#include "base/hex.h"
+#include "sha3/sha3.h"
 #include "codeindex/codeindex.h"
 #include "codeindex/codeindex_focus.h"
 #include "controllers/agent_impact_rules.h"
@@ -37,6 +39,7 @@
 #define PK_REPLY_BUDGET ((size_t)65536u)
 #define PK_LOOKUP_CAP 64
 #define PK_DECL_CAP 4
+#define PK_CURSOR "packet-v1"
 
 struct pk_declaration {
     char file[256];
@@ -252,6 +255,8 @@ static bool pk_parse_input(const struct zcl_command_request *request,
     memset(in, 0, sizeof(*in));
     if (!pk_parse_bounds(request, reply, in) || !pk_parse_markdown(request, reply, in))
         return false;
+    if (!in->include_markdown && request->cursor && request->cursor[0])
+        in->packet_cursor = request->cursor;
     if (!pk_parse_list(request, reply, "symbols", PK_SYMBOLS_MAX,
                        sizeof(in->symbols[0]), &in->symbols[0][0], &in->nsym,
                        pk_ident_ok, "TOO_MANY_SYMBOLS", "BAD_SYMBOL"))
@@ -381,8 +386,10 @@ static void pk_touch_add(struct pk_run *run, const char *path, bool from_input)
             return;
         }
     }
-    if (run->ntouch >= PK_TOUCH_MAX)
+    if (run->ntouch >= PK_TOUCH_MAX) {
+        run->f.dependencies_incomplete = true;
         return;
+    }
     (void)snprintf(run->touch[run->ntouch], sizeof(run->touch[0]), "%s", path);
     run->touch_from_input[run->ntouch++] = from_input;
 }
@@ -723,6 +730,8 @@ static void pk_do_symbol(struct pk_run *run, int index)
     const struct pk_choice *choice = &run->choice[index];
     struct ci_symbol s = choice->symbol;
     bool found = !strcmp(choice->status, "ok");
+    if (!found || !choice->definition_count_known)
+        run->f.dependencies_incomplete = true;
     struct pk_excerpt ex;
     int shared = -1;
     bool neighborhood = false;
@@ -865,16 +874,19 @@ static void pk_do_tests(struct pk_run *run, const char *path, int index)
     size_t shown = acc->groups_len < (size_t)CODE_TESTS_CAP
                        ? acc->groups_len : (size_t)CODE_TESTS_CAP;
     bool truncated = shown < acc->groups_len || acc->groups_lost;
-    if (truncated || acc->referrer_read_failed) run->f.test_guidance_incomplete = true;
+    bool matched = acc->shared_rule_hits > 0;
+    if (!matched || !shown || truncated || acc->referrer_read_failed)
+        run->f.test_guidance_incomplete = true;
     for (size_t i = 0; i < shown; i++) {
         code_push_line(&raw, acc->groups[i]);
         pk_group_add(run, acc->groups[i], &ids);
     }
-    pk_group_add(run, route ? route : "make_lint_gates", &ids);
+    if (!route) route = "make_lint_gates";
+    pk_group_add(run, route, &ids);
     (void)json_push_kv_str(&o, "file", path);
-    (void)json_push_kv_str(&o, "route", route ? route : "make_lint_gates");
+    (void)json_push_kv_str(&o, "route", route);
     (void)json_push_kv_bool(&o, "consensus_risk", crisk);
-    (void)json_push_kv_bool(&o, "matched", acc->shared_rule_hits > 0);
+    (void)json_push_kv_bool(&o, "matched", matched);
     (void)json_push_kv_bool(&o, "groups_lost", acc->groups_lost);
     (void)json_push_kv_int(&o, "test_groups_retained_count", (int64_t)acc->groups_len);
     (void)json_push_kv_bool(&o, "test_groups_truncated", truncated);
@@ -887,8 +899,7 @@ static void pk_do_tests(struct pk_run *run, const char *path, int index)
     if (run->f.nroute < PK_TOUCH_MAX) {
         struct pk_route_line *r = &run->f.route[run->f.nroute++];
         (void)snprintf(r->file, sizeof(r->file), "%s", path);
-        (void)snprintf(r->route, sizeof(r->route), "%s",
-                       route ? route : "make_lint_gates");
+        (void)snprintf(r->route, sizeof(r->route), "%s", route);
         r->consensus_risk = crisk;
     }
 }
@@ -918,6 +929,24 @@ static int pk_others(char (*list)[256], int n, const char *self,
     return others;
 }
 
+/* Direct callers are a subset of the transitive closure. Once those alone
+ * overflow the packet, their lower bound already requires the full suite. */
+static int pk_dependents(struct codeindex *ci, const char *path,
+                         int *direct, bool *truncated, struct json_value *top)
+{
+    static char files[CODE_IMPACT_CAP][256];
+    bool clipped = false;
+    int n = pk_closure(ci, path, 1, files, &clipped);
+    if (n < 0) return -1;
+    *direct = pk_others(files, n, path, NULL);
+    if (!clipped || n < CODE_IMPACT_CAP) {
+        n = pk_closure(ci, path, 0, files, truncated);
+        if (n < 0) return -1;
+    }
+    *truncated = clipped || *truncated;
+    return pk_others(files, n, path, top);
+}
+
 static bool pk_do_impact(struct pk_run *run, const char *path, int index)
 {
     struct pk_impact_cache *cache = &run->impact_cache[index];
@@ -930,22 +959,18 @@ static bool pk_do_impact(struct pk_run *run, const char *path, int index)
     pk_obj(&o);
     json_init(&top); json_set_array(&top);
     if (!cache->valid) {
-        static char direct[CODE_IMPACT_CAP][256];
-        static char full[CODE_IMPACT_CAP][256];
         static char incdeps[CODE_IMPACT_CAP][256];
-        bool t1 = false;
 #if defined(ZCL_TESTING)
         pk_impact_queries++;
 #endif
-        int n1 = pk_closure(run->ctx.ci, path, 1, direct, &t1);
-        if (n1 < 0) return false;
-        int n2 = pk_closure(run->ctx.ci, path, 0, full, &t2);
-        if (n2 < 0) return false;
+        d2 = pk_dependents(run->ctx.ci, path, &d1, &t2, &top);
+        if (d2 < 0) return false;
         ni = codeindex_reverse_includes(run->ctx.ci, path, incdeps,
                                         CODE_IMPACT_CAP, &dim);
-        if (ni < 0) return false;
-        d1 = pk_others(direct, n1, path, NULL);
-        d2 = pk_others(full, n2, path, &top);
+        if (ni < 0) {
+            json_free(&top);
+            return false;
+        }
         cache->direct = d1;
         cache->transitive = d2;
         cache->includes = ni;
@@ -961,6 +986,8 @@ static bool pk_do_impact(struct pk_run *run, const char *path, int index)
             code_push_line(&top, cache->top[i]);
     }
     (void)json_push_kv_str(&o, "file", path);
+    if (t2 || dim != CODEINDEX_INCLUDE_DIM_COMPLETE)
+        run->f.dependencies_incomplete = true;
     (void)json_push_kv_int(&o, "direct_dependents", d1);
     (void)json_push_kv_int(&o, "transitive_dependents", d2);
     (void)json_push_kv_bool(&o, "truncated", t2);
@@ -1062,6 +1089,7 @@ static void pk_do_touched(struct pk_run *run, int i)
         pk_claim(run, indexed, indexed ? "code index" : "not in the code index",
                  "file %s is in the code index", path);
     pk_do_tests(run, path, i);
+    if (!indexed) run->f.dependencies_incomplete = true;
     if (indexed && !pk_do_impact(run, path, i)) {
         (void)snprintf(run->impact_error_path, sizeof(run->impact_error_path), "%s", path);
         return;
@@ -1312,6 +1340,7 @@ static void pk_assemble(struct pk_run *run, int max_lines)
     for (int i = 0; i < run->in.nsym; i++)
         pk_do_pattern(run, i);
     pk_keep_signatures(run);
+    if (run->ctx.budget_hit) run->f.dependencies_incomplete = true;
     pk_claim(run, !run->ctx.budget_hit, "4 MiB per request",
              "every governed read stayed within the read budget");
     pk_sb_add(&run->notes,
@@ -1368,14 +1397,19 @@ static bool pk_tail_auto_seed(const struct pk_run *run, struct json_value *out)
            json_push_kv_bool(out, "goal_auto_seeded", true);
 }
 
+static bool pk_revision(const struct pk_facts *f, struct json_value *out)
+{
+    return json_push_kv_str(out, "head", f->head[0] ? f->head : "unavailable") &&
+           json_push_kv_str(out, "source_root_sha3", f->source_hex) &&
+           json_push_kv_str(out, "dep_root_sha3", f->dep_hex);
+}
+
 static bool pk_tail_header(const struct pk_run *run, struct json_value *out)
 {
     if (!json_push_kv_str(out, "name", run->f.name) ||
         !json_push_kv_str(out, "goal", run->in.goal) ||
         !json_push_kv_str(out, "change", run->in.change ? run->in.change : "") ||
-        !json_push_kv_str(out, "head", run->f.head[0] ? run->f.head : "unavailable") ||
-        !json_push_kv_str(out, "source_root_sha3", run->f.source_hex) ||
-        !json_push_kv_str(out, "dep_root_sha3", run->f.dep_hex) ||
+        !pk_revision(&run->f, out) ||
         !json_push_kv_int(out, "max_lines", run->in.max_lines) ||
         !json_push_kv_int(out, "max_lines_effective", run->ctx.max_lines) ||
         !json_push_kv_str(out, "size", pk_size_class(run->f.max_dependents)) ||
@@ -1385,13 +1419,10 @@ static bool pk_tail_header(const struct pk_run *run, struct json_value *out)
     return pk_tail_auto_seed(run, out);
 }
 
-static bool pk_tail_sections(const struct pk_run *run, struct json_value *out)
+static bool pk_context_sections(const struct pk_run *run, struct json_value *out)
 {
-    if (!json_push_kv(out, "excerpts", &run->excerpts) ||
-        !json_push_kv(out, "files", &run->files) ||
+    if (!json_push_kv(out, "files", &run->files) ||
         !json_push_kv(out, "tests", &run->tests) ||
-        !json_push_kv_bool(out, "test_guidance_incomplete", run->f.test_guidance_incomplete) ||
-        !json_push_kv_bool(out, "group_inventory_truncated", run->f.group_inventory_truncated) ||
         !json_push_kv(out, "pattern", &run->pattern) ||
         !json_push_kv(out, "impact", &run->impact) ||
         !json_push_kv(out, "capabilities", &run->caps) ||
@@ -1409,11 +1440,98 @@ static bool pk_json_format_tail(const struct pk_run *run, struct json_value *out
            json_push_kv_str(out, "packer_notes", run->notes.p ? run->notes.p : "");
 }
 
+/* Hash the exact JSON in emission order. NUL separates fields and cannot
+ * occur in serialized JSON or in a validated path or symbol. */
+static bool pk_hash_json(struct sha3_256_ctx *hash, struct zcl_frame *fr,
+                         const struct json_value *value)
+{
+    size_t len = json_write(value, NULL, 0);
+    if (len == SIZE_MAX) return false;
+    struct zcl_frame_mark mark = zcl_frame_mark(fr);
+    char *bytes = zcl_frame_alloc(fr, len + 1, "packet_section");
+    bool ok = bytes && json_write(value, bytes, len + 1) == len;
+    if (ok) sha3_256_write(hash, (const unsigned char *)bytes, len + 1);
+    zcl_frame_release_to(fr, mark);
+    return ok;
+}
+
+static void pk_hash_field(struct sha3_256_ctx *hash, const char *value)
+{
+    sha3_256_write(hash, (const unsigned char *)value, strlen(value) + 1);
+}
+
+/* --cursor=packet-v1 starts a full pair. Only its entire digest can
+ * reference both sections. Context includes HEAD and both index roots. */
+static bool pk_cursor_digest(const struct pk_run *run, const struct json_value *context,
+                             char hex[65])
+{
+    struct sha3_256_ctx hash;
+    unsigned char digest[32];
+    sha3_256_init(&hash);
+    pk_hash_field(&hash, PK_CURSOR);
+    for (int i = 0; i < run->in.nfile; i++)
+        pk_hash_field(&hash, run->in.files[i]);
+    pk_hash_field(&hash, "");
+    for (int i = 0; i < run->in.nsym; i++)
+        pk_hash_field(&hash, run->in.symbols[i]);
+    pk_hash_field(&hash, "");
+    if (!pk_hash_json(&hash, run->ctx.fr, &run->excerpts) ||
+        !pk_hash_json(&hash, run->ctx.fr, context)) return false;
+    sha3_256_finalize(&hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), hex);
+    return true;
+}
+
+static bool pk_cursor_matches(const char *prior, const char *current)
+{
+    if (strlen(prior) != 64 || strspn(prior, "0123456789abcdef") != 64)
+        return false;
+    volatile unsigned diff = 0;
+    for (size_t i = 0; i < 64; i++)
+        diff = diff | (unsigned)(prior[i] ^ current[i]);
+    return diff == 0;
+}
+
+static bool pk_delta(const struct pk_run *run, struct json_value *out,
+                     const struct pk_sb *doc)
+{
+    struct json_value context;
+    json_init(&context);
+    json_set_object(&context);
+    char cursor[65];
+    bool ok = pk_revision(&run->f, &context) &&
+              pk_context_sections(run, &context) &&
+              pk_json_format_tail(run, &context, doc) &&
+              pk_cursor_digest(run, &context, cursor);
+    if (ok) {
+        bool same = pk_cursor_matches(run->in.packet_cursor, cursor);
+        ok = json_push_kv_str(out, "packet_cursor", cursor) &&
+             json_push_kv_bool(out, "excerpts_unchanged", same) &&
+             json_push_kv_bool(out, "context_unchanged", same) &&
+             (same || (json_push_kv(out, "excerpts", &run->excerpts) &&
+                       json_push_kv(out, "context", &context)));
+    }
+    json_free(&context);
+    return ok;
+}
+
+static bool pk_packet_fields(struct pk_run *run, struct json_value *out)
+{
+    if (!pk_tail_header(run, out) || !pk_json_previous_failure(run, out) ||
+        !json_push_kv_bool(out, "test_guidance_incomplete", run->f.test_guidance_incomplete) ||
+        !json_push_kv_bool(out, "dependencies_incomplete", run->f.dependencies_incomplete) ||
+        !json_push_kv_bool(out, "group_inventory_truncated", run->f.group_inventory_truncated))
+        return false;
+    if (!run->in.packet_cursor &&
+        (!json_push_kv(out, "excerpts", &run->excerpts) || !pk_context_sections(run, out)))
+        return false;
+    return true;
+}
+
 static bool pk_json_tail(struct pk_run *run, struct json_value *out,
                          const struct pk_sb *doc)
 {
-    if (!pk_tail_header(run, out) || !pk_json_previous_failure(run, out) ||
-        !pk_tail_sections(run, out)) return false;
+    if (!pk_packet_fields(run, out)) return false;
     struct json_value gates, traps;
     json_init(&gates); json_set_array(&gates);
     json_init(&traps); json_set_array(&traps);
@@ -1429,7 +1547,8 @@ static bool pk_json_tail(struct pk_run *run, struct json_value *out,
     ok = ok && json_push_kv(out, "gates", &gates) &&
          json_push_kv(out, "traps", &traps);
     json_free(&gates); json_free(&traps);
-    return ok && pk_json_format_tail(run, out, doc);
+    return ok && (run->in.packet_cursor ? pk_delta(run, out, doc)
+                                        : pk_json_format_tail(run, out, doc));
 }
 
 #if defined(ZCL_TESTING)
