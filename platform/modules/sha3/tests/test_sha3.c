@@ -133,20 +133,36 @@ static int permutation_parity(void)
 #endif
     uint64_t seed = UINT64_C(0x10733723f021dc02);
     for (unsigned first = 0; first <= 12; first += 12) {
-        for (unsigned iteration = 0; iteration < 64; ++iteration) {
-            uint64_t original[8][25], got[8][25], want[8][25];
+        for (unsigned iteration = 0; iteration < 89; ++iteration) {
+            uint64_t original[8][25] = {0}, got[8][25], want[8][25];
             uint64_t *states[8];
             for (unsigned i = 0; i < 8; ++i) {
                 states[i] = got[i];
-                for (unsigned j = 0; j < 25; ++j)
-                    original[i][j] = iteration ? test_word(&seed) : 0;
+                if (iteration > 25) {
+                    for (unsigned j = 0; j < 25; ++j)
+                        original[i][j] = test_word(&seed);
+                } else if (iteration) {
+                    original[i][iteration - 1] = UINT64_C(1) << ((iteration * 13 + i) % 64);
+                }
                 memcpy(want[i], original[i], sizeof(want[i]));
                 keccak_p1600_scalar(want[i], first);
             }
-            memcpy(got, original, sizeof(got));
-            (first ? keccak_p1600_12 : keccak_p1600_24)(got[0]);
-            CHECK(memcmp(got[0], want[0], sizeof(got[0])) == 0);
+            alignas(16) uint64_t single[26];
+            for (unsigned offset = 0; offset < 2; ++offset) {
+                uint64_t *state = &single[offset];
+                memcpy(state, original[0], sizeof(original[0]));
+                (first ? keccak_p1600_12 : keccak_p1600_24)(state);
+                CHECK(memcmp(state, want[0], sizeof(want[0])) == 0);
+#if ZCL_KECCAK_ARM_X1
+                if (features & KECCAK_ARM_SHA3) {
+                    memcpy(state, original[0], sizeof(original[0]));
+                    keccak_p1600_armsha3_x1(state, first);
+                    CHECK(memcmp(state, want[0], sizeof(want[0])) == 0);
+                }
+#endif
+            }
             if (!first) {
+                memcpy(got[1], original[1], sizeof(got[1]));
                 sha3_keccakf_scalar(got[1]);
                 CHECK(memcmp(got[1], want[1], sizeof(got[1])) == 0);
             }

@@ -68,8 +68,12 @@ static void permute_single(uint64_t state[25], unsigned first_round)
 {
 #if ZCL_KECCAK_ARM
     if (keccak_p1600_cpu_features() & KECCAK_ARM_SHA3) {
+#if ZCL_KECCAK_ARM_X1
+        keccak_p1600_armsha3_x1(state, first_round);
+#else
         uint64_t *states[2] = {state, state};
         keccak_p1600_armsha3_x2(states, first_round);
+#endif
         return;
     }
 #endif

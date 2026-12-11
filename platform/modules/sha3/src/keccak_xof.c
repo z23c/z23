@@ -60,7 +60,7 @@ static bool xof256(const uint8_t *const *data, size_t len, uint8_t *const *out,
 {
     if (!data || !out) return false;
     uint64_t lanes[8][25] = {0};
-    uint64_t *states[8];
+    uint64_t *states[8] = {0};
     uint8_t *output[8];
     for (unsigned i = 0; i < width; ++i) {
         if ((!data[i] && len) || (!out[i] && out_len)) return false;

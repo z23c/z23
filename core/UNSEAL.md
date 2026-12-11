@@ -1491,3 +1491,11 @@ later lane flips it HARD.
 - 2026-12-11T14:45:16Z — REASON: Owner-authorized Wave 7A: lock-free immutable post-handshake noise_transport_snapshot publication and decoupled reactor-private Noise staging outside queue locks. Zero consensus predicate changes.
   old ROOT: d8f356cb61167c9daa2d1448fc8a651e93840df3980741e3330f70e2da5b9037
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T15:50:36Z — REASON: Owner-authorized zcode-package.json sha3 dependency pin rederivation for ARMv8.2-SHA3 single-lane keccak_p1600_armsha3_x1 acceleration. Zero consensus or core C code changes.
+  old ROOT: dc463c954af77c14be66a1b7bab00fdbba6d3f3e8f3ddc31f13a4ec54262c9d4
+  by: owner unseal ritual (make core-unseal)
+
+- 2026-12-11T16:34:04Z — REASON: Owner-authorized rederivation of the SHA3 dependency pin after GCC LTO and ARM SHA3 review fixes. Core package metadata only.
+  old ROOT: 409730d648fc96422241c58a4071312d7fed52ebdaf8b55632e53798e7ab018e
+  by: owner unseal ritual (make core-unseal)

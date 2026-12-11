@@ -32,6 +32,24 @@ void keccak_p1600_armsha3_x2(uint64_t *const *states, unsigned first_round);
 #define ZCL_KECCAK_ARM 0
 #endif
 
+/* Clang exposes no preprocessor macro that distinguishes -O1 from -O2.
+ * ZCL_ENABLE_KECCAK_ARM_X1 == 2 is the Makefile opt-in contract for Darwin
+ * -O2/-O3, paired with disassembly checks at both levels in
+ * zcode-package-sha3-test. Other modes use the x2 kernel. */
+#if ZCL_KECCAK_ARM && defined(ZCL_ENABLE_KECCAK_ARM_X1) && \
+    ZCL_ENABLE_KECCAK_ARM_X1 == 2 && \
+    defined(__APPLE__) && defined(__apple_build_version__) && \
+    __clang_major__ == 17 && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && \
+    !__has_feature(undefined_behavior_sanitizer)
+#define ZCL_KECCAK_ARM_X1 1
+void keccak_p1600_armsha3_x1(uint64_t state[25], unsigned first_round);
+#endif
+#endif
+#ifndef ZCL_KECCAK_ARM_X1
+#define ZCL_KECCAK_ARM_X1 0
+#endif
+
 enum keccak_cpu_feature {
     KECCAK_AVX2 = 1u,
     KECCAK_AVX512F = 2u,

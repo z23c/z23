@@ -330,6 +330,8 @@ ZCL_WINDOWS_ACCEPTANCE_TRIPLE := x86_64-w64-mingw32
 ZCL_WINDOWS_ACCEPTANCE_VENDOR := vendor/cross/$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE)
 ZCL_SHA3_KECCAK_SRCS := $(addprefix platform/modules/sha3/src/,sha3.c keccak_p1600_dispatch.c keccak_p1600_x86.c keccak_p1600_arm.c)
 ZCL_SHA3_KECCAK_HDRS := $(wildcard platform/modules/sha3/src/*.h platform/modules/sha3/include/sha3/*.h)
+# The Apple SHA3 x1 kernel requires Darwin -O2/-O3. A bare -D is insufficient.
+ZCL_SHA3_X1_CFLAGS = $(if $(and $(filter Darwin,$(ZCL_HOST_OS)),$(filter -O2 -O3,$(lastword $(filter -O%,$(1))))),-DZCL_ENABLE_KECCAK_ARM_X1=2)
 SPAWN_SRCS = platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c
 SPAWN_WINDOWS_SRCS = platform/modules/util/src/spawn_windows.c \
     platform/modules/platform/src/process_lifecycle.c
@@ -1980,7 +1982,7 @@ ZCL_LINUX_CLANG_LINK = $(if $(ZCL_LINUX_CLANG_LIBGCC),$(ZCL_LINUX_CLANG_LINKER) 
 # (ws2_32 &c.) are import stubs with no static alternative and are unaffected.
 LDFLAGS = $(if $(ZCL_HOST_WINDOWS),$(if $(ZCL_CROSS_TRIPLE),-static,-static-libgcc),-pthread) $(ZCL_LTO_FLAG) $(if $(ZCL_HOST_WINDOWS),$(ZCL_WINDOWS_CLANG_LINKER),$(ZCL_LINUX_CLANG_LINK)) $(ZCL_EXPORT_DYNAMIC_FLAG) $(HARDEN_LDFLAGS)
 CACHED_CFLAGS = $(filter-out -DZCL_BUILD_SOURCE_ID=% -DZCL_BUILD_CLEAN=%,$(CFLAGS))
-BUILD_ONLY_CFLAGS = $(CACHED_CFLAGS) -Wno-deprecated-declarations
+BUILD_ONLY_CFLAGS = $(CACHED_CFLAGS) $(call ZCL_SHA3_X1_CFLAGS,$(CACHED_CFLAGS)) -Wno-deprecated-declarations
 ZCL_DEV_OPT ?= -Og
 ZCL_DEV_HOT_OPT ?= -O2
 ifeq ($(ZCL_AGENT_VERIFY_WRAPPER_ONLY),1)
@@ -2207,7 +2209,7 @@ LIBS = $(NODE_SECP_ARCHIVE) -L$(ZCL_VENDOR_LIB) -lleveldb \
 # presentation stack, the C++ LevelDB oracle, or libstdc++. Legacy LevelDB
 # bootstrap reads use the in-tree C23
 # reader; every other third-party input is an exact pinned static archive.
-NODE_C23_CFLAGS = $(CFLAGS) -DZCL_C23_NODE -UHAVE_GTK -UHAVE_WEBKIT
+NODE_C23_CFLAGS = $(CFLAGS) $(call ZCL_SHA3_X1_CFLAGS,$(CFLAGS)) -DZCL_C23_NODE -UHAVE_GTK -UHAVE_WEBKIT
 # Same archives-not-OS rule as TOR_LIBS above; see the comment there for why
 # the Darwin arm is gone.
 NODE_C23_TOR_LIBS = $(if $(TOR_FULL),$(TOR_FULL),$(ZCL_VENDOR_LIB)/libtor_stub.a)
@@ -5974,6 +5976,7 @@ ZCODE_PACKAGE_BASE_TEST_BIN := $(BIN_DIR)/zcode-package-base-test
 ZCODE_PACKAGE_SHA3_SRCS := $(wildcard platform/modules/sha3/src/*.c) platform/modules/base/src/cleanse.c
 ZCODE_PACKAGE_SHA3_HEADERS := $(wildcard platform/modules/sha3/src/*.h platform/modules/sha3/include/sha3/*.h)
 ZCODE_PACKAGE_SHA3_TEST_BIN := $(BIN_DIR)/zcode-package-sha3-test
+ZCODE_PACKAGE_SHA3_TEST_CFLAGS := -std=c23 -O2 $(call ZCL_SHA3_X1_CFLAGS,-O2)
 ZCODE_PACKAGE_MMB_TEST_BIN := $(BIN_DIR)/zcode-package-mmb-test
 ZCODE_PACKAGE_MLKEM_TEST_BIN := $(BIN_DIR)/zcode-package-mlkem-test
 ZCODE_PACKAGE_SLHDSA_TEST_BIN := $(BIN_DIR)/zcode-package-slhdsa-test
@@ -5997,11 +6000,117 @@ $(ZCODE_PACKAGE_BASE_TEST_BIN): platform/modules/base/tests/test_base.c \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) -Iplatform/modules/base/include -o $@ $^
 
 zcode-package-sha3-test: $(ZCODE_PACKAGE_SHA3_TEST_BIN)
+ifeq ($(ZCL_HOST_OS),Darwin)
+# Permit ABI stack use only before and after the x1 kernel body.
+# Save slots are indexed by their distance below the entry SP.
+	@set -e; macros=$$($(CC) $(ZCODE_PACKAGE_SHA3_TEST_CFLAGS) -dM -E -x c \
+	    -include platform/modules/sha3/src/keccak_p1600_internal.h /dev/null); \
+	if printf '%s\n' "$$macros" | grep -qx '#define ZCL_KECCAK_ARM_X1 1'; then \
+	    tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/z23-sha3-x1.XXXXXX"); \
+	    trap 'rm -f "$$tmp/keccak_p1600_arm.o"; rmdir "$$tmp"' EXIT; \
+	    $(CC) -std=c23 -O3 $(call ZCL_SHA3_X1_CFLAGS,-O3) \
+	        -Iplatform/modules/base/include -c platform/modules/sha3/src/keccak_p1600_arm.c \
+	        -o "$$tmp/keccak_p1600_arm.o"; \
+	    for opt in -O2 -O3; do \
+	        input="$<"; \
+	        if [ "$$opt" = -O3 ]; then input="$$tmp/keccak_p1600_arm.o"; fi; \
+	        disasm=$$(xcrun llvm-objdump --no-show-raw-insn \
+	            --disassemble-symbols=_keccak_p1600_armsha3_x1 "$$input"); \
+	        printf '%s\n' "$$disasm" | awk ' \
+	            function magnitude(operand, value, base, i, n) { \
+	                match(operand, "#-?" number); \
+	                value = substr(operand, RSTART, RLENGTH); \
+	                sub(/^#-?/, "", value); \
+	                base = (sub(/^0x/, "", value) ? 16 : 10); \
+	                for (i = 1; i <= length(value); ++i) { \
+	                    n = base * n + index("0123456789abcdef", tolower(substr(value, i, 1))) - 1; \
+	                    if (n > 64) return 65; \
+	                } \
+	                return n; \
+	            } \
+	            function aligned(amount) { return amount > 0 && amount % 16 == 0 } \
+	            function stack_pair(operands, saving, regs, addr, off, push, pop, slot) { \
+	                split(operands, regs, ","); \
+	                if (regs[1] !~ callee || regs[2] !~ callee || regs[1] == regs[2]) return 0; \
+	                addr = substr(operands, length(regs[1]) + length(regs[2]) + 3); \
+	                if (addr ~ plain) { \
+	                    if (addr != "[sp]") off = magnitude(addr); \
+	                } else if (saving && addr ~ pre) { \
+	                    push = magnitude(addr); \
+	                    if (!aligned(push) || depth + push > 64) return 0; \
+	                    depth += push; \
+	                } else if (!saving && addr ~ post) { \
+	                    pop = magnitude(addr); \
+	                    if (!aligned(pop) || pop > depth) return 0; \
+	                } else return 0; \
+	                if (off % 8 || off + 16 > depth) return 0; \
+	                slot = depth - off; \
+	                if (saving) { \
+	                    if (regs[1] in saved || regs[2] in saved || slot in slot_reg || (slot - 8) in slot_reg) return 0; \
+	                    slot_reg[slot] = regs[1]; \
+	                    slot_reg[slot - 8] = regs[2]; \
+	                    saved[regs[1]] = saved[regs[2]] = 1; \
+	                    saved_count += 2; \
+	                } else { \
+	                    if (slot_reg[slot] != regs[1] || slot_reg[slot - 8] != regs[2]) return 0; \
+	                    if (regs[1] in restored || regs[2] in restored) return 0; \
+	                    restored[regs[1]] = restored[regs[2]] = 1; \
+	                    restored_count += 2; \
+	                    depth -= pop; \
+	                } \
+	                return 1; \
+	            } \
+	            BEGIN { \
+	                callee = "^d(8|9|1[0-5])$$"; \
+	                number = "(0x[[:xdigit:]]+|[0-9]+)"; \
+	                plain = "^\\[sp(,#" number ")?\\]$$"; \
+	                pre = "^\\[sp,#-" number "\\]!$$"; \
+	                post = "^\\[sp\\],#" number "$$"; \
+	                adjust = "^sp,sp,#" number "$$"; \
+	            } \
+	            /^[[:space:]]*[[:xdigit:]]+:[[:space:]]+[^[:space:]]/ { \
+	                op = $$2; \
+	                args = $$0; \
+	                sub(/^[[:space:]]*[[:xdigit:]]+:[[:space:]]+[^[:space:]]+/, "", args); \
+	                gsub(/[[:space:]]/, "", args); \
+	                if (!ret_seen) { \
+	                    if (op == "ret") { \
+	                        if (args == "" && body_seen && depth == 0 && saved_count == restored_count) { \
+	                            ++ret_seen; \
+	                            next; \
+	                        } \
+	                    } else if (phase < 2 && $$0 !~ /(^|[^[:alnum:]_])(sp|x29|fp)([^[:alnum:]_]|$$)/) { \
+	                        phase = 1; \
+	                        ++body_seen; \
+	                        next; \
+	                    } else if (phase == 0) { \
+	                        if (op == "stp" && stack_pair(args, 1)) next; \
+	                        if (op == "sub" && args ~ adjust) { \
+	                            amount = magnitude(args); \
+	                            if (aligned(amount) && depth + amount <= 64) { depth += amount; next } \
+	                        } \
+	                    } else { \
+	                        if (op == "ldp" && stack_pair(args, 0)) { phase = 2; next } \
+	                        if (op == "add" && args ~ adjust) { \
+	                            amount = magnitude(args); \
+	                            if (aligned(amount) && amount <= depth) { depth -= amount; phase = 2; next } \
+	                        } \
+	                    } \
+	                } \
+	                print; \
+	                bad = 1; \
+	            } \
+	            END { exit (bad || !body_seen || ret_seen != 1 || depth != 0 || saved_count != restored_count) }' || { \
+	                echo "SHA3 x1 $$opt: missing disassembly or unexpected stack use" >&2; exit 1; }; \
+	        echo "SHA3 x1 $$opt: spill-free codegen"; \
+	    done; \
+	fi
+endif
 	@$(ZCODE_PACKAGE_SHA3_TEST_BIN)
 $(ZCODE_PACKAGE_SHA3_TEST_BIN): platform/modules/sha3/tests/test_sha3.c \
-		$(ZCODE_PACKAGE_SHA3_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS)
+		$(ZCODE_PACKAGE_SHA3_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS) Makefile
 	@mkdir -p $(dir $@)
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
+	$(CC) $(ZCODE_PACKAGE_SHA3_TEST_CFLAGS) -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/sha3/include -Iplatform/modules/base/include -o $@ $(filter %.c,$^)
 
 .PHONY: test-mmb
@@ -13271,9 +13380,9 @@ $(NET_PERF_LAB_BIN): $(NET_PERF_LAB_SRCS) $(ZCODE_PACKAGE_SHA3_HEADERS) tools/ne
 		core/modules/crypto/include/crypto/chacha20poly1305.h \
 		core/modules/noise/include/noise/session_transport.h \
 		platform/modules/platform/include/platform/rng.h \
-		engine/services/include/services/mesh_buffer_budget.h
+		engine/services/include/services/mesh_buffer_budget.h Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(REPRO_CFLAGS) -std=c23 -O3 $(ZCL_ARCH_CFLAGS) -Wall -Wextra -Werror -pedantic \
+	$(CC) $(REPRO_CFLAGS) -std=c23 -O3 $(call ZCL_SHA3_X1_CFLAGS,-O3) $(ZCL_ARCH_CFLAGS) -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) $(NET_PERF_LAB_INCLUDES) \
 	    $(ZCL_WINDOWS_CLANG_LINKER) -o $@ $(NET_PERF_LAB_SRCS) \
 	    $(if $(ZCL_HOST_WINDOWS),-static -lwinpthread -lbcrypt,-pthread)

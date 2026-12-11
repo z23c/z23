@@ -105,7 +105,7 @@ static inline void wrap_group_permute(const struct wrap_group *group)
         group->profile->permute(group->states[0].lane);
         return;
     }
-    uint64_t *states[WRAP_MAX_BATCH];
+    uint64_t *states[WRAP_MAX_BATCH] = {0};
     for (unsigned i = 0; i < group->width; ++i) states[i] = group->states[i].lane;
     group->kernel(states, group->first_round);
 }
