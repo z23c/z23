@@ -801,6 +801,8 @@ static int t_receipt_root(void)
 #define OBSERVATION_CHILD_GROUP_TIMEOUT_S "300"
 
 #if defined(__linux__)
+extern bool test_nested_runner_inventory(const char *root);
+
 static void observation_failure(const struct zcl_devloop_process_result *run,
                                 const char *expectation)
 {
@@ -859,11 +861,16 @@ static int t_dev_proof_runner_observations(void)
     int image_fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     const char *prior = getenv("ZCL_DEVLOOP_TEST_PROCESS");
     char *saved = prior ? strdup(prior) : NULL;
+    const char *source = getenv("ZCL_DEV_SOURCE_ROOT");
+    char *saved_source = source ? strdup(source) : NULL;
     TEST_CASE("[lint-gate] actual observation runner ordinary, activated, denylisted and CAS failure") {
         ASSERT(image_fd >= 0);
         ASSERT(!prior || saved != NULL);
+        ASSERT(!source || saved_source != NULL);
         ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
         test_make_tmpdir(root, sizeof(root), "proof_obs_env", "runner");
+        ASSERT(test_nested_runner_inventory(root));
+        ASSERT(setenv("ZCL_DEV_SOURCE_ROOT", root, 1) == 0);
         ASSERT(snprintf(store, sizeof(store), "%s/observations", root) > 0);
         ASSERT(mkdir(store, 0700) == 0);
         ASSERT(setenv(ZCL_DEV_OBSERVATION_STORE_ENV, store, 1) == 0);
@@ -932,9 +939,15 @@ static int t_dev_proof_runner_observations(void)
     if (saved) (void)setenv("ZCL_DEVLOOP_TEST_PROCESS", saved, 1);
     else (void)unsetenv("ZCL_DEVLOOP_TEST_PROCESS");
     free(saved);
+    if (saved_source) (void)setenv("ZCL_DEV_SOURCE_ROOT", saved_source, 1);
+    else if (!source) (void)unsetenv("ZCL_DEV_SOURCE_ROOT");
+    free(saved_source);
     (void)unsetenv("ZCL_TESTCACHE_STORE_ROOT");
     (void)unsetenv(ZCL_DEV_OBSERVATION_STORE_ENV);
-    (void)test_rm_rf_recursive(root);
+    if (root[0] && test_rm_rf_recursive(root) != 0) {
+        fprintf(stderr, "observation runner: failed to remove snapshot %s\n", root);
+        failures++;
+    }
     return failures;
 }
 #undef OBSERVATION_ASSERT

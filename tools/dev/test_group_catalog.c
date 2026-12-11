@@ -122,11 +122,12 @@ bool zcl_test_group_catalog_contains(const char *full_id)
     return catalog_matches(full_id, NULL) > 0;
 }
 
-/* Groups that hold wall-clock budgets (process-stop budgets in the dev_platform
- * watch-session shards) and so run alone. Shard 05 also compiles through a
- * fixture in the runner's shared test-tmp; other groups creating siblings can
- * change a compiler-path ancestor during that compile and correctly make its
- * identity refuse. The pre-pass isolates it from this runner's own pool.
+/* The dev_platform watch-session shards have process-stop budgets, and
+ * Ironwood has a shared restart deadline, so these groups run alone.
+ * Shard 05 compiles a fixture in the runner's shared test-tmp. Other groups
+ * creating siblings can change a compiler-path ancestor during that compile
+ * and correctly make its identity refuse. The pre-pass isolates it from
+ * this runner's own pool.
  * test_impact_composition and its shard 01 reconcile live build depfiles
  * against the repo codeindex (fail-closed depfile_metadata_mismatch), so they
  * must finish before ZCL_TEST_EXCLUSIVE_PASS_DONE releases step=lint.
@@ -145,7 +146,8 @@ static bool catalog_contention_sensitive(const char *full_id)
     static const char *const groups[] = {
         "test_dev_platform_shard_02", "test_dev_platform_shard_03",
         "test_dev_platform_shard_05", "test_impact_composition",
-        "test_impact_composition_shard_01"
+        "test_impact_composition_shard_01",
+        "test_ironwood_node_e2e"
     };
     for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++)
         if (strcmp(full_id, groups[i]) == 0) return true;

@@ -67,6 +67,10 @@ extern bool proof_retry_fixture_edges(void);
 static const char *tgs_wrap_command(const char *command, char *buf,
                                     size_t cap)
 {
+    if (strchr(command, '"')) {
+        fprintf(stderr, "selector: double quote in Windows shell command\n");
+        return NULL;
+    }
     int n = snprintf(buf, cap, "sh -c \"%s\"", command);
     if (n < 0 || (size_t)n >= cap)
         return NULL;
@@ -119,6 +123,35 @@ static int capture_command(const char *command, char *out, size_t cap)
     if (status < 0 || !WIFEXITED(status))
         return -1;
     return WEXITSTATUS(status);
+}
+
+/* Shared with the real-root observation probes. Snapshot the same compiler
+ * inputs as the proof generation (current test epochs only). Preserve source
+ * and depfile mtimes for the cache freshness check. Never link live inodes or
+ * import the shared index, lint objects or historical epochs. */
+bool test_nested_runner_inventory(const char *root);
+bool test_nested_runner_inventory(const char *root)
+{
+    char command[PATH_MAX + 1024], out[4096];
+    if (!root[0] || strpbrk(root, "'\"\r\n")) return false;
+    /* Disable splitting and globbing so $dst stays one argument even with
+     * spaces or metacharacters, without nested quotes in sh -c. */
+    int n = snprintf(command, sizeof(command),
+        "set -ef; IFS=; dst='%s'; "
+        "cp -pR core engine contexts cognition platform apps tools tests docs vendor Makefile $dst/; "
+        "mkdir -p $dst/build; "
+        "if test -d build/gen; then cp -pR build/gen $dst/build/; fi; "
+        "for obj in build/test-obj build/test-rel-obj; do "
+        "test -f $obj/.current-epoch || continue; "
+        "mkdir -p $dst/$obj; cp -p $obj/.current-epoch $dst/$obj/; "
+        "epoch=$(cat $dst/$obj/.current-epoch); "
+        "case $epoch in ''|*[!0-9a-f]*) exit 1;; esac; "
+        "find $obj/epochs/$epoch -type f -name '*.d' -print >> $dst/deps; "
+        "done; test -s $dst/deps; "
+        "tar --format=pax -cf $dst/deps.tar -T $dst/deps; "
+        "tar -xf $dst/deps.tar -C $dst", root);
+    return n > 0 && (size_t)n < sizeof(command) &&
+           capture_command(command, out, sizeof(out)) == 0;
 }
 
 /* Every nested runner this test starts writes its timing report here, not
@@ -210,6 +243,7 @@ static void reverse_rotate(char *b, size_t n, size_t k)
 /* Running state for capture_command_ends: bytes kept in HEAD, and the ring
  * that holds the newest bytes for TAIL. */
 struct tgs_ends_state {
+    bool head_truncated;
     size_t head_used;
     size_t ring_len;  /* bytes held in the ring */
     size_t ring_head; /* index of the oldest byte once wrapped */
@@ -220,6 +254,7 @@ static void tgs_ends_head_append(char *head, size_t head_cap,
                                  const unsigned char *chunk, size_t got)
 {
     size_t room = head_cap - st->head_used - 1;
+    if (got > room) st->head_truncated = true;
     size_t keep = got < room ? got : room;
     if (keep > 0) {
         memcpy(head + st->head_used, chunk, keep);
@@ -259,8 +294,8 @@ static void tgs_ends_pump(FILE *pipe, char *head, size_t head_cap,
 /* Capture a bounded HEAD and a bounded TAIL of a command whose total output
  * is unbounded, discarding the middle. Both buffers are NUL-terminated and
  * neither grows with the output. Return value matches capture_command. */
-static int capture_command_ends(const char *command, char *head,
-                                size_t head_cap, char *tail, size_t tail_cap)
+static int capture_command_ends_mode(const char *command, char *head,
+    size_t head_cap, char *tail, size_t tail_cap, const char *require_complete)
 {
     if (!command || !head || head_cap == 0 || !tail || tail_cap < 2)
         return -1;
@@ -285,10 +320,24 @@ static int capture_command_ends(const char *command, char *head,
     if (st.ring_head != 0)
         reverse_rotate(tail, st.ring_len, st.ring_head);
     tail[st.ring_len] = '\0';
+    bool read_error = ferror(pipe) != 0;
     int status = pclose(pipe);
+    if (require_complete && (st.head_truncated || read_error ||
+                             memchr(head, 0, st.head_used))) {
+        fprintf(stderr, "%s: incomplete transcript (truncated=%d read_error=%d "
+                "kept=%zu bytes), tail:\n%s\n", require_complete,
+                st.head_truncated, read_error, st.head_used, tail);
+        return -1;
+    }
     if (status < 0 || !WIFEXITED(status))
         return -1;
     return WEXITSTATUS(status);
+}
+
+static int capture_command_ends(const char *command, char *head,
+                                size_t head_cap, char *tail, size_t tail_cap)
+{
+    return capture_command_ends_mode(command, head, head_cap, tail, tail_cap, NULL);
 }
 
 static int test_runner_timing_arithmetic(void)
@@ -1226,14 +1275,14 @@ static int test_umbrella_runner_fold(void)
         char command[PATH_MAX + 160];
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         int n = snprintf(command, sizeof(command),
-                         "\"%s\" --jobs=1 --only=zcode_swarm_net --no-cache "
+                         "'%s' --jobs=1 --only=zcode_swarm_net --no-cache "
                          "--selection-only 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
         ASSERT(strstr(out, "test_zcode_swarm_net runs as its") != NULL);
         ASSERT(tgs_selection_output(out, false));
         n = snprintf(command, sizeof(command),
-                     "\"%s\" --jobs=1 --exact=test_zcode_swarm_net --no-cache "
+                     "'%s' --jobs=1 --exact=test_zcode_swarm_net --no-cache "
                      "--selection-only 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
@@ -1253,7 +1302,7 @@ static int test_dev_land_runner_fold(void)
         char exe[PATH_MAX], command[PATH_MAX + 160];
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         int n = snprintf(command, sizeof(command),
-            "\"%s\" --jobs=1 --only=dev_land --no-cache "
+            "'%s' --jobs=1 --only=dev_land --no-cache "
             "--selection-only 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
@@ -1271,7 +1320,7 @@ static int test_dev_land_runner_fold(void)
         ASSERT(strstr(out, "SELECTED test_dev_land_window\n") != NULL);
         ASSERT(strstr(out, "executed=0 cache_probes=0") != NULL);
         n = snprintf(command, sizeof(command),
-            "\"%s\" --jobs=1 --exact=test_dev_land --no-cache "
+            "'%s' --jobs=1 --exact=test_dev_land --no-cache "
             "--selection-only 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
@@ -1323,14 +1372,14 @@ static int test_selection_only_conflicts(void)
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
             int n = snprintf(command, sizeof(command),
-                "\"%s\" --selection-only --exact=test_hex_codec %s 2>&1", exe, modes[i]);
+                "'%s' --selection-only --exact=test_hex_codec %s 2>&1", exe, modes[i]);
             ASSERT(n > 0 && (size_t)n < sizeof(command));
             ASSERT_EQ(capture_command(command, out, sizeof(out)), 2);
             ASSERT(strstr(out, "selection-only refuses conflicting") != NULL);
         }
         int n = snprintf(command, sizeof(command),
             "env ZCL_HOTSWAP_TEST_MODULE=/missing-selection-sentinel "
-            "\"%s\" --selection-only --exact=test_hex_codec 2>&1", exe);
+            "'%s' --selection-only --exact=test_hex_codec 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT_EQ(capture_command(command, out, sizeof(out)), 2);
         ASSERT(strstr(out, "selection-only refuses module activation") != NULL);
@@ -1346,7 +1395,7 @@ static int test_selection_only_invalid(void)
         char exe[PATH_MAX], command[PATH_MAX + 160], out[8192];
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         int n = snprintf(command, sizeof(command),
-            "\"%s\" --no-cache --selection-only --exact=no_such_selection_group 2>&1", exe);
+            "'%s' --no-cache --selection-only --exact=no_such_selection_group 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT_EQ(capture_command(command, out, sizeof(out)), 2);
         ASSERT(strstr(out, "SELECTION-ONLY") == NULL);
@@ -1621,6 +1670,8 @@ static int test_process_sensitive_groups_are_catalog_exclusive(void)
             "test_dev_platform_shard_02"));
         ASSERT(zcl_test_group_requires_exclusive_run(
             "test_dev_platform_shard_03"));
+        ASSERT(!zcl_test_group_requires_exclusive_run("test_research_freeze_node"));
+        ASSERT(zcl_test_group_requires_exclusive_run("test_ironwood_node_e2e"));
         /* Live codeindex witness reconciles build/ depfiles fail-closed, so it
          * must finish before ZCL_TEST_EXCLUSIVE_PASS_DONE releases step=lint. */
         ASSERT(zcl_test_group_requires_exclusive_run(
@@ -1702,7 +1753,7 @@ static int test_runner_no_cache_outranks_env(void)
         ASSERT(exe[0] != '\0');
         char command[PATH_MAX + 320];
         int n = snprintf(command, sizeof(command),
-                         "env ZCL_TEST_CACHE=1 \"%s\" --jobs=1 "
+                         "env ZCL_TEST_CACHE=1 '%s' --jobs=1 "
                          "--exact=test_hex_codec 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         int rc = capture_command(command, out, sizeof(out));
@@ -1711,7 +1762,7 @@ static int test_runner_no_cache_outranks_env(void)
         ASSERT(strstr(out, "cache PLAN") != NULL ||
                strstr(out, "cache probe failed") != NULL);
         n = snprintf(command, sizeof(command),
-                     "env ZCL_TEST_CACHE=1 \"%s\" --jobs=1 "
+                     "env ZCL_TEST_CACHE=1 '%s' --jobs=1 "
                      "--exact=test_hex_codec --no-cache 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         rc = capture_command(command, out, sizeof(out));
@@ -1748,7 +1799,7 @@ static int tgs_runner_positive_control(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --jobs=1 --exact=test_hex_codec "
+                     "'%s' --jobs=1 --exact=test_hex_codec "
                      "--no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1809,7 +1860,7 @@ static int tgs_runner_positive_timing(void)
 static int tgs_runner_source_id(const struct tgs_runner_probe *p)
 {
     int failures = 0;
-    int n = snprintf(p->command, p->command_cap, "\"%s\" --source-id 2>&1",
+    int n = snprintf(p->command, p->command_cap, "'%s' --source-id 2>&1",
                      p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1827,7 +1878,7 @@ static int tgs_runner_source_record(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --source-record 2>&1", p->exe);
+                     "'%s' --source-record 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     dump_bad_rc("nested --source-record", rc, 0, p->out);
@@ -1845,7 +1896,7 @@ static int tgs_runner_source_list(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --source-id --list 2>&1", p->exe);
+                     "'%s' --source-id --list 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     ASSERT(rc == 2);
@@ -1858,7 +1909,7 @@ static int tgs_runner_two_ids(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --jobs=1 "
+                     "'%s' --jobs=1 "
                      "--exact=test_hex_codec,test_byte_order_codec "
                      "--no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
@@ -1914,29 +1965,40 @@ static int tgs_runner_proof_run(const struct tgs_runner_probe *p, int proof_run,
     return failures;
 }
 
+static int tgs_remove_snapshot(const char *root)
+{
+    if (!root[0] || test_rm_rf_recursive(root) == 0) return 0;
+    fprintf(stderr, "selector: failed to remove snapshot %s\n", root);
+    return 1;
+}
+
 static int tgs_runner_proof_contract(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     char first_proof_key[65] = {0};
+    char root[PATH_MAX] = {0};
+    test_make_tmpdir(root, sizeof(root), "tgs_proof", "cache");
+    ASSERT(test_nested_runner_inventory(root));
     ASSERT(zcl_test_group_proof_contract("test_reducer_block_ingest_gate") ==
            ZCL_TEST_PROOF_STRESS);
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --jobs=1 "
+                     "env ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
+                     "'%s' --jobs=1 "
                      "--exact=test_reducer_block_ingest_gate "
-                     "--activate-proof-contracts --cache 2>&1", p->exe);
+                     "--activate-proof-contracts --cache 2>&1", root, root, p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     for (int proof_run = 0; proof_run < 2; proof_run++)
         ASSERT(tgs_runner_proof_run(p, proof_run, first_proof_key,
                                     sizeof(first_proof_key)) == 0);
     _test_next:;
-    return failures;
+    return failures + tgs_remove_snapshot(root);
 }
 
 static int tgs_runner_stress_env_unset(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "env -u ZCL_STRESS_TESTS \"%s\" --jobs=1 "
+                     "env -u ZCL_STRESS_TESTS '%s' --jobs=1 "
                      "--exact=test_reducer_block_ingest_gate --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1960,7 +2022,7 @@ static int tgs_runner_activate_requires_exact(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --activate-proof-contracts --no-cache 2>&1",
+                     "'%s' --activate-proof-contracts --no-cache 2>&1",
                      p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1976,14 +2038,14 @@ static int tgs_runner_exact_refusals(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "\"%s\" --jobs=1 --exact=api --no-cache 2>&1", p->exe);
+                     "'%s' --jobs=1 --exact=api --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     ASSERT(rc == 2);
     ASSERT(strstr(p->out, "--exact contains no registered group: api") !=
            NULL);
     n = snprintf(p->command, p->command_cap,
-                 "\"%s\" --jobs=1 "
+                 "'%s' --jobs=1 "
                  "--exact=test_hex_codec,api --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     rc = capture_command(p->command, p->out, p->out_cap);
@@ -2092,7 +2154,7 @@ static int test_runner_exact_selection(void)
         char exe[PATH_MAX];
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         ASSERT(exe[0] != '\0');
-        char command[PATH_MAX + 320];
+        char command[3 * PATH_MAX + 320];
         struct tgs_runner_probe probe = {
             .exe = exe,
             .true_bin = true_bin,
@@ -2588,7 +2650,7 @@ static int tgs_run_weighted(const char *root, const char *weights, const char *p
         !os_proc_exe_path(exe, sizeof(exe)))
         return -1;
     int n = snprintf(command, sizeof(command),
-                     "cd \"%s\" && \"%s\" --jobs=1 --verbose --no-cache "
+                     "cd '%s' && '%s' --jobs=1 --verbose --no-cache "
                      "--exact=test_hex_codec,test_codec_cursor %s 2>&1",
                      root, exe, priority ? priority : "");
     if (n <= 0 || (size_t)n >= sizeof(command))
@@ -2922,26 +2984,33 @@ static int test_failure_priority_phase_barrier(void)
 static int test_failure_priority_cached_groups(void)
 {
     int failures = 0;
+    static char first[1024 * 1024], out[1024 * 1024];
+    char root[PATH_MAX] = {0};
+    first[0] = out[0] = '\0';
     TEST("runner: priority never dispatches an already cached group") {
-        static char out[1024 * 1024];
-        char root[PATH_MAX], source[PATH_MAX], exe[PATH_MAX], command[4 * PATH_MAX];
+        char exe[PATH_MAX], command[4 * PATH_MAX];
         test_make_tmpdir(root, sizeof(root), "tgs_priority", "cache");
-        ASSERT(getcwd(source, sizeof(source)) != NULL);
+        ASSERT(test_nested_runner_inventory(root));
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         int n = snprintf(command, sizeof(command),
             "env ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
             "'%s' --jobs=1 --verbose --cache --exact=test_hex_codec,test_codec_cursor "
-            "--failure-priority=test_hex_codec 2>&1", root, source, exe);
+            "--failure-priority=test_hex_codec 2>&1", root, root, exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
-        ASSERT(capture_command(command, out, sizeof(out)) == 0);
-        ASSERT(capture_command(command, out, sizeof(out)) == 0);
+        char tail[8192];
+        ASSERT(capture_command_ends_mode(command, first, sizeof(first), tail,
+                                        sizeof(tail), "priority cache first run") == 0);
+        ASSERT(capture_command_ends_mode(command, out, sizeof(out), tail,
+                                        sizeof(tail), "priority cache second run") == 0);
         ASSERT(strstr(out, "groups_cached=2") != NULL);
         ASSERT(tgs_cached_timings());
         ASSERT(tgs_dispatch_pos(out, "test_hex_codec") == SIZE_MAX);
         ASSERT(tgs_dispatch_pos(out, "test_codec_cursor") == SIZE_MAX);
-        ASSERT(test_rm_rf_recursive(root) == 0);
-        PASS();
     } _test_next:;
+    failures += tgs_remove_snapshot(root);
+    if (failures) {
+        fprintf(stderr, "priority cache first run:\n%s\nsecond run:\n%s\n", first, out);
+    } else PASS();
     return failures;
 }
 
@@ -4095,7 +4164,7 @@ static int test_runner_private_state(void)
                 "cd '%s' && env -u ZCL_TEST_CANONICAL_DATADIR -u ZCL_TEST_REAL_HOME "
                 "-u ZCL_TEST_TMPROOT -u ZCL_TEST_TMPFS_ACTIVE %s %s ZCL_TEST_TMPFS=0 %s='%s' "
                 "DEVBUILD_UNIT=devbuild-123-456.scope DEVBUILD_VERDICT_ROOT='%s' "
-                TGS_OVERSIZED_PROBE "=\"$(head -c 70000 /dev/zero | tr '\\0' x)\" ZCL_STATE_ROOT='%s' "
+                TGS_OVERSIZED_PROBE "=$(head -c 70000 /dev/zero | tr '\\0' x) ZCL_STATE_ROOT='%s' "
                 "ZCL_TEST_RUNNER_EXPECT_HOME='%s' "
                 "'%s' --jobs=2 --verbose --no-cache --state-isolation-probe "
                 "--exact=test_test_group_selector,test_hex_codec 2>&1",
