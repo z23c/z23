@@ -95,6 +95,7 @@ ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	snapshot_export_refusal \
 	snapshot_install_activate_refusal \
 	socket_compat \
+	socket_io_iocp \
 	sqlite_vfs_dir \
 	spawn_capture \
 	stale_lock_capability \
@@ -1193,6 +1194,11 @@ ZCL_WINDOWS_ACCEPTANCE_socket_compat_SOURCES := \
 	platform/modules/platform/src/socket_events.c \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_socket_compat_LIBS := -lws2_32
+ZCL_WINDOWS_ACCEPTANCE_socket_io_iocp_SOURCES := \
+	platform/modules/platform/tests/socket_io_iocp_windows_acceptance.c \
+	platform/modules/platform/src/socket_io.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_socket_io_iocp_LIBS := -lws2_32
 # The retained-directory SQLite VFS proof binds its source-local private ACL
 # header by relative include, so this row does not broaden the include search
 # path to all of platform/modules/platform/src. The vendored amalgamation links from the

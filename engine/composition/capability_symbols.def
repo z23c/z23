@@ -444,6 +444,7 @@ ZCL_CAPABILITY_SYMBOL("umask", CAP_FS_WRITE,
     "Sets the permission bits every file this process later creates is "
     "born with, which reaches files the caller never names.")
 ZCL_CAPABILITY_SYMBOL("write", CAP_FS_WRITE, "")
+ZCL_CAPABILITY_SYMBOL("writev", CAP_FS_WRITE, "Writes vectors to a held descriptor.")
 ZCL_CAPABILITY_SYMBOL("__vdprintf_chk", CAP_FS_WRITE, "Fortified vdprintf writes to an arbitrary descriptor.")
 ZCL_CAPABILITY_SYMBOL("__dprintf_chk", CAP_FS_WRITE,
     "dprintf takes an arbitrary descriptor.")
@@ -563,6 +564,7 @@ ZCL_CAPABILITY_SYMBOL("ptsname", CAP_FS_READ,
     "to a caller-held master descriptor; the non-reentrant platform form "
     "is copied before fork by the single-threaded engine harness.")
 ZCL_CAPABILITY_SYMBOL("read", CAP_FS_READ, "")
+ZCL_CAPABILITY_SYMBOL("readv", CAP_FS_READ, "Reads vectors from a held descriptor.")
 ZCL_CAPABILITY_SYMBOL("readdir", CAP_FS_READ, "")
 ZCL_CAPABILITY_SYMBOL("rewinddir", CAP_FS_READ,
     "Restarts enumeration through an already-open directory handle.")
@@ -1627,7 +1629,11 @@ ZCL_CAPABILITY_SYMBOL("ntohs", CAP_NETWORK, "Socket byte-order family.")
 ZCL_CAPABILITY_SYMBOL("select", CAP_NETWORK,
     "WinSock readiness API; kept with the socket boundary on Windows.")
 ZCL_CAPABILITY_SYMBOL("WSAGetLastError", CAP_NETWORK, "WinSock error family.")
+ZCL_CAPABILITY_SYMBOL("WSAGetOverlappedResult", CAP_NETWORK, "Reads overlapped socket I/O status.")
+ZCL_CAPABILITY_SYMBOL("WSAIoctl", CAP_NETWORK, "Winsock socket control requests.")
 ZCL_CAPABILITY_SYMBOL("WSAPoll", CAP_NETWORK, "WinSock readiness family.")
+ZCL_CAPABILITY_SYMBOL("WSARecv", CAP_NETWORK, "Receives data into socket buffers.")
+ZCL_CAPABILITY_SYMBOL("WSASend", CAP_NETWORK, "Sends data from socket buffers.")
 ZCL_CAPABILITY_SYMBOL("WSASetLastError", CAP_NETWORK, "WinSock error family.")
 ZCL_CAPABILITY_SYMBOL("WSASocketW", CAP_NETWORK, "Creates a WinSock socket.")
 ZCL_CAPABILITY_SYMBOL("WSAStartup", CAP_NETWORK, "Initialises WinSock.")
@@ -1775,6 +1781,8 @@ ZCL_CAPABILITY_SYMBOL("BCryptGenRandom", CAP_RANDOM,
 ZCL_CAPABILITY_SYMBOL("CreateTimerQueueTimer", CAP_CLOCK,
     "Schedules a callback against an elapsed interval.")
 ZCL_CAPABILITY_SYMBOL("CreateWaitableTimerW", CAP_CLOCK, "Creates a kernel timer.")
+ZCL_CAPABILITY_SYMBOL("GetQueuedCompletionStatusEx", CAP_CLOCK,
+    "Dequeues I/O completions with an elapsed-time limit.")
 ZCL_CAPABILITY_SYMBOL("GetProcessTimes", CAP_CLOCK, "Reports process CPU time.")
 ZCL_CAPABILITY_SYMBOL("GetTickCount64", CAP_CLOCK, "Reads the Windows monotonic uptime clock.")
 ZCL_CAPABILITY_SYMBOL("GetSystemTimeAsFileTime", CAP_CLOCK, "Reads wall time.")
@@ -1825,6 +1833,10 @@ ZCL_CAPABILITY_SYMBOL("BitBlt", CAP_HARMLESS, "Local window presentation.")
 ZCL_CAPABILITY_SYMBOL("BringWindowToTop", CAP_HARMLESS, "Local window state.")
 ZCL_CAPABILITY_SYMBOL("CancelIoEx", CAP_HARMLESS,
     "Cancels work on a handle already acquired.")
+ZCL_CAPABILITY_SYMBOL("CreateIoCompletionPort", CAP_HARMLESS,
+    "Creates a local completion queue or attaches an already-held handle.")
+ZCL_CAPABILITY_SYMBOL("PostQueuedCompletionStatus", CAP_HARMLESS,
+    "Posts a notification to a held completion queue.")
 ZCL_CAPABILITY_SYMBOL("ChangeDisplaySettingsExA", CAP_HARMLESS, "Local display state.")
 ZCL_CAPABILITY_SYMBOL("ClientToScreen", CAP_HARMLESS, "Coordinate conversion.")
 ZCL_CAPABILITY_SYMBOL("ClipCursor", CAP_HARMLESS, "Local input state.")

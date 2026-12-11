@@ -41,6 +41,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/dlopen_pin.c", CAP_NONE, ""
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/host_admit.c", CAP_CLOCK|CAP_PROCESS, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_proc_mem.c", CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_boot.c", CAP_FS_READ, "Linux reads the boot ID from procfs.")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/socket_io.c", CAP_NETWORK|CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "Transfers vectors on held sockets and uses a private wake pipe. Suppresses SIGPIPE from writev within the calling thread.")
 ZCL_MODULE_CAPABILITY("tools/command/native_app_launch_process.c", CAP_PROCESS|CAP_FS_READ|CAP_CLOCK, "Linux launcher reach excludes Darwin's descriptor-write path.")
 ZCL_MODULE_CAPABILITY("tools/command/native_contrib_spawn.c", CAP_FS_READ|CAP_CLOCK|CAP_PROCESS, "Linux uses pipe2(O_CLOEXEC) without the Darwin fcntl reach")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/os_proc_foreign_writer.c", CAP_FS_READ, "")

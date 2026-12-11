@@ -1027,6 +1027,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/ram_scratch.c", CAP_FS_READ
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/read_mapping.c", CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/rng.c", CAP_FS_WRITE|CAP_RANDOM|CAP_FS_READ, "the platform entropy source: reads getrandom()/os entropy that every other RANDOM-classified caller in the tree ultimately draws from")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/safe_root_read.c", CAP_FS_WRITE|CAP_FS_READ, "")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/socket_io.c", CAP_NETWORK|CAP_FS_READ|CAP_FS_WRITE, "Opens TCP sockets and transfers vectors on held sockets. Uses a private wake pipe on POSIX.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/state_root.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/storage_probe.c", CAP_FS_WRITE, "writes and re-reads a one-megabyte scratch file once per boot to time the datadir's storage; sysfs cannot classify an overlay, a bind mount or a USB bridge")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/toolchain.c", CAP_FS_READ|CAP_FS_WRITE, "")

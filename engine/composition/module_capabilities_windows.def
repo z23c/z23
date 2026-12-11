@@ -119,6 +119,7 @@ ZCL_MODULE_CAPABILITY("platform/modules/platform/src/private_file.c", CAP_CLOCK|
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/read_mapping.c", CAP_DYNLOAD|CAP_FS_READ, "Resolves optional Windows mapping APIs before mapping a retained handle.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/rng.c", CAP_FS_WRITE|CAP_RANDOM, "Uses the Windows system cryptographic random generator.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/safe_root_read.c", CAP_DYNLOAD|CAP_FS_READ|CAP_FS_WRITE, "Resolves optional kernel directory primitives for retained-root reads.")
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/socket_io.c", CAP_NETWORK|CAP_CLOCK, "Operates overlapped TCP sockets and dequeues completions with a caller-selected timeout.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/state_root.c", CAP_FS_READ|CAP_PRIVILEGE, "Validates the Windows identity and ACL of the selected state root.")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/temp_directory.c", CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("platform/modules/platform/src/toolchain.c", CAP_FS_READ, "Resolves GCC executables on Windows and checks their binary types.")
