@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_mesh_stream_e2e.c", CAP_FS_READ|CAP_FS_WRITE|CAP_NETWORK, "Protected stream tests with injected nonces and an isolated node database plus in-process Noise relay links")
