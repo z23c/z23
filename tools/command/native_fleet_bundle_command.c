@@ -107,6 +107,23 @@ static bool fbc_port_ok(const char *s)
     return port != 0;
 }
 
+static bool fbc_address_spelling_ok(const char *address)
+{
+    /* Reject spellings that some inet_pton implementations accept. */
+    if (strchr(address, '%')) return false;
+
+    const char *colon = strrchr(address, ':');
+    const char *ipv4 = colon ? colon + 1 : address;
+    if (!strchr(ipv4, '.')) return true;
+
+    for (const char *octet = ipv4; octet;) {
+        if (octet[0] == '0' && octet[1] >= '0' && octet[1] <= '9') return false;
+        const char *dot = strchr(octet, '.');
+        octet = dot ? dot + 1 : nullptr;
+    }
+    return true;
+}
+
 static bool fbc_endpoint_ok(const char *s)
 {
     if (!s || !*s) return false;
@@ -119,6 +136,7 @@ static bool fbc_endpoint_ok(const char *s)
     if (*colon != ':' || !fbc_port_ok(colon + 1)) return false;
     memcpy(address, host, (size_t)(end - host));
     address[end - host] = '\0';
+    if (!fbc_address_spelling_ok(address)) return false;
     if (v6) {
         struct in6_addr ip;
         return inet_pton(AF_INET6, address, &ip) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&ip);
