@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 #define ZCL_HOTSWAP_SERVICE_ABI_V1 1u
-#define ZCL_HOTSWAP_SERVICE_MAX 16u
+#define ZCL_HOTSWAP_SERVICE_MAX 4096u
 #define ZCL_HOTSWAP_SERVICE_SYMBOL "zcl_hotswap_service"
 
 typedef bool (*zcl_hotswap_service_kat_fn)(const void *vtable,

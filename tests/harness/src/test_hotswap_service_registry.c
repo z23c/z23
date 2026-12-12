@@ -1362,6 +1362,8 @@ static int t_invalid_metadata(void)
 static int t_registry_capacity(void)
 {
     int failures = 0;
+    static struct arithmetic_vtable tables[ZCL_HOTSWAP_SERVICE_MAX];
+    struct zcl_hotswap_service_lease lease = {0};
     TEST("registry owns its ids and allows replacement at capacity") {
         zcl_hotswap_service_reset();
         struct zcl_hotswap_service_report report;
@@ -1369,21 +1371,36 @@ static int t_registry_capacity(void)
         struct zcl_hotswap_service_candidate c = candidate();
         char id[32];
         k.service_id = c.service_id = id;
-        for (unsigned i = 0; i < ZCL_HOTSWAP_SERVICE_MAX; i++) {
+        ASSERT(ZCL_HOTSWAP_SERVICE_MAX >= 4096u);
+        for (unsigned i = ZCL_HOTSWAP_SERVICE_MAX; i-- > 0;) {
             snprintf(id, sizeof(id), "test.slot.%u", i);
+            tables[i] = k_candidate;
+            c.vtable = &tables[i];
             ASSERT(zcl_hotswap_service_publish(&k, &c, true, &report));
         }
+        for (unsigned i = 0; i < ZCL_HOTSWAP_SERVICE_MAX; i++) {
+            snprintf(id, sizeof(id), "test.slot.%u", i);
+            ASSERT(zcl_hotswap_service_acquire(id, &lease) == &tables[i]);
+            zcl_hotswap_service_release(&lease);
+        }
+        ASSERT(!zcl_hotswap_service_acquire("test.slot.1a", &lease));
+        ASSERT(!zcl_hotswap_service_acquire("test.slot.z", &lease));
         snprintf(id, sizeof(id), "test.overflow");
         ASSERT(!zcl_hotswap_service_publish(&k, &c, true, &report));
         ASSERT_STR_EQ(report.stage, "capacity");
         ASSERT_EQ(zcl_hotswap_service_generation(), ZCL_HOTSWAP_SERVICE_MAX);
+        ASSERT(!zcl_hotswap_service_acquire(id, &lease));
         snprintf(id, sizeof(id), "test.slot.0");
+        c.vtable = &k_candidate;
         ASSERT(zcl_hotswap_service_publish(&k, &c, true, &report));
-        struct zcl_hotswap_service_lease lease = {0};
-        ASSERT(zcl_hotswap_service_acquire("test.slot.1", &lease) == &k_candidate);
+        ASSERT(zcl_hotswap_service_acquire(id, &lease) == &k_candidate);
         zcl_hotswap_service_release(&lease);
+        ASSERT(zcl_hotswap_service_acquire("test.slot.1", &lease) == &tables[1]);
+        zcl_hotswap_service_reset();
+        ASSERT(!zcl_hotswap_service_all_retired_quiesced());
         PASS();
     } _test_next:;
+    zcl_hotswap_service_release(&lease);
     zcl_hotswap_service_reset();
     return failures;
 }

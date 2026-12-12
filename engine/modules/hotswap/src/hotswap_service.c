@@ -46,6 +46,7 @@ struct service_slot {
     struct service_image image;
     size_t refs;
     bool retired;
+    struct service_slot *dispose_next;
 };
 
 static struct service_slot *g_services[ZCL_HOTSWAP_SERVICE_MAX];
@@ -229,12 +230,23 @@ static bool equal_text(const char *a, const char *b)
            strnlen(a, 4096) < 4096;
 }
 
-static size_t service_index_locked(const char *id)
+/* Only pointers move on insertion. A lease always holds the stable slot.
+ * On a miss, position gives the insertion point in the sorted prefix. */
+static struct service_slot *service_find_locked(const char *id, size_t *position)
 {
-    for (size_t i = 0; i < g_service_count; i++)
-        if (strcmp(g_services[i]->service_id, id) == 0)
-            return i;
-    return g_service_count;
+    size_t lo = 0, hi = g_service_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = strcmp(g_services[mid]->service_id, id);
+        if (!cmp) {
+            if (position) *position = mid;
+            return g_services[mid];
+        }
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (position) *position = lo;
+    return NULL;
 }
 
 static void service_image_close(struct service_image image)
@@ -274,8 +286,7 @@ const void *zcl_hotswap_service_acquire(
     lease->snapshot = NULL;
     if (!service_id || !service_id[0]) return NULL;
     service_lock();
-    size_t i = service_index_locked(service_id);
-    struct service_slot *slot = i < g_service_count ? g_services[i] : NULL;
+    struct service_slot *slot = service_find_locked(service_id, NULL);
     if (slot && slot->refs < SIZE_MAX) {
         slot->refs++;
         lease->snapshot = slot;
@@ -314,18 +325,24 @@ bool zcl_hotswap_service_all_retired_quiesced(void)
 
 void zcl_hotswap_service_reset(void)
 {
-    struct service_slot *retired[ZCL_HOTSWAP_SERVICE_MAX];
+    struct service_slot *retired = NULL;
     service_lock();
-    size_t count = g_service_count;
-    for (size_t i = 0; i < count; i++) {
-        retired[i] = service_retire_locked(g_services[i]);
+    for (size_t i = 0; i < g_service_count; i++) {
+        struct service_slot *slot = service_retire_locked(g_services[i]);
+        if (slot) {
+            slot->dispose_next = retired;
+            retired = slot;
+        }
         g_services[i] = NULL;
     }
     g_service_count = 0;
     g_service_generation = 0;
     service_unlock();
-    for (size_t i = 0; i < count; i++)
-        service_dispose(retired[i]);
+    while (retired) {
+        struct service_slot *next = retired->dispose_next;
+        service_dispose(retired);
+        retired = next;
+    }
 }
 
 static bool service_fields_reject(
@@ -421,14 +438,21 @@ static bool service_activate(
     next->vtable = candidate->vtable;
     next->image = image;
     service_lock();
-    size_t i = service_index_locked(next->service_id);
-    if (i == ZCL_HOTSWAP_SERVICE_MAX || g_service_generation == UINT32_MAX) {
+    size_t i;
+    struct service_slot *old = service_find_locked(next->service_id, &i);
+    if ((!old && g_service_count == ZCL_HOTSWAP_SERVICE_MAX) ||
+        g_service_generation == UINT32_MAX) {
         service_unlock();
         free(next); /* image ownership transfers only on success */
         return reject(report, "capacity", false, "service registry capacity exceeded");
     }
-    struct service_slot *old = service_retire_locked(g_services[i]);
-    if (i == g_service_count) g_service_count++;
+    if (old) {
+        old = service_retire_locked(old);
+    } else {
+        memmove(g_services + i + 1, g_services + i,
+                (g_service_count - i) * sizeof(*g_services));
+        g_service_count++;
+    }
     g_services[i] = next;
     report->generation = ++g_service_generation;
     service_unlock();
