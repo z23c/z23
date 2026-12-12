@@ -451,6 +451,89 @@ static bool fanout_local_is_as_fast(const struct fleet_fanout_machine *local,
     return makespan >= local_ms;
 }
 
+/* A large job may need several earlier jobs to move off one host. Retry
+ * only an incomplete mixed-RAM batch. Equal RAM keeps the dispatch order. */
+static_assert(FLEET_FANOUT_MAX_TASKS - 1u <= UINT8_MAX);
+static_assert(FLEET_FANOUT_MAX_MACHINES - 1u <= UINT8_MAX);
+
+static void fanout_ram_order(const struct fleet_fanout_task *tasks,
+                             const size_t *order, size_t count, uint8_t *rank)
+{
+    for (size_t i = 0; i < count; i++) {
+        size_t t = order[i], j = i;
+        while (j && tasks[rank[j - 1]].min_ram_mb < tasks[t].min_ram_mb) {
+            rank[j] = rank[j - 1];
+            j--;
+        }
+        rank[j] = (uint8_t)t;
+    }
+}
+
+static size_t fanout_ram_host(const struct fleet_fanout_machine *machines,
+                              const struct fleet_fanout_plan *plan,
+                              const struct fleet_fanout_task *task,
+                              const uint64_t *ram, const uint32_t *slots)
+{
+    size_t best = SIZE_MAX;
+    uint64_t best_share = 0;
+    for (size_t m = 0; m < plan->machine_count; m++) {
+        if (!plan->machine_eligible[m] || !slots[m] ||
+            fanout_task_compat_reason(&machines[m], task, ram[m]))
+            continue;
+        /* Spend RAM where there is most left per remaining job slot. */
+        uint64_t share = ram[m] / slots[m];
+        if (best == SIZE_MAX || share > best_share ||
+            (share == best_share &&
+             fanout_machine_better(0, fanout_machine_cap(&machines[m]), &machines[m],
+                                   0, fanout_machine_cap(&machines[best]), &machines[best]))) {
+            best = m;
+            best_share = share;
+        }
+    }
+    return best;
+}
+
+static uint64_t fanout_retry_ram(const struct fleet_fanout_machine *machines,
+                                 const struct fleet_fanout_task *tasks,
+                                 const size_t *order, size_t count,
+                                 uint64_t ref_cap, uint64_t previous,
+                                 struct fleet_fanout_plan *plan)
+{
+    uint8_t rank[FLEET_FANOUT_MAX_TASKS], host[FLEET_FANOUT_MAX_TASKS];
+    uint64_t ram[FLEET_FANOUT_MAX_MACHINES];
+    uint32_t slots[FLEET_FANOUT_MAX_MACHINES];
+    uint64_t capacity = 0;
+    for (size_t m = 0; m < plan->machine_count; m++) {
+        ram[m] = machines[m].ram_free_mb;
+        slots[m] = machines[m].max_concurrent_jobs;
+        if (plan->machine_eligible[m]) capacity += slots[m];
+    }
+    if (capacity < count) return previous;
+    fanout_ram_order(tasks, order, count, rank);
+    if (tasks[rank[0]].min_ram_mb == tasks[rank[count - 1]].min_ram_mb)
+        return previous;
+    for (size_t i = 0; i < count; i++) {
+        size_t t = rank[i];
+        size_t m = fanout_ram_host(machines, plan, &tasks[t], ram, slots);
+        if (m == SIZE_MAX) return previous;
+        slots[m]--;
+        ram[m] -= tasks[t].min_ram_mb;
+        host[t] = (uint8_t)m;
+    }
+    /* Commit only a complete placement, replaying the original dispatch
+     * order for queue, transfer and cumulative finish estimates. */
+    for (size_t i = 0; i < count; i++) {
+        plan->assignments[i].task_index = order[i];
+        plan->assignments[i].machine_index = host[order[i]];
+    }
+    plan->assignment_count = count;
+    fanout_rebuild_loads(machines, tasks, ref_cap, plan);
+    uint64_t peak = 0;
+    for (size_t m = 0; m < plan->machine_count; m++)
+        if (plan->machine_load_ms[m] > peak) peak = plan->machine_load_ms[m];
+    return peak;
+}
+
 bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,
                              size_t machine_count,
                              const struct fleet_fanout_task *tasks,
@@ -486,6 +569,9 @@ bool fleet_fanout_plan_build(const struct fleet_fanout_machine *machines,
                                               out->machine_eligible, local_idx);
         makespan = fanout_assign_lpt(machines, machine_count, tasks, order,
                                      task_count, ref_cap, out);
+        if (out->assignment_count < task_count && out->eligible_machines > 1)
+            makespan = fanout_retry_ram(machines, tasks, order, task_count,
+                                        ref_cap, makespan, out);
     }
     if (local_eligible &&
         (local_only ||

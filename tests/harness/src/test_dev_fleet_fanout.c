@@ -338,6 +338,60 @@ _test_next:;
     return failures;
 }
 
+static int case_ram_retry(void)
+{
+    int failures = 0;
+    TEST("fanout capacity: a whole-host job needs several earlier jobs moved") {
+        struct fleet_fanout_machine pool[] = {
+            ff_make_machine("a", "x86_64", 8, 80, 8192, true, false, false),
+            ff_make_machine("b", "x86_64", 8, 80, 8192, true, false, false),
+        };
+        struct fleet_fanout_task tasks[] = {
+            ff_make_task("large", 5000, "", 8192, true, false),
+            ff_make_task("one", 15000, "", 2048, true, false),
+            ff_make_task("two", 15000, "", 2048, true, false),
+            ff_make_task("three", 15000, "", 2048, true, false),
+            ff_make_task("four", 15000, "", 2048, true, false),
+        };
+        for (size_t m = 0; m < 2; m++) {
+            pool[m].queue_delay_ms = 400;
+            pool[m].missing_input_transfer_ms = 40;
+            pool[m].result_transfer_ms = 60;
+        }
+        struct fleet_fanout_plan plan;
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 5, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 5);
+        ASSERT_EQ(plan.unassigned_count, 0);
+        ASSERT_EQ(plan.assignments[4].task_index, 0);
+        ASSERT_EQ(plan.assignments[4].predicted_finish_ms, 5500);
+        for (size_t i = 0; i < 4; i++) {
+            ASSERT_EQ(plan.assignments[i].task_index, i + 1);
+            ASSERT(plan.assignments[i].machine_index != plan.assignments[4].machine_index);
+            ASSERT_EQ(plan.assignments[i].predicted_finish_ms, 400 + (i + 1) * 15100);
+        }
+        ASSERT_EQ(plan.predicted_makespan_ms, 60800);
+
+        /* Pin one small job per host. A RAM-first retry cannot finish and
+         * must leave the original four-job partial assignment intact. */
+        memcpy(pool[0].os, "linux", sizeof("linux"));
+        memcpy(pool[1].os, "windows", sizeof("windows"));
+        memcpy(tasks[1].required_os, "linux", sizeof("linux"));
+        memcpy(tasks[2].required_os, "windows", sizeof("windows"));
+        ASSERT(fleet_fanout_plan_build(pool, 2, tasks, 5, 20, &plan));
+        ASSERT_EQ(plan.assignment_count, 4);
+        ASSERT_EQ(plan.unassigned_count, 1);
+        for (size_t i = 0; i < 4; i++) {
+            ASSERT_EQ(plan.assignments[i].task_index, i + 1);
+            ASSERT_EQ(plan.assignments[i].machine_index, i % 2);
+            ASSERT_EQ(plan.assignments[i].predicted_finish_ms, 400 + (i / 2 + 1) * 15100);
+        }
+        ASSERT_EQ(plan.predicted_makespan_ms, 30600);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int case_constrained_task_first(void)
 {
     int failures = 0;
@@ -1383,6 +1437,7 @@ int test_dev_fleet_fanout(void)
     failures += case_unassigned_tasks();
     failures += case_machine_job_limits();
     failures += case_aggregate_ram();
+    failures += case_ram_retry();
     failures += case_constrained_task_first();
     failures += case_augmenting_path_assignment();
     failures += case_weights_tsv_parser();
