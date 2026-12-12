@@ -17403,10 +17403,13 @@ check-ship-remote-transaction: $(LINTC_TOOL) jsonq $(TOR_PROVENANCE_BIN) build/b
 # gate at all.
 check-z23-release-install: $(Z23_BOOTSTRAP_BIN) $(INSTALL_SELFTEST_BIN)
 	@echo "══ LINT: z23 release package + fail-closed installer ══"
-	@$(INSTALL_SELFTEST_BIN) --selftest
-	@CC='$(or $(ZCL_CC_PROGRAM),cc)' bash platform/packaging/release/build_release.sh --selftest
-	@bash tools/scripts/install_z23.sh --selftest
-	@bash tools/scripts/deploy_z23_release.sh --selftest
+	@p1=; p2=; p3=; p4=; \
+	trap 'kill $$p1 $$p2 $$p3 $$p4 2>/dev/null || true; wait 2>/dev/null || true; exit 1' INT TERM HUP; \
+	$(INSTALL_SELFTEST_BIN) --signals-only & p1=$$!; \
+	CC='$(or $(ZCL_CC_PROGRAM),cc)' bash platform/packaging/release/build_release.sh --selftest & p2=$$!; \
+	bash tools/scripts/install_z23.sh --selftest & p3=$$!; \
+	bash tools/scripts/deploy_z23_release.sh --selftest & p4=$$!; \
+	rc=0; for p in $$p1 $$p2 $$p3 $$p4; do wait "$$p" || rc=1; done; exit "$$rc"
 
 # Gate — every platform the install front door CLAIMS must be one the release
 # process actually produces. Widening platform/packaging/install/install.sh's
@@ -18765,7 +18768,7 @@ LINT_BUILT_PREREQS = tools/core_seal tools/check_observability_pairing \
 	$(BIN_DIR)/sovereign-source-identity-selftest \
 	$(BIN_DIR)/check_no_hardlink_seeding \
 	$(ZCODE_PACKAGE_REGISTRY_CHECK_BIN) $(JSONQ_BIN) \
-	$(FILE_SIZE_POLICY_BIN) $(TOOLGEN_BIN) $(Z23_BOOTSTRAP_BIN) $(EQUIHASH_FACT_TOOL) \
+	$(FILE_SIZE_POLICY_BIN) $(TOOLGEN_BIN) $(Z23_BOOTSTRAP_BIN) $(INSTALL_SELFTEST_BIN) $(EQUIHASH_FACT_TOOL) \
 	$(BIN_DIR)/z23_bounded_run $(BIN_DIR)/gate_receipt $(BIN_DIR)/agent_sha3 $(RETRIEVAL_EVAL_BIN) \
 	$(BIN_DIR)/retrieval-profile-sweep \
 	$(BIN_DIR)/check-fleet-source-status \

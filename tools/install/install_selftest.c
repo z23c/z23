@@ -31,6 +31,9 @@
  * decisions survive a real process, a real fork/exec and a real handoff.
  *
  * Usage: install_selftest [--root REPO]   run the front-door cases
+ *        install_selftest --signals-only  qualify signal handling and cleanup
+ *                                          only (for callers that also invoke
+ *                                          install_z23.sh --selftest)
  *        install_selftest --selftest      qualify signal handling and
  *                                          cleanup, then run the front-door
  *                                          cases (repo defaults to .)
@@ -795,7 +798,8 @@ static void isf_run_cases(void)
 
 [[noreturn]] static void isf_usage(void)
 {
-    fputs("usage: install_selftest [--root REPO | --selftest]\n"
+    fputs("usage: install_selftest [--root REPO | --signals-only | --selftest]\n"
+          "  --signals-only qualifies signal handling and cleanup only\n"
           "  --selftest qualifies signal handling and cleanup first, then\n"
           "  runs the front-door cases with the repo at the cwd\n", stderr);
     exit(2);
@@ -814,12 +818,15 @@ int main(int argc, char **argv)
 {
     const char *repo = ".";
     bool signals = false;
+    bool signals_only = false;
 
     if (argc == 3 && strcmp(argv[1], "--hold-child") == 0)
         isf_hold_child(argv[2]);
     isf_signals_init();
     if (argc == 3 && strcmp(argv[1], "--root") == 0)
         repo = argv[2];
+    else if (argc == 2 && strcmp(argv[1], "--signals-only") == 0)
+        signals = signals_only = true;
     else if (argc == 2 && strcmp(argv[1], "--selftest") == 0)
         signals = true;
     else if (argc != 1)
@@ -829,13 +836,16 @@ int main(int argc, char **argv)
         isf_finish(isf_hold_main(isf_self_path(argv[0])));
     }
     /* --selftest qualifies signal handling FIRST, then runs the whole
-     * front-door case list (the check-z23-release-install gate invokes
-     * exactly this, and its contract is the real binary end to end). */
+     * front-door case list. --signals-only stops after the signal selftest
+     * for callers (check-z23-release-install) that invoke install_z23.sh
+     * --selftest immediately afterward, which runs install_selftest --root. */
     if (signals) {
         const int sig_rc = isf_signals_selftest(isf_self_path(argv[0]));
         if (sig_rc != 0)
             isf_finish(sig_rc);
         isf_cleanup();
+        if (signals_only)
+            isf_finish(0);
     }
     isf_c.repo = repo;
     isf_prepare();
