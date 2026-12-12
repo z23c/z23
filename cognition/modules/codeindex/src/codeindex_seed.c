@@ -472,6 +472,7 @@ static bool seed_refresh_staged(const char *root, int stagefd,
                                 struct ci_merkle_leaf *scratch,
                                 const uint8_t dep_stat[32],
                                 const uint8_t merkle_root[32],
+                                const struct ci_dep_stat_inventory *expected_inv,
                                 const char *kind, int *refreshed)
 {
     struct ci_store *staged = ci_store_open_rw_fd(stagefd);
@@ -482,8 +483,8 @@ static bool seed_refresh_staged(const char *root, int stagefd,
     int changed = seed_distance(staged, current, current_count, scratch);
     bool ok = changed >= 0;
     if (ok) ok = ci_pages_discard(staged);
-    if (ok) ok = ci_build_store_incremental(root, staged, scratch, changed,
-                                            dep_stat, merkle_root);
+    if (ok) ok = ci_build_store_incremental_with_expected(root, staged, scratch,
+        changed, dep_stat, merkle_root, expected_inv);
     if (ok) ok = seed_write_receipt(staged, kind, changed);
     ci_store_close(staged);
     if (ok) *refreshed = changed;
@@ -503,6 +504,7 @@ static bool seed_stage_posix(const char *root, int stagefd,
                              const struct ci_merkle_leaf *current,
                              int current_count, const uint8_t dep_stat[32],
                              const uint8_t merkle_root[32],
+                             const struct ci_dep_stat_inventory *expected_inv,
                              struct ci_seed_outcome *outcome)
 {
     struct ci_seed_candidates *cands =
@@ -520,7 +522,7 @@ static bool seed_stage_posix(const char *root, int stagefd,
     }
     ok = ok && seed_copy_donor(cands->items[best].root, stagefd) &&
          seed_refresh_staged(root, stagefd, current, current_count, scratch,
-                             dep_stat, merkle_root,
+                             dep_stat, merkle_root, expected_inv,
                              cands->items[best].kind,
                              &refreshed);
     if (ok) {
@@ -619,15 +621,25 @@ bool ci_seed_stage_generation(const char *root, int stagefd,
                               const uint8_t merkle_root[32],
                               struct ci_seed_outcome *outcome)
 {
+    return ci_seed_stage_generation_with_expected(root, stagefd, current,
+        current_count, dep_stat, merkle_root, NULL, outcome);
+}
+
+bool ci_seed_stage_generation_with_expected(
+    const char *root, int stagefd, const struct ci_merkle_leaf *current,
+    int current_count, const uint8_t dep_stat[32], const uint8_t merkle_root[32],
+    const struct ci_dep_stat_inventory *expected_inv, struct ci_seed_outcome *outcome)
+{
     if (!outcome) return false;
     memset(outcome, 0, sizeof(*outcome));
     if (!root || !root[0] || stagefd < 0 || !current || current_count <= 0 ||
         !dep_stat || !merkle_root)
         return false;
 #if defined(_WIN32)
+    (void)expected_inv;
     return false;
 #else
     return seed_stage_posix(root, stagefd, current, current_count, dep_stat,
-                            merkle_root, outcome);
+                            merkle_root, expected_inv, outcome);
 #endif
 }

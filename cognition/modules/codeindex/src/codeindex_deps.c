@@ -1151,10 +1151,17 @@ static bool depfile_read_stable(struct platform_positioned_file *file, char *buf
            before->changed_nanoseconds == after->changed_nanoseconds;
 }
 
+static struct ci_dep_stat_entry *dep_stat_inventory_entry(
+    struct ci_dep_stat_inventory *inv, size_t i)
+{
+    return inv && inv->valid ? &inv->entries[i] : NULL;
+}
+
 static bool scan_one_depfile(const char *root, const char *relpath,
                              ci_dep_cb cb, void *user,
                              struct sha3_256_ctx *sha,
-                             struct sha3_256_ctx *stat_sha)
+                             struct sha3_256_ctx *stat_sha,
+                             struct ci_dep_stat_entry *entry)
 {
     char full[CI_PATH_MAX];
     int fn = snprintf(full, sizeof(full), "%s/%s", root, relpath);
@@ -1195,14 +1202,31 @@ static bool scan_one_depfile(const char *root, const char *relpath,
     sha3_256_write(sha, (const unsigned char *)buf, len);
     ci_test_note_exact_bytes((uint64_t)len);
     if (stat_sha) dep_stat_root_add(stat_sha, relpath, &after);
+    if (entry) entry->snapshot = after;
     scan_depfile_text(root, relpath, buf, len, &after, cb, user);
     free(buf);
     return true;
 }
 
-static bool deps_scan_exact(const char *root, ci_dep_cb cb, void *user,
-                            uint8_t exact_out[32], uint8_t stat_out[32])
+static bool dep_build_present(const char *root, bool *present)
 {
+    *present = false;
+    char build[CI_PATH_MAX];
+    int bn = snprintf(build, sizeof(build), "%s/build", root);
+    if (bn <= 0 || (size_t)bn >= sizeof(build))
+        LOG_FAIL("codeindex", "build path too long");
+    enum platform_directory_probe_result probe = platform_directory_probe_real(build);
+    if (probe == PLATFORM_DIRECTORY_PROBE_REFUSED)
+        LOG_FAIL("codeindex", "inspect build directory failed: %s", strerror(errno));
+    *present = probe == PLATFORM_DIRECTORY_PROBE_OK;
+    return true;
+}
+
+static bool deps_scan_exact(const char *root, ci_dep_cb cb, void *user,
+                            uint8_t exact_out[32], uint8_t stat_out[32],
+                            struct ci_dep_stat_inventory *out_inv)
+{
+    if (out_inv) memset(out_inv, 0, sizeof(*out_inv));
     g_include_narrow_unsafe = 0;
     g_include_narrow_cause[0] = '\0';
     g_foreign_depfiles = 0;
@@ -1211,22 +1235,15 @@ static bool deps_scan_exact(const char *root, ci_dep_cb cb, void *user,
     dep_edge_root_begin();
     if (!root || !exact_out)
         LOG_FAIL("codeindex", "null arg to deps_scan");
-    char build[CI_PATH_MAX];
-    int bn = snprintf(build, sizeof(build), "%s/build", root);
-    if (bn <= 0 || (size_t)bn >= sizeof(build))
-        LOG_FAIL("codeindex", "build path too long");
-    enum platform_directory_probe_result build_probe =
-        platform_directory_probe_real(build);
-    bool present = build_probe == PLATFORM_DIRECTORY_PROBE_OK;
-    if (build_probe == PLATFORM_DIRECTORY_PROBE_REFUSED)
-        LOG_FAIL("codeindex", "inspect build directory failed: %s",
-                 strerror(errno));
+    bool present;
+    if (!dep_build_present(root, &present)) return false;
 
     struct sha3_256_ctx sha;
     dep_root_init(&sha, present);
     struct sha3_256_ctx stat_sha;
     if (stat_out) dep_stat_root_init(&stat_sha, present);
     if (!present) {
+        ci_dep_stat_inventory_init(out_inv, 0, false);
         sha3_256_finalize(&sha, exact_out);
         dep_edge_root_end();
         if (stat_out) sha3_256_finalize(&stat_sha, stat_out);
@@ -1240,9 +1257,12 @@ static bool deps_scan_exact(const char *root, ci_dep_cb cb, void *user,
     }
     dep_paths_sort(&paths);
     bool ok = true;
+    ci_dep_stat_inventory_init(out_inv, paths.count, true);
     for (size_t i = 0; i < paths.count && ok; i++)
         ok = scan_one_depfile(root, paths.items[i], cb, user, &sha,
-                              stat_out ? &stat_sha : NULL);
+                              stat_out ? &stat_sha : NULL,
+                              dep_stat_inventory_entry(out_inv, i));
+    ci_dep_stat_inventory_finish(out_inv, paths.items, ok);
     dep_paths_free(&paths);
     if (!ok)
         LOG_FAIL("codeindex", "scan depfiles failed");
@@ -1257,16 +1277,35 @@ static bool deps_scan_exact(const char *root, ci_dep_cb cb, void *user,
 bool ci_deps_scan(const char *root, ci_dep_cb cb, void *user,
                   uint8_t out_root[32])
 {
-    return deps_scan_exact(root, cb, user, out_root, NULL);
+    return deps_scan_exact(root, cb, user, out_root, NULL, NULL);
+}
+
+static bool deps_scan_roots(const char *root, ci_dep_cb cb, void *user,
+                                  uint8_t exact_out[32], uint8_t stat_out[32],
+                                  struct ci_dep_stat_inventory *out_inv)
+{
+    if (!stat_out) {
+        if (out_inv) memset(out_inv, 0, sizeof(*out_inv));
+        LOG_FAIL("codeindex", "null dep stat root output");
+    }
+    return deps_scan_exact(root, cb, user, exact_out, stat_out, out_inv);
 }
 
 bool ci_deps_scan_roots(const char *root, ci_dep_cb cb, void *user,
                         uint8_t exact_out[32], uint8_t stat_out[32])
 {
-    if (!stat_out)
-        LOG_FAIL("codeindex", "null dep stat root output");
-    return deps_scan_exact(root, cb, user, exact_out, stat_out);
+    return deps_scan_roots(root, cb, user, exact_out, stat_out, NULL);
 }
+
+/* The isolated dep-path test includes this file with the legacy API renamed. */
+#ifndef ci_deps_scan_roots
+bool ci_deps_scan_roots_inventory(const char *root, ci_dep_cb cb, void *user,
+                                  uint8_t exact_out[32], uint8_t stat_out[32],
+                                  struct ci_dep_stat_inventory *out_inv)
+{
+    return deps_scan_roots(root, cb, user, exact_out, stat_out, out_inv);
+}
+#endif
 
 bool ci_dep_snapshot(const char *root, const char *relpath,
                      struct platform_positioned_file_snapshot *snapshot)
@@ -1310,18 +1349,9 @@ bool codeindex_depfile_graph(const char *root, size_t *out_count,
     *out_count = 0;
     *out_newest_mtime_ns = 0;
 
-    char build[CI_PATH_MAX];
-    int bn = snprintf(build, sizeof(build), "%s/build", root);
-    if (bn <= 0 || (size_t)bn >= sizeof(build))
-        LOG_FAIL("codeindex", "build path too long");
-    enum platform_directory_probe_result build_probe =
-        platform_directory_probe_real(build);
-    if (build_probe != PLATFORM_DIRECTORY_PROBE_OK) {
-        if (build_probe == PLATFORM_DIRECTORY_PROBE_MISSING)
-            return true;  /* fresh tree: the graph is absent, not broken */
-        LOG_FAIL("codeindex", "inspect build directory failed: %s",
-                 strerror(errno));
-    }
+    bool present;
+    if (!dep_build_present(root, &present)) return false;
+    if (!present) return true;
 
     struct dep_paths paths = {0};
     if (!collect_dep_paths(root, "build", &paths)) {
@@ -1347,8 +1377,18 @@ bool codeindex_depfile_graph(const char *root, size_t *out_count,
     return true;
 }
 
+static void dep_paths_stat_add(struct sha3_256_ctx *sha, const char *path,
+                               const struct platform_positioned_file_snapshot *snapshot,
+                               struct ci_dep_stat_inventory *inv, size_t i)
+{
+    dep_stat_root_add(sha, path, snapshot);
+    struct ci_dep_stat_entry *entry = dep_stat_inventory_entry(inv, i);
+    if (entry) entry->snapshot = *snapshot;
+}
+
 static bool dep_paths_stat_hash(const char *root, const struct dep_paths *paths,
-                                struct sha3_256_ctx *sha)
+                                struct sha3_256_ctx *sha,
+                                struct ci_dep_stat_inventory *inv)
 {
 #if !defined(_WIN32)
     if (paths->count >= CI_STAT_PAR_MIN && paths->count <= CI_DEPS_KEY_MAX) {
@@ -1357,7 +1397,7 @@ static bool dep_paths_stat_hash(const char *root, const struct dep_paths *paths,
         if (rows) {
             bool ok = ci_dep_snapshots(root, paths->items, paths->count, rows);
             for (size_t i = 0; ok && i < paths->count; ++i)
-                dep_stat_root_add(sha, paths->items[i], &rows[i]);
+                dep_paths_stat_add(sha, paths->items[i], &rows[i], inv, i);
             free(rows);
             return ok;
         }
@@ -1367,29 +1407,24 @@ static bool dep_paths_stat_hash(const char *root, const struct dep_paths *paths,
         struct platform_positioned_file_snapshot snapshot;
         if (!ci_dep_snapshot(root, paths->items[i], &snapshot))
             return false;
-        dep_stat_root_add(sha, paths->items[i], &snapshot);
+        dep_paths_stat_add(sha, paths->items[i], &snapshot, inv, i);
     }
     return true;
 }
 
-bool ci_deps_stat_root_sha3(const char *root, uint8_t out_root[32])
+static bool deps_stat_root_capture(const char *root, uint8_t out_root[32],
+                               struct ci_dep_stat_inventory *out_inv)
 {
+    if (out_inv) memset(out_inv, 0, sizeof(*out_inv));
     if (!root || !out_root)
         LOG_FAIL("codeindex", "null arg to deps_stat_root");
-    char build[CI_PATH_MAX];
-    int bn = snprintf(build, sizeof(build), "%s/build", root);
-    if (bn <= 0 || (size_t)bn >= sizeof(build))
-        LOG_FAIL("codeindex", "build path too long");
-    enum platform_directory_probe_result build_probe =
-        platform_directory_probe_real(build);
-    bool present = build_probe == PLATFORM_DIRECTORY_PROBE_OK;
-    if (build_probe == PLATFORM_DIRECTORY_PROBE_REFUSED)
-        LOG_FAIL("codeindex", "inspect build directory failed: %s",
-                 strerror(errno));
+    bool present;
+    if (!dep_build_present(root, &present)) return false;
 
     struct sha3_256_ctx sha;
     dep_stat_root_init(&sha, present);
     if (!present) {
+        ci_dep_stat_inventory_init(out_inv, 0, false);
         sha3_256_finalize(&sha, out_root);
         return true;
     }
@@ -1401,7 +1436,9 @@ bool ci_deps_stat_root_sha3(const char *root, uint8_t out_root[32])
                  strerror(errno));
     }
     dep_paths_sort(&paths);
-    bool ok = dep_paths_stat_hash(root, &paths, &sha);
+    ci_dep_stat_inventory_init(out_inv, paths.count, true);
+    bool ok = dep_paths_stat_hash(root, &paths, &sha, out_inv);
+    ci_dep_stat_inventory_finish(out_inv, paths.items, ok);
     dep_paths_free(&paths);
     if (!ok)
         LOG_FAIL("codeindex", "inspect depfile metadata failed: %s",
@@ -1409,6 +1446,19 @@ bool ci_deps_stat_root_sha3(const char *root, uint8_t out_root[32])
     sha3_256_finalize(&sha, out_root);
     return true;
 }
+
+bool ci_deps_stat_root_sha3(const char *root, uint8_t out_root[32])
+{
+    return deps_stat_root_capture(root, out_root, NULL);
+}
+
+#ifndef ci_deps_stat_root_sha3
+bool ci_deps_stat_root_capture(const char *root, uint8_t out_root[32],
+                               struct ci_dep_stat_inventory *out_inv)
+{
+    return deps_stat_root_capture(root, out_root, out_inv);
+}
+#endif
 
 /* The active depfile inventory with one stat() key per file, for a caller that
  * later re-stats exactly these paths. The inventory is collect_dep_paths'
@@ -1423,72 +1473,18 @@ void ci_deps_keys_free(struct ci_deps_keys *keys)
     memset(keys, 0, sizeof(*keys));
 }
 
-/* The (dev, ino, size, mtime, ctime) key of one depfile. Windows stat has no
- * nanosecond timestamps, so the key carries whole seconds there. */
-static struct ci_merkle_stat_key dep_stat_key(const struct stat *st)
-{
-    struct ci_merkle_stat_key k = {.dev = (uint64_t)st->st_dev,
-                                   .ino = (uint64_t)st->st_ino,
-                                   .size = (uint64_t)st->st_size};
-#if defined(_WIN32)
-    k.mtime_sec = (uint64_t)st->st_mtime;
-    k.ctime_sec = (uint64_t)st->st_ctime;
-#else
-    k.mtime_sec = (uint64_t)st->st_mtim.tv_sec;
-    k.mtime_nsec = (uint64_t)st->st_mtim.tv_nsec;
-    k.ctime_sec = (uint64_t)st->st_ctim.tv_sec;
-    k.ctime_nsec = (uint64_t)st->st_ctim.tv_nsec;
-#endif
-    return k;
-}
-
-static bool dep_keys_fill(const char *root, const struct dep_paths *paths,
-                          struct ci_deps_keys *out)
-{
-    size_t total = 0;
-    for (size_t i = 0; i < paths->count; i++) total += strlen(paths->items[i]) + 1;
-    out->names = zcl_malloc(total ? total : 1, "codeindex dep key names");
-    out->ent = zcl_malloc((paths->count ? paths->count : 1) * sizeof(*out->ent),
-                          "codeindex dep key entries");
-    if (!out->names || !out->ent) return false;
-    for (size_t i = 0; i < paths->count; i++) {
-        char full[CI_PATH_MAX];
-        int fn = snprintf(full, sizeof(full), "%s/%s", root, paths->items[i]);
-        struct stat st;
-        if (fn <= 0 || (size_t)fn >= sizeof(full) || stat(full, &st) != 0)
-            LOG_FAIL("codeindex", "stat depfile failed path=%s: %s",
-                     paths->items[i], strerror(errno));
-        size_t len = strlen(paths->items[i]) + 1;
-        memcpy(out->names + out->names_len, paths->items[i], len);
-        out->ent[i].off = (uint32_t)out->names_len;
-        const char *slash = strrchr(paths->items[i], '/');
-        out->ent[i].dirlen = slash ? (uint32_t)(slash - paths->items[i]) : 0;
-        out->names_len += len;
-        out->ent[i].key = dep_stat_key(&st);
-        out->count++;
-    }
-    return true;
-}
-
 bool ci_deps_stat_keys_watched(const char *root, struct ci_deps_keys *out,
                               size_t cap, ci_dep_directory_cb visit, void *user)
 {
     if (!root || !out)
         LOG_FAIL("codeindex", "null arg to deps_stat_keys");
     memset(out, 0, sizeof(*out));
-    char build[CI_PATH_MAX];
-    int bn = snprintf(build, sizeof(build), "%s/build", root);
-    if (bn <= 0 || (size_t)bn >= sizeof(build))
-        LOG_FAIL("codeindex", "build path too long");
-    enum platform_directory_probe_result probe =
-        platform_directory_probe_real(build);
-    if (probe == PLATFORM_DIRECTORY_PROBE_MISSING) return true;
-    if (probe != PLATFORM_DIRECTORY_PROBE_OK)
-        LOG_FAIL("codeindex", "inspect build directory failed: %s",
-                 strerror(errno));
+    bool present;
+    if (!dep_build_present(root, &present)) return false;
+    if (!present) return true;
     struct dep_paths paths = {.limit = cap, .refuse_boundary = true, .visit = visit, .visit_user = user};
     bool ok = collect_dep_paths(root, "build", &paths) &&
-              dep_keys_fill(root, &paths, out);
+              ci_deps_keys_fill(root, paths.items, paths.count, out);
     dep_paths_free(&paths);
     if (!ok) ci_deps_keys_free(out);
     return ok;

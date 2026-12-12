@@ -1015,7 +1015,8 @@ static int cin_deny_temp_table(void *ctx, int action, const char *a,
 
 static bool cin_reconcile_diagnostic(const char *root, struct ci_store *store,
                                      const uint8_t expected[32], bool deny,
-                                     const char *marker)
+                                     const struct ci_dep_stat_inventory *inventory,
+                                     const char *marker, const char *detail)
 {
     sqlite3 *db = ci_store_db(store);
     FILE *capture = tmpfile();
@@ -1026,7 +1027,9 @@ static bool cin_reconcile_diagnostic(const char *root, struct ci_store *store,
         close(saved); fclose(capture); return false;
     }
     bool installed = !deny || sqlite3_set_authorizer(db, cin_deny_temp_table, NULL) == SQLITE_OK;
-    bool refused = installed && !ci_reconcile_includes(root, store, expected);
+    bool refused = installed && !(inventory
+        ? ci_reconcile_includes_with_expected(root, store, expected, inventory)
+        : ci_reconcile_includes(root, store, expected));
     bool reset = !deny || sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK;
     fflush(stderr);
     bool restored = dup2(saved, STDERR_FILENO) >= 0;
@@ -1037,8 +1040,38 @@ static bool cin_reconcile_diagnostic(const char *root, struct ci_store *store,
     bool read_ok = !ferror(capture);
     text[n] = '\0';
     bool closed = fclose(capture) == 0;
-    return refused && reset && restored && read_ok && closed && strstr(text, marker);
+    return refused && reset && restored && read_ok && closed && strstr(text, marker) && strstr(text, detail);
 }
+
+#if !defined(_WIN32)
+static bool cin_depfile_drift(const char *root, struct ci_store *store)
+{
+    const char *path = "build/diagnostic.d";
+    const char *marker = "includes_reconcile stage=depfile_metadata_mismatch";
+    const char *source = "lib/net/src/fault.c";
+    struct ci_dep_stat_inventory initial = {0}, with_dep = {0};
+    uint8_t initial_stat[32], with_dep_stat[32];
+    bool captured = cin_write_file(root, "build/.keep", "") &&
+        ci_deps_stat_root_capture(root, initial_stat, &initial) &&
+        initial.valid && cin_write_depfile(root, path, source);
+    bool added = captured && cin_reconcile_diagnostic(root, store, initial_stat,
+        false, &initial, marker,
+        "added=1 removed=0 changed=0 first_diff=build/diagnostic.d kind=added");
+    captured = captured && ci_deps_stat_root_capture(root, with_dep_stat, &with_dep) &&
+        with_dep.valid;
+    bool changed = captured && cin_write_file(root, path, "fault.o: lib/net/src/fault.c\n") &&
+        cin_reconcile_diagnostic(root, store, with_dep_stat, false, &with_dep,
+            marker, "added=0 removed=0 changed=1 first_diff=build/diagnostic.d kind=changed");
+    bool removed = captured && cin_unlink(root, path) &&
+        cin_reconcile_diagnostic(root, store, with_dep_stat, false, &with_dep,
+            marker, "added=0 removed=1 changed=0 first_diff=build/diagnostic.d kind=removed");
+    ci_dep_stat_inventory_free(&initial);
+    ci_dep_stat_inventory_free(&with_dep);
+    printf("codeindex_incremental: depfile drift added=%d removed=%d changed=%d\n",
+           added, removed, changed);
+    return added && removed && changed;
+}
+#endif
 
 static bool cin_fault_call(const char *root, struct ci_store *store,
                            const struct ci_merkle_leaf *leaf,
@@ -1124,10 +1157,10 @@ static bool cin_incremental_control(const char *root)
     uint8_t changed_stat[32];
     memcpy(changed_stat, dep_stat, sizeof changed_stat);
     changed_stat[0] ^= 1;
-    bool drift = seeded && cin_reconcile_diagnostic(root, store, changed_stat, false,
-        "includes_reconcile stage=depfile_metadata_mismatch");
-    bool denied = seeded && cin_reconcile_diagnostic(root, store, dep_stat, true,
-        "includes_reconcile stage=sql_setup sqlite=23");
+    bool drift = seeded && cin_reconcile_diagnostic(root, store, changed_stat, false, NULL,
+        "includes_reconcile stage=depfile_metadata_mismatch", "observed=");
+    bool denied = seeded && cin_reconcile_diagnostic(root, store, dep_stat, true, NULL,
+        "includes_reconcile stage=sql_setup sqlite=23", "sqlite=23");
     printf("codeindex_incremental: reconcile diagnostic metadata=%d sqlite_auth=%d\n",
            drift, denied);
     seeded = seeded && drift && denied;
@@ -1142,6 +1175,9 @@ static bool cin_incremental_control(const char *root)
     bool new_rows = cin_fault_new_rows(ci_store_db(store));
     printf("codeindex_incremental: incremental control ready=%d seeded=%d stale_refused=%d returned=%d new_rows=%d\n",
            ready, seeded, refused, ok, new_rows);
+#if !defined(_WIN32)
+    ok = ok && cin_depfile_drift(root, store);
+#endif
     ci_store_close(store);
     return ok && new_rows;
 }

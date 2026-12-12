@@ -13,6 +13,7 @@
 #ifndef ZCL_CODEINDEX_PRIV_H
 #define ZCL_CODEINDEX_PRIV_H
 
+#include "platform/positioned_file.h"
 #include "codeindex/codeindex.h"
 
 #include "crypto/sha3.h"
@@ -357,6 +358,14 @@ bool ci_build_store_memory(const char *root, int64_t build_start_ms,
                            uint8_t dep_stat_out[32]);
 /* Reconcile staged rows from one depfile scan; its stat root must match
  * expected_stat before the resulting roots can be sealed. */
+struct ci_dep_stat_inventory;
+bool ci_reconcile_includes_with_expected(
+    const char *root, struct ci_store *staged, const uint8_t expected_stat[32],
+    const struct ci_dep_stat_inventory *expected_inv);
+bool ci_build_store_incremental_with_expected(
+    const char *root, struct ci_store *store, const struct ci_merkle_leaf *changed,
+    int changed_count, const uint8_t dep_stat[32], const uint8_t merkle_root[32],
+    const struct ci_dep_stat_inventory *expected_inv);
 bool ci_reconcile_includes(const char *root, struct ci_store *store,
                            const uint8_t expected_stat[32]);
 bool ci_build_store_incremental(const char *root, struct ci_store *store,
@@ -401,6 +410,10 @@ bool ci_seed_stage_generation(const char *root, int stagefd,
                               int current_count, const uint8_t dep_stat[32],
                               const uint8_t merkle_root[32],
                               struct ci_seed_outcome *outcome);
+bool ci_seed_stage_generation_with_expected(
+    const char *root, int stagefd, const struct ci_merkle_leaf *current,
+    int current_count, const uint8_t dep_stat[32], const uint8_t merkle_root[32],
+    const struct ci_dep_stat_inventory *expected_inv, struct ci_seed_outcome *outcome);
 
 /* Drop the seeding receipt from a staging store that is being patched in
  * place, so the receipt always describes the publication that wrote it. */
@@ -474,6 +487,33 @@ bool ci_deps_include_narrow_unsafe(void);
 /* The first rule that set that bit and the file it fired on, "" when the bit
  * is clear. Stored beside the bit as meta "include_narrow_cause". */
 const char *ci_deps_include_narrow_cause(void);
+struct ci_dep_stat_entry {
+    char *relpath;
+    struct platform_positioned_file_snapshot snapshot;
+};
+struct ci_dep_stat_inventory {
+    struct ci_dep_stat_entry *entries;
+    size_t count;
+    bool valid;
+    bool build_present;
+};
+
+/* Capture initializes an empty output. Failed captures leave it invalid.
+ * Free a populated inventory before reusing it. */
+void ci_dep_stat_inventory_free(struct ci_dep_stat_inventory *inv);
+void ci_dep_stat_inventory_init(struct ci_dep_stat_inventory *inv,
+                                size_t count, bool build_present);
+void ci_dep_stat_inventory_finish(struct ci_dep_stat_inventory *inv,
+                                  char **paths, bool ok);
+void ci_deps_stat_inventory_diff(const struct ci_dep_stat_inventory *expected,
+                                 const struct ci_dep_stat_inventory *observed,
+                                 char *out, size_t cap);
+bool ci_deps_stat_root_capture(const char *root, uint8_t out_root[32],
+                               struct ci_dep_stat_inventory *out_inv);
+bool ci_deps_scan_roots_inventory(const char *root, ci_dep_cb cb, void *user,
+                                  uint8_t exact_out[32], uint8_t stat_out[32],
+                                  struct ci_dep_stat_inventory *out_inv);
+
 bool ci_deps_scan_roots(const char *root, ci_dep_cb cb, void *user,
                         uint8_t exact_out[32], uint8_t stat_out[32]);
 /* Metadata cache key for ci_deps_scan's exact root. Both functions read the
@@ -502,6 +542,8 @@ typedef bool (*ci_dep_directory_cb)(const char *relative_path, void *user);
 bool ci_deps_stat_keys_watched(const char *root, struct ci_deps_keys *out,
                               size_t cap, ci_dep_directory_cb visit, void *user);
 bool ci_deps_stat_keys(const char *root, struct ci_deps_keys *out, size_t cap);
+bool ci_deps_keys_fill(const char *root, char *const *paths, size_t count,
+                       struct ci_deps_keys *out);
 void ci_deps_keys_free(struct ci_deps_keys *keys);
 
 int ci_seed_worktree_boundary(const char *root, const char *child);

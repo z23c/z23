@@ -790,6 +790,7 @@ struct ci_rebuild_job {
     bool prior_unavailable;
     struct ci_seed_outcome seed;
     uint8_t current_dep_stat[32];
+    struct ci_dep_stat_inventory initial_dep_inv;
     uint8_t built_source_stat_root[32];
     uint8_t built_dep_stat_root[32];
     struct ci_merkle_cost merkle_cost;
@@ -851,7 +852,8 @@ static bool ci_rebuild_refresh_inventory(struct ci_rebuild_job *job)
         job->merkle = ci_merkle_refresh_reconciled(job->ci->root, &merkle_cost);
     }
     if (!job->merkle || !ci_merkle_root(job->merkle, &job->merkle_root) ||
-        !ci_deps_stat_root_sha3(job->ci->root, job->current_dep_stat)) {
+        !ci_deps_stat_root_capture(job->ci->root, job->current_dep_stat,
+                                   &job->initial_dep_inv)) {
         job->failure = "incremental inventory refresh failed";
         return false;
     }
@@ -944,10 +946,10 @@ static bool ci_rebuild_fill_stage(struct ci_rebuild_job *job)
             return false;
         }
         job->st = ci_store_open_rw_fd(job->stagefd);
-        if (!job->st || !ci_build_store_incremental(
+        if (!job->st || !ci_build_store_incremental_with_expected(
                             job->ci->root, job->st, job->changed,
                             job->changed_count, job->built_dep_stat_root,
-                            job->merkle_root.digest.bytes)) {
+                            job->merkle_root.digest.bytes, &job->initial_dep_inv)) {
             job->failure = "incremental scan or staging update failed";
             return false;
         }
@@ -955,11 +957,11 @@ static bool ci_rebuild_fill_stage(struct ci_rebuild_job *job)
         ci_store_close(job->st);
         job->st = NULL;
     } else if (job->seedable &&
-               ci_seed_stage_generation(job->ci->root, job->stagefd,
+               ci_seed_stage_generation_with_expected(job->ci->root, job->stagefd,
                                         job->current_leaves, job->current_count,
                                         job->current_dep_stat,
                                         job->merkle_root.digest.bytes,
-                                        &job->seed)) {
+                                        &job->initial_dep_inv, &job->seed)) {
         /* The staging inode now holds a sibling checkout's generation with
          * this checkout's differing files rescanned into it. It goes through
          * the identical verification and publication below; nothing about the
@@ -1002,18 +1004,27 @@ static bool ci_rebuild_recheck_fresh(struct ci_rebuild_job *job)
         job->ci->root, &final_merkle_cost);
     struct ci_merkle_node final_merkle_root;
     uint8_t final_dep_stat_root[32];
-    bool final_ok = final_merkle &&
-        ci_merkle_root(final_merkle, &final_merkle_root) &&
-        memcmp(job->merkle_root.digest.bytes, final_merkle_root.digest.bytes,
-               32) == 0 &&
-        ci_deps_stat_root_sha3(job->ci->root, final_dep_stat_root) &&
-        memcmp(job->built_dep_stat_root, final_dep_stat_root, 32) == 0;
+    struct ci_dep_stat_inventory final_dep_inv = {0};
+    bool merkle_changed = !final_merkle ||
+        !ci_merkle_root(final_merkle, &final_merkle_root) ||
+        memcmp(job->merkle_root.digest.bytes, final_merkle_root.digest.bytes, 32) != 0;
+    bool dep_changed = !merkle_changed &&
+        (!ci_deps_stat_root_capture(job->ci->root, final_dep_stat_root, &final_dep_inv) ||
+         memcmp(job->built_dep_stat_root, final_dep_stat_root, 32) != 0);
     ci_merkle_free(final_merkle);
-    if (!final_ok) {
+    if (merkle_changed || dep_changed) {
+        /* A cold build can scan a newer graph than the initial capture. */
+        const struct ci_dep_stat_inventory *expected =
+            memcmp(job->current_dep_stat, job->built_dep_stat_root, 32) == 0
+                ? &job->initial_dep_inv : NULL;
+        char detail[CI_PATH_MAX + 160];
+        ci_deps_stat_inventory_diff(expected, &final_dep_inv, detail, sizeof detail);
+        LOG_WARN("codeindex", "rebuild_recheck_fresh merkle_changed=%d dep_changed=%d %s",
+                 merkle_changed, dep_changed, detail);
         job->failure = "source or depfile metadata changed during rebuild";
-        return false;
     }
-    return true;
+    ci_dep_stat_inventory_free(&final_dep_inv);
+    return !merkle_changed && !dep_changed;
 }
 
 static bool ci_rebuild_publish(struct ci_rebuild_job *job, int dirfd)
@@ -1130,6 +1141,7 @@ static void ci_rebuild_release(struct ci_rebuild_job *job, int dirfd, int lockfd
     ci_merkle_free(job->merkle);
     free(job->changed);
     free(job->current_leaves);
+    ci_dep_stat_inventory_free(&job->initial_dep_inv);
     if (job->stagefd >= 0) close(job->stagefd);
     if (job->stage_name[0]) {
         (void)unlinkat(dirfd, job->stage_name, 0);

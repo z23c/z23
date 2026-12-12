@@ -7,12 +7,15 @@
 
 #include "platform/file_metadata.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
 
 #include <sqlite3.h>
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 struct incremental_scan {
     struct ci_store *store;
@@ -255,7 +258,8 @@ static bool include_rows_match(sqlite3 *db, const char *sql)
 }
 
 static bool reconcile_include_rows(const char *root, struct ci_store *staged,
-                                   uint8_t parsed_root[32], uint8_t parsed_stat[32])
+                                   uint8_t parsed_root[32], uint8_t parsed_stat[32],
+                                   struct ci_dep_stat_inventory *observed)
 {
     static const char create_sql[] =
         "CREATE TEMP TABLE include_expected ("
@@ -285,7 +289,9 @@ static bool reconcile_include_rows(const char *root, struct ci_store *staged,
                        sqlite3_errcode(db));
     struct include_expected_edges expected = {.insert = insert, .ok = ok};
     if (ok) {
-        bool scanned = ci_deps_scan_roots(root, include_expected_edge, &expected, parsed_root, parsed_stat);
+        bool scanned = ci_deps_scan_roots_inventory(root, include_expected_edge,
+                                                    &expected, parsed_root,
+                                                    parsed_stat, observed);
         if (!scanned) LOG_ERROR("codeindex", "includes_reconcile stage=depfile_scan");
         else if (!expected.ok) LOG_ERROR("codeindex", "includes_reconcile stage=sql_insert sqlite=%d",
                                          sqlite3_errcode(db));
@@ -319,15 +325,144 @@ static bool include_stamp_edge_root(struct ci_store *staged)
                              sizeof(edges));
 }
 
+void ci_dep_stat_inventory_free(struct ci_dep_stat_inventory *inv)
+{
+    if (!inv) return;
+    for (size_t i = 0; i < inv->count; i++) free(inv->entries[i].relpath);
+    free(inv->entries);
+    *inv = (struct ci_dep_stat_inventory){0};
+}
+
+void ci_dep_stat_inventory_init(struct ci_dep_stat_inventory *inv,
+                                    size_t count, bool build_present)
+{
+    if (!inv) return;
+    *inv = (struct ci_dep_stat_inventory){.build_present = build_present};
+    if (count) {
+        /* Diagnostic storage must be independent of build fault injection. */
+        inv->entries = calloc(count, sizeof(*inv->entries)); // raw-alloc-ok:optional diagnostic
+        if (!inv->entries) return;
+    }
+    inv->count = count;
+    inv->valid = true;
+}
+
+void ci_dep_stat_inventory_finish(struct ci_dep_stat_inventory *inv,
+                                      char **paths, bool ok)
+{
+    if (!inv || !inv->valid) return;
+    if (!ok) {
+        ci_dep_stat_inventory_free(inv);
+        return;
+    }
+    /* The sorted path strings are already owned by this scan. */
+    for (size_t i = 0; i < inv->count; i++) {
+        inv->entries[i].relpath = paths[i];
+        paths[i] = NULL;
+    }
+}
+
+static const char *dep_stat_newest(const struct ci_dep_stat_inventory *inv)
+{
+    if (!inv->count) return "none";
+    const struct ci_dep_stat_entry *newest = &inv->entries[0];
+    for (size_t i = 1; i < inv->count; i++) {
+        const struct ci_dep_stat_entry *entry = &inv->entries[i];
+        if (entry->snapshot.modified_seconds > newest->snapshot.modified_seconds ||
+            (entry->snapshot.modified_seconds == newest->snapshot.modified_seconds &&
+             entry->snapshot.modified_nanoseconds > newest->snapshot.modified_nanoseconds))
+            newest = entry;
+    }
+    return newest->relpath;
+}
+
+static void dep_stat_diff(const struct ci_dep_stat_inventory *expected,
+                          const struct ci_dep_stat_inventory *observed,
+                          char *out, size_t cap)
+{
+    size_t added = 0, removed = 0, changed = 0;
+    const char *first = NULL;
+    const char *kind = "none";
+    for (size_t i = 0, j = 0; i < expected->count || j < observed->count;) {
+        const struct ci_dep_stat_entry *a = i < expected->count ? &expected->entries[i] : NULL;
+        const struct ci_dep_stat_entry *b = j < observed->count ? &observed->entries[j] : NULL;
+        int order = !a ? 1 : !b ? -1 : strcmp(a->relpath, b->relpath);
+        const char *path, *entry_kind;
+        if (order < 0) {
+            path = a->relpath;
+            entry_kind = "removed";
+            removed++;
+            i++;
+        } else if (order > 0) {
+            path = b->relpath;
+            entry_kind = "added";
+            added++;
+            j++;
+        } else {
+            i++;
+            j++;
+            if (platform_positioned_file_snapshot_equal(&a->snapshot, &b->snapshot))
+                continue;
+            path = b->relpath;
+            entry_kind = "changed";
+            changed++;
+        }
+        if (!first) {
+            first = path;
+            kind = entry_kind;
+        }
+    }
+    if (expected->build_present != observed->build_present) {
+        first = "build";
+        kind = "build_presence";
+    }
+    (void)snprintf(out, cap,
+                   "expected=%zu observed=%zu added=%zu removed=%zu changed=%zu first_diff=%s kind=%s",
+                   expected->count, observed->count, added, removed, changed,
+                   first ? first : "none", kind);
+}
+
+void ci_deps_stat_inventory_diff(const struct ci_dep_stat_inventory *expected,
+                                 const struct ci_dep_stat_inventory *observed,
+                                 char *out, size_t cap)
+{
+    if (!observed || !observed->valid)
+        (void)snprintf(out, cap, "inventory=unavailable");
+    else if (!expected || !expected->valid)
+        (void)snprintf(out, cap, "observed=%zu newest=%s", observed->count,
+                       dep_stat_newest(observed));
+    else
+        dep_stat_diff(expected, observed, out, cap);
+    if (cap) {
+        for (char *p = out; *p; p++)
+            if (*p == '\n' || *p == '\r') *p = '?';
+    }
+}
+
 /* Reconcile and seal from one scan; reject if its observed inventory does not
  * match the depfile metadata captured at the beginning of this build. */
 bool ci_reconcile_includes(const char *root, struct ci_store *staged,
                            const uint8_t expected_stat[32])
 {
+    return ci_reconcile_includes_with_expected(root, staged, expected_stat, NULL);
+}
+
+bool ci_reconcile_includes_with_expected(
+    const char *root, struct ci_store *staged, const uint8_t expected_stat[32],
+    const struct ci_dep_stat_inventory *expected_inv)
+{
     uint8_t dep_root[32], dep_stat[32];
-    if (!reconcile_include_rows(root, staged, dep_root, dep_stat)) return false;
-    if (memcmp(dep_stat, expected_stat, 32) != 0)
-        LOG_FAIL("codeindex", "includes_reconcile stage=depfile_metadata_mismatch");
+    struct ci_dep_stat_inventory observed = {0};
+    bool ok = reconcile_include_rows(root, staged, dep_root, dep_stat, &observed);
+    if (ok && memcmp(dep_stat, expected_stat, 32) != 0) {
+        char detail[CI_PATH_MAX + 160];
+        ci_deps_stat_inventory_diff(expected_inv, &observed, detail, sizeof detail);
+        ci_dep_stat_inventory_free(&observed);
+        LOG_FAIL("codeindex", "includes_reconcile stage=depfile_metadata_mismatch %s",
+                 detail);
+    }
+    ci_dep_stat_inventory_free(&observed);
+    if (!ok) return false;
     if (!ci_store_meta_set(staged, "dep_root_sha3", dep_root, 32))
         LOG_FAIL("codeindex", "includes_reconcile stage=depfile_root_stamp");
     if (!include_stamp_edge_root(staged))
@@ -395,13 +530,15 @@ static bool incremental_replace_changed(const char *root, struct ci_store *store
 static bool incremental_refresh_contents(const char *root, struct ci_store *store,
                                          const struct ci_merkle_leaf *changed,
                                          int changed_count, const uint8_t dep_stat[32],
-                                         const uint8_t merkle_root[32], bool rescan_deps)
+                                         const uint8_t merkle_root[32], bool rescan_deps,
+                                         const struct ci_dep_stat_inventory *expected_inv)
 {
     if (!incremental_replace_changed(root, store, changed, changed_count))
         LOG_FAIL("codeindex", "incremental stage=changed_file: Could not update the index for changed files; check earlier errors and try again.");
     if (!ci_docs_refresh(store, root))
         LOG_FAIL("codeindex", "incremental stage=docs_refresh: Could not refresh indexed documentation; check earlier errors and try again.");
-    if (rescan_deps && !ci_reconcile_includes(root, store, dep_stat))
+    if (rescan_deps && !ci_reconcile_includes_with_expected(root, store, dep_stat,
+                                                           expected_inv))
         LOG_FAIL("codeindex", "incremental stage=includes_reconcile");
     if (!incremental_seal_roots(store, dep_stat, merkle_root))
         LOG_FAIL("codeindex", "incremental stage=seal_roots");
@@ -413,7 +550,8 @@ static bool incremental_refresh_contents(const char *root, struct ci_store *stor
 static bool incremental_build(const char *root, struct ci_store *store,
                               const struct ci_merkle_leaf *changed,
                               int changed_count, const uint8_t dep_stat[32],
-                              const uint8_t merkle_root[32], bool rescan_deps)
+                              const uint8_t merkle_root[32], bool rescan_deps,
+                              const struct ci_dep_stat_inventory *expected_inv)
 {
     if (!root || !store || (changed_count > 0 && !changed) || changed_count < 0 ||
         !dep_stat || !merkle_root)
@@ -422,7 +560,7 @@ static bool incremental_build(const char *root, struct ci_store *store,
     if (!tx_open)
         LOG_FAIL("codeindex", "incremental stage=begin");
     bool ok = tx_open && incremental_refresh_contents(root, store, changed,
-                   changed_count, dep_stat, merkle_root, rescan_deps);
+                   changed_count, dep_stat, merkle_root, rescan_deps, expected_inv);
     if (!ok) {
         if (tx_open) (void)ci_store_rollback(store);
         LOG_FAIL("codeindex", "incremental changed-row replacement failed");
@@ -438,8 +576,17 @@ bool ci_build_store_incremental(const char *root, struct ci_store *store,
                                 const uint8_t dep_stat[32],
                                 const uint8_t merkle_root[32])
 {
+    return ci_build_store_incremental_with_expected(root, store, changed,
+        changed_count, dep_stat, merkle_root, NULL);
+}
+
+bool ci_build_store_incremental_with_expected(
+    const char *root, struct ci_store *store, const struct ci_merkle_leaf *changed,
+    int changed_count, const uint8_t dep_stat[32], const uint8_t merkle_root[32],
+    const struct ci_dep_stat_inventory *expected_inv)
+{
     return incremental_build(root, store, changed, changed_count, dep_stat,
-                             merkle_root, true);
+                             merkle_root, true, expected_inv);
 }
 
 bool ci_build_store_incremental_scanned(const char *root, struct ci_store *store,
@@ -449,7 +596,7 @@ bool ci_build_store_incremental_scanned(const char *root, struct ci_store *store
                                         const uint8_t merkle_root[32])
 {
     return incremental_build(root, store, changed, changed_count, dep_stat,
-                             merkle_root, false);
+                             merkle_root, false, NULL);
 }
 
 static bool diff_merkle_inputs_valid(const struct ci_store *store,
@@ -554,4 +701,51 @@ int ci_store_diff_merkle_leaves(struct ci_store *store,
     *inventory_same = donor_count == current_count &&
                       *inventory_overlap == current_count;
     return nchanged;
+}
+
+/* The (dev, ino, size, mtime, ctime) key of one depfile. Windows stat has no
+ * nanosecond timestamps, so the key carries whole seconds there. */
+static struct ci_merkle_stat_key dep_stat_key(const struct stat *st)
+{
+    struct ci_merkle_stat_key k = {.dev = (uint64_t)st->st_dev,
+                                   .ino = (uint64_t)st->st_ino,
+                                   .size = (uint64_t)st->st_size};
+#if defined(_WIN32)
+    k.mtime_sec = (uint64_t)st->st_mtime;
+    k.ctime_sec = (uint64_t)st->st_ctime;
+#else
+    k.mtime_sec = (uint64_t)st->st_mtim.tv_sec;
+    k.mtime_nsec = (uint64_t)st->st_mtim.tv_nsec;
+    k.ctime_sec = (uint64_t)st->st_ctim.tv_sec;
+    k.ctime_nsec = (uint64_t)st->st_ctim.tv_nsec;
+#endif
+    return k;
+}
+
+bool ci_deps_keys_fill(const char *root, char *const *paths, size_t count,
+                       struct ci_deps_keys *out)
+{
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) total += strlen(paths[i]) + 1;
+    out->names = zcl_malloc(total ? total : 1, "codeindex dep key names");
+    out->ent = zcl_malloc((count ? count : 1) * sizeof(*out->ent),
+                          "codeindex dep key entries");
+    if (!out->names || !out->ent) return false;
+    for (size_t i = 0; i < count; i++) {
+        char full[CI_PATH_MAX];
+        int fn = snprintf(full, sizeof(full), "%s/%s", root, paths[i]);
+        struct stat st;
+        if (fn <= 0 || (size_t)fn >= sizeof(full) || stat(full, &st) != 0)
+            LOG_FAIL("codeindex", "stat depfile failed path=%s: %s",
+                     paths[i], strerror(errno));
+        size_t len = strlen(paths[i]) + 1;
+        memcpy(out->names + out->names_len, paths[i], len);
+        out->ent[i].off = (uint32_t)out->names_len;
+        const char *slash = strrchr(paths[i], '/');
+        out->ent[i].dirlen = slash ? (uint32_t)(slash - paths[i]) : 0;
+        out->names_len += len;
+        out->ent[i].key = dep_stat_key(&st);
+        out->count++;
+    }
+    return true;
 }
