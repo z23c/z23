@@ -23,6 +23,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/wait.h>
+#endif
 #include "lintc.h"
 #include "gate_object_reproducible_priv.h"
 #include "base/safe_alloc.h"
@@ -157,23 +161,48 @@ unsigned char *or_read_file(const char *path, size_t *len)
     return buf;
 }
 
-/* Streamed SHA-256 of a file of any size; false when it cannot be read. */
+/* An executable-looking FIFO must refuse without waiting for a writer. */
+static FILE *or_open_hash(const char *path)
+{
+#if defined(_WIN32)
+    return fopen(path, "rb");
+#else
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    FILE *f = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? fdopen(fd, "rb") : NULL;
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
+static bool or_hashing_allowed(bool compiler)
+{
+    return !compiler || (!g_or_sig && or_now_ms() < g_or_deadline_ms);
+}
+
+static bool or_hash_path(const char *path, char out[65], bool compiler)
+{
+    FILE *f = or_open_hash(path);
+    if (!f) return false;
+    struct or_sha s; unsigned char buf[65536]; size_t n;
+    or_sha_init(&s);
+    while (or_hashing_allowed(compiler) && (n = fread(buf, 1, sizeof buf, f)) > 0)
+        or_sha_update(&s, buf, n);
+    bool ok = feof(f) && !ferror(f);
+    (void)fclose(f);
+    if (ok) or_sha_hex(&s, out);
+    return ok;
+}
+
 bool or_hash_file(const char *path, char out[65])
 {
-    FILE *f = fopen(path, "rb");
-    if (!f)
-        return false;
-    struct or_sha s;
-    unsigned char buf[65536];
-    size_t n;
-    or_sha_init(&s);
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
-        or_sha_update(&s, buf, n);
-    bool ok = ferror(f) == 0;
-    (void)fclose(f);
-    if (ok)
-        or_sha_hex(&s, out);
-    return ok;
+    return or_hash_path(path, out, false);
+}
+
+bool or_hash_compiler(const char *path, char out[65])
+{
+    return or_hash_path(path, out, true);
 }
 
 static bool or_copy_file(const char *src, const char *dst)
@@ -535,6 +564,255 @@ void or_print_summary(int worst, int runs, const char *clang, double wall_s)
     or_summary_text(line, sizeof line, worst, runs, clang, wall_s,
                     g_or_skips, g_or_nskips);
     printf("%s\n", line);
+}
+
+/* ---- case scheduling -------------------------------------------------- */
+
+static int or_deadline(const struct or_case *cs, int64_t start_ms)
+{
+    printf("check-object-reproducible: REFUSED DEADLINE_EXCEEDED: "
+           "OR_DEADLINE_S=%d elapsed_s=%.1f; ", OR_DEADLINE_S,
+           (double)(or_now_ms() - start_ms) / 1000.0);
+    if (cs)
+        printf("case %s and the cases after it were not started\n", cs->name);
+    else
+        puts("the running cases reached the deadline");
+    return OR_REFUSED;
+}
+
+static int or_run_serial(const struct or_cfg *cfg, const struct or_case *cases,
+                         int count, or_case_fn run, int64_t start_ms)
+{
+    int worst = OR_OK;
+    for (int i = 0; i < count && !g_or_sig; i++) {
+        if (or_now_ms() >= g_or_deadline_ms)
+            return or_deadline(&cases[i], start_ms);
+        int rc = run(cfg, &cases[i]);
+        if (rc > worst)
+            worst = rc;
+    }
+    return worst;
+}
+
+#if !defined(_WIN32)
+struct or_case_result {
+    int rc;
+    int runs;
+    bool skipped;
+};
+
+struct or_worker {
+    FILE *output;
+    int result_fd;
+    pid_t pid;
+    int forwarded;
+    bool valid;
+    struct or_case_result result;
+};
+
+static int or_jobs(int count)
+{
+    const char *value = getenv("ZCL_OBJREPRO_JOBS");
+    if (!value || !*value)
+        value = getenv("ZCL_CC_JOBS");
+    if (!value || !*value)
+        return count;
+    char *end;
+    long jobs = strtol(value, &end, 10);
+    if (*end || jobs < 1)
+        return 1;
+    return jobs > count ? count : (int)jobs;
+}
+
+static FILE *or_capture_file(void)
+{
+    FILE *file = lintc_tmpfile();
+    if (!file && errno == ENOENT && csr_mkdirs(env_or("TMPDIR", "test-tmp")) == 0)
+        file = lintc_tmpfile();
+    return file;
+}
+
+static void or_worker_child(struct or_worker *workers, int i, int result_fd,
+                            const struct or_cfg *cfg, const struct or_case *cs,
+                            or_case_fn run)
+{
+    int output = fileno(workers[i].output);
+    if (dup2(output, STDOUT_FILENO) < 0
+        || fcntl(STDOUT_FILENO, F_SETFD, FD_CLOEXEC) < 0)
+        _exit(1);
+    for (int j = 0; j <= i; j++) {
+        if (fileno(workers[j].output) != STDOUT_FILENO)
+            close(fileno(workers[j].output));
+        if (workers[j].result_fd >= 0)
+            close(workers[j].result_fd);
+    }
+    g_or_runs = 0;
+    or_skips_reset();
+    int rc = run(cfg, cs);
+    struct or_case_result result = { .rc = rc, .runs = g_or_runs,
+                                     .skipped = g_or_nskips != 0 };
+    if (fflush(stdout) != 0 || ferror(stdout))
+        _exit(1);
+    ssize_t n;
+    do {
+        n = write(result_fd, &result, sizeof result);
+    } while (n < 0 && errno == EINTR);
+    close(result_fd);
+    _exit(n == sizeof result ? 0 : 1);
+}
+
+static bool or_worker_start(struct or_worker *workers, int i,
+                            const struct or_cfg *cfg, const struct or_case *cs,
+                            or_case_fn run)
+{
+    struct or_worker *w = &workers[i];
+    int p[2];
+    w->output = or_capture_file();
+    if (!w->output)
+        return false;
+    if (pipe(p) != 0)
+        goto fail;
+    w->result_fd = p[0];
+    int out_rc = fflush(stdout);
+    int err_rc = fflush(stderr);
+    if (out_rc == 0 && err_rc == 0 && fcntl(p[1], F_SETFD, FD_CLOEXEC) == 0
+        && !g_or_sig && or_now_ms() < g_or_deadline_ms) {
+        w->pid = fork();
+        if (w->pid == 0)
+            or_worker_child(workers, i, p[1], cfg, cs, run);
+    }
+    close(p[1]);
+    if (w->pid > 0)
+        return true;
+    close(p[0]);
+fail:
+    fclose(w->output);
+    return false;
+}
+
+static bool or_worker_reap(struct or_worker *w)
+{
+    int status;
+    pid_t pid = waitpid(w->pid, &status, WNOHANG);
+    if (pid == 0 || (pid < 0 && errno == EINTR))
+        return false;
+    if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        ssize_t n;
+        do {
+            n = read(w->result_fd, &w->result, sizeof w->result);
+        } while (n < 0 && errno == EINTR);
+        w->valid = n == sizeof w->result;
+    }
+    close(w->result_fd);
+    w->result_fd = -1;
+    w->pid = 0;
+    return true;
+}
+
+static int or_worker_poll(struct or_worker *workers, int count,
+                          bool stop_all, bool *deadline)
+{
+    int live = 0;
+    if (or_now_ms() >= g_or_deadline_ms)
+        *deadline = true;
+    int sig = g_or_sig ? g_or_sig : ((stop_all || *deadline) ? SIGTERM : 0);
+    for (int i = 0; i < count; i++) {
+        struct or_worker *w = &workers[i];
+        if (w->pid <= 0 || or_worker_reap(w))
+            continue;
+        if (sig && sig != w->forwarded) {
+            (void)kill(w->pid, sig);
+            w->forwarded = sig;
+        }
+        live++;
+    }
+    return live;
+}
+
+static bool or_replay(FILE *output)
+{
+    if (fseek(output, 0, SEEK_SET) != 0)
+        return false;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, output)) > 0) {
+        if (fwrite(buf, 1, n, stdout) != n)
+            return false;
+    }
+    return !ferror(output);
+}
+
+static int or_worker_collect(struct or_worker *w, const struct or_case *cs)
+{
+    bool replayed = or_replay(w->output);
+    fclose(w->output);
+    if (w->valid) {
+        g_or_runs += w->result.runs;
+        if (w->result.skipped)
+            or_skip_note(cs->name);
+        if (replayed)
+            return w->result.rc;
+    }
+    printf("check-object-reproducible: REFUSED WORKER: case %s could not return its output and result\n",
+           cs->name);
+    return OR_REFUSED;
+}
+
+static bool or_may_launch(int started, int count, bool failed)
+{
+    return started < count && !failed && !g_or_sig
+           && or_now_ms() < g_or_deadline_ms;
+}
+
+static int or_run_parallel(const struct or_cfg *cfg, const struct or_case *cases,
+                           int count, int jobs, or_case_fn run, int64_t start_ms)
+{
+    struct or_worker *workers = zcl_calloc((size_t)count, sizeof *workers, "objrepro_workers");
+    if (!workers) {
+        puts("check-object-reproducible: REFUSED WORKER: cannot allocate case slots");
+        return OR_REFUSED;
+    }
+    int started = 0, live = 0, worst = OR_OK;
+    bool failed = false, deadline = false;
+    do {
+        while (live < jobs && or_may_launch(started, count, failed)) {
+            if (!or_worker_start(workers, started, cfg, &cases[started], run)) {
+                failed = or_may_launch(started, count, false);
+                break;
+            }
+            started++;
+            live++;
+        }
+        live = or_worker_poll(workers, started, failed, &deadline);
+        if (live > 0)
+            (void)nanosleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL);
+    } while (live > 0 || or_may_launch(started, count, failed));
+    for (int i = 0; i < started; i++) {
+        int rc = or_worker_collect(&workers[i], &cases[i]);
+        if (rc > worst)
+            worst = rc;
+    }
+    free(workers);
+    if (failed) {
+        printf("check-object-reproducible: REFUSED WORKER: could not start case %s\n",
+               cases[started].name);
+        return OR_REFUSED;
+    }
+    if (!g_or_sig && (started < count || deadline))
+        return or_deadline(started < count ? &cases[started] : NULL, start_ms);
+    return worst;
+}
+#endif
+
+int or_run_cases(const struct or_cfg *cfg, const struct or_case *cases,
+                 int count, or_case_fn run, int64_t start_ms)
+{
+#if !defined(_WIN32)
+    int jobs = or_jobs(count);
+    if (jobs > 1)
+        return or_run_parallel(cfg, cases, count, jobs, run, start_ms);
+#endif
+    return or_run_serial(cfg, cases, count, run, start_ms);
 }
 
 /* ---- pure-logic selftest ---------------------------------------------- */
@@ -1036,6 +1314,77 @@ static int or_selftest_lto(void)
     return 0;
 }
 
+#if !defined(_WIN32)
+static int or_test_case(const struct or_cfg *cfg, const struct or_case *cs)
+{
+    (void)cfg;
+    if (cs->shipped)
+        (void)nanosleep(&(struct timespec){ .tv_nsec = 80000000 }, NULL);
+    puts(cs->name);
+    g_or_runs += cs->link ? 3 : 2;
+    if (cs->cross)
+        or_skip_note(cs->name);
+    return cs->xlink ? OR_REFUSED : cs->link ? OR_MISMATCH : OR_OK;
+}
+
+static int or_test_schedule(FILE *output, int jobs, int count)
+{
+    const struct or_case cases[] = {
+        { .name = "first", .shipped = true, .cross = true },
+        { .name = "second", .link = true, .cross = true },
+        { .name = "third", .xlink = true },
+        { .name = "fourth", .link = true },
+    };
+    const struct or_cfg cfg = { 0 };
+    const char *expected = count == 2 ? "first\nsecond\n" : "first\nsecond\nthird\nfourth\n";
+    int64_t start = or_now_ms();
+    g_or_deadline_ms = start + 5000;
+    g_or_runs = 0;
+    or_skips_reset();
+    int rc = jobs == 1 ? or_run_serial(&cfg, cases, count, or_test_case, start)
+                       : or_run_parallel(&cfg, cases, count, jobs, or_test_case, start);
+    char got[64] = { 0 };
+    if (fflush(stdout) != 0 || fseek(output, 0, SEEK_SET) != 0)
+        return or_fail("case scheduling: cannot rewind captured output");
+    size_t n = fread(got, 1, sizeof got - 1, output);
+    if (n != strlen(expected) || strcmp(got, expected) != 0)
+        return or_fail("case scheduling: serial and parallel output order");
+    if (g_or_runs != (count == 2 ? 5 : 10))
+        return or_fail("case scheduling: compiler invocation total");
+    if (g_or_nskips != 2 || strcmp(g_or_skips[0], "first") || strcmp(g_or_skips[1], "second"))
+        return or_fail("case scheduling: skip order");
+    if (rc != (count == 2 ? OR_MISMATCH : OR_REFUSED))
+        return or_fail("case scheduling: refusal and mismatch precedence");
+    return 0;
+}
+
+static int or_selftest_schedule(int jobs, int count)
+{
+    FILE *output = or_capture_file();
+    if (!output)
+        return or_fail("case scheduling: cannot create output capture");
+    int saved = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int rc = 1;
+    if (saved >= 0 && fflush(stdout) == 0 && dup2(fileno(output), STDOUT_FILENO) >= 0) {
+        rc = or_test_schedule(output, jobs, count);
+        if (dup2(saved, STDOUT_FILENO) < 0)
+            rc = or_fail("case scheduling: cannot restore stdout");
+    } else {
+        rc = or_fail("case scheduling: cannot redirect stdout");
+    }
+    if (saved >= 0)
+        close(saved);
+    fclose(output);
+    return rc;
+}
+
+static int or_selftest_schedules(void)
+{
+    return or_selftest_schedule(1, 4) || or_selftest_schedule(2, 4)
+           || or_selftest_schedule(2, 2);
+}
+#endif
+
 int check_object_reproducible_selftest(void)
 {
     char hex[65];
@@ -1055,7 +1404,7 @@ int check_object_reproducible_selftest(void)
 #if defined(_WIN32)
         || or_selftest_cause_rows() != 0
 #else
-        || or_selftest_runner() != 0
+        || or_selftest_runner() != 0 || or_selftest_schedules() != 0
 #endif
         || or_selftest_summary() != 0)
         return 1;

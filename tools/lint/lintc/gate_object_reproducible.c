@@ -179,7 +179,7 @@ enum { OR_NPAYLOAD = (int)(sizeof k_or_payload / sizeof k_or_payload[0]) };
 
 volatile sig_atomic_t g_or_sig;
 int64_t g_or_deadline_ms;
-static int g_or_runs; /* compiler invocations, reported on the last line */
+int g_or_runs; /* compiler invocations, reported on the last line */
 
 int64_t or_now_ms(void)
 {
@@ -724,7 +724,11 @@ static bool or_roots_make(const struct or_ctx *x, struct or_roots *r)
                             + strlen(k_tmpl_leaf), sizeof tmpl - 1);
         return false;
     }
-    if (!mkdtemp(tmpl)) {
+    bool created = false;
+#if !defined(_WIN32)
+    created = mkdtemp(tmpl) != NULL;
+#endif
+    if (!created) {
         or_refuse_case(x, "IO_ERROR", "cannot create the temp area", "");
         return false;
     }
@@ -752,6 +756,14 @@ static bool or_roots_drop(const struct or_ctx *x, struct or_roots *r)
  * never cut, and the whole diagnostic stays under the caller's 2000-byte print. */
 enum { OR_CHILD_TEXT = 1500 };
 
+#if !defined(_WIN32)
+static bool or_compiler_interrupted(void *ctx)
+{
+    (void)ctx;
+    return g_or_sig != 0;
+}
+#endif
+
 /* Run the compiler: true only for an observed exit status of zero, inside the
  * time budget (per-compile bound, process deadline, no stop signal). On
  * failure, diag ends with one bracketed line naming how the child ended. */
@@ -774,8 +786,8 @@ bool or_run_compiler(const struct or_cmd *c, char *diag, int *timeout_ms)
 #else
     struct zcl_spawn_binary_observation ob = { 0 };
     g_or_runs++;
-    struct zcl_result r = zcl_spawn_capture_binary_merged(
-        c->argv, diag, OR_DIAG - 1, budget, &ob);
+    struct zcl_result r = zcl_spawn_capture_binary_merged_cancelable(
+        c->argv, diag, OR_DIAG - 1, budget, or_compiler_interrupted, NULL, &ob);
     size_t n = ob.output_len < OR_DIAG - 1 ? ob.output_len : OR_DIAG - 1;
     if (n > OR_CHILD_TEXT)
         n = OR_CHILD_TEXT;
@@ -1235,7 +1247,8 @@ static int or_case_inner(struct or_ctx *x)
     int tool = x->cs->xlink ? or_xlink_tool(x) : -1;
     if (tool >= 0)
         return tool;
-    if (!or_hash_file(x->ccbuf, x->ccsha)) {
+    if (!or_hash_compiler(x->ccbuf, x->ccsha)) {
+        if (g_or_sig || or_now_ms() >= g_or_deadline_ms) return OR_REFUSED;
         printf("OBJREPRO case=%s unit=- verdict=COMPILER_UNREADABLE "
                "compiler=%s", x->cs->name, want);
         or_print_case_evidence(x);
@@ -1436,25 +1449,12 @@ static int or_skip_host(const struct or_cfg *cfg)
 static int or_run_all(const struct or_cfg *cfg)
 {
     int64_t t0 = or_now_ms();
-    int worst = OR_OK;
     g_or_deadline_ms = t0 + (int64_t)OR_DEADLINE_S * 1000;
     g_or_runs = 0;
     or_skips_reset();
     if (!or_prepare_run())
         return OR_REFUSED;
-    for (int i = 0; i < OR_NCASES && !g_or_sig; i++) {
-        if (or_now_ms() >= g_or_deadline_ms) {
-            printf("check-object-reproducible: REFUSED DEADLINE_EXCEEDED: "
-                   "OR_DEADLINE_S=%d elapsed_s=%.1f; case %s and the cases "
-                   "after it were not started\n", OR_DEADLINE_S,
-                   (double)(or_now_ms() - t0) / 1000.0, k_or_cases[i].name);
-            worst = OR_REFUSED;
-            break;
-        }
-        int rc = or_run_case(cfg, &k_or_cases[i]);
-        if (rc > worst)
-            worst = rc;
-    }
+    int worst = or_run_cases(cfg, k_or_cases, OR_NCASES, or_run_case, t0);
     int sig = g_or_sig;
     if (sig) {
         printf("check-object-reproducible: REFUSED INTERRUPTED: signal %d "

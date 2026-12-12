@@ -1826,6 +1826,8 @@ Z23_FLAG("ZCL_NO_UTXOS_MIRROR_READ_SCAN_ROOTS", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_no_utxos_mirror_read.c:auto")
 Z23_FLAG("ZCL_NULLIFIER_BACKFILL", "env_runtime", "-", "-",
           "undocumented; first use engine/entry/main.c:auto")
+Z23_FLAG("ZCL_OBJREPRO_JOBS", "env_build", "ZCL_CC_JOBS or case count", "-",
+          "Number of concurrent check-object-reproducible cases on POSIX, clamped to the case count")
 Z23_FLAG("ZCL_OBS_SCAN_ALL", "env_runtime", "-", "-",
           "undocumented; first use tools/check_observability_pairing.c:auto")
 Z23_FLAG("ZCL_OFFLINE_REPAIR", "env_runtime", "-", "-",

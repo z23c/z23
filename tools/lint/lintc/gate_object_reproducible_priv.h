@@ -110,6 +110,10 @@ void or_sha_hex(struct or_sha *s, char out[65]);
 void or_sha_buf(const void *data, size_t len, char out[65]);
 unsigned char *or_read_file(const char *path, size_t *len);
 bool or_hash_file(const char *path, char out[65]);
+bool or_hash_compiler(const char *path, char out[65]);
+typedef int (*or_case_fn)(const struct or_cfg *, const struct or_case *);
+int or_run_cases(const struct or_cfg *cfg, const struct or_case *cases,
+                 int count, or_case_fn run, int64_t start_ms);
 bool or_mkparent(const char *path);
 bool or_join(char *out, size_t cap, const char *a, const char *b);
 bool or_copy_tree(const char *src, const char *dst, int depth);
@@ -132,6 +136,7 @@ void or_elf_first_diff(const unsigned char *a, size_t la,
 /* gate.c: pieces the pure self-test drives */
 extern volatile sig_atomic_t g_or_sig;
 extern int64_t g_or_deadline_ms;
+extern int g_or_runs;
 int64_t or_now_ms(void);
 bool or_add(struct or_cmd *c, const char *s);
 bool or_seal(struct or_cmd *c, bool ok);

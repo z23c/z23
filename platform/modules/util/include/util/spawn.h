@@ -233,6 +233,12 @@ int zcl_spawn_pty_capture_observed(const char *const argv[], char *buf,
  * non-NULL. The callback runs only in the parent and may inspect durable
  * lifecycle state. All other semantics match zcl_spawn_capture(). */
 typedef bool (*zcl_spawn_cancel_fn)(void *ctx);
+/* Exact binary capture with merged stderr and process-group cancellation. */
+struct zcl_result zcl_spawn_capture_binary_merged_cancelable(
+    const char *const argv[], void *buf, size_t cap, int timeout_ms,
+    zcl_spawn_cancel_fn should_cancel, void *cancel_ctx,
+    struct zcl_spawn_binary_observation *out);
+
 int zcl_spawn_capture_cancelable(
     const char *const argv[], char *buf, size_t cap, int timeout_ms,
     zcl_spawn_cancel_fn should_cancel, void *cancel_ctx, bool *cancelled);

@@ -68,7 +68,8 @@ static bool spawn_binary_complete(int rc, const struct zcl_spawn_binary_observat
 }
 static struct zcl_result spawn_capture_binary_impl(
     const char *const argv[], void *buf, size_t cap, int timeout_ms,
-    bool merge_stderr, struct zcl_spawn_binary_observation *out)
+    bool merge_stderr, zcl_spawn_cancel_fn should_cancel, void *cancel_ctx,
+    struct zcl_spawn_binary_observation *out)
 {
     if (out) {
         memset(out, 0, sizeof(*out));
@@ -76,9 +77,10 @@ static struct zcl_result spawn_capture_binary_impl(
     }
     if (!out || !spawn_binary_argv_valid(argv) || !buf || cap == 0 || timeout_ms <= 0)
         return ZCL_ERR(-1, "spawn: exact binary capture requires bounded inputs");
-    int rc = zcl_spawn_exact_internal(argv, buf, cap, timeout_ms, NULL, NULL,
-                                NULL, merge_stderr, out, NULL, NULL, NULL, NULL, NULL);
-    if (!spawn_binary_complete(rc, out))
+    bool cancelled = false;
+    int rc = zcl_spawn_exact_internal(argv, buf, cap, timeout_ms, should_cancel,
+        cancel_ctx, &cancelled, merge_stderr, out, NULL, NULL, NULL, NULL, NULL);
+    if (cancelled || !spawn_binary_complete(rc, out))
         return ZCL_ERR(-1, "spawn: incomplete binary capture (exit=%d eof=%d overflow=%d timeout=%d observed=%d)",
                        rc, out->eof, out->overflow, out->timed_out,
                        out->exit_observed);
@@ -141,14 +143,23 @@ struct zcl_result zcl_spawn_capture_binary(
     const char *const argv[], void *buf, size_t cap, int timeout_ms,
     struct zcl_spawn_binary_observation *out)
 {
-    return spawn_capture_binary_impl(argv, buf, cap, timeout_ms, false, out);
+    return spawn_capture_binary_impl(argv, buf, cap, timeout_ms, false, NULL, NULL, out);
 }
 
 struct zcl_result zcl_spawn_capture_binary_merged(
     const char *const argv[], void *buf, size_t cap, int timeout_ms,
     struct zcl_spawn_binary_observation *out)
 {
-    return spawn_capture_binary_impl(argv, buf, cap, timeout_ms, true, out);
+    return spawn_capture_binary_impl(argv, buf, cap, timeout_ms, true, NULL, NULL, out);
+}
+
+struct zcl_result zcl_spawn_capture_binary_merged_cancelable(
+    const char *const argv[], void *buf, size_t cap, int timeout_ms,
+    zcl_spawn_cancel_fn should_cancel, void *cancel_ctx,
+    struct zcl_spawn_binary_observation *out)
+{
+    return spawn_capture_binary_impl(argv, buf, cap, timeout_ms, true,
+                                     should_cancel, cancel_ctx, out);
 }
 
 #ifndef _WIN32
