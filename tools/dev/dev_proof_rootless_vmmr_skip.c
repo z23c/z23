@@ -428,20 +428,31 @@ static bool sync_chain(const char *dir)
     return close(fd) == 0 && ok;
 }
 
+static const uint8_t *verdict_prev_head(const struct zcl_dev_rootless_vmmr_pin *head,
+    const uint8_t (*roots)[32], size_t written)
+{
+    if (written) return roots[written - 1];
+    return head->leaf_count ? head->root : NULL;
+}
+
 static bool append_verdicts(const struct parent_store *store,
     const struct zcl_dev_rootless_vmmr_group *groups, size_t count,
     struct zcl_dev_rootless_vmmr_pin *head, enum zcl_dev_verdict_leaf_verdict verdict,
     char *why, size_t cap)
 {
+    if (head->leaf_count > UINT64_MAX - count)
+        return refuse(why, cap, "verdict_parent_seq_overflow");
     uint8_t (*roots)[32] = zcl_calloc(count, sizeof(*roots), "parent verdict roots");
     if (!roots) return refuse(why, cap, "verdict_parent_alloc");
     size_t written = 0;
     bool ok = true;
     for (size_t i = 0; i < count && ok; ++i) {
         if (groups[i].skipped || groups[i].cold_only) continue;
+        uint64_t seq = head->leaf_count + (uint64_t)written + 1u;
+        const uint8_t *prev = verdict_prev_head(head, (const uint8_t (*)[32])roots, written);
         /* The observation signer owns and cleanses the seed. */
-        ok = zcl_dev_observation_record(store->objects, groups[i].key, groups[i].name,
-                verdict, 0, roots[written++], why, cap);
+        ok = zcl_dev_observation_record_chained(store->objects, groups[i].key,
+                groups[i].name, verdict, 0, seq, prev, roots[written++], why, cap);
     }
     struct zcl_dev_vmmr_chain after = {0};
     if (ok && written)

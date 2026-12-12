@@ -51,15 +51,28 @@ static bool obs_store_exact(const char *store_root,
     return true;
 }
 
-bool zcl_dev_observation_record(const char *store_root,
+static bool obs_chained_args_valid(const char *store_root,
     const uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES], const char *group,
-    enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
-    uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len)
+    uint64_t log_seq, const uint8_t prev_log_head[ZCL_DEV_PROOF_ROOT_BYTES],
+    const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], size_t *group_len)
 {
     if (!store_root || !store_root[0] || !key || !group || !root)
-        return obs_fail(why, why_len, "observation_arguments_invalid");
-    size_t group_len = strlen(group);
-    if (group_len > ZCL_DEV_VERDICT_LEAF_GROUP_MAX)
+        return false;
+    if (log_seq == 0 || (log_seq == 1) != (prev_log_head == NULL))
+        return false;
+    *group_len = strlen(group);
+    return *group_len <= ZCL_DEV_VERDICT_LEAF_GROUP_MAX;
+}
+
+bool zcl_dev_observation_record_chained(const char *store_root,
+    const uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES], const char *group,
+    enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
+    uint64_t log_seq, const uint8_t prev_log_head[ZCL_DEV_PROOF_ROOT_BYTES],
+    uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len)
+{
+    size_t group_len = 0;
+    if (!obs_chained_args_valid(store_root, key, group, log_seq,
+                                prev_log_head, root, &group_len))
         return obs_fail(why, why_len, "observation_arguments_invalid");
     int64_t now = platform_time_wall_unix();
     if (now <= 0)
@@ -71,7 +84,9 @@ bool zcl_dev_observation_record(const char *store_root,
     leaf.verdict = verdict;
     leaf.observed_unix = (uint64_t)now;
     leaf.elapsed_ms = elapsed_ms;
-    leaf.log_seq = 1;
+    leaf.log_seq = log_seq;
+    if (prev_log_head)
+        memcpy(leaf.prev_log_head, prev_log_head, sizeof(leaf.prev_log_head));
     if (!zcl_dev_verdict_leaf_sign(&leaf, why, why_len) ||
         !zcl_dev_verdict_leaf_root(&leaf, root, why, why_len))
         return false;
@@ -81,6 +96,16 @@ bool zcl_dev_observation_record(const char *store_root,
     if (!obs_store_exact(store_root, root, wire, why, why_len)) return false;
     if (why && why_len) why[0] = 0;
     return true;
+}
+
+bool zcl_dev_observation_record(const char *store_root,
+    const uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES], const char *group,
+    enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
+    uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len)
+{
+    return zcl_dev_observation_record_chained(store_root, key, group, verdict,
+                                              elapsed_ms, 1, NULL, root, why,
+                                              why_len);
 }
 
 static bool obs_load_eligible(const char *store_root,

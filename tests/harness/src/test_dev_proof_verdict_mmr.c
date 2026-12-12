@@ -13,6 +13,7 @@
 #include "dev_proof_verdict_mmr.h"
 #include "dev_proof_observation.h"
 #include "dev_proof_signer.h"
+#include "dev_proof_signer_pq.h"
 #include <sys/stat.h>
 #include "base/hex.h"
 #include "sha3/sha3.h"
@@ -26,6 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#ifdef ZCL_TESTING
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#endif /* ZCL_TESTING */
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -220,14 +226,16 @@ static int vm_flag_off_checks(void)
 {
     int failures = 0;
     TEST("verdict_mmr: flag off, the cold dimension argv is unchanged") {
-        const char *argv[8] = {0}, *armed[8] = {0};
-        bool no_cache = false, cold_audit = false;
+        const char *armed[8] = {0};
         ASSERT(unsetenv(ZCL_DEV_VMMR_ENV) == 0);
         ASSERT(zcl_dev_vmmr_dir() == NULL);
         ASSERT(setenv(ZCL_DEV_VMMR_ENV, "relative/dir", 1) == 0);
         ASSERT(zcl_dev_vmmr_dir() == NULL);
         ASSERT(setenv(ZCL_DEV_VMMR_ENV, "/some/abs/dir", 1) == 0);
         ASSERT(zcl_dev_vmmr_dir() != NULL);
+#ifdef ZCL_TESTING
+        const char *argv[8] = {0};
+        bool no_cache = false, cold_audit = false;
         ASSERT_EQ(zcl_dev_proof_test_dimension_argv("runner", "--exact=x", argv,
                                                     8), 4u);
         for (int i = 0; argv[i]; i++) {
@@ -235,6 +243,7 @@ static int vm_flag_off_checks(void)
             cold_audit |= strcmp(argv[i], "--cold-audit") == 0;
         }
         ASSERT(no_cache && !cold_audit);
+#endif /* ZCL_TESTING */
         ASSERT_EQ(zcl_dev_vmmr_test_argv("runner", "--exact=x", armed, 8), 5u);
         ASSERT(strcmp(armed[2], "--cold-audit") == 0);
         ASSERT(strcmp(armed[3], "--collect-observations") == 0);
@@ -609,6 +618,7 @@ _test_next:;
     return failures;
 }
 
+#ifndef _WIN32
 static bool vm_admit_fixture(struct vm_rig *r, const char *tag,
                              uint8_t pubkey[32], uint8_t head_root[32],
                              uint8_t second_root[32])
@@ -641,7 +651,6 @@ static bool vm_admit_outputs_cleared(uint32_t index, const uint8_t root[32])
     return index == 0 && memcmp(root, zero, 32) == 0;
 }
 
-#if !defined(_WIN32)
 static bool vm_flip_byte(const char *path, long offset)
 {
     FILE *f = fopen(path, "r+b");
@@ -854,7 +863,7 @@ static int vm_admit_symlink_checks(void)
 _test_next:;
     return failures;
 }
-#endif
+#endif /* !_WIN32: descriptor-based admission */
 
 static int vm_producer_check(void)
 {
@@ -931,29 +940,400 @@ _test_next:;
     return failures;
 }
 
+static bool vm_sign_duplicate(const uint8_t seed[32], const uint8_t pk[32], void *ctx)
+{
+    uint8_t *record = ctx;
+    struct vcs_zcode_observation_mmr_checkpoint cp;
+    record[0] = 2;
+    memset(record + 1 + VCS_ZCODE_OBSERVATION_MMR_WIRE_BYTES, 1, 64);
+    return vcs_zcode_observation_mmr_extend(NULL,
+        record + 1 + VCS_ZCODE_OBSERVATION_MMR_WIRE_BYTES, 2, 1000, seed, pk, &cp) &&
+        vcs_zcode_observation_mmr_serialize(&cp, record + 1);
+}
+
+static int vm_signed_duplicate(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: signed duplicate history and NUL-suffixed observations refuse") {
+        struct zcl_dev_vmmr_chain c;
+        struct zcl_dev_vmmr_adopt a;
+        char path[4100], why[96], log[400];
+        uint8_t record[1 + VCS_ZCODE_OBSERVATION_MMR_WIRE_BYTES + 64], root[32];
+        ASSERT(vm_rig_open(&r, "signed_duplicate"));
+        ASSERT(vm_leaf(r.pair, 3, "test_vm_nul", ZCL_DEV_VERDICT_LEAF_PASS, 1, root));
+        vm_line(log, sizeof(log), 3, "test_vm_nul", root);
+        size_t n = strlen(log);
+        log[n - 2] = 0;
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, log, n, &a, why, sizeof(why)));
+        ASSERT(!a.adopted && !a.leaf_count);
+        ASSERT(zcl_dev_proof_signer_lend_seed(vm_sign_duplicate, record, NULL));
+        ASSERT(snprintf(path, sizeof(path), "%s/chain.log", r.mmr) > 0);
+        FILE *f = fopen(path, "wb");
+        ASSERT(f);
+        bool written = fwrite(record, 1, sizeof(record), f) == sizeof(record);
+        ASSERT(fclose(f) == 0 && written);
+        ASSERT(!zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_history_invalid");
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_append_bounds(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: duplicate and stale appends preserve the verified prefix") {
+        struct zcl_dev_vmmr_chain c;
+        uint8_t roots[2][32] = {{1}, {1}};
+        char why[96];
+        ASSERT(vm_rig_open(&r, "append_bounds"));
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots, 2, 1000, NULL, why, sizeof(why)));
+        ASSERT(zcl_dev_vmmr_append(r.mmr, roots, 1, 1000, NULL, why, sizeof(why)));
+        memset(&c, 0xa5, sizeof(c));
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots, 1, 1001, &c, why, sizeof(why)));
+        ASSERT(!c.roots && !c.leaf_count && !c.records);
+        roots[0][0] = 2;
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots, 1, 999, &c, why, sizeof(why)));
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots, SIZE_MAX, 1002, &c, why, sizeof(why)));
+        zcl_dev_proof_crypto_policy_set(ZCL_DEV_PROOF_CRYPTO_HASH_PQ_ONLY);
+        bool loaded = zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why));
+        zcl_dev_proof_crypto_policy_set(ZCL_DEV_PROOF_CRYPTO_LEGACY_ALLOWED);
+        ASSERT(!loaded);
+        ASSERT(zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+        ASSERT(c.records == 1 && c.leaf_count == 1 && c.roots[0] == 1);
+        zcl_dev_vmmr_release(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_baseline(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: fixed eight-record append and replay baseline") {
+        struct zcl_dev_vmmr_chain c;
+        uint8_t roots[8][32];
+        char why[96];
+        ASSERT(vm_rig_open(&r, "baseline"));
+        for (unsigned i = 0; i < 8; i++) vm_key(roots[i], i + 1);
+        int64_t start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < 8; i++)
+            ASSERT(zcl_dev_vmmr_append(r.mmr, roots + i, 1, 1000 + i, NULL, why, sizeof(why)));
+        int64_t append = platform_time_monotonic_us() - start;
+        start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < 8; i++) {
+            ASSERT(zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+            ASSERT(c.leaf_count == 8 && !memcmp(c.roots, roots, sizeof(roots)));
+            zcl_dev_vmmr_release(&c);
+        }
+        printf("F10 iterations=8 append_us/op=%.2f verify_8_records_us/op=%.2f\n",
+               (double)append / 8, (double)(platform_time_monotonic_us() - start) / 8);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+#ifdef ZCL_TESTING
+static int vm_write_fault(enum zcl_dev_vmmr_fault fault, const char *tag,
+                          const char *reason)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST(tag) {
+        struct zcl_dev_vmmr_chain c;
+        uint8_t roots[2][32] = {{1}, {2}};
+        char why[96];
+        ASSERT(vm_rig_open(&r, tag));
+        ASSERT(zcl_dev_vmmr_append(r.mmr, roots, 1, 1000, NULL, why, sizeof(why)));
+        zcl_dev_vmmr_test_fault(fault);
+        bool ok = zcl_dev_vmmr_append(r.mmr, roots + 1, 1, 1001, &c, why, sizeof(why));
+        zcl_dev_vmmr_test_fault(VM_FAULT_NONE);
+        ASSERT(!ok && !c.roots && !c.records);
+        ASSERT_STR_EQ(why, reason);
+        if (fault == VM_FAULT_ROLLBACK_TRUNCATE) {
+            ASSERT(!zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+            ASSERT_STR_EQ(why, "verdict_mmr_history_invalid");
+        } else {
+            ASSERT(zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+            ASSERT(c.leaf_count == 1 && !memcmp(c.roots, roots, 32));
+            zcl_dev_vmmr_release(&c);
+            ASSERT(zcl_dev_vmmr_append(r.mmr, roots + 1, 1, 1001, &c, why, sizeof(why)));
+            ASSERT(c.leaf_count == 2 && !memcmp(c.roots, roots, sizeof(roots)));
+            zcl_dev_vmmr_release(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif /* ZCL_TESTING */
+
+#ifndef _WIN32
+#ifdef ZCL_TESTING
+extern _Thread_local bool (*zcl_dev_vmmr_after_open)(void);
+
+static bool vm_redirect_mmr(void)
+{
+    char saved[4100];
+    return snprintf(saved, sizeof(saved), "%s/saved", vm_cur->base) > 0 &&
+           rename(vm_cur->mmr, saved) == 0 &&
+           symlink("redirect", vm_cur->mmr) == 0;
+}
+
+static int vm_adopt_redirect_check(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: adoption stays in the opened directory after a swap") {
+        struct zcl_dev_vmmr_adopt a;
+        uint8_t root[32];
+        char line[400], why[96], path[4100], saved[4100];
+        ASSERT(vm_rig_open(&r, "adopt_swap"));
+        ASSERT(vm_leaf(r.pair, 7, "test_vm_swap", ZCL_DEV_VERDICT_LEAF_PASS, 107, root));
+        vm_line(line, sizeof(line), 7, "test_vm_swap", root);
+        ASSERT(snprintf(path, sizeof(path), "%s/redirect", r.base) > 0 &&
+               mkdir(path, 0700) == 0);
+        ASSERT(snprintf(saved, sizeof(saved), "%s/original", r.base) > 0 &&
+               rename(r.objects, saved) == 0);
+        zcl_dev_vmmr_after_open = vm_redirect_mmr;
+        bool ok = zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                         &a, why, sizeof(why));
+        zcl_dev_vmmr_after_open = NULL;
+        ASSERT(ok && a.adopted == 1 && !a.refused && a.leaf_count == 1);
+        ASSERT(rmdir(path) == 0 && unlink(r.mmr) == 0);
+        ASSERT(snprintf(saved, sizeof(saved), "%s/saved", r.base) > 0 &&
+               rename(saved, r.mmr) == 0);
+        ASSERT(vcs_object_store_initialized(r.objects) && vcs_object_has(r.objects, root));
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                      &a, why, sizeof(why)));
+        ASSERT(!a.adopted && !a.refused && a.leaf_count == 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+extern _Thread_local void (*zcl_dev_vmmr_before_publish)(int, const char *,
+                                                       const uint8_t *, size_t);
+
+static _Thread_local struct {
+    uint8_t bytes[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
+    struct stat st;
+    bool corrupt, published;
+} vm_winner;
+
+static void vm_publish_winner(int shard, const char *name,
+                              const uint8_t *wire, size_t len)
+{
+    if (len != sizeof(vm_winner.bytes)) return;
+    int fd = openat(shard, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return;
+    memcpy(vm_winner.bytes, wire, len);
+    if (vm_winner.corrupt) vm_winner.bytes[200] ^= 1;
+    bool ok = write(fd, vm_winner.bytes, len) == (ssize_t)len &&
+              fstat(fd, &vm_winner.st) == 0;
+    vm_winner.published = close(fd) == 0 && ok;
+}
+
+static bool vm_shard_clean(char *object_path)
+{
+    char *slash = strrchr(object_path, '/');
+    if (!slash) return false;
+    *slash = '\0';
+    DIR *dir = opendir(object_path);
+    if (!dir) return false;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL)
+        if (strncmp(entry->d_name, ".put.", 5) == 0) break;
+    bool clean = !entry && errno == 0;
+    return closedir(dir) == 0 && clean;
+}
+
+static int vm_store_contention_check(const char *tag, bool corrupt)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST(tag) {
+        struct zcl_dev_vmmr_adopt a;
+        struct stat st;
+        uint8_t root[32], *wire = NULL;
+        size_t len = 0;
+        char line[400], why[96], path[PATH_MAX];
+        ASSERT(vm_rig_open(&r, corrupt ? "store_corrupt_winner" : "store_valid_winner"));
+        ASSERT(vm_leaf(r.pair, 9, "test_vm_race", ZCL_DEV_VERDICT_LEAF_PASS, 109, root));
+        vm_line(line, sizeof(line), 9, "test_vm_race", root);
+        ASSERT(vm_object_path(path, sizeof(path), &r, root));
+        vm_winner.corrupt = corrupt;
+        vm_winner.published = false;
+        zcl_dev_vmmr_before_publish = vm_publish_winner;
+        bool ok = zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                         &a, why, sizeof(why));
+        zcl_dev_vmmr_before_publish = NULL;
+        ASSERT(ok && vm_winner.published);
+        ASSERT(a.seen == 1 && a.adopted == !corrupt && a.refused == corrupt);
+        ASSERT(a.leaf_count == !corrupt);
+        ASSERT(lstat(path, &st) == 0 && st.st_dev == vm_winner.st.st_dev &&
+               st.st_ino == vm_winner.st.st_ino && st.st_nlink == 1);
+        bool same = vcs_object_load_raw_readonly_bounded(r.objects, root, sizeof(vm_winner.bytes),
+                                                         &wire, &len) == 0 &&
+                    len == sizeof(vm_winner.bytes) && !memcmp(wire, vm_winner.bytes, len);
+        free(wire);
+        ASSERT(same);
+        ASSERT(vm_shard_clean(path));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif /* ZCL_TESTING */
+
+static int vm_store_dedup_check(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: adoption verifies existing objects without replacement") {
+        struct zcl_dev_vmmr_adopt a;
+        struct stat original, st;
+        uint8_t root[32];
+        char line[400], why[96], path[PATH_MAX], alias[4100];
+        ASSERT(vm_rig_open(&r, "store_dedup"));
+        ASSERT(vm_leaf(r.pair, 8, "test_vm_store", ZCL_DEV_VERDICT_LEAF_PASS, 108, root));
+        vm_line(line, sizeof(line), 8, "test_vm_store", root);
+        ASSERT(vm_object_path(path, sizeof(path), &r, root));
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                      &a, why, sizeof(why)));
+        ASSERT(a.adopted == 1 && !a.refused);
+        ASSERT(lstat(path, &original) == 0 && original.st_nlink == 1);
+        ASSERT(snprintf(alias, sizeof(alias), "%s/alias", r.base) > 0);
+        ASSERT(link(path, alias) == 0);
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                      &a, why, sizeof(why)));
+        ASSERT(!a.adopted && a.refused == 1);
+        ASSERT(lstat(path, &st) == 0 && st.st_ino == original.st_ino && st.st_nlink == 2);
+        ASSERT(unlink(alias) == 0 && vm_flip_byte(path, 200));
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                      &a, why, sizeof(why)));
+        ASSERT(!a.adopted && a.refused == 1);
+        ASSERT(vm_flip_byte(path, 200));
+        ASSERT(zcl_dev_vmmr_adopt_log(r.mmr, r.pair, line, strlen(line),
+                                      &a, why, sizeof(why)));
+        ASSERT(!a.adopted && !a.refused && a.leaf_count == 1);
+        ASSERT(lstat(path, &st) == 0 && st.st_ino == original.st_ino && st.st_nlink == 1);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_alias_checks(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: aliased directory components and lock refuse") {
+        char path[4100], alias[4100], why[96];
+        struct zcl_dev_vmmr_chain c;
+        uint8_t roots[2][32] = {{1}, {2}};
+        ASSERT(vm_rig_open(&r, "bad_files"));
+        ASSERT(snprintf(alias, sizeof(alias), "%s/link", r.base) > 0);
+        ASSERT(symlink("mmr", alias) == 0);
+        ASSERT(!zcl_dev_vmmr_load(alias, &c, why, sizeof(why)));
+        ASSERT(!zcl_dev_vmmr_append(alias, roots, 1, 1000, NULL, why, sizeof(why)));
+        ASSERT(snprintf(path, sizeof(path), "%s/objects", alias) > 0);
+        ASSERT(!zcl_dev_vmmr_load(path, &c, why, sizeof(why)));
+        ASSERT(!zcl_dev_vmmr_append(path, roots, 1, 1000, NULL, why, sizeof(why)));
+        struct zcl_dev_vmmr_adopt a;
+        ASSERT(!zcl_dev_vmmr_adopt_log(alias, r.pair, "", 0, &a, why, sizeof(why)));
+        ASSERT(snprintf(path, sizeof(path), "%s/store", r.base) > 0 &&
+               rename(r.objects, path) == 0 && symlink("../store", r.objects) == 0);
+        ASSERT(!zcl_dev_vmmr_adopt_log(r.mmr, r.pair, "", 0, &a, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_dir");
+        ASSERT(unlink(r.objects) == 0 && rename(path, r.objects) == 0);
+        ASSERT(snprintf(path, sizeof(path), "%s/chain.lock", r.mmr) > 0);
+        ASSERT(symlink("other.lock", path) == 0);
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots, 1, 1000, NULL, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "verdict_mmr_lock");
+        ASSERT(unlink(path) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int vm_bad_files(void)
+{
+    int failures = 0;
+    struct vm_rig r;
+    TEST("verdict_mmr: partial tail and oversized history refuse") {
+        char path[4100], why[96];
+        struct zcl_dev_vmmr_chain c;
+        uint8_t roots[2][32] = {{1}, {2}};
+        ASSERT(vm_rig_open(&r, "bad_tail"));
+        ASSERT(zcl_dev_vmmr_append(r.mmr, roots, 1, 1000, NULL, why, sizeof(why)));
+        ASSERT(snprintf(path, sizeof(path), "%s/chain.log", r.mmr) > 0);
+        ASSERT(truncate(path, VCS_ZCODE_OBSERVATION_MMR_WIRE_BYTES + 32) == 0);
+        ASSERT(!zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots + 1, 1, 1001, &c, why, sizeof(why)));
+        ASSERT(truncate(path, 32 * 1024 * 1024 + 1) == 0);
+        ASSERT(!zcl_dev_vmmr_load(r.mmr, &c, why, sizeof(why)));
+        ASSERT(!zcl_dev_vmmr_append(r.mmr, roots + 1, 1, 1001, &c, why, sizeof(why)));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif /* !_WIN32 */
+
 int test_dev_proof_verdict_mmr(void)
 {
     int failures = 0;
+#ifdef ZCL_TESTING
+    failures += vm_write_fault(VM_FAULT_SHORT_WRITE, "mmr_short_write",
+                               "verdict_mmr_write_failed");
+    failures += vm_write_fault(VM_FAULT_FLUSH, "mmr_commit_flush",
+                               "verdict_mmr_write_failed");
+    failures += vm_write_fault(VM_FAULT_ROLLBACK_TRUNCATE, "mmr_rollback_truncate",
+                               "verdict_mmr_rollback_failed");
+    failures += vm_write_fault(VM_FAULT_ROLLBACK_FLUSH, "mmr_rollback_flush",
+                               "verdict_mmr_rollback_failed");
+#endif /* ZCL_TESTING */
+    failures += vm_signed_duplicate();
+    failures += vm_append_bounds();
+    failures += vm_baseline();
     failures += vm_flag_off_checks();
     failures += vm_chain_checks();
     failures += vm_tamper_check();
     failures += vm_conflict_check();
-#if !defined(_WIN32)
+#ifndef _WIN32
+    failures += vm_alias_checks();
+    failures += vm_store_dedup_check();
+#ifdef ZCL_TESTING
+    failures += vm_adopt_redirect_check();
+    failures += vm_store_contention_check("verdict_mmr: adopts valid publication winner", false);
+    failures += vm_store_contention_check("verdict_mmr: refuses corrupt publication winner", true);
+#endif /* ZCL_TESTING */
+    failures += vm_bad_files();
     failures += vm_open_failure_check();
     failures += vm_rollback_check();
     failures += vm_concurrent_check();
-#endif
+#endif /* !_WIN32 */
     failures += vm_rewrite_check();
     failures += vm_divergence_check();
     failures += vm_sample_check();
     failures += vm_closure_checks();
-#if !defined(_WIN32)
+#ifndef _WIN32
     failures += vm_admit_pass_checks();
     failures += vm_admit_tamper_checks();
     failures += vm_admit_rollback_checks();
     failures += vm_admit_full_scan_checks();
     failures += vm_admit_symlink_checks();
-#endif
+#endif /* !_WIN32: descriptor-based admission */
     failures += vm_producer_check();
     if (vm_keydir[0]) (void)test_rm_rf_recursive(vm_keydir);
     return failures;

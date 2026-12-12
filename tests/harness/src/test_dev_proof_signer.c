@@ -22,6 +22,8 @@
 #include "dev_proof_observation_lookup.h"
 #include "dev_proof_receipt.h"
 #include "dev_proof_signer.h"
+#include "dev_proof_signer_pq.h"
+#include "platform/time_compat.h"
 #include "sha3/sha3.h"
 #include "platform/state_root.h"
 #include "vcs/vcs_object.h"
@@ -2430,10 +2432,136 @@ static int test_dps_observation(void)
 
 int dev_proof_signer_pq_test_run(void);
 
+static int dps_weak_identity(void)
+{
+    int failures = 0;
+    TEST("proof signer refuses identity points, stale outputs and zero seeds") {
+        uint8_t pk[32] = {1}, sig[64] = {1}, zero[32] = {0};
+        char path[PATH_MAX], line[65];
+        const char *why = NULL;
+        bool have = true;
+        dps_isolate("weak_identity");
+        ASSERT(dps_allow_path(path, sizeof(path)));
+        zcl_hex_encode(pk, sizeof(pk), line);
+        ASSERT(dps_write(path, line, 64, 0600));
+        ASSERT(!zcl_dev_proof_signer_verify(DPS_BYTES("proof"), 5, pk, sig, &why));
+        ASSERT_STR_EQ(why, ZCL_DEV_PROOF_SIGNER_WHY_KEY_UNREADABLE);
+        pk[31] = 0x80;
+        ASSERT(!zcl_dev_proof_signer_key_allowed(pk));
+        memset(pk, 0xff, sizeof(pk));
+        ASSERT(!zcl_dev_proof_signer_key_allowed(pk));
+        ASSERT(!zcl_dev_proof_signer_public(NULL, &have, &why));
+        ASSERT(!have);
+        ASSERT(!zcl_dev_proof_signer_public(pk, NULL, &why));
+        ASSERT(dps_all_zero(pk, sizeof(pk)));
+        ASSERT(dps_key_path(path, sizeof(path)));
+        ASSERT(dps_write(path, zero, sizeof(zero), 0600));
+        ASSERT(dps_key_refused("proof"));
+        PASS();
+    } _test_next:;
+    dps_restore();
+    return failures;
+}
+
+static int dps_pq_material(void)
+{
+    int failures = 0;
+    uint8_t sk[96], seed[72] = {0};
+    char encoded[193];
+    TEST("proof PQ signer rejects missing components and inconsistent local roots") {
+        uint8_t pk[48], id[32], sig[ZCL_DEV_PROOF_PQ_SIG_BYTES];
+        char path[PATH_MAX];
+        const char *why = NULL;
+        bool have = true;
+        dps_isolate("pq_material");
+        memset(sk, 0xa5, sizeof(sk));
+        ASSERT(!zcl_dev_proof_pq_keygen(seed, pk, sk));
+        ASSERT(dps_all_zero(sk, sizeof(sk)));
+        memset(id, 0xa5, sizeof(id));
+        ASSERT(!zcl_dev_proof_pq_key_id(1, pk, id));
+        ASSERT(dps_all_zero(id, sizeof(id)));
+        ASSERT(zcl_dev_proof_pq_paths(NULL, 0, path, sizeof(path)));
+        memset(encoded, '0', 96);
+        ASSERT(dps_write(path, encoded, 96, 0600));
+        memset(sig, 0, sizeof(sig));
+        ASSERT(!zcl_dev_proof_pq_verify_trusted(DPS_BYTES("proof"), 5, pk, sig, &why));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        memset(sk, 0x72, sizeof(sk));
+        ASSERT(zcl_dev_proof_pq_paths(path, sizeof(path), NULL, 0));
+        zcl_hex_encode(sk, sizeof(sk), encoded);
+        ASSERT(dps_write(path, encoded, sizeof(encoded) - 1, 0600));
+        ASSERT(!zcl_dev_proof_pq_public(pk, &have, &why));
+        ASSERT(!have && dps_all_zero(pk, sizeof(pk)));
+        ASSERT_STR_EQ(why, "signer_key_unreadable");
+        memset(sig, 0xa5, sizeof(sig));
+        ASSERT(!zcl_dev_proof_pq_sign_deterministic(DPS_BYTES("proof"), 5, sk, pk, sig));
+        ASSERT(dps_all_zero(sig, sizeof(sig)) && dps_all_zero(pk, sizeof(pk)));
+        PASS();
+    } _test_next:;
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(encoded, sizeof(encoded));
+    dps_restore();
+    return failures;
+}
+
+static int dps_verify_baseline(void)
+{
+    int failures = 0;
+    uint8_t seed[72], sk[96];
+    TEST("proof signer fixed message verify baseline and wrong purpose") {
+        const uint8_t msg[] = "verdict:PASS";
+        uint8_t pk[48];
+        _Alignas(const char *) uint8_t sig[ZCL_DEV_PROOF_PQ_SIG_BYTES];
+        char path[PATH_MAX];
+        const char *why = NULL;
+        dps_isolate("verify_baseline");
+        memset(seed, 0x53, sizeof(seed));
+        ASSERT(dps_key_path(path, sizeof(path)));
+        ASSERT(dps_write(path, seed, 32, 0600));
+        ASSERT(zcl_dev_proof_signer_sign(msg, sizeof(msg), pk, sig, &why));
+        int64_t start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < 16; i++)
+            ASSERT(zcl_dev_proof_signer_verify(msg, sizeof(msg), pk, sig, &why));
+        int64_t ed = platform_time_monotonic_us() - start;
+        ASSERT(!zcl_dev_proof_signer_verify(msg, sizeof(msg), pk, sig, (const char **)(void *)sig));
+        ASSERT(zcl_dev_proof_pq_keygen(seed, pk, sk));
+        ASSERT(zcl_dev_proof_pq_sign_deterministic(msg, sizeof(msg), sk, pk, sig));
+        start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < 16; i++)
+            ASSERT(zcl_dev_proof_pq_verify(msg, sizeof(msg), pk, sig));
+        int64_t pq = platform_time_monotonic_us() - start;
+        char line[97];
+        zcl_hex_encode(pk, sizeof(pk), line);
+        ASSERT(zcl_dev_proof_pq_paths(NULL, 0, path, sizeof(path)));
+        ASSERT(dps_write(path, line, 96, 0600));
+        start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < 16; i++)
+            ASSERT(zcl_dev_proof_pq_verify_trusted(msg, sizeof(msg), pk, sig, &why));
+        int64_t trusted = platform_time_monotonic_us() - start;
+        ASSERT(dps_write(path, "# revoked", 9, 0600));
+        ASSERT(!zcl_dev_proof_pq_verify_trusted(msg, sizeof(msg), pk, sig, &why));
+        ASSERT_STR_EQ(why, "signer_unknown");
+        printf("F10 iterations=16 ed25519_trusted_us/op=%.2f slh192s_raw_us/op=%.2f "
+               "slh192s_allowlist_us/op=%.2f\n",
+               (double)ed / 16, (double)pq / 16, (double)trusted / 16);
+        ASSERT(!zcl_dev_proof_pq_verify(DPS_BYTES("receipt:PASS"), sizeof(msg), pk, sig));
+        memset(sig + sizeof(sig) / 2, 0, sizeof(sig) / 2);
+        ASSERT(!zcl_dev_proof_pq_verify(msg, sizeof(msg), pk, sig));
+        PASS();
+    } _test_next:;
+    memory_cleanse(seed, sizeof(seed));
+    memory_cleanse(sk, sizeof(sk));
+    dps_restore();
+    return failures;
+}
+
 int test_dev_proof_signer(void)
 {
     int failures = 0;
     failures += dev_proof_signer_pq_test_run();
+    failures += dps_weak_identity();
+    failures += dps_pq_material();
+    failures += dps_verify_baseline();
     failures += test_dps_round_trip();
 #if !defined(_WIN32)
     failures += test_dps_observation();

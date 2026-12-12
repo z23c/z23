@@ -53,9 +53,18 @@ bool zcl_dev_vmmr_load(const char *dir, struct zcl_dev_vmmr_chain *out,
                        char *why, size_t why_len);
 void zcl_dev_vmmr_release(struct zcl_dev_vmmr_chain *chain);
 
+#ifdef ZCL_TESTING
+enum zcl_dev_vmmr_fault {
+    VM_FAULT_NONE, VM_FAULT_SHORT_WRITE, VM_FAULT_FLUSH,
+    VM_FAULT_ROLLBACK_TRUNCATE, VM_FAULT_ROLLBACK_FLUSH
+};
+void zcl_dev_vmmr_test_fault(enum zcl_dev_vmmr_fault fault);
+#endif
+
 /* Verify the existing chain, extend it with `roots` (chunked to the MMR batch
- * limit, each chunk checked with verify_extension) and append. `out` is
- * reloaded from disk, so it reports what a later reader will see. */
+ * limit, each chunk checked with verify_extension) and append. The verified
+ * result transfers to `out` only after flush. On verdict_mmr_rollback_failed
+ * the on-disk prefix is uncertain and must be inspected before retry. */
 bool zcl_dev_vmmr_append(const char *dir, const uint8_t (*roots)[32],
                          size_t count, int64_t now_unix,
                          struct zcl_dev_vmmr_chain *out,

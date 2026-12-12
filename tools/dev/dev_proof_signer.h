@@ -87,6 +87,10 @@ bool zcl_dev_proof_signer_snapshot_with_hook(
 bool zcl_dev_proof_signer_recheck(struct zcl_dev_proof_signer_check *checks,
                                   size_t count, const char **why);
 
+/* Reject noncanonical and small-order compressed Edwards points before
+ * using them as proof identities. Signature verification is still required. */
+bool zcl_dev_proof_signer_key_allowed(const uint8_t key[32]);
+
 /* Verify `signature` over `message` by `pubkey`, and only accept `pubkey`
  * when this box trusts it: it is this box's own key, or it is listed in
  * signers.allow. Refuses by name — signer_key_unreadable when this box has a

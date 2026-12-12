@@ -28,6 +28,14 @@ bool zcl_dev_observation_record(const char *store_root,
     enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
     uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len);
 
+/* Records one chained runner outcome bound to a monotonic log sequence and
+ * predecessor head (NULL iff log_seq == 1). */
+bool zcl_dev_observation_record_chained(const char *store_root,
+    const uint8_t key[ZCL_DEV_VERDICT_LEAF_KEY_BYTES], const char *group,
+    enum zcl_dev_verdict_leaf_verdict verdict, uint64_t elapsed_ms,
+    uint64_t log_seq, const uint8_t prev_log_head[ZCL_DEV_PROOF_ROOT_BYTES],
+    uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES], char *why, size_t why_len);
+
 /* Admit an explicit required root set. Invalid signatures and wrong-key/group
  * leaves are ineligible, not vetoes. Missing or corrupt addressed objects,
  * loss of signer trust at settlement and eligible contradictions refuse.

@@ -86,6 +86,17 @@ static bool pq_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
     return difference == 0;
 }
 
+/* SHAKE-192s stores SK.seed, SK.prf, PK.seed and PK.root in 24-byte
+ * components. Reject a missing component even when the rest is nonzero. */
+static bool pq_components_present(const uint8_t *bytes, size_t len)
+{
+    static const uint8_t zero[24] = {0};
+    unsigned missing = 0;
+    for (size_t i = 0; i < len; i += sizeof(zero))
+        missing |= pq_bytes_equal(bytes + i, zero, sizeof(zero));
+    return missing == 0;
+}
+
 struct pq_random {
     const uint8_t *bytes;
     size_t len;
@@ -109,7 +120,8 @@ bool zcl_dev_proof_pq_keygen(const uint8_t *seed, uint8_t *pk, uint8_t *sk)
     bool valid = pq_output_safe(public, public_conflicts, 2) &&
                  pq_output_safe(secret, secret_conflicts, 2) && pq_spans_valid(inputs, 1);
     struct pq_random random = {seed, ZCL_DEV_PROOF_PQ_SEED_BYTES};
-    if (valid && zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, pq_random_copy, &random,
+    if (valid && pq_components_present(seed, inputs[0].len) &&
+        zcl_slhdsa_keygen(ZCL_SLHDSA_SHAKE_192S, pq_random_copy, &random,
             pk, public.len, sk, secret.len) == ZCL_SLHDSA_OK)
         return true;
     pq_clear(public, public_conflicts, 2);
@@ -122,7 +134,7 @@ bool zcl_dev_proof_pq_key_id(uint8_t alg, const uint8_t *pk, uint8_t *out_id)
     struct pq_span input = {pk, ZCL_DEV_PROOF_PQ_PK_BYTES};
     struct pq_span output = {out_id, ZCL_DEV_PROOF_PQ_KEY_ID_BYTES};
     if (alg != ZCL_DEV_PROOF_PQ_ALG_SLHDSA_192S || !pq_span_valid(input) ||
-        !pq_output_safe(output, &input, 1)) {
+        !pq_output_safe(output, &input, 1) || !pq_components_present(pk, input.len)) {
         pq_clear(output, &input, 1);
         return false;
     }
@@ -150,7 +162,7 @@ static bool pq_sign_pure(const uint8_t *msg, size_t len, const uint8_t *sk,
         pq_output_safe(public, public_conflicts, 4) &&
         pq_output_safe(signature, signature_conflicts, 4);
     enum zcl_slhdsa_status status = ZCL_SLHDSA_ERR_ARGUMENT;
-    if (valid) {
+    if (valid && pq_components_present(sk, inputs[1].len)) {
         struct pq_random random = {random_bytes, ZCL_DEV_PROOF_PQ_RAND_BYTES};
         if (hedged)
             status = zcl_slhdsa_sign(ZCL_SLHDSA_SHAKE_192S, sk,
@@ -161,7 +173,7 @@ static bool pq_sign_pure(const uint8_t *msg, size_t len, const uint8_t *sk,
             sk, inputs[1].len, msg, len, pq_context, sizeof(pq_context) - 1,
             sig, signature.len);
     }
-    if (status == ZCL_SLHDSA_OK) {
+    if (status == ZCL_SLHDSA_OK && zcl_dev_proof_pq_verify(msg, len, sk + 48, sig)) {
         memcpy(pk, sk + ZCL_DEV_PROOF_PQ_SK_BYTES - ZCL_DEV_PROOF_PQ_PK_BYTES,
             public.len);
         return true;
@@ -188,7 +200,7 @@ bool zcl_dev_proof_pq_verify(const uint8_t *msg, size_t len,
 {
     struct pq_span inputs[] = {{msg, len}, {pk, ZCL_DEV_PROOF_PQ_PK_BYTES},
         {sig, ZCL_DEV_PROOF_PQ_SIG_BYTES}};
-    if (!pq_spans_valid(inputs, 3))
+    if (!pq_spans_valid(inputs, 3) || !pq_components_present(pk, inputs[1].len))
         return false;
     return zcl_slhdsa_verify(ZCL_SLHDSA_SHAKE_192S, pk, inputs[1].len,
         msg, len, pq_context, sizeof(pq_context) - 1, sig, inputs[2].len) == ZCL_SLHDSA_OK;
@@ -244,6 +256,23 @@ bool zcl_dev_proof_pq_paths(char *key, size_t kc, char *allow, size_t ac)
     return false;
 }
 
+/* Never use an unchecked public suffix as an automatic trust grant. */
+static bool pqf_consistent(const uint8_t sk[96])
+{
+    uint8_t derived[96], pk[48];
+    bool ok = zcl_dev_proof_pq_keygen(sk, pk, derived) &&
+              pq_bytes_equal(pk, sk + 48, sizeof(pk));
+    memory_cleanse(derived, sizeof(derived));
+    return ok;
+}
+
+static bool pqf_unchanged(struct platform_private_file *file, uint64_t size)
+{
+    uint64_t current;
+    return platform_private_file_validate_owner_private(file) &&
+           platform_private_file_size(file, &current) && current == size;
+}
+
 /* The key is read only through the platform seam: O_RDONLY | O_NOFOLLOW |
  * O_NONBLOCK, then fstat S_ISREG, so a symlink, FIFO, socket or directory
  * at the key path is refused without blocking. Exactly 192 hex characters
@@ -264,11 +293,12 @@ static bool pqf_read(const char *path, uint8_t sk[96], bool *present)
               platform_private_file_size(&f, &size) &&
               (size == 192u || size == 193u) &&
               platform_private_file_read_at(&f, hex, (size_t)size, 0) &&
-              platform_private_file_validate_owner_private(&f) &&
+              pqf_unchanged(&f, size) &&
               (size == 192u || hex[192] == '\n');
     platform_private_file_close(&f);
     hex[192] = 0; /* Also accept existing newline-free keys. */
-    if (ok) ok = !memchr(hex, 0, 192u) && zcl_hex_decode(hex, sk, 96u);
+    if (ok) ok = !memchr(hex, 0, 192u) && zcl_hex_decode(hex, sk, 96u) &&
+                 pqf_consistent(sk);
     memory_cleanse(hex, sizeof(hex));
     /* A refused key never leaves partial secret bytes with the caller. */
     if (!ok) memory_cleanse(sk, 96u);
@@ -416,7 +446,8 @@ static bool pqf_line(const char *line, size_t size, const uint8_t *pk, bool *fou
     memcpy(text, line + begin, 96u);
     text[96] = 0;
     if (!zcl_hex_decode(text, decoded, sizeof(decoded))) return false;
-    if (pq_bytes_equal(decoded, pk, sizeof(decoded))) *found = true;
+    if (pq_components_present(decoded, sizeof(decoded)) &&
+        pq_bytes_equal(decoded, pk, sizeof(decoded))) *found = true;
     return true;
 }
 
@@ -431,7 +462,8 @@ static bool pqf_allowed(const uint8_t *pk)
     bool ok = platform_private_file_validate_owner_private(&f) &&
               platform_private_file_size(&f, &size) && size <= 65536u;
     char *text = ok ? zcl_malloc((size_t)size + 1u, "dev-proof-pq-allow") : NULL;
-    if (text) ok = platform_private_file_read_at(&f, text, (size_t)size, 0);
+    if (text) ok = platform_private_file_read_at(&f, text, (size_t)size, 0) &&
+                   pqf_unchanged(&f, size);
     platform_private_file_close(&f);
     if (!text) return false;
     bool found = false;

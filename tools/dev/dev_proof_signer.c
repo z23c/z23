@@ -98,6 +98,36 @@ static bool legacy_enabled(const char **why)
     return false;
 }
 
+/* The hook links the signer without verify_attest. As in its small-order
+ * table, ignore the sign bit and exclude both order-eight y coordinates.
+ * y = 0, 1 and y >= p-1 cover the remaining torsion and all aliases. */
+bool zcl_dev_proof_signer_key_allowed(const uint8_t key[32])
+{
+    static const uint8_t order8[2][32] = {
+        {0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4,
+         0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6,
+         0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05},
+        {0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b,
+         0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39,
+         0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a},
+    };
+    uint8_t y[32], zero[32] = {0}, high[32];
+    if (!key) return false;
+    memcpy(y, key, sizeof(y));
+    y[31] &= 0x7f;
+    memset(high, 0xff, sizeof(high));
+    high[31] = 0x7f;
+    return !(y[0] <= 1 && !memcmp(y + 1, zero, 31)) &&
+           !(y[0] >= 0xec && !memcmp(y + 1, high + 1, 31)) &&
+           memcmp(y, order8[0], 32) && memcmp(y, order8[1], 32);
+}
+
+static bool signer_seed_nonzero(const uint8_t seed[32])
+{
+    static const uint8_t zero[32] = {0};
+    return !zcl_dev_proof_ct_equal(seed, zero, sizeof(zero));
+}
+
 static bool signer_overlap(const void *left, size_t left_len,
                            const void *right, size_t right_len)
 {
@@ -231,7 +261,8 @@ static enum signer_seed_state signer_seed_read(const char *path,
     }
     bool ok = signer_seed_shape_ok(&file) &&
               platform_positioned_file_read(&file, seed, SIGNER_SEED_BYTES,
-                                            0) == (int64_t)SIGNER_SEED_BYTES;
+                                            0) == (int64_t)SIGNER_SEED_BYTES &&
+              signer_seed_shape_ok(&file) && signer_seed_nonzero(seed);
     platform_positioned_file_close(&file);
     if (ok)
         return SIGNER_SEED_OK;
@@ -328,7 +359,7 @@ static bool signer_seed_create(const char *path,
 {
     struct signer_stage stage;
     bool exists = false;
-    if (!rng_fill(seed, SIGNER_SEED_BYTES)) {
+    if (!rng_fill(seed, SIGNER_SEED_BYTES) || !signer_seed_nonzero(seed)) {
         memory_cleanse(seed, SIGNER_SEED_BYTES);
         LOG_FAIL(SIGNER_DOMAIN,
                  "host CSPRNG refused a %u-byte signing seed; refusing to "
@@ -427,13 +458,17 @@ bool zcl_dev_proof_signer_public(
 {
     uint8_t seed[SIGNER_SEED_BYTES] = {0};
     bool have = false, ok;
+    if (signer_overlap(pubkey, 32, present, sizeof(*present)) ||
+        signer_overlap(why, sizeof(*why), pubkey, 32) ||
+        signer_overlap(why, sizeof(*why), present, sizeof(*present)))
+        return false;
     signer_why(why, NULL);
+    if (pubkey) memset(pubkey, 0, ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES);
+    if (present) *present = false;
     if (!pubkey || !present) {
         signer_why(why, WHY_ARGUMENTS);
         LOG_FAIL(SIGNER_DOMAIN, "public key read needs both outputs");
     }
-    memset(pubkey, 0, ZCL_DEV_PROOF_SIGNER_PUBKEY_BYTES);
-    *present = false;
     ok = signer_seed_load(seed, false, &have, why);
     if (ok && have)
         signer_pubkey_from_seed(seed, pubkey);
@@ -541,7 +576,7 @@ static void signer_allow_line(const char *line, size_t end,
     }
     memcpy(text, line + start, len);
     text[len] = 0;
-    if (!zcl_hex_decode(text, key, sizeof(key))) {
+    if (!zcl_hex_decode(text, key, sizeof(key)) || !zcl_dev_proof_signer_key_allowed(key)) {
         scan->malformed++;
         return;
     }
@@ -760,8 +795,12 @@ bool zcl_dev_proof_signer_verify(
     const uint8_t signature[ZCL_DEV_PROOF_SIGNER_SIGNATURE_BYTES],
     const char **why)
 {
+    if (signer_overlap(why, sizeof(*why), message, message_len) ||
+        signer_overlap(why, sizeof(*why), pubkey, 32) ||
+        signer_overlap(why, sizeof(*why), signature, 64))
+        return false;
     signer_why(why, NULL);
-    if ((!message && message_len) || !pubkey || !signature ||
+    if (!signer_range_valid(pubkey, 32) || !signer_range_valid(signature, 64) ||
         !signer_range_valid(message, message_len)) {
         signer_why(why, WHY_ARGUMENTS);
         LOG_FAIL(SIGNER_DOMAIN, "verify needs a message, a key and a signature");
@@ -777,7 +816,8 @@ bool zcl_dev_proof_signer_verify(
                  "signer %s is not this box and is not listed in %s; add "
                  "that line to trust it", hex, SIGNER_ALLOW_LEAF);
     }
-    if (!ed25519_verify(signature, message, message_len, pubkey)) {
+    if (!zcl_dev_proof_signer_key_allowed(signature) ||
+        !ed25519_verify(signature, message, message_len, pubkey)) {
         signer_why(why, WHY_SIGNATURE);
         return false;
     }
