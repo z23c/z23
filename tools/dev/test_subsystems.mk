@@ -134,7 +134,14 @@ ZCL_SUB_LIBS_crc32c =
 # both expand, so a flag that changes code cannot stay out of the digest.
 # MinGW resolves external symbols before discarding dead PE sections. Drop
 # the unused swarm hook in the shared boot budget before that link step.
-ZCL_SUB_CFLAGS_gamelink := -DZCL_SUB_NETBASE_STUB $(if $(ZCL_HOST_WINDOWS),-flto)
+ZCL_SUB_CFLAGS_gamelink = -DZCL_SUB_NETBASE_STUB $(if $(ZCL_HOST_WINDOWS),-flto)
+ifneq ($(and $(ZCL_HOST_WINDOWS),$(filter cc cc.exe gcc gcc.exe gcc-% %-gcc %-gcc.exe,$(notdir $(ZCL_CC_PROGRAM)))),)
+# GCC randomizes LTO section names. Use the same relative source seed as
+# the node, including when the subsystem-only parse ends before its rules.
+# The build-id recipe has no translation unit. Bind the seed template there.
+ZCL_SUB_GAMELINK_SEED = $(or $(ZCL_TU_RANDOM_SEED),-frandom-seed=$<)
+ZCL_SUB_CFLAGS_gamelink += $(if $(filter %.c,$<),$(ZCL_SUB_GAMELINK_SEED),$(subst $<,@UNIT@,$(ZCL_SUB_GAMELINK_SEED)))
+endif
 ZCL_SUB_CFLAGS_crc32c := -DZCL_CRC32C_PORTABLE_ONLY
 ZCL_SUB_COMMA := ,
 ZCL_SUB_LDFLAGS = $(if $(filter Darwin,$(ZCL_HOST_OS)),-Wl$(ZCL_SUB_COMMA)-dead_strip,-Wl$(ZCL_SUB_COMMA)--gc-sections)
