@@ -4554,6 +4554,32 @@ static void zd_fill_mirror_oid(uint8_t *oid, size_t len)
         oid[i] = (uint8_t)(0xb1u + i);
 }
 
+/* The CAS loader owns canonical bytes. Neither public load path needs a
+ * second wire allocation, and the payload returned to the caller is owned. */
+static bool zd_action_loads_once(
+    const char *workspace, const uint8_t root[32],
+    const struct vcs_zcode_task_v1 *task,
+    const struct vcs_zcode_candidate_v1 *candidate,
+    const struct vcs_zcode_action_input_v1 *expected)
+{
+    uint8_t *payload = NULL;
+    size_t len = 0;
+    zcl_alloc_fault_fail_next("zcode.action_input.wire");
+    enum vcs_zcode_action_input_result verified =
+        vcs_zcode_action_input_verify_cas(
+            workspace, root, task, candidate, VCS_ZCODE_WORK_BUILD);
+    enum vcs_zcode_action_input_result loaded =
+        vcs_zcode_action_input_load_payload_cas(
+            workspace, root, task, candidate, VCS_ZCODE_WORK_BUILD, &payload, &len);
+    bool unused = zcl_alloc_fault_armed_label() != NULL;
+    zcl_alloc_fault_clear();
+    bool ok = unused && verified == VCS_ZCODE_ACTION_INPUT_OK &&
+        loaded == VCS_ZCODE_ACTION_INPUT_OK && payload &&
+        len == expected->payload_len && memcmp(payload, expected->payload, len) == 0;
+    free(payload);
+    return ok;
+}
+
 static int test_zd_improve_command(void)
 {
     int failures = 0;
@@ -5313,6 +5339,17 @@ static int test_zd_improve_command(void)
                       corrupt_action_input, action_input_wire_len + 1u,
                       &refused_action_input),
                   VCS_ZCODE_ACTION_INPUT_SHAPE);
+        corrupt_action_input[11] = 1; /* reserved */
+        ASSERT_EQ(vcs_zcode_action_input_parse(
+                      corrupt_action_input, action_input_wire_len,
+                      &refused_action_input),
+                  VCS_ZCODE_ACTION_INPUT_SHAPE);
+        corrupt_action_input[11] = 0;
+        corrupt_action_input[VCS_ZCODE_ACTION_INPUT_HEADER_BYTES + 1u] = 0;
+        ASSERT_EQ(vcs_zcode_action_input_parse(
+                      corrupt_action_input, action_input_wire_len,
+                      &refused_action_input),
+                  VCS_ZCODE_ACTION_INPUT_SHAPE);
         free(corrupt_action_input);
         ASSERT_STR_EQ(action_input.path, "unit.i");
         uint8_t action_input_check[32];
@@ -5324,6 +5361,23 @@ static int test_zd_improve_command(void)
                       workspace, &task, &candidate, &action_input,
                       task_root, candidate_root, VCS_ZCODE_WORK_BUILD),
                   VCS_ZCODE_ACTION_INPUT_OK);
+        ASSERT(zd_action_loads_once(workspace, action_input_root, &task,
+                                    &candidate, &action_input));
+        ASSERT_EQ(vcs_zcode_action_input_verify_cas(
+                      workspace, action_input_root, &task, &candidate,
+                      VCS_ZCODE_WORK_TEST), VCS_ZCODE_ACTION_INPUT_BINDING);
+        /* Canonical wire under the blob domain is the wrong action address. */
+        uint8_t blob_address[32];
+        ASSERT(vcs_object_put(workspace, action_input_wire, action_input_wire_len,
+                              VCS_TAG_BLOB, blob_address));
+        ASSERT_EQ(vcs_zcode_action_input_verify_cas(
+                      workspace, blob_address, &task, &candidate,
+                      VCS_ZCODE_WORK_BUILD), VCS_ZCODE_ACTION_INPUT_BINDING);
+        /* An empty stored object has no wire buffer to parse or release. */
+        ASSERT(vcs_object_put(workspace, NULL, 0, VCS_TAG_BLOB, blob_address));
+        ASSERT(vcs_zcode_action_input_verify_cas(
+                   workspace, blob_address, &task, &candidate,
+                   VCS_ZCODE_WORK_BUILD) != VCS_ZCODE_ACTION_INPUT_OK);
         struct vcs_zcode_component_execution_v1 execution = {0};
         memcpy(execution.toolchain_capsule_root,
                task.toolchain_capsule_root, 32);

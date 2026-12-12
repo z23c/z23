@@ -276,6 +276,19 @@ enum vcs_zcode_action_input_result vcs_zcode_action_input_parse(
     return result;
 }
 
+/* Only a successful serialization or strict parse supplies canonical bytes.
+ * The domain includes its terminating NUL. */
+static void action_input_wire_root(const uint8_t *wire, size_t wire_len,
+                                   uint8_t out[32])
+{
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    static const char domain[] = VCS_ZCODE_ACTION_INPUT_ROOT_DOMAIN;
+    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
+    sha3_256_write(&sha, wire, wire_len);
+    sha3_256_finalize(&sha, out);
+}
+
 enum vcs_zcode_action_input_result vcs_zcode_action_input_root(
     const struct vcs_zcode_action_input_v1 *input, uint8_t out[32])
 {
@@ -284,12 +297,8 @@ enum vcs_zcode_action_input_result vcs_zcode_action_input_root(
     enum vcs_zcode_action_input_result result =
         vcs_zcode_action_input_serialize(input, &wire, &wire_len);
     if (result != VCS_ZCODE_ACTION_INPUT_OK) return result;
-    struct sha3_256_ctx sha;
-    sha3_256_init(&sha);
-    static const char domain[] = VCS_ZCODE_ACTION_INPUT_ROOT_DOMAIN;
-    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
-    sha3_256_write(&sha, wire, wire_len);
-    sha3_256_finalize(&sha, out); free(wire);
+    action_input_wire_root(wire, wire_len, out);
+    free(wire);
     return VCS_ZCODE_ACTION_INPUT_OK;
 }
 
@@ -456,21 +465,17 @@ static bool action_input_manifest_binds(
         memcmp(entry->blob, input->payload_blob_root, 32) == 0;
 }
 
-enum vcs_zcode_action_input_result
-vcs_zcode_action_input_validate_for_candidate(
+/* The caller has just validated the shape and tagged payload. Always
+ * rederive the task and candidate bindings and check current authority. */
+static enum vcs_zcode_action_input_result action_input_validate_shaped(
     const char *repo_root, const struct vcs_zcode_task_v1 *task,
     const struct vcs_zcode_candidate_v1 *candidate,
     const struct vcs_zcode_action_input_v1 *input,
     const uint8_t task_root[32], const uint8_t candidate_root[32],
     uint8_t expected_work_kind)
 {
-    if (!repo_root || !task || !candidate || !input || !task_root ||
-        !candidate_root)
-        return VCS_ZCODE_ACTION_INPUT_NULL;
-    enum vcs_zcode_action_input_result result = action_input_shape(input);
-    if (result != VCS_ZCODE_ACTION_INPUT_OK) return result;
-    result = action_input_bindings_match(task, candidate, input, task_root,
-                                         candidate_root, expected_work_kind);
+    enum vcs_zcode_action_input_result result = action_input_bindings_match(
+        task, candidate, input, task_root, candidate_root, expected_work_kind);
     if (result != VCS_ZCODE_ACTION_INPUT_OK) return result;
     if (vcs_zcode_task_authority_validate_for_candidate(
             repo_root, task, candidate) != VCS_ZCODE_TASK_AUTHORITY_OK)
@@ -485,16 +490,32 @@ vcs_zcode_action_input_validate_for_candidate(
                  : VCS_ZCODE_ACTION_INPUT_BINDING;
 }
 
-static enum vcs_zcode_action_input_result action_input_roots_bound(
+enum vcs_zcode_action_input_result
+vcs_zcode_action_input_validate_for_candidate(
+    const char *repo_root, const struct vcs_zcode_task_v1 *task,
+    const struct vcs_zcode_candidate_v1 *candidate,
     const struct vcs_zcode_action_input_v1 *input,
+    const uint8_t task_root[32], const uint8_t candidate_root[32],
+    uint8_t expected_work_kind)
+{
+    if (!repo_root || !task || !candidate || !input || !task_root ||
+        !candidate_root)
+        return VCS_ZCODE_ACTION_INPUT_NULL;
+    enum vcs_zcode_action_input_result result = action_input_shape(input);
+    if (result != VCS_ZCODE_ACTION_INPUT_OK) return result;
+    return action_input_validate_shaped(repo_root, task, candidate, input,
+                                        task_root, candidate_root, expected_work_kind);
+}
+
+static enum vcs_zcode_action_input_result action_input_roots_bound(
+    const uint8_t *wire, size_t wire_len,
     const uint8_t input_root[32], const struct vcs_zcode_task_v1 *task,
     const struct vcs_zcode_candidate_v1 *candidate,
     uint8_t task_root[32], uint8_t candidate_root[32])
 {
     uint8_t checked[32];
-    if (vcs_zcode_action_input_root(input, checked) !=
-            VCS_ZCODE_ACTION_INPUT_OK ||
-        memcmp(checked, input_root, 32) != 0 ||
+    action_input_wire_root(wire, wire_len, checked);
+    if (memcmp(checked, input_root, 32) != 0 ||
         vcs_zcode_task_root(task, task_root) != VCS_ZCODE_DEV_OK ||
         vcs_zcode_candidate_root(candidate, candidate_root) !=
             VCS_ZCODE_DEV_OK)
@@ -515,17 +536,19 @@ static enum vcs_zcode_action_input_result action_input_load_cas(
     uint8_t *wire = NULL; size_t wire_len = 0;
     if (vcs_object_load_raw(repo_root, input_root, &wire, &wire_len) != 0)
         return VCS_ZCODE_ACTION_INPUT_CAS;
-    struct vcs_zcode_action_input_v1 input;
+    /* Parsing checks all reserved bytes, lengths, path and tagged payload.
+     * Bind that exact private wire before releasing it. */
+    struct vcs_zcode_action_input_v1 input = {0};
     enum vcs_zcode_action_input_result result = vcs_zcode_action_input_parse(
         wire, wire_len, &input);
-    free(wire);
     uint8_t task_root[32], candidate_root[32];
     if (result == VCS_ZCODE_ACTION_INPUT_OK)
-        result = action_input_roots_bound(&input, input_root, task,
+        result = action_input_roots_bound(wire, wire_len, input_root, task,
                                           candidate, task_root,
                                           candidate_root);
+    free(wire);
     if (result == VCS_ZCODE_ACTION_INPUT_OK)
-        result = vcs_zcode_action_input_validate_for_candidate(
+        result = action_input_validate_shaped(
             repo_root, task, candidate, &input, task_root, candidate_root,
             expected_work_kind);
     if (result == VCS_ZCODE_ACTION_INPUT_OK && payload) {
