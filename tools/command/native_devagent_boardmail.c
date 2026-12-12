@@ -23,7 +23,8 @@
  * A row's `to` naming another roster box is what makes the row remote.
  *
  * EXPORT (after the receiver's answers are written). Complete outbox lines
- * past a byte cursor, at most BM_EXPORT_ROWS per beat. A row is exported
+ * past a byte cursor. Bound local scanning separately from board RPCs so
+ * expired heartbeats cannot spend the posting budget. A row is exported
  * when its `to` is another enrolled box (recorded as "out <ref> <box>"), or
  * when its ref names a directive this box imported from a peer (so the
  * receiver's accept, its refusals and the worker's result, addressed to the
@@ -150,7 +151,9 @@
 /* The board's own signed text ceiling for a note (FLEET_BOARD_TEXT_MAX). */
 #define BM_TEXT_MAX ZCL_BOARDMAIL_TEXT_MAX
 #define BM_AGENT_MAX 64u
-#define BM_EXPORT_ROWS 64u
+#define BM_EXPORT_POSTS 64u
+#define BM_EXPORT_SCAN_ROWS 1024u
+#define BM_EXPORT_SCAN_BYTES (BM_EXPORT_POSTS * BM_LINE_CAP)
 #define BM_IMPORT_PAGES 4u
 #define BM_PAGE_LIMIT 16
 #define BM_REFS_MAX 1024u
@@ -722,6 +725,11 @@ static enum bm_rpc bm_call(const struct json_value *in, struct json_value *out)
 
 enum bm_post { BM_POST_DONE, BM_POST_SKIP, BM_POST_RETRY };
 
+struct bm_export_budget {
+    unsigned posts;
+    unsigned expired_presence;
+};
+
 static void bm_log_post_retry(const struct bm_row *r, enum bm_rpc rc,
                               enum bm_post verdict, const char *code,
                               const char *message, long long export_offset)
@@ -767,7 +775,8 @@ static bool bm_refusal_final(const char *code)
  * signed post, so it changes neither the post id nor who may read it. */
 static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                                 long long now, const char *push_to,
-                                bool presence, long long export_offset)
+                                bool presence, long long export_offset,
+                                struct bm_export_budget *budget)
 {
     struct json_value in, out;
     long long created = bm_ts_unix(r->ts);
@@ -775,6 +784,10 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
     enum bm_rpc rc;
     enum bm_post verdict;
     if (created <= 0 || created + ttl <= now) {
+        if (presence && created > 0) {
+            budget->expired_presence++;
+            return BM_POST_SKIP;
+        }
         LOG_WARN(BM_LOG, "row ref=%s seq=%lld is past its board ttl; "
                  "not carried late", r->ref, r->seq);
         return BM_POST_SKIP;
@@ -798,6 +811,7 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
     (void)json_push_kv_int(&in, "ttl", ttl);
     if (push_to)
         (void)json_push_kv_str(&in, "push_to", push_to);
+    budget->posts++;
     rc = bm_call(&in, &out);
     /* Ephemeral presence heartbeats drop on board quota/policy refusal so they
      * never head-of-line block real directives/results behind export_offset;
@@ -1046,7 +1060,7 @@ static const char *bm_push_to(const struct bm_roster *ro, const char *peer,
 static bool bm_export_line(const struct zcl_boardmail_ctx *c,
                            const struct bm_roster *ro, struct bm_refs *refs,
                            const char *line, struct rcv_beat_stats *st,
-                           long long export_offset)
+                           long long export_offset, struct bm_export_budget *budget)
 {
     struct json_value v;
     struct bm_row r;
@@ -1067,7 +1081,7 @@ static bool bm_export_line(const struct zcl_boardmail_ctx *c,
     }
     switch (bm_post_row(line, &r, (long long)platform_time_wall_time_t(),
                         presence ? NULL : bm_push_to(ro, peer, push_to),
-                        presence, export_offset)) {
+                        presence, export_offset, budget)) {
     case BM_POST_DONE:
         st->board_out++;
         if (record)
@@ -1289,8 +1303,12 @@ static void bm_export_walk(const struct zcl_boardmail_ctx *c,
 {
     char *line = zcl_malloc(BM_LINE_CAP, "boardmail.line");
     FILE *f = line ? bm_outbox_open(c->maildir, &s->export_offset) : NULL;
+    struct bm_export_budget budget = {0};
+    long long start = s->export_offset;
     unsigned rows = 0;
-    while (f && rows++ < BM_EXPORT_ROWS && fgets(line, BM_LINE_CAP, f)) {
+    while (f && rows++ < BM_EXPORT_SCAN_ROWS && budget.posts < BM_EXPORT_POSTS &&
+           s->export_offset - start < BM_EXPORT_SCAN_BYTES &&
+           fgets(line, BM_LINE_CAP, f)) {
         size_t len = strlen(line);
         /* A line still being written, or one longer than any row, stops
          * the walk / is stepped over whole. */
@@ -1304,10 +1322,13 @@ static void bm_export_walk(const struct zcl_boardmail_ctx *c,
             continue;
         }
         line[len - 1] = '\0';
-        if (!bm_export_line(c, ro, refs, line, st, s->export_offset))
+        if (!bm_export_line(c, ro, refs, line, st, s->export_offset, &budget))
             break;
         s->export_offset += (long long)len;
     }
+    if (budget.expired_presence)
+        LOG_INFO(BM_LOG, "skipped %u expired presence rows in one export pass",
+                 budget.expired_presence);
     if (f)
         (void)fclose(f);
     free(line);

@@ -3658,6 +3658,43 @@ _test_next:;
     return failures;
 }
 
+static int bmx_t_export_backlog(void)
+{
+    int failures = 0;
+    TEST("boardmail: stale rows do not consume the outbound RPC budget") {
+        struct rcv_beat_stats st;
+        char ts[32], line[256];
+        long long now = (long long)platform_time_wall_time_t();
+        ASSERT(bmx_setup("export_backlog"));
+        bmx_use(BMX_A);
+        ASSERT(bmx_mail("node-a", "node-a", "note", "prime", "prime"));
+        for (unsigned i = 0; i < 321; i++) {
+            bmx_ts(i < 256 ? now - 1800 : now, ts, sizeof(ts));
+            (void)snprintf(line, sizeof(line),
+                "{\"seq\":%u,\"ts\":\"%s\",\"from\":\"node-a\",\"to\":\"*\","
+                "\"kind\":\"note\",\"body\":\"presence.v1; host=a\","
+                "\"ref\":\"presence-%u\"}\n", i + 100, ts, i);
+            ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", line, "ab"));
+        }
+        ASSERT(bmx_mail("chatgpt", "node-b", "directive", "after-backlog",
+                        "Carry once after the backlog."));
+        g_bmx_node[BMX_A].refuse_post_count = 65;
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(g_bmx_node[BMX_A].post_calls, 64u);
+        ASSERT_EQ(st.board_out, 0);
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(bmx_lines(BMX_A, "receive/boardmail.refs", "out ", "after-backlog"), 1);
+        ASSERT(strstr(g_bmx_node[BMX_A].p[0].text, "after-backlog") != NULL);
+        unsigned posted = g_bmx_node[BMX_A].post_calls;
+        ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
+        ASSERT_EQ(g_bmx_node[BMX_A].post_calls, posted);
+        PASS();
+    }
+_test_next:;
+    bmx_teardown();
+    return failures;
+}
+
 static int bmx_t_presence_ttl_and_stale_skip(void)
 {
     int failures = 0;
@@ -3789,6 +3826,7 @@ int test_devagent_boardmail(void)
     failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();
     failures += bmx_t_presence_ttl_and_stale_skip();
+    failures += bmx_t_export_backlog();
     failures += bmx_t_round_trip();
     failures += bmx_t_unbound_operator();
     failures += bmx_t_regossip();
