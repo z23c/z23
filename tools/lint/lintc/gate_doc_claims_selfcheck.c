@@ -129,6 +129,32 @@ static void dc_st_classify(int *nb, int *nm, int *no)
     }
 }
 
+/* Both words and paths occur, but one pairing is wrong. Keep the original
+ * line and context when a missing hit goes back to the single check. */
+static int dc_st_pairs(const char *tmp)
+{
+    char path[ST_PATH];
+    struct dc_symbol_pair pair;
+    dc_state_reset();
+    if (ovf(snprintf(path, sizeof path, "%s/paired.md", tmp), sizeof path) ||
+        csr_write(path,
+            "<!-- claim: symbol-present LINT_FAST_GATES Makefile -->\n"
+            "\nMismatched pair.\n"
+            "<!-- claim: symbol-present dc_eval_claim Makefile -->\n"
+            "<!-- claim: symbol-present dc_eval_claim tools/lint/lintc/gate_doc_claims_eval.c -->\n") ||
+        dc_scan_claim_file(path, "paired.md")) return 2; // error-doc-ref-ok: selftest fixture name
+    if (dc_claims_parsed == 3 && dc_viol_n == 1 &&
+        strstr(dc_viol[0], "paired.md:4: STALE") && // error-doc-ref-ok: selftest fixture name
+        strstr(dc_viol[0], "Mismatched pair.") &&
+        dc_literal_symbol("symbol-present LINT_FAST_GATES Makefile", &pair) ==
+            (getenv("GIT_ICASE_PATHSPECS") == NULL) &&
+        !dc_literal_symbol("symbol-present /x Makefile", &pair) &&
+        !dc_literal_symbol("symbol-present abc tools/*", &pair)) return 0;
+    fprintf(stderr, "FAIL: doc claim pairing or diagnostic context changed\n");
+    dc_st_print_viol();
+    return 2;
+}
+
 static int dc_st_claims(const char *tmp, const char *gg, const char *bg)
 {
     if (dc_st_write_claim_files(tmp, gg, bg))
@@ -152,7 +178,7 @@ static int dc_st_claims(const char *tmp, const char *gg, const char *bg)
             strstr(dc_viol[i], "missing closing -->")) missing_delimiter = true;
     if (dc_claims_parsed == 15 && dc_viol_n == 9 && nb == 5 && nm == 4 &&
         no == 0 && missing_delimiter)
-        return 0;
+        return dc_st_pairs(tmp);
     fprintf(stderr, "FAIL: check_doc_claims self-check broken — the claim "
             "evaluator no\n      longer behaves as specified, so a clean "
             "tree scan would prove\n      nothing. Expected 15 claims "

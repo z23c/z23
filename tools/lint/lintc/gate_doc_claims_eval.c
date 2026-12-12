@@ -359,13 +359,83 @@ static int dc_symbol_hit(const char *sym, const char *spec)
     char out[4096];
     size_t len;
     int rc;
-    char *av[] = { "git", "-C", dc_root, "grep", "-lwF", "--", (char *)sym,
+    char *av[] = { "git", "-C", dc_root, "grep", "--threads=1", "-lwF", "--", (char *)sym,
                    "--", (char *)spec, NULL };
     if (dc_run_capture(av, out, sizeof out, &len, &rc))
         return 2;
     if (rc >= 2)
         return 2;
     return rc == 0 ? 0 : 1;
+}
+
+/* Git's -o restarts just beyond the previous match. On "abc/x", a
+ * batch containing "abc" and "/x" could report "/x" without testing the
+ * original left boundary. Only a non-word byte can follow a -w match,
+ * so require a word byte at the start of every batched pattern. */
+bool dc_literal_symbol(const char *body, struct dc_symbol_pair *pair)
+{
+    static const char word[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+    static const char literal[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-";
+    char b[DC_TOK], tok[DC_TOKS][DC_TOK];
+    int nt;
+    /* A case-insensitive pathspec can expand even a literal file to many
+     * index entries. Preserve the individual filename output limit. */
+    if (getenv("GIT_ICASE_PATHSPECS") || strlen(body) >= sizeof b) return false;
+    dc_strip_note(body, b, sizeof b);
+    if (dc_tok_split(b, tok, DC_TOKS, &nt) || nt != 3 ||
+        strcmp(tok[0], "symbol-present") || !strchr(word, tok[1][0]) ||
+        tok[1][strspn(tok[1], literal)] || tok[2][strspn(tok[2], literal)] ||
+        tok[2][0] == '/' || strstr(tok[2], "..")) return false;
+    struct stat st;
+    if (lstat(tok[2], &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    memcpy(pair->symbol, tok[1], strlen(tok[1]) + 1);
+    memcpy(pair->path, tok[2], strlen(tok[2]) + 1);
+    return true;
+}
+
+/* A batch searches the cross product. Only an exact path NUL token LF
+ * record proves a pair. A missing record proves nothing (overlaps,
+ * binary files, etc.). Discard the whole result if framing is incomplete. */
+static bool dc_match_records(char *p, char *end, const struct dc_symbol_pair *pairs,
+                             size_t count, bool found[])
+{
+    while (p < end) {
+        char *sep = memchr(p, '\0', (size_t)(end - p));
+        if (!sep || sep == p) return false;
+        char *symbol = sep + 1;
+        char *nl = memchr(symbol, '\n', (size_t)(end - symbol));
+        if (!nl || nl == symbol || memchr(symbol, '\0', (size_t)(nl - symbol)))
+            return false;
+        *nl = '\0';
+        for (size_t i = 0; i < count; ++i)
+            if (!strcmp(p, pairs[i].path) && !strcmp(symbol, pairs[i].symbol))
+                found[i] = true;
+        p = nl + 1;
+    }
+    return true;
+}
+
+bool dc_symbol_matches(struct dc_symbol_pair *pairs, size_t count, bool found[])
+{
+    if (count < 2 || count > DC_SYMBOL_BATCH) return false;
+    char *av[16 + 3 * DC_SYMBOL_BATCH] = {
+        "git", "-C", dc_root, "grep", "--threads=1", "-IHzwFo",
+        "--no-color", "--no-heading", "--no-line-number", "--no-column", NULL
+    };
+    size_t n = 0;
+    while (av[n]) ++n;
+    for (size_t i = 0; i < count; ++i) {
+        av[n++] = "-e";
+        av[n++] = pairs[i].symbol;
+    }
+    av[n++] = "--";
+    for (size_t i = 0; i < count; ++i) av[n++] = pairs[i].path;
+    av[n] = NULL;
+    char out[65536];
+    size_t len;
+    int rc;
+    return !dc_run_capture(av, out, sizeof out, &len, &rc) && rc == 0 &&
+           dc_match_records(out, out + len, pairs, count, found);
 }
 
 static int dc_eval_file(const char *pred, int nt, char tok[][DC_TOK],

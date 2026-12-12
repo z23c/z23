@@ -16,6 +16,7 @@ enum {
     DC_CTX = 512,
     DC_TOK = 512,
     DC_TOKS = 8,
+    DC_SYMBOL_BATCH = 16,
     DC_REASON = 2048,
     DC_CMD = 4096,
     DC_FILES = 4096,
@@ -64,6 +65,11 @@ int dc_viol_add(const char *fmt, ...);
 const char *dc_ltrim(const char *s);
 
 /* gate_doc_claims_eval.c */
+struct dc_symbol_pair {
+    char symbol[DC_TOK], path[DC_TOK];
+};
+bool dc_literal_symbol(const char *body, struct dc_symbol_pair *pair);
+bool dc_symbol_matches(struct dc_symbol_pair *pairs, size_t count, bool found[]);
 int dc_run_capture(char *const argv[], char *out, size_t cap, size_t *len,
                    int *rc);
 int dc_eval_claim(const char *body, char *reason, size_t cap);

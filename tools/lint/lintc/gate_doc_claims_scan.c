@@ -17,12 +17,20 @@
 #include "lintc.h"
 #include "gate_doc_claims_priv.h"
 
+struct dc_note {
+    long line;
+    char body[DC_TOK], ctx[480];
+};
+
 struct dc_sf {
     const char *disp;
     long lineno;
     int fenced;
     char prev[DC_CTX];
     size_t prev_n;
+    size_t pending;
+    struct dc_symbol_pair pairs[DC_SYMBOL_BATCH];
+    struct dc_note notes[DC_SYMBOL_BATCH];
 };
 
 static const char *dc_claim_body(const char *line)
@@ -105,9 +113,40 @@ static void dc_ctx_of(struct dc_sf *s, char *ctx, size_t cap)
         memcpy(ctx, "(no prose line above the annotation)", 37);
 }
 
+static int dc_check_one(const char *disp, long line, const char *body, const char *ctx)
+{
+    char reason[DC_REASON];
+    int rc = dc_eval_claim(body, reason, sizeof reason);
+    if (rc == 0)
+        return 0;
+    if (rc == 2)
+        return dc_viol_add("%s:%ld: MALFORMED claim — %s\n      annotation:"
+                           " <!-- claim:%s-->", disp, line, reason, body);
+    return dc_viol_add("%s:%ld: STALE claim — the document says one thing,"
+                       " the tree says another.\n      claim text: %s\n"
+                       "      bound predicate:<!-- claim:%s-->\n"
+                       "      reality:    %s", disp, line, ctx, body, reason);
+}
+
+/* Finish in document order before any other predicate (in particular an
+ * oracle gate). A failed batch or a missing hit takes the original path. */
+static int dc_flush(struct dc_sf *s)
+{
+    if (!s->pending) return 0;
+    bool found[DC_SYMBOL_BATCH] = {0};
+    bool complete = dc_symbol_matches(s->pairs, s->pending, found);
+    for (size_t i = 0; i < s->pending; ++i) {
+        if (complete && found[i]) continue;
+        const struct dc_note *note = &s->notes[i];
+        if (dc_check_one(s->disp, note->line, note->body, note->ctx)) return 2;
+    }
+    s->pending = 0;
+    return 0;
+}
+
 static int dc_sf_claim(struct dc_sf *s, const char *b)
 {
-    char body[DC_LINE], reason[DC_REASON], ctx[480];
+    char body[DC_LINE], ctx[480];
     const char *e = strstr(b, "-->");
     size_t n = e ? (size_t)(e - b) : strlen(b);
     if (n >= sizeof body)
@@ -115,26 +154,25 @@ static int dc_sf_claim(struct dc_sf *s, const char *b)
     memcpy(body, b, n);
     body[n] = '\0';
     dc_claims_parsed++;
-    if (!e)
+    if (!e) {
+        if (dc_flush(s)) return 2;
         return dc_viol_add("%s:%ld: MALFORMED claim — missing closing -->\n"
                            "      annotation: <!-- claim:%s", s->disp, s->lineno, body);
+    }
     if (!dc_claim_owned(body)) {
         dc_claims_left++;
-        return 0;
+        return dc_flush(s);
     }
-    int rc = dc_eval_claim(body, reason, sizeof reason);
-    if (rc == 0)
-        return 0;
+    if (n < sizeof s->notes[0].body && dc_literal_symbol(body, &s->pairs[s->pending])) {
+        struct dc_note *note = &s->notes[s->pending++];
+        note->line = s->lineno;
+        memcpy(note->body, body, n + 1);
+        dc_ctx_of(s, note->ctx, sizeof note->ctx);
+        return s->pending == DC_SYMBOL_BATCH ? dc_flush(s) : 0;
+    }
+    if (dc_flush(s)) return 2;
     dc_ctx_of(s, ctx, sizeof ctx);
-    if (rc == 2)
-        return dc_viol_add("%s:%ld: MALFORMED claim — %s\n      annotation:"
-                           " <!-- claim:%s-->", s->disp, s->lineno, reason,
-                           body);
-    return dc_viol_add("%s:%ld: STALE claim — the document says one thing,"
-                       " the tree says another.\n      claim text: %s\n"
-                       "      bound predicate:<!-- claim:%s-->\n"
-                       "      reality:    %s", s->disp, s->lineno, ctx, body,
-                       reason);
+    return dc_check_one(s->disp, s->lineno, body, ctx);
 }
 
 static int dc_sf_line(void *v, const char *line, size_t len)
@@ -170,12 +208,13 @@ int dc_scan_claim_file(const char *path, const char *disp)
     s.fenced = 0;
     s.prev_n = 0;
     s.prev[0] = '\0';
+    s.pending = 0;
     int rc = lc_each_line(path, dc_sf_line, &s, 1);
     if (rc == 1) {
         fprintf(stderr, "check_doc_claims: cannot read document: %s\n", path);
         return 2;
     }
-    return rc ? 2 : 0;
+    return rc ? 2 : dc_flush(&s);
 }
 
 /* ── positive reliance ─────────────────────────────────────────────── */
