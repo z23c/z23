@@ -135,6 +135,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static char g_macos_allowed[256];
 static char g_macos_denied[256];
+static char g_macos_literal[256];
 
 static int sb_run_child(int (*fn)(void))
 {
@@ -189,6 +190,53 @@ static int macos_seatbelt_denied_open_refused(void)
     if (fd >= 0) { close(fd); return 74; }
     if (errno != EPERM && errno != EACCES) return 75;
     return 0;
+}
+
+static int c_macos_literal_grant(void)
+{
+    struct os_sandbox_path_rule rule = {
+        .path = g_macos_literal, .allow_read = true };
+    struct zcl_result result = os_sandbox_package_restrict(&rule, 1);
+    if (!result.ok) return 1;
+    int fd = open(g_macos_literal, O_RDONLY);
+    if (fd < 0 || close(fd) != 0) return 2;
+    return macos_seatbelt_denied_open_refused();
+}
+
+static bool macos_literal_grant_case(const char *root)
+{
+    int n = snprintf(g_macos_literal, sizeof(g_macos_literal),
+                     "%s/quoted \"name\" (with\\slash)", root);
+    if (n <= 0 || (size_t)n >= sizeof(g_macos_literal)) return false;
+    int fd = open(g_macos_literal, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return false;
+    bool passed = close(fd) == 0 && sb_run_child(c_macos_literal_grant) == 0;
+    return unlink(g_macos_literal) == 0 && passed;
+}
+
+static int c_macos_invalid_paths(void)
+{
+    char oversized[4097];
+    memset(oversized, 'a', sizeof(oversized));
+    oversized[0] = '/';
+    oversized[sizeof(oversized) - 1] = '\0';
+    const struct { const char *path; int code; } cases[] = {
+        {NULL, OS_SANDBOX_ERR_INVALID_ARG},
+        {"", OS_SANDBOX_ERR_INVALID_ARG},
+        {"relative", OS_SANDBOX_ERR_INVALID_ARG},
+        {"/bad\nname", OS_SANDBOX_ERR_SEATBELT},
+        {"/bad\x7f", OS_SANDBOX_ERR_SEATBELT},
+        {oversized, OS_SANDBOX_ERR_TOO_MANY_RULES},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct os_sandbox_path_rule rule = {
+            .path = cases[i].path, .allow_read = true };
+        struct zcl_result result = os_sandbox_package_restrict(&rule, 1);
+        if (result.ok || result.code != cases[i].code) return (int)i + 1;
+    }
+    /* No rejected profile may have confined the child. */
+    int fd = open(g_macos_denied, O_RDONLY);
+    return fd < 0 || close(fd) != 0;
 }
 
 /* An AF_INET connect outside the grant must be refused at socket() or
@@ -700,6 +748,10 @@ int test_os_sandbox(void)
              sb_run_child(c_macos_seatbelt_scope) == 0);
     SB_CHECK("terminal Seatbelt grants workdir and denies outside files, network and fork",
              sb_run_child(c_macos_terminal_seatbelt_scope) == 0);
+    SB_CHECK("Seatbelt treats quotes, parentheses and backslashes literally",
+             macos_literal_grant_case(root));
+    SB_CHECK("Seatbelt rejects invalid paths before entering confinement",
+             sb_run_child(c_macos_invalid_paths) == 0);
     int descendant_rc = macos_descendant_supervise();
     SB_CHECK("package descendant inherits file, network and signal restrictions",
              descendant_rc == 0);
