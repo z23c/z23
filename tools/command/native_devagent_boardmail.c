@@ -112,6 +112,7 @@
 #include "command/native_command.h"
 #include "command/native_devagent.h"
 #include "command/native_fleet.h"
+#include "command/native_fleet_presence.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -728,7 +729,34 @@ enum bm_post { BM_POST_DONE, BM_POST_SKIP, BM_POST_RETRY };
 struct bm_export_budget {
     unsigned posts;
     unsigned expired_presence;
+    char receiver_role[33];
+    long long latest_beat;
 };
+
+/* The receiver records its beat only after appending the row. On recovery
+ * reserve board capacity for mail by carrying just its newest heartbeat.
+ * A missing, future or unrelated record leaves normal TTL handling intact. */
+static bool bm_superseded(const struct zcl_boardmail_ctx *c,
+                          const struct bm_row *r, struct bm_export_budget *budget)
+{
+    if (!strstr(r->body, "; task=dev.agent.receive; phase=active; source=native-receiver;"))
+        return false;
+    long long created = bm_ts_unix(r->ts);
+    long long now = (long long)platform_time_wall_time_t();
+    if (created <= 0 || created >= now || created + BM_PRESENCE_TTL_S <= now)
+        return false;
+    if (!budget->receiver_role[0]) {
+        struct zcl_presence_rec rec;
+        if (zcl_presence_receiver_role(c->receiver, budget->receiver_role,
+                                       sizeof(budget->receiver_role)) &&
+            zcl_presence_rec_load(budget->receiver_role, &rec) &&
+            !strcmp(rec.owner, budget->receiver_role) && !strcmp(rec.phase, "active") &&
+            rec.beat <= now)
+            budget->latest_beat = rec.beat;
+    }
+    return created < budget->latest_beat &&
+           !strcmp(r->ref + sizeof("presence-") - 1, budget->receiver_role);
+}
 
 static void bm_log_post_retry(const struct bm_row *r, enum bm_rpc rc,
                               enum bm_post verdict, const char *code,
@@ -1073,6 +1101,10 @@ static bool bm_export_line(const struct zcl_boardmail_ctx *c,
         return true;
     }
     presence = bm_presence_row(&r);
+    if (presence && bm_superseded(c, &r, budget)) {
+        json_free(&v);
+        return true;
+    }
     if (!presence)
         peer = bm_export_peer(c, ro, refs, &r, &record);
     if (!presence && !peer) {

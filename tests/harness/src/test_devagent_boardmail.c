@@ -31,6 +31,7 @@
 #include "command/native_command.h"
 #include "command/native_devagent.h"
 #include "command/native_fleet.h"
+#include "command/native_fleet_presence.h"
 #include "config/command_catalog.h"
 #include "controllers/rpc_client.h"
 #include "crypto/ed25519.h"
@@ -3725,6 +3726,21 @@ static int bmx_t_presence_ttl_and_stale_skip(void)
         bmx_use(BMX_A);
         ASSERT(bmx_mail("node-a", "node-a", "note", "prime", "prime"));
         ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", stale_line, "ab"));
+        /* A stalled receiver has nearly 30 unexpired beats of its own.
+         * Only the latest one emitted by the drive should use a board slot. */
+        char role[33];
+        ASSERT(zcl_presence_receiver_role(g_bmx_name[BMX_A], role, sizeof(role)));
+        for (int i = 29; i > 0; --i) {
+            bmx_ts(now - i * 30, ts_stale, sizeof(ts_stale));
+            (void)snprintf(stale_line, sizeof(stale_line),
+                           "{\"seq\":%d,\"ts\":\"%s\",\"from\":\"node-a\","
+                           "\"to\":\"*\",\"kind\":\"note\",\"body\":"
+                           "\"presence.v1; role=%s; task=dev.agent.receive; "
+                           "phase=active; source=native-receiver; head=UNKNOWN\","
+                           "\"ref\":\"presence-%s\"}\n",
+                           9100 - i, ts_stale, role, role);
+            ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", stale_line, "ab"));
+        }
         ASSERT(bmx_write(BMX_A, "mail/outbox.jsonl", mail_line, "ab"));
         ASSERT_EQ(bmx_drive(BMX_A, &st), 1);
         /* Real mail + live presence posted; stale presence skipped. */

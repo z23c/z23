@@ -41,6 +41,7 @@ bool zcl_presence_rec_store(const char *role,
 void zcl_presence_emit(const struct zcl_command_request *req,
                        struct zcl_command_reply *reply,
                        const struct zcl_presence_in *in);
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
 void zcl_presence_emit_receiver(const struct zcl_command_request *req,
                                 struct zcl_command_reply *reply,
                                 const char *receiver);
