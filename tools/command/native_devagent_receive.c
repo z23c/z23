@@ -840,15 +840,10 @@ static bool rcv_git_admin(const char *base, const char *value, char *out, size_t
 }
 #endif
 
-/* The first line of a small text file, trailing blanks and CR/LF trimmed.
- * False when the file is absent, unreadable, or empty. */
-static bool rcv_first_line(const char *path, char *out, size_t cap)
+#if defined(_WIN32)
+static bool rcv_win_read_line(const char *path, char *out, size_t cap)
 {
     size_t n;
-    if (!path || !out || cap < 2 || cap > (size_t)INT_MAX)
-        return false;
-    out[0] = '\0';
-#if defined(_WIN32)
     unsigned char *text = rcv_git_read(path, cap - 1, &n);
     if (!text)
         return false;
@@ -862,6 +857,18 @@ static bool rcv_first_line(const char *path, char *out, size_t cap)
     }
     free(text);
     return ok;
+}
+#endif
+
+/* The first line of a small text file, trailing blanks and CR/LF trimmed.
+ * False when the file is absent, unreadable, or empty. */
+static bool rcv_first_line(const char *path, char *out, size_t cap)
+{
+    if (!path || !out || cap < 2 || cap > (size_t)INT_MAX)
+        return false;
+    out[0] = '\0';
+#if defined(_WIN32)
+    return rcv_win_read_line(path, out, cap);
 #else
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -872,7 +879,7 @@ static bool rcv_first_line(const char *path, char *out, size_t cap)
         return false;
     }
     (void)fclose(f);
-    n = strlen(out);
+    size_t n = strlen(out);
     while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' ||
                      out[n - 1] == ' ' || out[n - 1] == '\t'))
         out[--n] = '\0';
@@ -3160,27 +3167,9 @@ const char *zcl_devagent_receive_resident_observe(const char *path, char *receiv
     return workspace[0] ? "configured" : "unconfigured";
 }
 
-/* ONE definition of the public entry point, above the platform split: the
- * arms differ only in how the singleton and the watch are held, and two
- * non-static bodies for one name is what check-arm-symbol-single refuses. */
-/* The operator's workspace flag, checked for SHAPE at the door so a typo is
- * loud at start instead of quietly refusing every selector directive later:
- * absolute, bounded, no ".." segment, no trailing slash. Existence,
- * resolvability and checkout-ness are re-derived per directive instead,
- * because a workspace can be moved out from under a resident. Empty is a
- * legitimate state: a receiver with no workspace refuses selectors.
- *
- * A ".." SEGMENT is refused — ".." bounded by slashes or by the path's own
- * ends — while a directory whose name merely contains dots ("/srv/a..b")
- * is one segment of its own and stays legal. */
-static bool rcv_ws_flag_ok(const char *s)
-{
-    if (!s || !s[0])
-        return true;
-    size_t n = strlen(s);
-    if (n >= ZCL_DEVAGENT_WS_PATH_MAX)
-        return false;
 #if defined(_WIN32)
+static bool rcv_win_workspace_path(const char *s, size_t n)
+{
     /* Only the operator supplies the local drive. The wire selector, sender
      * checks and subsequent canonical workspace observation stay separate. */
     if (!platform_path_drive_absolute(s) || !zutf8_validate_n(s, n))
@@ -3204,6 +3193,31 @@ static bool rcv_ws_flag_ok(const char *s)
             return true;
         part += len + 1;
     }
+}
+#endif
+
+/* ONE definition of the public entry point, above the platform split: the
+ * arms differ only in how the singleton and the watch are held, and two
+ * non-static bodies for one name is what check-arm-symbol-single refuses. */
+/* The operator's workspace flag, checked for SHAPE at the door so a typo is
+ * loud at start instead of quietly refusing every selector directive later:
+ * absolute, bounded, no ".." segment, no trailing slash. Existence,
+ * resolvability and checkout-ness are re-derived per directive instead,
+ * because a workspace can be moved out from under a resident. Empty is a
+ * legitimate state: a receiver with no workspace refuses selectors.
+ *
+ * A ".." SEGMENT is refused — ".." bounded by slashes or by the path's own
+ * ends — while a directory whose name merely contains dots ("/srv/a..b")
+ * is one segment of its own and stays legal. */
+static bool rcv_ws_flag_ok(const char *s)
+{
+    if (!s || !s[0])
+        return true;
+    size_t n = strlen(s);
+    if (n >= ZCL_DEVAGENT_WS_PATH_MAX)
+        return false;
+#if defined(_WIN32)
+    return rcv_win_workspace_path(s, n);
 #else
     if (s[0] != '/' || s[n - 1] == '/')
         return false;

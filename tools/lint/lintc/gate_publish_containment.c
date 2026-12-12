@@ -271,12 +271,9 @@ static int pgc_record_hit(struct pgc_acc *a, const char *rel, int lineno,
     return pgc_push(&a->hits, rec);
 }
 
-/* 1 complete line, 0 clean EOF, -1 unreadable. The shared UCRT getline
- * exits 2 on read errors; this gate must distinguish a broken scan (3)
- * from a positive containment violation (2). Preserve its 16 MiB limit. */
-static int pgc_next(FILE *f, char **line, size_t *cap)
-{
 #if defined(_WIN32)
+static int pgc_read_record(FILE *f, char **line, size_t *cap, size_t *len)
+{
     enum { max_record = 16 * 1024 * 1024 };
     size_t n = 0;
     for (;;) {
@@ -298,6 +295,20 @@ static int pgc_next(FILE *f, char **line, size_t *cap)
         (*line)[n++] = (char)c;
         if (c == '\n') break;
     }
+    *len = n;
+    return 1;
+}
+#endif
+
+/* 1 complete line, 0 clean EOF, -1 unreadable. The shared UCRT getline
+ * exits 2 on read errors; this gate must distinguish a broken scan (3)
+ * from a positive containment violation (2). Preserve its 16 MiB limit. */
+static int pgc_next(FILE *f, char **line, size_t *cap)
+{
+#if defined(_WIN32)
+    size_t n;
+    int status = pgc_read_record(f, line, cap, &n);
+    if (status <= 0) return status;
 #else
     ssize_t len = getline(line, cap, f);
     if (len < 0) return feof(f) && !ferror(f) ? 0 : -1;
@@ -473,6 +484,25 @@ static void pgc_make_line(struct pgc_targets *t, const char *line)
         t->in_bootstrap = 0;
 }
 
+static int pgc_check_targets(const struct pgc_targets *t, int makefile,
+                             int contained, FILE *err)
+{
+    if (!makefile && !contained) {
+        fputs("FAIL: tools/dev/release_containment.c is not hard-contained\n", err);
+        return 2;
+    }
+    if (t->has_release && (!t->seen_release || t->need_recipe || t->bad_recipe)) {
+        fputs("FAIL: make release does not run the contained "
+              "release tool\n", err);
+        return 2;
+    }
+    if (t->has_bootstrap && (!t->seen_bootstrap || !t->refused)) {
+        fputs("FAIL: bootstrap-publish is not hard-contained\n", err);
+        return 2;
+    }
+    return 0;
+}
+
 static int pgc_check_known_file(const char *root, const char *rel,
                                 int makefile, FILE *err)
 {
@@ -506,20 +536,7 @@ static int pgc_check_known_file(const char *root, const char *rel,
     }
     free(line);
     if (fclose(f) || status < 0) goto unreadable;
-    if (!makefile && !contained) {
-        fputs("FAIL: tools/dev/release_containment.c is not hard-contained\n", err);
-        return 2;
-    }
-    if (t.has_release && (!t.seen_release || t.need_recipe || t.bad_recipe)) {
-        fputs("FAIL: make release does not run the contained "
-              "release tool\n", err);
-        return 2;
-    }
-    if (t.has_bootstrap && (!t.seen_bootstrap || !t.refused)) {
-        fputs("FAIL: bootstrap-publish is not hard-contained\n", err);
-        return 2;
-    }
-    return 0;
+    return pgc_check_targets(&t, makefile, contained, err);
 
 unreadable:
     fprintf(err, "FAIL: stable-publish containment cannot read %s\n", rel);

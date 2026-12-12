@@ -33,9 +33,9 @@ static int codec_guarded_check(const char *source)
     return 0;
 }
 
-static bool codec_guarded_refusals(void)
-{
 #if !defined(_WIN32)
+static bool codec_posix_guarded_refusals(void)
+{
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0 || (size_t)page > SIZE_MAX / 2u) return false;
     size_t extent = (size_t)page * 2u;
@@ -61,6 +61,13 @@ static bool codec_guarded_refusals(void)
     bool unmapped = munmap(mapping, extent) == 0;
     return unmapped && child > 0 && waited == child &&
            WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
+
+static bool codec_guarded_refusals(void)
+{
+#if !defined(_WIN32)
+    return codec_posix_guarded_refusals();
 #else
     SYSTEM_INFO info;
     GetSystemInfo(&info);

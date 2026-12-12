@@ -226,6 +226,44 @@ static int sdw_comp(regex_t *spawn, regex_t *reg)
     return cr;
 }
 
+#if defined(_WIN32)
+static int sdw_worker_check(int i, const regex_t *spawn, const regex_t *reg,
+                            int *missing)
+{
+    *missing = 0;
+    if (g_sdw_literal[i])
+        return 0;
+    const char *f = g_sdw_files[i];
+    enum lint_path_kind kind;
+    if (lint_path_classify(f, &kind) || kind == LINT_PATH_LINK || kind == LINT_PATH_OTHER)
+        return die("z23-lint: cannot classify worker %s\n", f);
+    if (kind == LINT_PATH_DIRECTORY)
+        return 0;
+    int started = sdw_probe(f, spawn);
+    if (started == 2)
+        return die("z23-lint: cannot verify worker %s\n", f);
+    if (!started)
+        return 0;
+    int registered = sdw_probe(f, reg);
+    int allowed = !registered ? sdw_in_baseline(f) : 0;
+    if (registered == 2 || allowed == 2)
+        return die("z23-lint: cannot verify worker %s\n", f);
+    *missing = !registered && !allowed;
+    return 0;
+}
+#else
+static int sdw_worker_check(int i, const regex_t *spawn, const regex_t *reg,
+                            int *missing)
+{
+    const char *f = g_sdw_files[i];
+    struct stat st;
+    *missing = stat(f, &st) == 0 && S_ISREG(st.st_mode) &&
+               sdw_probe(f, spawn) == 1 && sdw_probe(f, reg) != 1 &&
+               sdw_in_baseline(f) != 1;
+    return 0;
+}
+#endif
+
 int supervisor_domain_workers_run(const char *mode)
 {
     int rc = sdw_expand();
@@ -238,35 +276,10 @@ int supervisor_domain_workers_run(const char *mode)
     int bad[SDW_NFILES];
     int nbad = 0;
     for (int i = 0; rc == 0 && i < g_sdw_nfiles; i++) {
-        const char *f = g_sdw_files[i];
-#if defined(_WIN32)
-        if (g_sdw_literal[i])
+        int missing;
+        rc = sdw_worker_check(i, &spawn, &reg, &missing);
+        if (rc || !missing)
             continue;
-        enum lint_path_kind kind;
-        if (lint_path_classify(f, &kind) || kind == LINT_PATH_LINK || kind == LINT_PATH_OTHER) {
-            rc = die("z23-lint: cannot classify worker %s\n", f);
-            continue;
-        }
-        if (kind == LINT_PATH_DIRECTORY)
-            continue;
-        int started = sdw_probe(f, &spawn);
-        int registered = started == 1 ? sdw_probe(f, &reg) : 0;
-        int allowed = started == 1 && !registered ? sdw_in_baseline(f) : 0;
-        if (started == 2 || registered == 2 || allowed == 2)
-            rc = die("z23-lint: cannot verify worker %s\n", f);
-        if (rc || !started || registered || allowed)
-            continue;
-#else
-        struct stat st;
-        if (stat(f, &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
-        if (sdw_probe(f, &spawn) != 1)
-            continue;
-        if (sdw_probe(f, &reg) == 1)
-            continue;
-        if (sdw_in_baseline(f) == 1)
-            continue;
-#endif
         bad[nbad++] = i;
     }
     drop2(&spawn, &reg);

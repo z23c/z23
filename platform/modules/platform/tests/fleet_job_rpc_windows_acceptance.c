@@ -550,16 +550,21 @@ static int fixture_rpc(const struct fixture *fixture, enum fixture_case test,
                                   test == STALL ? STALL_MS : SERVER_MS, timeout);
 }
 
+static bool fixture_timed_out(int result, bool timeout, const char *response)
+{
+    return result == -1 && timeout && !response[0];
+}
+
 static bool fixture_expect_result(enum fixture_case test, int result, bool timeout,
                                   const char *response, int64_t elapsed_ms)
 {
     if (test == SLICED_STALL) {
         printf("stalled 1s slice elapsed = %lld ms\n", (long long)elapsed_ms);
-        return result == -1 && timeout && !response[0] && elapsed_ms < SERVER_MS;
+        return fixture_timed_out(result, timeout, response) && elapsed_ms < SERVER_MS;
     }
     if (test == STALL) {
         printf("response stall elapsed = %lld ms, timed out = %d\n", (long long)elapsed_ms, timeout);
-        return result == -1 && timeout && !response[0] && elapsed_ms >= STALL_MS;
+        return fixture_timed_out(result, timeout, response) && elapsed_ms >= STALL_MS;
     }
     if (test == BAD_MAC || test == BAD_ROOT)
         return result == -1 && !timeout && !response[0];

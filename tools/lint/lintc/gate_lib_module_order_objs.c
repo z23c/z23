@@ -87,6 +87,33 @@ static int lmg_is_obj_name(const char *name)
 }
 
 #if defined(_WIN32)
+static int lmg_check_prefixes(char *path, char *part, enum lint_path_kind want)
+{
+    for (;;) {
+        char *end = strchr(part, '/');
+        if (end) *end = '\0';
+        enum lint_path_kind kind;
+        int rc = lint_path_classify(path, &kind);
+        if (end) *end = '/';
+        if (rc) return errno == ENOENT ? 0 : -1;
+        if (!end || !end[1]) return kind == want ? 1 : -1;
+        if (kind != LINT_PATH_DIRECTORY) return -1;
+        part = end + 1;
+    }
+}
+
+static bool lmg_valid_parts(const char *part)
+{
+    if (!*part) return false;
+    for (const char *p = part; *p; ) {
+        size_t n = strcspn(p, "/");
+        if (!n || (n == 2 && p[0] == '.' && p[1] == '.')) return false;
+        p += n;
+        if (*p) p++;
+    }
+    return true;
+}
+
 /* Examine each prefix without following a junction. Only proven absence
  * permits falling back to another tree or dropping a stale source. */
 static int lmg_present(char *path, enum lint_path_kind want)
@@ -99,24 +126,8 @@ static int lmg_present(char *path, enum lint_path_kind want)
     for (char *p = path; *p; ++p)
         if (*p == '\\') *p = '/';
     char *part = path + (drive ? 3 : 0);
-    if (!*part) return -1;
-    for (const char *p = part; *p; ) {
-        size_t n = strcspn(p, "/");
-        if (!n || (n == 2 && p[0] == '.' && p[1] == '.')) return -1;
-        p += n;
-        if (*p) p++;
-    }
-    for (;;) {
-        char *end = strchr(part, '/');
-        if (end) *end = '\0';
-        enum lint_path_kind kind;
-        int rc = lint_path_classify(path, &kind);
-        if (end) *end = '/';
-        if (rc) return errno == ENOENT ? 0 : -1;
-        if (!end || !end[1]) return kind == want ? 1 : -1;
-        if (kind != LINT_PATH_DIRECTORY) return -1;
-        part = end + 1;
-    }
+    if (!lmg_valid_parts(part)) return -1;
+    return lmg_check_prefixes(path, part, want);
 }
 
 static int lmg_walk(const char *dir, struct lmg_list *l, int stop_first)
@@ -373,12 +384,9 @@ static int lmg_filter_sources(const struct lmg_req *req, struct lmg_objs *o)
     return rc;
 }
 
-int lmg_collect(const struct lmg_req *req, struct lmg_objs *o, FILE *diag)
+static int lmg_object_directory(const struct lmg_req *req, struct lmg_objs *o,
+                                FILE *diag)
 {
-    memset(o, 0, sizeof *o);
-    int rc = lmg_select(req, o, diag);
-    if (rc)
-        return rc;
 #if defined(_WIN32)
     for (char *p = o->dir_rel; *p; ++p)
         if (*p == '\\') *p = '/';
@@ -402,6 +410,18 @@ int lmg_collect(const struct lmg_req *req, struct lmg_objs *o, FILE *diag)
                     o->dir_rel);
         return LMG_NONE;
     }
+    return 0;
+}
+
+int lmg_collect(const struct lmg_req *req, struct lmg_objs *o, FILE *diag)
+{
+    memset(o, 0, sizeof *o);
+    int rc = lmg_select(req, o, diag);
+    if (rc)
+        return rc;
+    rc = lmg_object_directory(req, o, diag);
+    if (rc)
+        return rc;
     struct lmg_list l = { 0 };
     if (lmg_walk(o->dir, &l, 0) != 0) {
         lmg_list_free(&l);

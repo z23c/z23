@@ -180,6 +180,16 @@ static int create_root(wchar_t *root_wide, char *root, int capacity)
     return 0;
 }
 
+static bool create_children(const char *root, char *alpha, char *unicode, char *plain)
+{
+    return join_path(alpha, 4 * MAX_PATH, root, "/20260101_000000") &&
+           join_path(unicode, 4 * MAX_PATH, root, "/20260101_000002-\xE9\x9B\xAA") &&
+           join_path(plain, 4 * MAX_PATH, root, "/plain-file") &&
+           platform_directory_ensure(unicode, 0700) &&
+           platform_directory_create(alpha, 0700) == 0 &&
+           platform_directory_ensure(alpha, 0700);
+}
+
 int main(void)
 {
     wchar_t root_wide[MAX_PATH];
@@ -187,13 +197,7 @@ int main(void)
     if (create_root(root_wide, root, sizeof(root))) return 1;
 
     char alpha[4 * MAX_PATH], unicode[4 * MAX_PATH], plain[4 * MAX_PATH];
-    if (!join_path(alpha, sizeof(alpha), root, "/20260101_000000") ||
-        !join_path(unicode, sizeof(unicode), root,
-                   "/20260101_000002-\xE9\x9B\xAA") ||
-        !join_path(plain, sizeof(plain), root, "/plain-file") ||
-        !platform_directory_ensure(unicode, 0700) ||
-        platform_directory_create(alpha, 0700) != 0 ||
-        !platform_directory_ensure(alpha, 0700))
+    if (!create_children(root, alpha, unicode, plain))
         return fail("child creation");
     HANDLE file;
     wchar_t plain_wide[4 * MAX_PATH];

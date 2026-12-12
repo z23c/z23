@@ -273,6 +273,13 @@ static int lint_changed_line(FILE *file, char *line, size_t cap)
 }
 #endif
 
+static void lint_changed_trim(char *line)
+{
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+        line[--n] = '\0';
+}
+
 static int lint_changed_load(struct lint_changed *c, const char *path)
 {
 #if defined(_WIN32)
@@ -295,9 +302,7 @@ static int lint_changed_load(struct lint_changed *c, const char *path)
     while (rc == 0 && getline(&line, &cap, f) >= 0) {
 #endif
         char *copy;
-        size_t n = strlen(line);
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-            line[--n] = '\0';
+        lint_changed_trim(line);
         if (line[0] == '\0')
             continue;
         /* Git quotes paths this newline format cannot represent literally.
@@ -782,6 +787,15 @@ int lint_narrow_ok(const struct lint_changed *ch, const char *baseline,
     return 1;
 }
 
+static bool lint_narrow_source(const struct lint_narrow_gate *g, void *ctx,
+                               const char *path)
+{
+    size_t len = strlen(path);
+    return len >= 2 && path[len - 2] == '.' &&
+           (path[len - 1] == 'c' || path[len - 1] == 'h') &&
+           (!g->collect_skip || !g->collect_skip(ctx, path));
+}
+
 int lint_narrow_collect(const struct lint_changed *ch, char repo[4096],
                         const struct lint_narrow_gate *g,
                         int (*emit)(void *ctx, const char *path), void *ctx)
@@ -790,11 +804,7 @@ int lint_narrow_collect(const struct lint_changed *ch, char repo[4096],
         return 2;
     for (int i = 0; i < ch->n; i++) {
         const char *path = lint_narrow_form(g, ch->path[i], repo);
-        size_t len = strlen(path);
-        if (len < 2 || path[len - 2] != '.' ||
-            (path[len - 1] != 'c' && path[len - 1] != 'h'))
-            continue;
-        if (g->collect_skip && g->collect_skip(ctx, path))
+        if (!lint_narrow_source(g, ctx, path))
             continue;
         if (g->collect_stat) {
 #if defined(_WIN32)

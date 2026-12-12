@@ -76,7 +76,7 @@ static int dg_windows_path(const char *path, char out[WCS_PATH])
     if (!*part || strchr(part, ':')) return -1;
     while (*part) {
         size_t n = strcspn(part, "/");
-        if (!n || (n == 2 && part[0] == '.' && part[1] == '.')) return -1;
+        if (!n || (n == 2 && !memcmp(part, "..", 2))) return -1;
         part += n;
         if (*part) part++;
     }
@@ -203,16 +203,36 @@ static bool dg_symlink_in_scope(const char *path, char target[PATH_MAX])
 /* Manual recursion keeps pruning portable; only vanished entries are skipped. */
 static int dg_scan(const char *dir, int depth);
 
+static int dg_record_path(const char *p)
+{
+    if (dg_n >= DG_MAX) {
+        fprintf(stderr, "%s: include-set digest exceeds %d files; the "
+                "cache key would be incomplete\n", k_wcs_gate, DG_MAX);
+        return -1;
+    }
+    if (wcs_copy(dg_paths[dg_n], WCS_PATH, p)) {
+        fprintf(stderr, "%s: digest path exceeds %d bytes\n", k_wcs_gate,
+                WCS_PATH);
+        return -1;
+    }
+    dg_n++;
+    return 0;
+}
+
+#if defined(_WIN32)
 static int dg_entry(const char *p, int depth)
 {
-#if defined(_WIN32)
     if (wcs_name_in(p + dg_prefix, dg_pruned)) return 0;
     enum lint_path_kind kind;
     if (lint_path_classify(p, &kind)) return -1;
     if (kind == LINT_PATH_DIRECTORY) return dg_scan(p, depth + 1);
     if (kind != LINT_PATH_REGULAR) return -1;
-    if (dg_ext_ok(p)) {
+    if (!dg_ext_ok(p)) return 0;
+    return dg_record_path(p);
+}
 #else
+static int dg_entry(const char *p, int depth)
+{
     struct stat st;
     const char *rel = p[0] == '.' && p[1] == '/' ? p + 2 : p;
     if (wcs_name_in(rel, dg_pruned)) return 0;
@@ -223,27 +243,15 @@ static int dg_entry(const char *p, int depth)
     } else if (S_ISDIR(st.st_mode)) {
         return dg_scan(p, depth + 1);
     }
-    if (S_ISREG(st.st_mode) && dg_ext_ok(p)) {
-#endif
-        if (dg_n >= DG_MAX) {
-            fprintf(stderr, "%s: include-set digest exceeds %d files; the "
-                    "cache key would be incomplete\n", k_wcs_gate, DG_MAX);
-            return -1;
-        }
-        if (wcs_copy(dg_paths[dg_n], WCS_PATH, p)) {
-            fprintf(stderr, "%s: digest path exceeds %d bytes\n", k_wcs_gate,
-                    WCS_PATH);
-            return -1;
-        }
-        dg_n++;
-    }
-    return 0;
+    if (!S_ISREG(st.st_mode) || !dg_ext_ok(p)) return 0;
+    return dg_record_path(p);
 }
+#endif
 
+#if defined(_WIN32)
 static int dg_scan(const char *dir, int depth)
 {
     if (depth > 64) return -1;
-#if defined(_WIN32)
     /* Keep reparse entries visible. Omitting them would make the digest
      * look complete while hiding inputs reachable by the compiler. */
     struct dirent **names;
@@ -260,7 +268,12 @@ static int dg_scan(const char *dir, int depth)
         free(names[i]);
     }
     free(names);
+    return rc;
+}
 #else
+static int dg_scan(const char *dir, int depth)
+{
+    if (depth > 64) return -1;
     DIR *d = opendir(dir);
     if (!d) return errno == ENOENT ? 0 : -1;
     struct dirent *de;
@@ -277,9 +290,9 @@ static int dg_scan(const char *dir, int depth)
             rc = dg_entry(p, depth);
     }
     if (closedir(d) != 0) rc = -1;
-#endif
     return rc;
 }
+#endif
 
 /* Collects basenames named by an include "...c" anywhere in the tree. */
 /* Matches the script's regex #[[:space:]]*include[[:space:]]*"[^"]*\.c" at s
@@ -288,10 +301,10 @@ static int dg_scan(const char *dir, int depth)
 static int dg_incl_name(const char *s, const char **name, size_t *len)
 {
     const char *p = s + 1;
-    while (*p && isspace((unsigned char)*p)) p++;
+    while (isspace((unsigned char)*p)) p++;
     if (strncmp(p, "include", 7) != 0) return 0;
     p += 7;
-    while (*p && isspace((unsigned char)*p)) p++;
+    while (isspace((unsigned char)*p)) p++;
     if (*p != '"') return 0;
     const char *q = strchr(p + 1, '"');
 #if defined(_WIN32)

@@ -165,15 +165,19 @@ static int da_add_module(const char *path)
     return da_add(DA_K_MODULE, key) < 0 ? 2 : 0;
 }
 
+static int da_path_prefix(const char *prefix, const char *path)
+{
+    size_t n = strlen(prefix);
+    return strncmp(path, prefix, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
 /* fnmatch against the pathspec the shell gate hands git: a glob with no
  * wildcard names a path or a leading directory; any other glob is matched
  * against the whole tracked path. */
 static int da_glob_match(const char *glob, const char *path)
 {
-    if (!strpbrk(glob, "*?[\\")) {
-        size_t n = strlen(glob);
-        return strncmp(path, glob, n) == 0 && (path[n] == '\0' || path[n] == '/');
-    }
+    if (!strpbrk(glob, "*?[\\"))
+        return da_path_prefix(glob, path);
 #if defined(_WIN32) && !defined(__CYGWIN__)
     /* Refuse unrepresentable patterns instead of losing selected documents.
      * The byte matcher treats even an escaped question mark as a wildcard. */

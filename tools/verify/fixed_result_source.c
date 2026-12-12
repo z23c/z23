@@ -118,6 +118,11 @@ static const char *frs_read(int root_fd, const char *rel, size_t budget,
 }
 #endif
 
+static bool frs_valid_inputs(int root_fd, const char *const *paths, size_t count)
+{
+    return root_fd >= 0 && paths && count > 0 && count <= ZCL_FR_SOURCE_FILES_MAX;
+}
+
 const char *zcl_fr_source_content_at(int root_fd, const char *const *paths,
                                      size_t count, uint8_t out[32])
 {
@@ -125,7 +130,7 @@ const char *zcl_fr_source_content_at(int root_fd, const char *const *paths,
     if (!out) return ZCL_FR_WHY_ARGUMENTS;
     memset(out, 0, 32);
 #endif
-    if (root_fd < 0 || !paths || count == 0 || count > ZCL_FR_SOURCE_FILES_MAX)
+    if (!frs_valid_inputs(root_fd, paths, count))
         return ZCL_FR_WHY_ARGUMENTS;
 #if defined(_WIN32)
     errno = ENOSYS;

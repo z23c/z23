@@ -27,6 +27,20 @@ static inline void lint_reader_fail(const char *reason)
     exit(2);
 }
 
+static inline void lint_reader_reserve(char **buf, size_t *cap, size_t n, size_t limit)
+{
+    if (!*buf || *cap < n + 2) {
+        size_t next = !*buf || *cap < 256 ? 256 : *cap * 2;
+        if (next > limit)
+            next = limit;
+        char *p = realloc(*buf, next); // raw-alloc-ok:lint-runtime
+        if (!p)
+            lint_reader_fail("out of memory");
+        *buf = p;
+        *cap = next;
+    }
+}
+
 static inline ssize_t getdelim(char **buf, size_t *cap, int delim, FILE *stream)
 {
     enum { max_record = 16 * 1024 * 1024 };
@@ -49,16 +63,7 @@ static inline ssize_t getdelim(char **buf, size_t *cap, int delim, FILE *stream)
         }
         if (n == max_record)
             lint_reader_fail("record exceeds 16 MiB");
-        if (!*buf || *cap < n + 2) {
-            size_t next = !*buf || *cap < 256 ? 256 : *cap * 2;
-            if (next > max_record + 1)
-                next = max_record + 1;
-            char *p = realloc(*buf, next); // raw-alloc-ok:lint-runtime
-            if (!p)
-                lint_reader_fail("out of memory");
-            *buf = p;
-            *cap = next;
-        }
+        lint_reader_reserve(buf, cap, n, max_record + 1);
         (*buf)[n++] = (char)c;
         if (c == delim)
             break;

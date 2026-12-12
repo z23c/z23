@@ -94,6 +94,23 @@ static inline bool lint_glob_exact_name(const char *path, const char *name)
            !strcmp(name, actual);
 }
 
+static inline bool lint_glob_parts_ok(const char *path)
+{
+    /* Even a missing prefix must not hide navigation in the suffix. */
+    for (const char *p = path; ; ) {
+        size_t n = strcspn(p, "/");
+        if (!n || (n == 1 && p[0] == '.') || (n == 2 && !strncmp(p, "..", 2)))
+            return false;
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char)p[i] < 32)
+                return false;
+        if (!p[n])
+            break;
+        p += n + 1;
+    }
+    return true;
+}
+
 /* A selected index name is repository-relative. Distinguish absence (1)
  * from a refused path (2), including each intermediate reparse point. */
 static inline int lint_glob_index_file(const char *path)
@@ -102,18 +119,8 @@ static inline int lint_glob_index_file(const char *path)
     if (!lint_path_spelling_ok(path) || !zcl_windows_path_utf8_valid(path) ||
         strpbrk(path, ":\\?*<>\"|") || strlen(path) >= sizeof file)
         return 2;
-    /* Even a missing prefix must not hide navigation in the suffix. */
-    for (const char *p = path; ; ) {
-        size_t n = strcspn(p, "/");
-        if (!n || (n == 1 && p[0] == '.') || (n == 2 && !strncmp(p, "..", 2)))
-            return 2;
-        for (size_t i = 0; i < n; i++)
-            if ((unsigned char)p[i] < 32)
-                return 2;
-        if (!p[n])
-            break;
-        p += n + 1;
-    }
+    if (!lint_glob_parts_ok(path))
+        return 2;
     strcpy(file, path);
     for (char *part = file; ; ) {
         char *end = strchr(part, '/');
@@ -131,6 +138,29 @@ static inline int lint_glob_index_file(const char *path)
         *end = '/';
         part = end + 1;
     }
+}
+
+static inline bool lint_glob_subject_ok(const char *pattern, const char *name)
+{
+    if (strchr(pattern, '?'))
+        for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+            if (*p >= 128)
+                return false;
+    return true;
+}
+
+static inline bool lint_glob_visible_match(const char *part, const char *name)
+{
+    return (*name != '.' || *part == '.') && strcmp(name, ".") &&
+           strcmp(name, "..") && platform_glob_match(part, name, true);
+}
+
+static inline bool lint_glob_push_file(struct lint_glob_list *g, const char *path,
+                                       size_t limit)
+{
+    enum lint_path_kind kind;
+    return g->count < limit && !lint_path_classify(path, &kind) &&
+           kind == LINT_PATH_REGULAR && lint_glob_push(g, path);
 }
 
 /* One literal directory, fnmatch flags 0. Dotfiles participate and '*'
@@ -154,15 +184,10 @@ static inline bool lint_glob_flat(struct lint_glob_list *g, const char *dir,
             break;
         }
         const char *subject = full ? path : name;
-        if (strchr(pattern, '?'))
-            for (const unsigned char *p = (const unsigned char *)subject; *p; p++)
-                if (*p >= 128)
-                    ok = false;
-        if (ok && platform_glob_match(pattern, subject, false)) {
-            enum lint_path_kind kind;
-            ok = g->count < limit && !lint_path_classify(path, &kind) &&
-                 kind == LINT_PATH_REGULAR && lint_glob_push(g, path);
-        }
+        if (!lint_glob_subject_ok(pattern, subject))
+            ok = false;
+        if (ok && platform_glob_match(pattern, subject, false))
+            ok = lint_glob_push_file(g, path, limit);
     }
     lint_glob_names_free(names, count);
     return ok;
@@ -183,13 +208,9 @@ static inline bool lint_glob_part(struct lint_glob_list *out, const char *prefix
     bool ok = count >= 0, matched = false;
     for (int i = 0; i < count; i++) {
         const char *name = names[i]->d_name;
-        if (strchr(part, '?'))
-            for (const unsigned char *p = (const unsigned char *)name; *p; p++)
-                if (*p >= 128)
-                    ok = false;
-        if (ok && (*name != '.' || *part == '.') &&
-            strcmp(name, ".") && strcmp(name, "..") &&
-            platform_glob_match(part, name, true)) {
+        if (!lint_glob_subject_ok(part, name))
+            ok = false;
+        if (ok && lint_glob_visible_match(part, name)) {
             matched = true;
             ok = lint_glob_entry(out, prefix, name, dirs, false);
         }
@@ -200,6 +221,24 @@ static inline bool lint_glob_part(struct lint_glob_list *out, const char *prefix
     if (ok && !matched && !strpbrk(part, "*?"))
         return lint_glob_entry(out, prefix, part, dirs, true);
     return ok;
+}
+
+static inline bool lint_glob_levels(struct lint_glob_list *g, char *part, bool dirs)
+{
+    for (;;) {
+        char *next = strchr(part, '/');
+        if (next)
+            *next++ = '\0';
+        struct lint_glob_list level = {0};
+        bool ok = *part != 0 && strcmp(part, "..") != 0;
+        for (size_t i = 0; ok && i < g->count; i++)
+            ok = lint_glob_part(&level, g->paths[i], part, dirs || next);
+        lintc_strv_free(g->paths, g->count);
+        *g = level;
+        if (!ok || !next)
+            return ok;
+        part = next;
+    }
 }
 
 /* Repository-relative and forward-slash drive paths. The shared matcher
@@ -221,20 +260,7 @@ static inline bool lint_glob_expand(struct lint_glob_list *g, const char *patter
     }
     if (!*part || *part == '/' || strchr(part, ':') || !lint_glob_push(g, drive))
         return false;
-    for (;;) {
-        char *next = strchr(part, '/');
-        if (next)
-            *next++ = '\0';
-        struct lint_glob_list level = {0};
-        bool ok = *part != 0 && strcmp(part, "..") != 0;
-        for (size_t i = 0; ok && i < g->count; i++)
-            ok = lint_glob_part(&level, g->paths[i], part, dirs || next);
-        lintc_strv_free(g->paths, g->count);
-        *g = level;
-        if (!ok || !next)
-            return ok;
-        part = next;
-    }
+    return lint_glob_levels(g, part, dirs);
 }
 #else
 #include <glob.h>

@@ -74,10 +74,10 @@ void hmi_canonical(const char *raw, int darwin, char *out, size_t cap)
     snprintf(out, cap, "%s", p);
 }
 
-int hmi_spawn_argv(char *const argv[], int merge_err, char *out, size_t cap,
-                   size_t *olen, int *code)
-{
 #if defined(_WIN32)
+static int hmi_capture_windows(char *const argv[], int merge_err, char *out,
+                               size_t cap, size_t *olen, int *code)
+{
     if (olen)
         *olen = 0;
     if (!out || !cap || !code)
@@ -106,6 +106,14 @@ int hmi_spawn_argv(char *const argv[], int merge_err, char *out, size_t cap,
         *olen = ob.output_len;
     *code = ob.exit_code;
     return 0;
+}
+#endif
+
+int hmi_spawn_argv(char *const argv[], int merge_err, char *out, size_t cap,
+                   size_t *olen, int *code)
+{
+#if defined(_WIN32)
+    return hmi_capture_windows(argv, merge_err, out, cap, olen, code);
 #else
     int fds[2];
     if (pipe(fds) != 0)

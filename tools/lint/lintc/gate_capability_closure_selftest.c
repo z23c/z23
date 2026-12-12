@@ -136,6 +136,17 @@ int ccs_mkdirs(const struct ccs_fx *fx, char *path)
 #endif
 }
 
+#if defined(_WIN32)
+static bool ccs_time_target(HANDLE h, int dir)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    return GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info)
+        && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        && !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == dir
+        && (dir || info.nNumberOfLinks == 1);
+}
+#endif
+
 /* Only private fixture leaves. Never set times through a reparse point or
  * a multiply linked file. Preserve access time for the stale-object cases. */
 int ccs_time(const char *path, time_t seconds, int dir)
@@ -152,11 +163,7 @@ int ccs_time(const char *path, time_t seconds, int dir)
         return -1;
     ULARGE_INTEGER ticks = { .QuadPart = ((uint64_t)seconds + 11644473600) * 10000000 };
     FILETIME ft = { ticks.LowPart, ticks.HighPart };
-    BY_HANDLE_FILE_INFORMATION info;
-    bool ok = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info)
-        && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-        && !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == dir
-        && (dir || info.nNumberOfLinks == 1) && SetFileTime(h, NULL, dir ? &ft : NULL, &ft);
+    bool ok = ccs_time_target(h, dir) && SetFileTime(h, NULL, dir ? &ft : NULL, &ft);
     return CloseHandle(h) && ok ? 0 : -1;
 #else
     const struct timespec ts[2] = {{dir ? seconds : 0, dir ? 0 : UTIME_OMIT}, {seconds, 0}};

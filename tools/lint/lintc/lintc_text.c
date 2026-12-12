@@ -275,6 +275,14 @@ int lct_quiet_run(int (*fn)(void), int *code)
     return 0;
 }
 
+static int lct_close_hush(int rc, int n, int o, int e)
+{
+    if (n >= 0 && close(n)) rc = -1;
+    if (o >= 0 && close(o)) rc = -1;
+    if (e >= 0 && close(e)) rc = -1;
+    return rc;
+}
+
 int lct_hush(int (*fn)(void))
 {
     int rc = -1, o = -1, e = -1, n = -1;
@@ -301,9 +309,7 @@ int lct_hush(int (*fn)(void))
     }
     if (dup2(o, 1) < 0) rc = -1;
 done:
-    if (n >= 0 && close(n)) rc = -1;
-    if (o >= 0 && close(o)) rc = -1;
-    if (e >= 0 && close(e)) rc = -1;
+    rc = lct_close_hush(rc, n, o, e);
     if (rc < 0)
         fputs("z23-lint: selftest output redirection failed\n", stderr);
     return rc;

@@ -307,14 +307,20 @@ cleanup:
     free(before); free(after);
     return ok;
 }
+
+static bool wc_git_path_ok(const char *configured)
+{
+    return configured && configured[0] && configured[1] == ':' &&
+           (configured[2] == '/' || configured[2] == '\\');
+}
+
 static bool wc_fixture(void)
 {
     bool ok = false, parent_created = false, root_created = false;
     char root[1024] = {0}, repo[1200], other[1200], nested[1400], file[1400], ledger[1400];
     const char *configured = getenv("ZCL_DEV_GIT_EXE");
     char *saved = configured ? strdup(configured) : NULL;
-    WC_CHECK(configured && saved && configured[0] && configured[1] == ':' &&
-             (configured[2] == '/' || configured[2] == '\\'));
+    WC_CHECK(saved && wc_git_path_ok(configured));
     char parent[1024];
     WC_CHECK(wc_format_parent(parent, sizeof(parent)));
     WC_CHECK(platform_private_directory_create(parent));

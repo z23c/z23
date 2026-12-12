@@ -988,6 +988,19 @@ static bool dlr_win_copy(struct dlr_send *s, struct platform_private_file *dest)
     return true;
 }
 
+static bool dlr_win_stage_contents(struct dlr_send *s, const struct json_value *doc,
+                                   struct platform_private_file *file)
+{
+    if (!doc)
+        return dlr_win_copy(s, file);
+    char bytes[1024];
+    size_t n = json_write(doc, bytes, sizeof(bytes) - 1);
+    if (!n || n >= sizeof(bytes) - 1)
+        return false;
+    bytes[n++] = '\n';
+    return platform_private_file_write_at(file, bytes, n, 0);
+}
+
 static bool dlr_win_publish(struct dlr_send *s, const struct json_value *doc,
                             struct zcl_command_reply *reply)
 {
@@ -995,18 +1008,13 @@ static bool dlr_win_publish(struct dlr_send *s, const struct json_value *doc,
     const char *dest = doc ? s->offer : s->out;
     const char *phase = doc ? "offer" : "bundle";
     const char *failed = doc ? "SEND_OFFER_FAILED" : "SEND_BUNDLE_FAILED";
-    char stage[PLATFORM_TEMP_PATH_MAX + 24], bytes[1024];
+    char stage[PLATFORM_TEMP_PATH_MAX + 24];
     bool exists = false;
     platform_private_file_init(&file);
     if (!DLR_FITS(stage, "%s/%s.part", s->tmpdir, phase) ||
         !platform_private_file_create(stage, &file))
         return dlr_send_fail(reply, failed, phase, "cannot create private staging file", dest);
-    size_t n = doc ? json_write(doc, bytes, sizeof(bytes) - 1) : 0;
-    bool ok = doc ? n && n < sizeof(bytes) - 1 : dlr_win_copy(s, &file);
-    if (ok && doc) {
-        bytes[n++] = '\n';
-        ok = platform_private_file_write_at(&file, bytes, n, 0);
-    }
+    bool ok = dlr_win_stage_contents(s, doc, &file);
     ok = ok && platform_private_file_identity(&file, doc ? &s->published_offer : &s->published_bundle) &&
          platform_private_file_publish_no_clobber(&file, stage, dest, &exists) && !exists;
     bool clean = ok || platform_private_file_retire(&file, stage);
@@ -1054,6 +1062,26 @@ static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
     return ok;
 }
 
+#if defined(_WIN32)
+static bool dlr_win_publish_pair(struct dlr_send *s, struct zcl_command_reply *reply)
+{
+    if (!dlr_win_publish(s, NULL, reply))
+        return false;
+    if (!dlr_win_pin(s->out, &s->bundle_pin, &s->bundle_lock, &s->published_bundle))
+        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot bind published bundle", s->out);
+    bool offered = !reply->error.code[0] && dlr_send_offer(s, reply);
+    if (offered && dlr_win_pin(s->offer, &s->offer_pin, &s->offer_lock, &s->published_offer))
+        return true;
+    if (offered)
+        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer", "cannot bind published offer", s->offer);
+    dlr_win_release_pair(s);
+    bool clean = !offered || dlr_win_retire(s->offer, &s->published_offer);
+    if (!dlr_win_retire(s->out, &s->published_bundle) || !clean)
+        return dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot retire unpublished bundle", s->out);
+    return false;
+}
+#endif
+
 /* Stage in a private same-filesystem directory so publication is exclusive. */
 static bool dlr_stage_out(struct dlr_send *s, struct zcl_command_reply *reply)
 {
@@ -1074,20 +1102,7 @@ static bool dlr_stage_out(struct dlr_send *s, struct zcl_command_reply *reply)
     if (!dlr_send_make(s, s->bundle, reply))
         return false;
 #if defined(_WIN32)
-    if (!dlr_win_publish(s, NULL, reply))
-        return false;
-    if (!dlr_win_pin(s->out, &s->bundle_pin, &s->bundle_lock, &s->published_bundle))
-        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot bind published bundle", s->out);
-    bool offered = !reply->error.code[0] && dlr_send_offer(s, reply);
-    if (offered && dlr_win_pin(s->offer, &s->offer_pin, &s->offer_lock, &s->published_offer))
-        return true;
-    if (offered)
-        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer", "cannot bind published offer", s->offer);
-    dlr_win_release_pair(s);
-    bool clean = !offered || dlr_win_retire(s->offer, &s->published_offer);
-    if (!dlr_win_retire(s->out, &s->published_bundle) || !clean)
-        return dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot retire unpublished bundle", s->out);
-    return false;
+    return dlr_win_publish_pair(s, reply);
 #else
     if (zcl_dlr_file_sha256(s->bundle, s->bsha) && link(s->bundle, s->out) == 0) {
         if (dlr_send_offer(s, reply))

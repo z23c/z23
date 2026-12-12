@@ -36,13 +36,9 @@ static const char *const k_fars_nearmiss[] = {
     "minimized", "hang", "hangs", "repro", "abort", "assert"
 };
 
-/* Runs argv without a shell, capturing stdout into out.
- * quiet_err discards the child's stderr. Returns 0 with the
- * child's exit status in *code; 2 on truncation; -1 on spawn failure. */
-int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
-                  size_t *len, int *code)
-{
 #if defined(_WIN32)
+static bool far_git_query_allowed(char *const argv[], int quiet_err)
+{
     /* Only the gate's quiet host Git queries. Never replace a caller's
      * repository or index selection with the default in our clean child. */
     static const char *const overrides[] = {
@@ -54,10 +50,15 @@ int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
         "GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"
     };
     if (!quiet_err || !argv || !argv[0] || strcmp(argv[0], "git"))
-        return -1;
+        return false;
     for (size_t i = 0; i < sizeof overrides / sizeof overrides[0]; i++)
         if (getenv(overrides[i]))
-            return -1;
+            return false;
+    return true;
+}
+
+static int far_capture_git(char *const argv[], char *out, size_t cap, size_t *len, int *code)
+{
     const char *image = getenv("ZCL_DEV_GIT_EXE");
     if (!image || !*image)
         image = "C:/msys64/usr/bin/git.exe";
@@ -80,6 +81,19 @@ int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
     *len = (size_t)evidence.stdout_observed; /* ls-files -z contains NULs. */
     *code = (int)result.exit_code;
     return 0;
+}
+#endif
+
+/* Runs argv without a shell, capturing stdout into out.
+ * quiet_err discards the child's stderr. Returns 0 with the
+ * child's exit status in *code; 2 on truncation; -1 on spawn failure. */
+int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
+                  size_t *len, int *code)
+{
+#if defined(_WIN32)
+    if (!far_git_query_allowed(argv, quiet_err))
+        return -1;
+    return far_capture_git(argv, out, cap, len, code);
 #else
     int pfd[2];
     size_t got = 0;

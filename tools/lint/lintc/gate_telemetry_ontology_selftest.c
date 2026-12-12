@@ -90,9 +90,7 @@ static int tos_empty_manifest(void)
 }
 #endif
 
-/* Run the gate with NAME=VALUE overrides and check both status and text. */
-static int tos_run(const char *label, int want, const char *sub,
-                   const char *e1, const char *e2)
+static int tos_set_env(const char *e1, const char *e2)
 {
     for (int i = 0; k_tos_env[i]; i++)
         if (lct_env_unset(k_tos_env[i]))
@@ -113,6 +111,16 @@ static int tos_run(const char *label, int want, const char *sub,
         if (lct_env_set(name, eq + 1, 1))
             return die("z23-lint: cannot set telemetry selftest environment\n", "");
     }
+    return 0;
+}
+
+/* Run the gate with NAME=VALUE overrides and check both status and text. */
+static int tos_run(const char *label, int want, const char *sub,
+                   const char *e1, const char *e2)
+{
+    int rc = tos_set_env(e1, e2);
+    if (rc)
+        return rc;
     FILE *f = lintc_tmpfile();
     if (!f)
         return die("z23-lint: tmpfile failed\n", "");

@@ -200,6 +200,26 @@ static int spc_extract_tokens(const char *line, struct sr_set *out)
     return 0;
 }
 
+static int spc_gate_line(const char *line, struct sr_set *out, int *in_var)
+{
+    if (!*in_var && (spc_opens_var(line, "LINT_GATES")
+                     || spc_opens_var(line, "LINT_FAST_GATES")))
+        *in_var = 1;
+    if (*in_var) {
+        int rc = spc_extract_tokens(line, out);
+        if (rc == 0 && !spc_continues(line)) *in_var = 0;
+        return rc;
+    }
+    int tlen = spc_target_len(line);
+    if (!tlen) return 0;
+    char tok[SR_NAME];
+    if ((size_t)tlen >= sizeof tok)
+        return die("z23-lint: derived buffer overflow\n", "");
+    memcpy(tok, line, (size_t)tlen);
+    tok[tlen] = '\0';
+    return sr_add(out, tok);
+}
+
 static int spc_load_makefile_gates(const char *path, struct sr_set *out)
 {
     FILE *f = lintc_read_regular(path);
@@ -220,25 +240,7 @@ static int spc_load_makefile_gates(const char *path, struct sr_set *out)
             line[--len] = '\0';
             if (len && line[len - 1] == '\r') line[--len] = '\0';
         }
-        if (!in_var && (spc_opens_var(line, "LINT_GATES")
-                         || spc_opens_var(line, "LINT_FAST_GATES")))
-            in_var = 1;
-        if (in_var) {
-            rc = spc_extract_tokens(line, out);
-            if (rc == 0 && !spc_continues(line)) in_var = 0;
-        } else {
-            int tlen = spc_target_len(line);
-            if (tlen) {
-                char tok[SR_NAME];
-                if ((size_t)tlen >= sizeof tok)
-                    rc = die("z23-lint: derived buffer overflow\n", "");
-                else {
-                    memcpy(tok, line, (size_t)tlen);
-                    tok[tlen] = '\0';
-                    rc = sr_add(out, tok);
-                }
-            }
-        }
+        rc = spc_gate_line(line, out, &in_var);
     }
     if (!rc && !feof(f)) rc = die("z23-lint: short read of %s\n", path);
     return fin(f, line, path, rc);

@@ -297,6 +297,47 @@ static bool addnode_census_found_only_good(struct connman *cm)
     return found_good1 && found_good2 && !found_bad;
 }
 
+static bool addnode_census_insert_candidates(const char *tmpdir, int64_t now)
+{
+    /* Two good candidates: reachable (dial_success_count>0) with a
+     * recent last_success, as census_read.c's ev_node_census_observed
+     * fold produces. */
+    struct census_node good1;
+    memset(&good1, 0, sizeof(good1));
+    snprintf(good1.ip, sizeof(good1.ip), "45.33.10.1");
+    good1.port = 8033;
+    good1.services = 1;
+    good1.reported_height = 3200000;
+    good1.first_seen = now - 100000;
+    good1.last_seen = now - 30;
+    good1.last_success = now - 30;
+    good1.dial_success_count = 4;
+    good1.dial_fail_count = 1;
+    bool ok = census_read_test_insert_node(tmpdir, &good1);
+
+    struct census_node good2 = good1;
+    snprintf(good2.ip, sizeof(good2.ip), "45.33.10.2");
+    ok = ok && census_read_test_insert_node(tmpdir, &good2);
+
+    /* Never-dialed: seen only via gossip, dial_success_count==0 —
+     * must NOT be harvested (no proof it's actually reachable). */
+    struct census_node never_dialed = good1;
+    snprintf(never_dialed.ip, sizeof(never_dialed.ip), "45.33.10.3");
+    never_dialed.dial_success_count = 0;
+    never_dialed.last_success = 0;
+    ok = ok && census_read_test_insert_node(tmpdir, &never_dialed);
+
+    /* Stale: reachable once, but its last success is older than
+     * ZCL_ADDNODE_HARVEST_RECENT_SUCCESS_SECS, so not harvested. */
+    struct census_node stale = good1;
+    snprintf(stale.ip, sizeof(stale.ip), "45.33.10.4");
+    stale.last_seen = now - 30;   /* passes the coarse list filter */
+    stale.last_success =
+        now - ZCL_ADDNODE_HARVEST_RECENT_SUCCESS_SECS - 3600;
+    ok = ok && census_read_test_insert_node(tmpdir, &stale);
+    return ok;
+}
+
 int check_connman_addnode_census_harvest_to_addrman(void)
 {
     int failures = 0;
@@ -320,44 +361,8 @@ int check_connman_addnode_census_harvest_to_addrman(void)
         ok = ok && census_read_test_create_schema(tmpdir);
 
         int64_t now = (int64_t)platform_time_wall_time_t();
-        if (ok) {
-            /* Two good candidates: reachable (dial_success_count>0) with a
-             * recent last_success, as census_read.c's ev_node_census_observed
-             * fold produces. */
-            struct census_node good1;
-            memset(&good1, 0, sizeof(good1));
-            snprintf(good1.ip, sizeof(good1.ip), "45.33.10.1");
-            good1.port = 8033;
-            good1.services = 1;
-            good1.reported_height = 3200000;
-            good1.first_seen = now - 100000;
-            good1.last_seen = now - 30;
-            good1.last_success = now - 30;
-            good1.dial_success_count = 4;
-            good1.dial_fail_count = 1;
-            ok = ok && census_read_test_insert_node(tmpdir, &good1);
-
-            struct census_node good2 = good1;
-            snprintf(good2.ip, sizeof(good2.ip), "45.33.10.2");
-            ok = ok && census_read_test_insert_node(tmpdir, &good2);
-
-            /* Never-dialed: seen only via gossip, dial_success_count==0 —
-             * must NOT be harvested (no proof it's actually reachable). */
-            struct census_node never_dialed = good1;
-            snprintf(never_dialed.ip, sizeof(never_dialed.ip), "45.33.10.3");
-            never_dialed.dial_success_count = 0;
-            never_dialed.last_success = 0;
-            ok = ok && census_read_test_insert_node(tmpdir, &never_dialed);
-
-            /* Stale: reachable once, but its last success is older than
-             * ZCL_ADDNODE_HARVEST_RECENT_SUCCESS_SECS, so not harvested. */
-            struct census_node stale = good1;
-            snprintf(stale.ip, sizeof(stale.ip), "45.33.10.4");
-            stale.last_seen = now - 30;   /* passes the coarse list filter */
-            stale.last_success =
-                now - ZCL_ADDNODE_HARVEST_RECENT_SUCCESS_SECS - 3600;
-            ok = ok && census_read_test_insert_node(tmpdir, &stale);
-        }
+        if (ok)
+            ok = addnode_census_insert_candidates(tmpdir, now);
 
         size_t harvested = 0;
         if (ok)

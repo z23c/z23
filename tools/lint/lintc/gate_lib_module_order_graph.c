@@ -285,32 +285,10 @@ static bool lmg_batch_member(struct lmg_scan *sc, const char *path)
 }
 #endif
 
-/* One nm -A line "<objpath>:<addr-or-blanks> <type> <symbol>". */
-static int lmg_line(void *vctx, char *line)
+static int lmg_record(struct lmg_scan *sc, const char *line,
+                      const char *type, const char *sym)
 {
-    struct lmg_scan *sc = vctx;
     struct lmg_graph *g = sc->g;
-#if defined(_WIN32)
-    /* A drive colon belongs to the path. The field separator follows
-     * the entire object name, including any spaces. */
-    char *colon = strchr(line + (platform_path_drive_absolute(line) ? 2 : 0), ':');
-    if (!colon || (size_t)(colon - line) <= sc->skip)
-        return -1;
-    *colon = '\0';
-    if (!lmg_batch_member(sc, line))
-        return -1;
-#else
-    char *colon = strchr(line, ':');
-#endif
-    const char *type, *sym;
-#if defined(_WIN32)
-    if (!lmg_fields(colon + 1, &type, &sym) || strlen(type) != 1)
-        return -1;
-#else
-    if (!colon || !lmg_fields(colon + 1, &type, &sym))
-        return 0;
-    *colon = '\0';
-#endif
     size_t ol = strlen(line);
     char src[4096], grp[LMG_GROUP];
     int n = snprintf(src, sizeof src, "%s", line + (ol < sc->skip ? ol : sc->skip));
@@ -333,6 +311,49 @@ static int lmg_line(void *vctx, char *line)
     }
     int fid = lmg_intern(&g->srcs, src, (size_t)n);
     return fid < 0 ? -1 : lmg_ref_push(g, mod, sid, fid);
+}
+
+/* One nm -A line "<objpath>:<addr-or-blanks> <type> <symbol>". */
+static int lmg_line(void *vctx, char *line)
+{
+    struct lmg_scan *sc = vctx;
+#if defined(_WIN32)
+    /* A drive colon belongs to the path. The field separator follows
+     * the entire object name, including any spaces. */
+    char *colon = strchr(line + (platform_path_drive_absolute(line) ? 2 : 0), ':');
+    if (!colon || (size_t)(colon - line) <= sc->skip)
+        return -1;
+    *colon = '\0';
+    if (!lmg_batch_member(sc, line))
+        return -1;
+#else
+    char *colon = strchr(line, ':');
+#endif
+    const char *type, *sym;
+#if defined(_WIN32)
+    if (!lmg_fields(colon + 1, &type, &sym) || strlen(type) != 1)
+        return -1;
+#else
+    if (!colon || !lmg_fields(colon + 1, &type, &sym))
+        return 0;
+    *colon = '\0';
+#endif
+    return lmg_record(sc, line, type, sym);
+}
+
+static int lmg_nm_status(int rc, const char *nm, FILE *diag)
+{
+#if !defined(_WIN32)
+    if (rc == 127 && diag)
+        fprintf(diag, "module-linkgraph: '%s' not found on PATH\n", nm);
+    if (rc == 127)
+        return LMG_NONE;
+#endif
+    if (rc != 0 && diag)
+        fprintf(diag, "module-linkgraph: %s failed (status %d)\n", nm, rc);
+    if (rc != 0)
+        return LMG_ERROR;
+    return 0;
 }
 
 /* Run nm over every object. POSIX retains the optional PATH lookup.
@@ -386,17 +407,9 @@ static int lmg_scan(struct lmg_graph *g, const struct lmg_objs *o, FILE *diag)
         }
 #endif
         argv[k] = NULL;
-        int rc = lmo_nm_stream(argv, lmg_line, &sc);
-#if !defined(_WIN32)
-        if (rc == 127 && diag)
-            fprintf(diag, "module-linkgraph: '%s' not found on PATH\n", nm);
-        if (rc == 127)
-            return LMG_NONE;
-#endif
-        if (rc != 0 && diag)
-            fprintf(diag, "module-linkgraph: %s failed (status %d)\n", nm, rc);
-        if (rc != 0)
-            return LMG_ERROR;
+        int rc = lmg_nm_status(lmo_nm_stream(argv, lmg_line, &sc), nm, diag);
+        if (rc)
+            return rc;
     }
     return 0;
 }

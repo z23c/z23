@@ -1328,12 +1328,24 @@ static int csr_ensure_dir(const char *path)
 }
 #endif
 
-int csr_mkdirs(const char *path)
-{
-    char buf[4096];
-    if (ovf(snprintf(buf, sizeof buf, "%s", path), sizeof buf))
-        return 2;
 #if defined(_WIN32)
+static int csr_mkdirs_from(char *buf, char *first)
+{
+    for (char *p = first; *p; p++) {
+        if (*p != '/' || p == buf || p[-1] == '/')
+            continue;
+        *p = '\0';
+        if (csr_ensure_dir(buf))
+            return 2;
+        *p = '/';
+    }
+    return csr_ensure_dir(buf);
+}
+#endif
+
+#if defined(_WIN32)
+static int csr_windows_mkdirs(char *buf, const char *path)
+{
     if (!lint_path_spelling_ok(buf) || !zcl_windows_path_utf8_valid(buf))
         return die("z23-lint: invalid directory: %s\n", path);
     for (char *s = buf; *s; s++)
@@ -1350,15 +1362,17 @@ int csr_mkdirs(const char *path)
     }
     if (strchr(first, ':'))
         return die("z23-lint: invalid directory: %s\n", path);
-    for (char *p = first; *p; p++) {
-        if (*p != '/' || p == buf || p[-1] == '/')
-            continue;
-        *p = '\0';
-        if (csr_ensure_dir(buf))
-            return 2;
-        *p = '/';
-    }
-    return csr_ensure_dir(buf);
+    return csr_mkdirs_from(buf, first);
+}
+#endif
+
+int csr_mkdirs(const char *path)
+{
+    char buf[4096];
+    if (ovf(snprintf(buf, sizeof buf, "%s", path), sizeof buf))
+        return 2;
+#if defined(_WIN32)
+    return csr_windows_mkdirs(buf, path);
 #else
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/')
@@ -1477,9 +1491,9 @@ static bool lint_windows_absolute(char *path)
 }
 #endif
 
-int lint_self_exe(char *buf, size_t cap)
-{
 #if defined(_WIN32)
+static int lint_windows_self_exe(char *buf, size_t cap)
+{
     char image[4096];
     enum lint_path_kind kind;
     if (!os_proc_exe_path(image, sizeof image) || !lint_windows_absolute(image))
@@ -1495,6 +1509,14 @@ int lint_self_exe(char *buf, size_t cap)
         !lint_windows_absolute(buf) || lint_path_classify(buf, &kind) ||
         kind != LINT_PATH_REGULAR)
         return die("z23-lint: cannot resolve executable path\n", "");
+    return 0;
+}
+#endif
+
+int lint_self_exe(char *buf, size_t cap)
+{
+#if defined(_WIN32)
+    return lint_windows_self_exe(buf, cap);
 #else
     const char *a0 = g_lint_argv0;
     const char *slash = a0 ? strrchr(a0, '/') : NULL;
@@ -1514,8 +1536,8 @@ int lint_self_exe(char *buf, size_t cap)
     int n = snprintf(buf, cap, "%s/%s", there, slash + 1);
     if (n < 0 || (size_t)n >= cap)
         return die("z23-lint: cannot resolve executable path\n", "");
-#endif
     return 0;
+#endif
 }
 
 const char *env_or(const char *name, const char *fallback)
@@ -1583,6 +1605,37 @@ int lint_mkdtemp(char *out, size_t cap, const char *tag)
     return 0;
 }
 
+static int cic_root_from_image(char *buf, size_t cap)
+{
+    if (lint_self_exe(buf, cap))
+        return 2;
+    /* $ROOT/build/bin/z23-lint → $ROOT (executable dir, then two parents). */
+    for (int i = 0; i < 3; i++) {
+        char *slash = strrchr(buf, '/');
+        if (!slash || slash == buf)
+            return die("z23-lint: cannot resolve executable path\n", "");
+#if defined(_WIN32)
+        if (slash == buf + 2 || (i == 1 && strcmp(slash + 1, "bin")) ||
+            (i == 2 && strcmp(slash + 1, "build")))
+            return die("z23-lint: executable is outside build/bin\n", "");
+#endif
+        *slash = '\0';
+    }
+    return 0;
+}
+
+#if !defined(_WIN32)
+static int cic_posix_root(const char *ov, char *buf, size_t cap)
+{
+    if (ov[0] != '/')
+        return die("z23-lint: ZCL_LINT_REPO_ROOT must be an absolute directory\n", "");
+    int n = snprintf(buf, cap, "%s", ov);
+    if (n < 0 || (size_t)n >= cap)
+        return die("z23-lint: ZCL_LINT_REPO_ROOT too long\n", "");
+    return 0;
+}
+#endif
+
 /* ZCL_LINT_REPO_ROOT, when set, names the tree to lint and wins over the
  * executable's own path: `precheck` sets it per tree so a gate that resolves
  * its root here (and a cic_invoke child, which inherits it) sees that tree. */
@@ -1604,30 +1657,10 @@ int cic_repo_root(char *buf, size_t cap)
         return 0;
     }
 #else
-    if (ov) {
-        if (ov[0] != '/')
-            return die("z23-lint: ZCL_LINT_REPO_ROOT must be an absolute directory\n", "");
-        int n = snprintf(buf, cap, "%s", ov);
-        if (n < 0 || (size_t)n >= cap)
-            return die("z23-lint: ZCL_LINT_REPO_ROOT too long\n", "");
-        return 0;
-    }
+    if (ov)
+        return cic_posix_root(ov, buf, cap);
 #endif
-    if (lint_self_exe(buf, cap))
-        return 2;
-    /* $ROOT/build/bin/z23-lint → $ROOT (executable dir, then two parents). */
-    for (int i = 0; i < 3; i++) {
-        char *slash = strrchr(buf, '/');
-        if (!slash || slash == buf)
-            return die("z23-lint: cannot resolve executable path\n", "");
-#if defined(_WIN32)
-        if (slash == buf + 2 || (i == 1 && strcmp(slash + 1, "bin")) ||
-            (i == 2 && strcmp(slash + 1, "build")))
-            return die("z23-lint: executable is outside build/bin\n", "");
-#endif
-        *slash = '\0';
-    }
-    return 0;
+    return cic_root_from_image(buf, cap);
 }
 
 int cic_invoke(const char *gate, int merge_err, char *out, size_t cap,

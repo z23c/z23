@@ -104,6 +104,13 @@ static int hdls_seed_sandbox(const char *real_dir, const char *sandbox)
     return bad;
 }
 
+static int hdls_set_env(const char *scan, const char *deny, const char *turoot)
+{
+    return lct_env_set("ZCL_HOTSWAP_DENY_SCAN_DIR", scan, 1)
+        || lct_env_set("ZCL_HOTSWAP_DENYLIST", deny, 1)
+        || lct_env_set("ZCL_HOTSWAP_DENY_TU_ROOT", turoot ? turoot : ".", 1);
+}
+
 static int hdls_run_case(const char *scan, const char *deny, const char *turoot,
                          char *out, size_t outcap, char *err, size_t errcap,
                          int *rc)
@@ -114,9 +121,7 @@ static int hdls_run_case(const char *scan, const char *deny, const char *turoot,
         if (err_f) fclose(err_f);
         return die("z23-lint: tmpfile failed\n", "");
     }
-    int bad = lct_env_set("ZCL_HOTSWAP_DENY_SCAN_DIR", scan, 1)
-        || lct_env_set("ZCL_HOTSWAP_DENYLIST", deny, 1)
-        || lct_env_set("ZCL_HOTSWAP_DENY_TU_ROOT", turoot ? turoot : ".", 1);
+    int bad = hdls_set_env(scan, deny, turoot);
     if (!bad) {
         *rc = check_hotswap_denied_leaves_run_io(out_f, err_f);
         bad = csr_slurp(out_f, out, outcap) || csr_slurp(err_f, err, errcap);

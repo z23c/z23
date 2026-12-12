@@ -25,14 +25,8 @@ int check_model_sql_literals_run(int argc, char **argv);
 
 enum { MSLS_OUT = 65536 };
 
-static int msls_capture(char *buf, size_t cap, int *rc)
+static int msls_redirect(int tfd, int saved_out, int saved_err, int *rc)
 {
-    FILE *tf = lintc_tmpfile();
-    if (!tf)
-        return die("z23-lint: tmpfile failed\n", "");
-    int tfd = fileno(tf);
-    int saved_out = dup(STDOUT_FILENO);
-    int saved_err = dup(STDERR_FILENO);
     int bad = saved_out < 0 || saved_err < 0 || fflush(stdout) || fflush(stderr)
               || dup2(tfd, STDOUT_FILENO) < 0;
     if (!bad) {
@@ -46,6 +40,18 @@ static int msls_capture(char *buf, size_t cap, int *rc)
         }
         if (dup2(saved_out, STDOUT_FILENO) < 0) bad = 1;
     }
+    return bad;
+}
+
+static int msls_capture(char *buf, size_t cap, int *rc)
+{
+    FILE *tf = lintc_tmpfile();
+    if (!tf)
+        return die("z23-lint: tmpfile failed\n", "");
+    int tfd = fileno(tf);
+    int saved_out = dup(STDOUT_FILENO);
+    int saved_err = dup(STDERR_FILENO);
+    int bad = msls_redirect(tfd, saved_out, saved_err, rc);
     if (saved_out >= 0 && close(saved_out)) bad = 1;
     if (saved_err >= 0 && close(saved_err)) bad = 1;
     if (!bad) bad = csr_slurp(tf, buf, cap);

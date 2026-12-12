@@ -296,24 +296,21 @@ int check_connman_addnode_onion_seed_last_resort(void)
         memset(&sigs, 0, sizeof(sigs));
         const bool initialized = have_dir && connman_init(&cm, &no_dns_no_fixed, &sigs);
         bool ok = initialized;
-        if (ok)
+        if (ok) {
             cm.datadir = tmpdir;
 
-        /* DNS (0 seeds) + hardcoded fixed seeds (0) contribute nothing;
-         * the operator addrman file does not exist in tmpdir either. */
-        if (ok)
+            /* DNS (0 seeds) + hardcoded fixed seeds (0) contribute nothing;
+             * the operator addrman file does not exist in tmpdir either. */
             connman_kick_seed_discovery(&cm);
-        if (ok)
             connman_load_addrman(&cm);
+        }
 
         struct addr_info pick;
         enum connman_outbound_target_source source = CONNMAN_TARGET_NONE;
         memset(&pick, 0, sizeof(pick));
-        bool exhausted_before_onion_tier =
-            ok && !connman_pick_next_outbound_target(&cm,
-                                                     &cm.next_addnode_cursor,
-                                                     &pick, &source, NULL);
-        ok = ok && exhausted_before_onion_tier;
+        if (ok)
+            ok = !connman_pick_next_outbound_target(&cm, &cm.next_addnode_cursor,
+                                                    &pick, &source, NULL);
 
         /* Simulate the onion-seed tier's real effect: a successful
          * /directory.json fetch from a hardcoded .onion seed adds the

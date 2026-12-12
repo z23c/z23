@@ -78,16 +78,8 @@ static int cdst_fixture(const char *path, const char *severity,
     return lint_fixture_write(path, text);
 }
 
-/* Capture diagnostics separately from the gate's own status. A NULL dir
- * requests the recursion case, which must refuse before scanning. */
-static int cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
+static int cdst_capture(const char *dir, int *rc, FILE *o, FILE *e)
 {
-    FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
-    if (!o || !e) {
-        if (o) fclose(o);
-        if (e) fclose(e);
-        return die("z23-lint: tmpfile failed\n", "");
-    }
     /* gate_require_scanned writes to fd 2 directly. */
     int saved = dup(STDERR_FILENO);
     int bad = saved < 0 || fflush(stderr) || dup2(fileno(e), STDERR_FILENO) < 0;
@@ -103,6 +95,20 @@ static int cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
         if (dup2(saved, STDERR_FILENO) < 0) bad = 1;
     }
     if (saved >= 0 && close(saved)) bad = 1;
+    return bad;
+}
+
+/* Capture diagnostics separately from the gate's own status. A NULL dir
+ * requests the recursion case, which must refuse before scanning. */
+static int cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
+{
+    FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
+    if (!o || !e) {
+        if (o) fclose(o);
+        if (e) fclose(e);
+        return die("z23-lint: tmpfile failed\n", "");
+    }
+    int bad = cdst_capture(dir, rc, o, e);
     if (!bad)
         bad = fflush(o) || fflush(e) || csr_slurp(o, buf, cap);
     if (!bad) {

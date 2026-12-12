@@ -59,34 +59,9 @@ static ssize_t qf_drain(int fd, char *out, size_t cap)
 }
 #endif
 
-/* Runs git (optionally with -C root), child stderr silenced, stdout drained
- * into out. Returns the exit status, 128+sig, or -1 on failure to run. */
-int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
+#if defined(_WIN32)
+static int qf_capture_git(char **gv, char *out, size_t cap, size_t *olen)
 {
-    enum { MAXV = 20 };
-    char *gv[MAXV];
-#if defined(_WIN32)
-    if (!out || !olen || cap == 0)
-        return -1;
-    *olen = 0;
-    out[0] = '\0';
-#else
-    int pfd[2];
-#endif
-    size_t ai = 1;
-    gv[0] = (char *)"git";
-    if (root) {
-        gv[1] = (char *)"-C";
-        gv[2] = (char *)root;
-        ai = 3;
-    }
-    for (size_t i = 0; args && args[i]; i++) {
-        if (ai + 1 >= MAXV)
-            return -1;
-        gv[ai++] = args[i];
-    }
-    gv[ai] = NULL;
-#if defined(_WIN32)
     /* A nonzero git status has meaning only after both pipes reach EOF
      * and the Job is reaped. Never use a partial text prefix as a ref. */
     struct zcl_spawn_evidence e = {0};
@@ -101,7 +76,11 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
     *olen = (size_t)e.stdout_observed;
     out[*olen] = '\0';
     return rc;
+}
 #else
+static int qf_capture_git(char **gv, char *out, size_t cap, size_t *olen)
+{
+    int pfd[2];
     if (pipe(pfd) != 0)
         return -1;
     pid_t pid = fork();
@@ -132,7 +111,35 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
     if (WIFSIGNALED(st))
         return 128 + WTERMSIG(st);
     return -1;
+}
 #endif
+
+/* Runs git (optionally with -C root), child stderr silenced, stdout drained
+ * into out. Returns the exit status, 128+sig, or -1 on failure to run. */
+int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
+{
+    enum { MAXV = 20 };
+    char *gv[MAXV];
+#if defined(_WIN32)
+    if (!out || !olen || cap == 0)
+        return -1;
+    *olen = 0;
+    out[0] = '\0';
+#endif
+    size_t ai = 1;
+    gv[0] = (char *)"git";
+    if (root) {
+        gv[1] = (char *)"-C";
+        gv[2] = (char *)root;
+        ai = 3;
+    }
+    for (size_t i = 0; args && args[i]; i++) {
+        if (ai + 1 >= MAXV)
+            return -1;
+        gv[ai++] = args[i];
+    }
+    gv[ai] = NULL;
+    return qf_capture_git(gv, out, cap, olen);
 }
 
 static int qf_read_sha(char out[QF_SHA], size_t n, char sha[QF_SHA])

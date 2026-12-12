@@ -226,23 +226,27 @@ static int smb_walk(const char *dir, struct smb_set *s)
     return rc;
 }
 
-static int smb_collect(struct smb_set *s, const char *root, const char *dirs)
+static int smb_collect_index(struct smb_set *s, const char *root, const char *dirs)
 {
     char bad[8] = {0};
+    struct smb_idx c = { .s = s, .root = root, .dirs = dirs };
+    int rc = lint_git_index_foreach(smb_on_idx, &c, bad);
+    if (rc && bad[0])
+        fprintf(stderr, "z23-lint: UNPROVEN — git index extension %s\n",
+                bad);
+    return rc;
+}
+
+static int smb_collect(struct smb_set *s, const char *root, const char *dirs)
+{
     const char *p = dirs;
     int rc = 0;
     s->n = 0;
     int indexed = strcmp(root, ".") == 0 ? smb_dot_git() : 0;
     if (indexed < 0)
         return die("z23-lint: cannot verify %s\n", ".git");
-    if (indexed) {
-        struct smb_idx c = { .s = s, .root = root, .dirs = dirs };
-        rc = lint_git_index_foreach(smb_on_idx, &c, bad);
-        if (rc && bad[0])
-            fprintf(stderr, "z23-lint: UNPROVEN — git index extension %s\n",
-                    bad);
-        return rc;
-    }
+    if (indexed)
+        return smb_collect_index(s, root, dirs);
     while (rc == 0 && *p) {
         char dir[RS_PATH], path[4096];
         size_t k;
@@ -483,28 +487,30 @@ static int smb_st_write(const char *path, const char *text)
     return csr_write(path, text);
 }
 
+static int smb_st_units(const char *tmp, const char *a, const char *drop)
+{
+    char unit[4096], dconf[4096];
+    if (ovf(snprintf(unit, sizeof unit, "%s/deploy/a.service", tmp),
+            sizeof unit)
+        || smb_st_write(unit, a))
+        return 2;
+    if (drop && (ovf(snprintf(dconf, sizeof dconf,
+                              "%s/deploy/a.service.d/10-cap.conf", tmp),
+                     sizeof dconf) || smb_st_write(dconf, drop)))
+        return 2;
+    return 0;
+}
+
 static int smb_st_one(const char *name, int want_fail, const char *a,
                       const char *drop)
 {
     char tmp[4096];
-    char unit[4096], dconf[4096];
     int rc, got;
     if (lint_mkdtemp(tmp, sizeof tmp, "smb"))
         return 2;
-    if (ovf(snprintf(unit, sizeof unit, "%s/deploy/a.service", tmp),
-            sizeof unit)
-        || smb_st_write(unit, a)) {
+    if (smb_st_units(tmp, a, drop)) {
         rap_rm_rf(tmp);
         return 2;
-    }
-    if (drop) {
-        if (ovf(snprintf(dconf, sizeof dconf,
-                         "%s/deploy/a.service.d/10-cap.conf", tmp),
-                sizeof dconf)
-            || smb_st_write(dconf, drop)) {
-            rap_rm_rf(tmp);
-            return 2;
-        }
     }
     if (lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_ROOT", tmp, 1)
         || lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_DIRS", "deploy", 1)

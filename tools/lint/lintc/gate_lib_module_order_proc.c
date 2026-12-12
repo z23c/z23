@@ -42,10 +42,21 @@ static int lmo_refuse(const char *why)
     return LMO_CAP_FAIL;
 }
 
+static bool lmo_nm_tool(const char *path)
+{
+    if (!path || !platform_path_drive_absolute(path) ||
+        !lint_path_spelling_ok(path) || strpbrk(path + 2, ":\"\r\n"))
+        return false;
+    wchar_t configured[32768], supplied[32768];
+    DWORD n = GetEnvironmentVariableW(L"NM", configured, 32768);
+    return n && n < 32768 &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
+                               supplied, 32768) && !wcscmp(configured, supplied);
+}
+
 static bool lmo_nm_args(char *const argv[])
 {
-    if (!argv || !argv[0] || !platform_path_drive_absolute(argv[0]) ||
-        !lint_path_spelling_ok(argv[0]) || strpbrk(argv[0] + 2, ":\"\r\n") ||
+    if (!argv || !lmo_nm_tool(argv[0]) ||
         !argv[1] || strcmp(argv[1], "-A") || !argv[2] || strcmp(argv[2], "-g") ||
         !argv[3] || strcmp(argv[3], "--") || !argv[4])
         return false;
@@ -53,11 +64,15 @@ static bool lmo_nm_args(char *const argv[])
     for (size_t i = 4; argv[i]; ++i)
         if (!argv[i][0] || argv[i][0] == '@' || strpbrk(argv[i], "\"\r\n"))
             return false;
-    wchar_t configured[32768], supplied[32768];
-    DWORD n = GetEnvironmentVariableW(L"NM", configured, 32768);
-    return n && n < 32768 &&
-           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, argv[0], -1,
-                               supplied, 32768) && !wcscmp(configured, supplied);
+    return true;
+}
+
+static bool lmo_nm_incomplete(const struct platform_process_capture_result *r,
+                              const struct platform_process_evidence *e)
+{
+    return r->timed_out || r->output_truncated || !r->job.valid ||
+           !e->stdout_complete || !e->stderr_complete ||
+           e->stdout_observed > LMO_NM_BYTES || r->exit_code > INT_MAX;
 }
 
 /* Deliver mutable lines only after both pipes and the owned job have
@@ -67,9 +82,7 @@ static int lmo_nm_deliver(char *out, const struct platform_process_capture_resul
                           const struct platform_process_evidence *e,
                           int (*cb)(void *, char *), void *ctx)
 {
-    if (r->timed_out || r->output_truncated || !r->job.valid ||
-        !e->stdout_complete || !e->stderr_complete ||
-        e->stdout_observed > LMO_NM_BYTES || r->exit_code > INT_MAX)
+    if (lmo_nm_incomplete(r, e))
         return lmo_refuse("capture incomplete or abnormal");
     if (!r->exit_code && e->stderr_observed)
         return lmo_refuse("emitted diagnostics; verify the object format and LTO plugin");

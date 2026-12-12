@@ -250,6 +250,19 @@ static const char *rtx_reply_str(const struct rtx_call *c, const char *key)
 }
 
 #if defined(_WIN32)
+static bool rtx_windows_refused(struct rtx_call *c, const char *code, bool receipt)
+{
+    if (!receipt)
+        return c->reply.status == ZCL_COMMAND_STATUS_FAILED &&
+               c->reply.exit_code == ZCL_COMMAND_EXIT_FAILED &&
+               !strcmp(c->reply.error.code, code);
+    return rtx_ok(c) && c->reply.exit_code == 0 &&
+        !strcmp(rtx_reply_str(c, "state"), "refused") &&
+        !strcmp(rtx_reply_str(c, "receiver"), "box-a") &&
+        !strcmp(rtx_reply_str(c, "ref"), "job-win") &&
+        !strcmp(rtx_reply_str(c, "code"), code);
+}
+
 /* Exercise the operator's workspace spelling at the real leaf. With no
  * sender binding, admission stops before grants, state or checkout access.
  * A refused preflight is a successful call with a typed receipt. */
@@ -269,16 +282,7 @@ static bool rtx_windows_workspace(const char *workspace, const char *action,
         zcl_native_handle_dev_agent_receive(&c.request, &c.reply);
     ok = ok && !c.reply.error.mutated &&
         !strcmp(rtx_reply_str(&c, "leaf"), "dev.agent.receive");
-    if (receipt)
-        ok = ok && rtx_ok(&c) && c.reply.exit_code == 0 &&
-            !strcmp(rtx_reply_str(&c, "state"), "refused") &&
-            !strcmp(rtx_reply_str(&c, "receiver"), "box-a") &&
-            !strcmp(rtx_reply_str(&c, "ref"), "job-win") &&
-            !strcmp(rtx_reply_str(&c, "code"), code);
-    else
-        ok = ok && c.reply.status == ZCL_COMMAND_STATUS_FAILED &&
-            c.reply.exit_code == ZCL_COMMAND_EXIT_FAILED &&
-            !strcmp(c.reply.error.code, code);
+    ok = ok && rtx_windows_refused(&c, code, receipt);
     if (!ok)
         fprintf(stderr, "receive %s: expected %s, got error '%s' receipt '%s'\n",
                 action, code, c.reply.error.code, rtx_reply_str(&c, "code"));

@@ -189,6 +189,33 @@ static bool ws_cleanup(struct ws_ctx *c)
     return platform_private_directory_remove_empty(c->root_utf8) && ok;
 }
 
+static const char *ws_check_store(struct ws_ctx *c)
+{
+    const char *error = NULL;
+    if (!ws_exclusive_busy_ok(c))
+        error = "exclusive busy ownership failed";
+    else if (platform_watcher_store_publish(&c->owner, "watch.record", ws_first,
+            sizeof(ws_first) - 1, NULL, &c->starting) != PLATFORM_WATCHER_STORE_OK)
+        error = "initial publication failed";
+    else if (!ws_stable_busy_read_ok(c))
+        error = "stable busy read failed";
+    else if (!ws_atomic_update_ok(c))
+        error = "atomic update/stale identity refusal failed";
+    else if (!ws_spoof_fixture_create(c))
+        error = "spoof fixture failed";
+    else if (!ws_spoof_refused(c))
+        error = "inherited/spoof ACL accepted";
+    else if (!ws_reparse_refused(c))
+        error = "record reparse refusal or link cleanup failed";
+    else if (!ws_residue_fixture_create(c))
+        error = "crash residue fixture failed";
+    else if (!ws_residue_isolated_and_retired(c))
+        error = "residue isolation/exact retirement failed";
+    else if (!ws_idle_after_release(c))
+        error = "idle classification failed";
+    return error;
+}
+
 int main(void)
 {
     struct ws_ctx c = {.spoof_handle = INVALID_HANDLE_VALUE};
@@ -205,28 +232,7 @@ int main(void)
 
     platform_watcher_store_init(&c.owner);
     platform_watcher_store_init(&c.observer);
-    const char *error = NULL;
-    if (!ws_exclusive_busy_ok(&c))
-        error = "exclusive busy ownership failed";
-    else if (platform_watcher_store_publish(&c.owner, "watch.record", ws_first,
-            sizeof(ws_first) - 1, NULL, &c.starting) != PLATFORM_WATCHER_STORE_OK)
-        error = "initial publication failed";
-    else if (!ws_stable_busy_read_ok(&c))
-        error = "stable busy read failed";
-    else if (!ws_atomic_update_ok(&c))
-        error = "atomic update/stale identity refusal failed";
-    else if (!ws_spoof_fixture_create(&c))
-        error = "spoof fixture failed";
-    else if (!ws_spoof_refused(&c))
-        error = "inherited/spoof ACL accepted";
-    else if (!ws_reparse_refused(&c))
-        error = "record reparse refusal or link cleanup failed";
-    else if (!ws_residue_fixture_create(&c))
-        error = "crash residue fixture failed";
-    else if (!ws_residue_isolated_and_retired(&c))
-        error = "residue isolation/exact retirement failed";
-    else if (!ws_idle_after_release(&c))
-        error = "idle classification failed";
+    const char *error = ws_check_store(&c);
     bool cleaned = ws_cleanup(&c);
     if (error) return fail(error);
     if (!cleaned) return fail("fixture cleanup failed");

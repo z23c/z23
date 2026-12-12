@@ -639,16 +639,19 @@ static void tr_blank(char *b, size_t n)
     }
 }
 
+static int tr_directive_start(const char *b, size_t s, size_t n)
+{
+    while (s < n && (b[s] == ' ' || b[s] == '\t'))
+        s++;
+    return s < n && b[s] == '#';
+}
+
 /* Blank preprocessor directive lines (with backslash continuations). */
 static void tr_blank_directives(char *b, size_t n)
 {
     size_t i = 0;
     while (i < n) {
-        size_t s = i;
-        int esc = 0, dir;
-        while (s < n && (b[s] == ' ' || b[s] == '\t'))
-            s++;
-        dir = s < n && b[s] == '#';
+        int esc = 0, dir = tr_directive_start(b, i, n);
         while (i < n && !(b[i] == '\n' && !esc)) {
             /* Binary readers keep both bytes of a CRLF continuation. */
             esc = dir && (b[i] == '\\' ||

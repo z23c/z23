@@ -168,6 +168,13 @@ static void cphs_walk_diag(const char *path, int errnum)
 
 static int cphs_walk(const char *root, int *private_count);
 
+static bool cphs_source_entry(enum lint_path_kind kind, const char *nm)
+{
+    size_t nl = strlen(nm);
+    return kind == LINT_PATH_REGULAR && nl >= 2 && nm[nl - 2] == '.' &&
+           (nm[nl - 1] == 'c' || nm[nl - 1] == 'h');
+}
+
 static int cphs_walk_entry(const char *root, const char *nm, int *private_count)
 {
     size_t rl = strlen(root);
@@ -196,9 +203,7 @@ static int cphs_walk_entry(const char *root, const char *nm, int *private_count)
     }
     if (kind == LINT_PATH_DIRECTORY)
         return cphs_walk(path, NULL);
-    size_t nl = strlen(nm);
-    if (kind == LINT_PATH_REGULAR && nl >= 2 && nm[nl - 2] == '.'
-        && (nm[nl - 1] == 'c' || nm[nl - 1] == 'h'))
+    if (cphs_source_entry(kind, nm))
         return cphs_file_add(path);
     return 0;
 }

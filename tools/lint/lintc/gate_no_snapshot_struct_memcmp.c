@@ -522,10 +522,10 @@ static const char k_hsw2_clean_text[] =
     "    return platform_positioned_file_snapshot_equal(&before, &after);\n"
     "}\n";
 
-static int hsw2_st_fixture(const char *work, const struct hsw2_re *re)
+static int hsw2_plant_fixture(const char *work, char *dir, size_t cap)
 {
-    char dir[HSW2_PATH], vp[HSW2_PATH], cp[HSW2_PATH];
-    if (ovf(snprintf(dir, sizeof dir, "%s/fixture", work), sizeof dir))
+    char vp[HSW2_PATH], cp[HSW2_PATH];
+    if (ovf(snprintf(dir, cap, "%s/fixture", work), cap))
         return 2;
     if (csr_mkdirs(dir))
         return 2;
@@ -535,6 +535,13 @@ static int hsw2_st_fixture(const char *work, const struct hsw2_re *re)
     int rc = csr_write(vp, k_hsw2_violating_text);
     if (rc == 0)
         rc = csr_write(cp, k_hsw2_clean_text);
+    return rc;
+}
+
+static int hsw2_st_fixture(const char *work, const struct hsw2_re *re)
+{
+    char dir[HSW2_PATH];
+    int rc = hsw2_plant_fixture(work, dir, sizeof dir);
     if (rc)
         return rc;
     int nfiles = 0, ndecl = 0;

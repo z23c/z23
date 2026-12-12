@@ -182,23 +182,31 @@ static int sr_selftest_pool_markers(void)
     return bad;
 }
 
+static int sr_selftest_names(struct sr_set *al)
+{
+    char stray[8][SR_NAME];
+    int ns = 0, sc = 0, bad = sr_seed(al) != 0;
+    const char *okn[] = { ".git", "build", "vendor", "test-tmp", ".aider" };
+    bad |= sr_feed(al, okn, 5, stray, 8, &ns, &sc) || ns != 0 || sc != 5;
+    const char *badn[] = { ".git", "junk.db" };
+    ns = sc = 0;
+    bad |= sr_feed(al, badn, 2, stray, 8, &ns, &sc) || ns != 1
+        || strcmp(stray[0], "junk.db") || sr_report(stray, ns) != 1;
+    const char *aid[] = { ".aider.tags.cache.v3" };
+    ns = sc = 0;
+    bad |= sr_feed(al, aid, 1, stray, 8, &ns, &sc) || ns != 0;
+    const char *core[] = { "core.1234", "vgcore.9" };
+    ns = sc = 0;
+    bad |= sr_feed(al, core, 2, stray, 8, &ns, &sc) || ns != 0;
+    return bad;
+}
+
 int check_no_stray_root_files_selftest(void)
 {
     struct sr_set al = {0};
     char stray[8][SR_NAME];
-    int ns = 0, sc = 0, bad = sr_seed(&al) != 0;
-    const char *okn[] = { ".git", "build", "vendor", "test-tmp", ".aider" };
-    bad |= sr_feed(&al, okn, 5, stray, 8, &ns, &sc) || ns != 0 || sc != 5;
-    const char *badn[] = { ".git", "junk.db" };
-    ns = sc = 0;
-    bad |= sr_feed(&al, badn, 2, stray, 8, &ns, &sc) || ns != 1
-        || strcmp(stray[0], "junk.db") || sr_report(stray, ns) != 1;
-    const char *aid[] = { ".aider.tags.cache.v3" };
-    ns = sc = 0;
-    bad |= sr_feed(&al, aid, 1, stray, 8, &ns, &sc) || ns != 0;
-    const char *core[] = { "core.1234", "vgcore.9" };
-    ns = sc = 0;
-    bad |= sr_feed(&al, core, 2, stray, 8, &ns, &sc) || ns != 0;
+    int ns, sc;
+    int bad = sr_selftest_names(&al);
     bad |= sr_selftest_pool_markers();
     const char *key = "ZCL_ROOT_STRAY_EXTRA_FOR_TEST", *old = getenv(key);
     int present = old != NULL;

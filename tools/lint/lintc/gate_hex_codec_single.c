@@ -556,11 +556,10 @@ static int hcs_finish_buf(const char *path, const char *fbuf, size_t got,
     return rc;
 }
 
-static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found)
+#if defined(_WIN32)
+static int hcs_scan_regular(const char *path, const struct hcs_regs *re, int *found)
 {
     static char fbuf[HCS_BULK];
-    *found = 0;
-#if defined(_WIN32)
     FILE *f = lintc_read_regular(path);
     if (!f)
         return die("z23-lint: UNPROVEN — cannot read %s\n", path);
@@ -576,7 +575,16 @@ static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found
         return die("z23-lint: read failed: %s\n", path);
     }
     return hcs_scan_stdio(f, path, re, found);
+}
+#endif
+
+static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found)
+{
+    *found = 0;
+#if defined(_WIN32)
+    return hcs_scan_regular(path, re, found);
 #else
+    static char fbuf[HCS_BULK];
     struct stat st;
     int fd = open(path, O_RDONLY);
     if (fd < 0) {

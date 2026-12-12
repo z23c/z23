@@ -238,32 +238,17 @@ static int cbf_st_plant_fx(const char *defp, const char *fx, const char *sym,
     return 0;
 }
 
-int check_no_new_coin_backfill_caller_selftest(void)
+static int cbf_st_cases(const char *root, FILE *cap)
 {
-    char oldr[4096], oldp[64];
-    int had_root = 0, had_prod = 0, bad = 0, rc = 0;
-    if (cbf_st_save_env(oldr, sizeof oldr, &had_root, oldp, sizeof oldp, &had_prod))
-        return die("z23-lint: cannot save coin backfill settings\n", "");
-    char tmpl[4096];
-    char *root = tmpl;
-    if (lint_mkdtemp(tmpl, sizeof tmpl, "cbf"))
-        return 2;
-    FILE *cap = lintc_tmpfile();
-    if (!cap) {
-        (void)rap_rm_rf(root);
-        return die("z23-lint: tmpfile failed\n", "");
-    }
+    int rc = 0;
     char sym[64], defp[4096], allp[4096], probep[4096], fx[4096], body[256], ob[8192];
     cbf_sym(sym, sizeof sym);
     if (cbf_st_plant_clean(root, sym, defp, sizeof defp, allp, sizeof allp,
                            probep, sizeof probep, fx, sizeof fx, body,
-                           sizeof body)) {
-        bad = 1;
-        goto cleanup;
-    }
+                           sizeof body))
+        return 1;
 
-    if (!bad)
-        bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 0,
+    int bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 0,
                             "check_no_new_coin_backfill_caller: clean — one allowed production caller",
                             NULL);
 
@@ -295,8 +280,25 @@ int check_no_new_coin_backfill_caller_selftest(void)
     if (!bad)
         bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 1,
                             "NEW production caller(s)", "engine/_xfixture.c:1");
+    return bad;
+}
 
-cleanup:
+int check_no_new_coin_backfill_caller_selftest(void)
+{
+    char oldr[4096], oldp[64];
+    int had_root = 0, had_prod = 0;
+    if (cbf_st_save_env(oldr, sizeof oldr, &had_root, oldp, sizeof oldp, &had_prod))
+        return die("z23-lint: cannot save coin backfill settings\n", "");
+    char tmpl[4096];
+    char *root = tmpl;
+    if (lint_mkdtemp(tmpl, sizeof tmpl, "cbf"))
+        return 2;
+    FILE *cap = lintc_tmpfile();
+    if (!cap) {
+        (void)rap_rm_rf(root);
+        return die("z23-lint: tmpfile failed\n", "");
+    }
+    int bad = cbf_st_cases(root, cap);
     fclose(cap);
     int restore = cbf_st_restore_env(had_root, oldr, had_prod, oldp);
     (void)rap_rm_rf(root);

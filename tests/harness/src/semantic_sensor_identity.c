@@ -392,6 +392,24 @@ static bool ssi_database(const char *dir, const char *db)
     return rc == 0 && !timed_out;
 }
 
+static size_t ssi_db_records(struct ssi_probes *p, bool echoes, char *pattern,
+                             char *line, size_t used, size_t end, bool eof)
+{
+    size_t start = 0;
+    for (size_t i = used; i <= end; i++) {
+        if (i == end ? (!eof || start == end) : line[i] != '\n')
+            continue;
+        size_t stop = i;
+        if (i < end && stop > start && line[stop - 1] == '\r')
+            stop--;
+        line[stop] = '\0';
+        if ((strncmp(line + start, "echo SSI_", 9) == 0) == echoes)
+            ssi_db_line(p, line + start, pattern, PATH_MAX);
+        start = i + 1;
+    }
+    return start;
+}
+
 /* A make database can contain very long recipe lines. Keep only the
  * unfinished record across reads, and never grade a partial scan. */
 static bool ssi_db_pass(FILE *fp, struct ssi_probes *p, bool echoes)
@@ -414,18 +432,8 @@ static bool ssi_db_pass(FILE *fp, struct ssi_probes *p, bool echoes)
         size_t n = fread(line + used, 1, cap - used - 1, fp);
         if (ferror(fp) || (!n && !feof(fp)) || memchr(line + used, 0, n))
             break;
-        size_t start = 0, end = used + n;
-        for (size_t i = used; i <= end; i++) {
-            if (i == end ? (!feof(fp) || start == end) : line[i] != '\n')
-                continue;
-            size_t stop = i;
-            if (i < end && stop > start && line[stop - 1] == '\r')
-                stop--;
-            line[stop] = '\0';
-            if ((strncmp(line + start, "echo SSI_", 9) == 0) == echoes)
-                ssi_db_line(p, line + start, pattern, sizeof(pattern));
-            start = i + 1;
-        }
+        size_t end = used + n;
+        size_t start = ssi_db_records(p, echoes, pattern, line, used, end, feof(fp));
         if (feof(fp)) {
             ok = true;
             break;

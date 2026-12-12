@@ -459,26 +459,50 @@ static int fv_print_capped(const char *text)
 }
 
 #if defined(_WIN32)
-/* The operator supplies the absolute path to GNU diff. Run the pinned
- * image in the private directory, with no shell or PATH resolution. */
-static int fv_diff_run(const char *dir, const char *pa, const char *pb)
+/* The operator supplies the absolute path to GNU diff. */
+static bool fv_diff_pin(char image[FV_PATH], struct platform_directory_path_pin *pin)
 {
     wchar_t wide[FV_PATH];
-    char image[FV_PATH];
     DWORD n = GetEnvironmentVariableW(L"DIFF", wide, FV_PATH);
-    struct platform_directory_path_pin pin = {0};
-    if (!n || n >= FV_PATH || !platform_windows_copy_utf8(wide, image, sizeof image)
+    if (!n || n >= FV_PATH || !platform_windows_copy_utf8(wide, image, FV_PATH)
         || !platform_path_drive_absolute(image) || !lint_path_spelling_ok(image)
         || strpbrk(image + 2, ":\"\r\n")
-        || !platform_directory_path_pin_observe_file(image, &pin))
-        return die("z23-lint: set DIFF to an absolute trusted GNU diff executable\n", "");
-    FILE *lock = lintc_read_regular(image);
-    FILE *a = lintc_read_regular(pa), *b = lintc_read_regular(pb);
+        || !platform_directory_path_pin_observe_file(image, pin))
+        return false;
+    return true;
+}
+
+/* The lists already differ. GNU diff must report status 1. */
+static bool fv_diff_complete(const struct platform_process_capture_result *r,
+                             const struct platform_process_evidence *e,
+                             const char *buf, size_t cap)
+{
+    return r->exit_code == 1 && r->job.valid && !r->timed_out && !r->output_truncated
+        && e->stdout_complete && e->stderr_complete && !e->stderr_observed
+        && e->stdout_observed && e->stdout_observed < cap
+        && buf[e->stdout_observed - 1] == '\n' && !memchr(buf, '\0', (size_t)e->stdout_observed);
+}
+
+static bool fv_diff_executable(const char *image, FILE *lock, FILE *a, FILE *b)
+{
     struct platform_positioned_file exe;
     platform_positioned_file_init(&exe);
     bool ok = lock && a && b && platform_positioned_file_open(&exe, image)
               && platform_positioned_file_is_executable(&exe);
     platform_positioned_file_close(&exe);
+    return ok;
+}
+
+/* Run the pinned image in the private directory, with no shell or PATH resolution. */
+static int fv_diff_run(const char *dir, const char *pa, const char *pb)
+{
+    char image[FV_PATH];
+    struct platform_directory_path_pin pin = {0};
+    if (!fv_diff_pin(image, &pin))
+        return die("z23-lint: set DIFF to an absolute trusted GNU diff executable\n", "");
+    FILE *lock = lintc_read_regular(image);
+    FILE *a = lintc_read_regular(pa), *b = lintc_read_regular(pb);
+    bool ok = fv_diff_executable(image, lock, a, b);
     const char *const args[] = { image, "--", "def-ids", "doc-ids", NULL };
     const char *const env[] = { "LANG=C", "LC_ALL=C", "MSYS=noglob", NULL };
     struct platform_process_options opt = {
@@ -495,12 +519,8 @@ static int fv_diff_run(const char *dir, const char *pa, const char *pb)
     if (b && fclose(b)) ok = false;
     if (lock && fclose(lock)) ok = false;
     platform_directory_path_pin_close(&pin);
-    /* The lists already differ. GNU diff must report status 1. */
     int rc;
-    if (!ok || r.exit_code != 1 || !r.job.valid || r.timed_out || r.output_truncated
-        || !e.stdout_complete || !e.stderr_complete || e.stderr_observed
-        || !e.stdout_observed || e.stdout_observed >= cap
-        || buf[e.stdout_observed - 1] != '\n' || memchr(buf, '\0', (size_t)e.stdout_observed)) {
+    if (!ok || !fv_diff_complete(&r, &e, buf, cap)) {
         rc = die("z23-lint: fleet-vitals GNU diff report failed or incomplete\n", "");
     } else {
         buf[e.stdout_observed] = '\0';
