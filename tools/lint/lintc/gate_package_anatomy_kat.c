@@ -5,6 +5,8 @@
  * Shared declarations live in gate_package_anatomy_priv.h.
  */
 #include "gate_package_anatomy_priv.h"
+#include <spawn.h>
+#include <sys/wait.h>
 
 /* ---------- declared package KATs (posix_spawn only) ---------- */
 

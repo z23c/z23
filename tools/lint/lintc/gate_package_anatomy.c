@@ -25,10 +25,14 @@
  *
  * Exit: 0 clean, 1 violations, 2 hollow scan set / fatal. Fail closed: an
  * unreadable file or directory or a failed subprocess is an error, never a
- * skip or a pass. No heap: fixed static arrays; overflow prints
+ * skip or a pass. Fixed result arrays; Windows owns a temporary name
+ * list per directory. Overflow prints
  * "<gate>: <what> exceeds <N>" and returns 2.
  */
 #include "gate_package_anatomy_priv.h"
+#include "lintc_path.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 const char k_pka_gate[] = "check_package_anatomy";
 static const char k_pka_default_root[] = "contexts/commons/packages";
@@ -92,107 +96,121 @@ static void pka_lower(const char *in, char *out, size_t cap)
 
 /* ---------- recursive file listing (find "$dir" -type f | sort) ---------- */
 
-static int pka_walk(const char *dir, int depth, struct pka_fl *fl)
+struct pka_list {
+    char (*paths)[PKA_PATH];
+    int count, max, directories;
+};
+
+static int pka_collect(const char *dir, int depth, struct pka_list *list);
+
+static int pka_entry(const char *dir, const char *name, int depth,
+                     struct pka_list *list)
 {
-    if (depth > 64) {
-        fprintf(stderr, "%s: directory depth under %s exceeds 64\n",
-                k_pka_gate, dir);
+    if (!strcmp(name, ".") || !strcmp(name, ".."))
+        return 0;
+    char path[PKA_PATH];
+    enum lint_path_kind kind;
+    if (ovf(snprintf(path, sizeof path, "%s/%s", dir, name), sizeof path))
+        return 2;
+    if (lint_path_classify(path, &kind))
+        return die("check_package_anatomy: cannot stat %s\n", path);
+#if defined(_WIN32)
+    if (kind == LINT_PATH_LINK)
+        return die("check_package_anatomy: reparse point in scan: %s\n", path);
+#endif
+    if (!list->directories && kind == LINT_PATH_DIRECTORY)
+        return pka_collect(path, depth + 1, list);
+    if (kind != (list->directories ? LINT_PATH_DIRECTORY : LINT_PATH_REGULAR))
+        return 0;
+    if (list->count >= list->max) {
+        fprintf(stderr, "%s: %s count exceeds %d\n", k_pka_gate,
+                list->directories ? "package" : "file", list->max);
         return 2;
     }
-    DIR *dd = opendir(dir);
-    if (!dd) {
-        fprintf(stderr, "%s: cannot read directory %s\n", k_pka_gate, dir);
-        return 2;
-    }
-    struct dirent *e;
-    while ((e = readdir(dd))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-            continue;
-        char path[PKA_PATH];
-        struct stat st;
-        if (ovf(snprintf(path, sizeof path, "%s/%s", dir, e->d_name),
-                sizeof path)) {
-            closedir(dd);
-            fprintf(stderr, "%s: path under %s exceeds %d\n", k_pka_gate, dir,
-                    PKA_PATH);
-            return 2;
-        }
-        if (lstat(path, &st) != 0) {
-            closedir(dd);
-            fprintf(stderr, "%s: cannot stat %s\n", k_pka_gate, path);
-            return 2;
-        }
-        int r = 0;
-        if (S_ISDIR(st.st_mode))
-            r = pka_walk(path, depth + 1, fl);
-        else if (S_ISREG(st.st_mode)) {
-            if (fl->n >= PKA_FILES) {
-                closedir(dd);
-                fprintf(stderr, "%s: file count under %s exceeds %d\n",
-                        k_pka_gate, dir, PKA_FILES);
-                return 2;
-            }
-            memcpy(fl->p[fl->n], path, strlen(path) + 1);
-            fl->n++;
-        }
-        if (r) {
-            closedir(dd);
-            return r;
-        }
-    }
-    closedir(dd);
+    memcpy(list->paths[list->count++], path, strlen(path) + 1);
     return 0;
 }
 
-/* Top-level package directories, sorted. Returns count, or -1 fatal. An
- * unreadable root yields 0 so the scan floor fires (as the shell find did). */
+/* Collect either the root's direct package directories or a package's
+ * regular files recursively. Both callers sort by byte order afterward. */
+static int pka_collect(const char *dir, int depth, struct pka_list *list)
+{
+    if (depth > 64)
+        return die("check_package_anatomy: directory depth under %s exceeds 64\n", dir);
+    int rc = 0;
+#if defined(_WIN32)
+    struct dirent **names;
+    int n = lint_scan_names(dir, &names);
+    if (n < 0)
+        return die("check_package_anatomy: cannot read directory %s\n", dir);
+    for (int i = 0; i < n; i++) {
+        if (!rc)
+            rc = pka_entry(dir, names[i]->d_name, depth, list);
+        free(names[i]);
+    }
+    free(names);
+#else
+    DIR *dd = opendir(dir);
+    if (!dd) {
+        if (list->directories)
+            return 0; /* The original find scan floor rejects an unreadable root. */
+        return die("check_package_anatomy: cannot read directory %s\n", dir);
+    }
+    while (!rc) {
+        errno = 0;
+        struct dirent *e = readdir(dd);
+        if (!e) {
+            if (errno)
+                rc = die("check_package_anatomy: cannot read directory %s\n", dir);
+            break;
+        }
+        rc = pka_entry(dir, e->d_name, depth, list);
+    }
+    if (closedir(dd) != 0 && !rc)
+        rc = die("check_package_anatomy: cannot close directory %s\n", dir);
+#endif
+    return rc;
+}
+
 static int pka_scan_root(const char *root, char dirs[][PKA_PATH], int max)
 {
-    DIR *dd = opendir(root);
-    if (!dd)
+    struct pka_list list = { dirs, 0, max, 1 };
+    if (pka_collect(root, 0, &list))
+        return -1;
+    qsort(dirs, (size_t)list.count, PKA_PATH, pka_cmp);
+    return list.count;
+}
+
+static int pka_expected(const char *path, enum lint_path_kind expected)
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return !lint_path_classify(path, &kind) && kind == expected;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0)
         return 0;
-    int n = 0;
-    struct dirent *e;
-    while ((e = readdir(dd))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-            continue;
-        char p[PKA_PATH];
-        struct stat st;
-        if (ovf(snprintf(p, sizeof p, "%s/%s", root, e->d_name), sizeof p)) {
-            closedir(dd);
-            return -1;
-        }
-        if (lstat(p, &st) != 0) {
-            closedir(dd);
-            return -1;
-        }
-        if (!S_ISDIR(st.st_mode))
-            continue;
-        if (n >= max) {
-            fprintf(stderr, "%s: package count exceeds %d\n", k_pka_gate, max);
-            closedir(dd);
-            return -1;
-        }
-        memcpy(dirs[n], p, strlen(p) + 1);
-        n++;
-    }
-    closedir(dd);
-    qsort(dirs, (size_t)n, PKA_PATH, pka_cmp);
-    return n;
+    return expected == LINT_PATH_DIRECTORY ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+#endif
 }
 
 static int pka_slurp(const char *path, char *buf, size_t cap, size_t *len)
 {
+#if defined(_WIN32)
+    FILE *f = lintc_read_regular(path);
+#else
     FILE *f = fopen(path, "rb");
+#endif
     if (!f) {
         fprintf(stderr, "%s: cannot read %s\n", k_pka_gate, path);
         return 2;
     }
     size_t n = fread(buf, 1, cap - 1, f);
-    int bad = ferror(f) || !feof(f);
-    int more = !bad && fgetc(f) != EOF;
-    fclose(f);
-    if (bad || more) {
+    int too_long = !feof(f);
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed)
+        return die("check_package_anatomy: cannot read %s\n", path);
+    if (too_long) {
         fprintf(stderr, "%s: %s exceeds %zu bytes\n", k_pka_gate, path,
                 cap - 1);
         return 2;
@@ -350,23 +368,26 @@ static int pka_declared(const char *rel)
 
 /* ---------- per-package rules ---------- */
 
-static int pka_r1(const char *dir, const char *pkg, struct pka_ctx *cf)
+static int pka_r1(const char *dir, const char *pkg, struct pka_ctx *cf,
+                  int *has_manifest)
 {
     static const char *const k_reqf[] = { "zcode-package.json", "LICENSE",
                                           "README.md" };
     static const char *const k_reqd[] = { "include", "src", "tests" };
     char p[PKA_PATH];
-    struct stat st;
     for (size_t i = 0; i < 3; i++) {
         if (ovf(snprintf(p, sizeof p, "%s/%s", dir, k_reqf[i]), sizeof p))
             return 2;
-        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
+        int regular = pka_expected(p, LINT_PATH_REGULAR);
+        if (i == 0)
+            *has_manifest = regular;
+        if (!regular)
             PKA_FAIL("%s: missing %s", pkg, k_reqf[i]);
     }
     for (size_t i = 0; i < 3; i++) {
         if (ovf(snprintf(p, sizeof p, "%s/%s", dir, k_reqd[i]), sizeof p))
             return 2;
-        if (stat(p, &st) != 0 || !S_ISDIR(st.st_mode))
+        if (!pka_expected(p, LINT_PATH_DIRECTORY))
             PKA_FAIL("%s: missing %s/ directory", pkg, k_reqd[i]);
     }
     return 0;
@@ -437,12 +458,11 @@ static int pka_r3_missing(const char *dir, const char *pkg,
                           struct pka_ctx *cf)
 {
     char p[PKA_PATH];
-    struct stat st;
     for (int i = 0; i < g_pka_decl.n; i++) {
         if (ovf(snprintf(p, sizeof p, "%s/%s", dir, g_pka_decl.v[i]),
                 sizeof p))
             return 2;
-        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
+        if (!pka_expected(p, LINT_PATH_REGULAR))
             PKA_FAIL("%s: manifest files[] lists %s but it does not exist",
                      pkg, g_pka_decl.v[i]);
     }
@@ -470,12 +490,11 @@ static int pka_r3(const char *dir, const char *pkg, const char *man,
 static int pka_r7(const char *dir, const char *pkg, struct pka_ctx *cf)
 {
     char prim[600], p[PKA_PATH], srcpfx[PKA_PATH];
-    struct stat st;
     if (ovf(snprintf(prim, sizeof prim, "src/%s.c", pkg), sizeof prim))
         return 2;
     if (ovf(snprintf(p, sizeof p, "%s/%s", dir, prim), sizeof p))
         return 2;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
+    if (!pka_expected(p, LINT_PATH_REGULAR))
         PKA_FAIL("%s: missing primary translation unit src/%s.c", pkg, pkg);
     if (ovf(snprintf(srcpfx, sizeof srcpfx, "%s/src/", dir), sizeof srcpfx))
         return 2;
@@ -537,20 +556,18 @@ static int pka_check_pkg(const char *dir, struct pka_ctx *cf)
     static char man[PKA_MANIFEST];
     const char *pkg = strrchr(dir, '/');
     pkg = pkg ? pkg + 1 : dir;
-    int r = pka_r1(dir, pkg, cf);
-    if (r)
+    int has_manifest = 0;
+    int r = pka_r1(dir, pkg, cf, &has_manifest);
+    if (r || !has_manifest)
         return r;
     char mpath[PKA_PATH];
-    struct stat st;
     if (ovf(snprintf(mpath, sizeof mpath, "%s/zcode-package.json", dir),
             sizeof mpath))
         return 2;
-    if (stat(mpath, &st) != 0 || !S_ISREG(st.st_mode))
-        return 0;
-    g_pka_fl.n = 0;
-    r = pka_walk(dir, 0, &g_pka_fl);
-    if (r)
+    struct pka_list list = { g_pka_fl.p, 0, PKA_FILES, 0 };
+    if (pka_collect(dir, 0, &list))
         return 2;
+    g_pka_fl.n = list.count;
     qsort(g_pka_fl.p, (size_t)g_pka_fl.n, PKA_PATH, pka_cmp);
     size_t mlen = 0;
     r = pka_slurp(mpath, man, sizeof man, &mlen);
