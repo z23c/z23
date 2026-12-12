@@ -13,6 +13,7 @@
  * pin the merge, the self-verifying row format, the named refusals, and
  * the classification parity with the receiver-side lookup. */
 
+#include "test/windows_compat.h"
 #include "test/test_core.h"
 
 #include "dev_proof_observation.h"
@@ -782,6 +783,215 @@ static int test_dpoi_lookup_bitflip(void)
     return failures;
 }
 
+/* Fill the index with more conflicts than the former 1024 slots. Both
+ * verdicts have the same timestamp, so root ordering alone breaks ties. */
+#define DPOI_PAIRS (ZCL_DEV_OBSERVATION_INDEX_MAX_ROWS / 2u)
+static bool dpoi_signed_pairs(const char *path)
+{
+    const size_t stride = ZCL_DEV_OBSERVATION_INDEX_ROW_BYTES;
+    const size_t count = DPOI_PAIRS * 2u;
+    const size_t bytes = ZCL_DEV_OBSERVATION_INDEX_WIRE_BYTES + count * stride;
+    uint8_t *buf = zcl_calloc(1, bytes, "obs-index-pairs");
+    if (!buf) return false;
+    memcpy(buf, "Z23OIDX", 7);
+    zcl_write_u32_le(buf + 8, 1);
+    zcl_write_u32_le(buf + 12, (uint32_t)count);
+    uint8_t *rows = buf + ZCL_DEV_OBSERVATION_INDEX_WIRE_BYTES;
+    char why[128];
+    bool ok = true;
+    for (size_t i = 0; i < count && ok; i++) {
+        struct zcl_dev_verdict_leaf_v1 leaf = {
+            .group = "pairs", .group_len = 5, .log_seq = 1, .observed_unix = 100,
+            .verdict = i % 2 ? ZCL_DEV_VERDICT_LEAF_FAIL : ZCL_DEV_VERDICT_LEAF_PASS
+        };
+        /* Sort the last PASS/FAIL pair beyond every displayed key. */
+        if (i >= count - 2) memset(leaf.key, 0xff, sizeof(leaf.key));
+        else zcl_write_u32_le(leaf.key, (uint32_t)(1 + i / 2));
+        uint8_t *row = rows + i * stride;
+        ok = zcl_dev_verdict_leaf_sign(&leaf, why, sizeof(why)) &&
+             zcl_dev_verdict_leaf_root(&leaf, row, why, sizeof(why)) &&
+             zcl_dev_verdict_leaf_serialize(&leaf, row + 32, why, sizeof(why));
+    }
+    if (ok) {
+        qsort(rows, count, stride, dpoi_row_cmp);
+        ok = dpoi_write_bytes(path, buf, bytes);
+    }
+    free(buf);
+    return ok;
+}
+
+static int test_dpoi_conflict_capacity(void)
+{
+    int failures = 0;
+    char path[4096], why[128];
+    struct zcl_dev_observation_query_report report;
+    if (!dpoi_isolate("pairs")) return 1;
+    (void)snprintf(path, sizeof(path), "%s/pairs", g_dpoi_state);
+    TEST_CASE("dev_proof_obs_index: count conflicts over the entire verified index") {
+        ASSERT(dpoi_signed_pairs(path));
+        ASSERT(zcl_dev_observation_index_query(path, "pairs", &report, why, sizeof(why)));
+        ASSERT(report.total == 8192u && report.eligible == report.total);
+        ASSERT(report.conflicted_groups == DPOI_PAIRS);
+        ASSERT(report.truncated && report.groups_named == ZCL_DEV_OBSERVATION_QUERY_MAX_GROUPS);
+        uint8_t hidden[ZCL_DEV_VERDICT_LEAF_KEY_BYTES];
+        memset(hidden, 0xff, sizeof(hidden));
+        for (size_t i = 0; i < report.groups_named; i++) {
+            ASSERT(memcmp(report.groups[i].key, hidden, sizeof(hidden)) != 0);
+            ASSERT(report.groups[i].observations == 2);
+            ASSERT(report.groups[i].conflict);
+        }
+    }
+    TEST_END
+    dpoi_restore();
+    (void)test_rm_rf_recursive(g_dpoi_state);
+    return failures;
+}
+
+/* Mirror seen_root's initial slot. One more signed leaf than slots
+ * guarantees a collision even when the isolated signer changes. */
+static bool dpoi_colliding_leaves(struct zcl_dev_observation_leaf pair[2])
+{
+    enum { buckets = 2u * ZCL_DEV_OBSERVATION_MAX_ROOTS };
+    struct zcl_dev_observation_leaf *first =
+        zcl_calloc(buckets, sizeof(*first), "obs-index-collision");
+    if (!first) return false;
+    char why[128];
+    bool found = false;
+    for (unsigned elapsed = 0; elapsed <= buckets; elapsed++) {
+        struct zcl_dev_observation_leaf candidate = {.leaf = {
+            .group = "probe", .group_len = 5, .key = {1}, .log_seq = 1, .elapsed_ms = elapsed,
+            .observed_unix = 100, .verdict = ZCL_DEV_VERDICT_LEAF_PASS
+        }};
+        if (!zcl_dev_verdict_leaf_sign(&candidate.leaf, why, sizeof(why)) ||
+            !zcl_dev_verdict_leaf_root(&candidate.leaf, candidate.root, why, sizeof(why)))
+            break;
+        size_t slot = (candidate.root[0] * 256u + candidate.root[1]) % buckets;
+        if (first[slot].leaf.log_seq) {
+            pair[0] = first[slot];
+            pair[1] = candidate;
+            found = true;
+            break;
+        }
+        first[slot] = candidate;
+    }
+    free(first);
+    return found;
+}
+
+static int test_dpoi_collision(void)
+{
+    int failures = 0;
+    struct zcl_dev_observation_leaf pair[2];
+    struct zcl_dev_observation_object objects[3];
+    uint8_t wires[2][ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
+    char why[128];
+    struct zcl_dev_observation_domain domain = {.domain_root = {1}};
+    struct zcl_dev_observation_query query = {
+        .group = "probe", .key = {1}, .now_unix = 100, .required_independent_domains = 1
+    };
+    struct zcl_dev_observation_result_detail detail;
+    if (!dpoi_isolate("probe")) return 1;
+    TEST_CASE("dev_proof_obs_index: probe past a collision to deduplicate the second root") {
+        ASSERT(dpoi_colliding_leaves(pair));
+        ASSERT(memcmp(pair[0].root, pair[1].root, sizeof(pair[0].root)) != 0);
+        ASSERT(dpoi_fill_objects(pair, 2, objects, wires, why, sizeof(why)));
+        objects[2] = objects[1];
+        memcpy(domain.producer_pubkey, pair[0].leaf.producer_pubkey, sizeof(domain.producer_pubkey));
+        zcl_dev_observation_lookup(&query, objects, 3, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_PASS_EVIDENCE);
+        ASSERT(detail.pass_count == 2 && detail.duplicate_roots == 1);
+        ASSERT(detail.pass_root_indices[0] == 0 && detail.pass_root_indices[1] == 1);
+    }
+    TEST_END
+    dpoi_restore();
+    (void)test_rm_rf_recursive(g_dpoi_state);
+    return failures;
+}
+
+static void dpoi_change_domain(void *context)
+{
+    struct zcl_dev_observation_domain *domain = context;
+    domain->domain_root[0] ^= 2;
+}
+
+static bool dpoi_warm_conflict(const struct zcl_dev_observation_query *query,
+    const struct zcl_dev_observation_object *objects,
+    const struct zcl_dev_observation_domain *domain)
+{
+    enum { iterations = 128 };
+    struct zcl_dev_observation_result_detail detail;
+    uint64_t start = platform_time_monotonic_ns();
+    for (size_t i = 0; i < iterations; i++) {
+        zcl_dev_observation_lookup(query, objects, 3, true, domain, 1, &detail);
+        if (detail.result != ZCL_DEV_OBSERVATION_CONFLICT_EVIDENCE ||
+            detail.pass_count != 1 || detail.fail_count != 1 ||
+            detail.duplicate_roots != 1) return false;
+    }
+    uint64_t end = platform_time_monotonic_ns();
+    if (!start || end < start) return false;
+    printf("F9 warm conflict (%u lookups, 3 wires, 1 domain): %.3f us/lookup\n",
+           (unsigned)iterations, (double)(end - start) / (1000.0 * iterations));
+    return true;
+}
+
+static int test_dpoi_warm(void)
+{
+    int failures = 0;
+    char why[128], path[4096];
+    struct zcl_dev_observation_leaf *leaves = NULL;
+    size_t count = 0;
+    bool present = false;
+    struct zcl_dev_observation_object objects[3];
+    uint8_t wires[2][ZCL_DEV_VERDICT_LEAF_WIRE_BYTES], root[32];
+    struct zcl_dev_observation_query query = {
+        .group = "warm", .required_independent_domains = 1, .max_age_seconds = 3600
+    };
+    struct zcl_dev_observation_domain domain = {.domain_root = {1}};
+    struct zcl_dev_observation_result_detail detail;
+    if (!dpoi_isolate("warm")) return 1;
+    (void)snprintf(path, sizeof(path), "%s/index", g_dpoi_state);
+    TEST_CASE("dev_proof_obs_index: warm conflict, changed policy and retired signer") {
+        ASSERT(!zcl_dev_observation_index_load("", &leaves, &count, &present, why, sizeof(why)));
+        ASSERT_STR_EQ(why, ZCL_DEV_OBSERVATION_INDEX_WHY_ARGUMENTS);
+        ASSERT(dpoi_record(g_dpoi_state, 1, query.group, root));
+        ASSERT(dpoi_record_verdict(g_dpoi_state, 1, query.group, ZCL_DEV_VERDICT_LEAF_FAIL, root));
+        ASSERT(zcl_dev_observation_index_merge(path, g_dpoi_state, why, sizeof(why)));
+        ASSERT(zcl_dev_observation_index_load(path, &leaves, &count, &present, why, sizeof(why)));
+        ASSERT(present && count == 2);
+        ASSERT(dpoi_fill_objects(leaves, count, objects, wires, why, sizeof(why)));
+        objects[2] = objects[0];
+        memcpy(domain.producer_pubkey, leaves[0].leaf.producer_pubkey, 32);
+        dpoi_key(query.key, 1);
+        query.now_unix = (uint64_t)platform_time_wall_unix();
+        zcl_dev_observation_lookup(&query, objects, 3, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_CONFLICT_EVIDENCE);
+        ASSERT(dpoi_warm_conflict(&query, objects, &domain));
+        zcl_dev_observation_lookup_with_hook(&query, objects, 1, true, &domain, 1,
+                                             &detail, dpoi_change_domain, &domain);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_UNAVAILABLE);
+        ASSERT(!detail.pass_count && !detail.fail_count);
+        zcl_dev_observation_lookup(&query, objects, 3, true, NULL, 0, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_MISS && detail.invalid_count == 2);
+        query.now_unix += query.max_age_seconds + 1;
+        zcl_dev_observation_lookup(&query, objects, 3, true, &domain, 1, &detail);
+        ASSERT(detail.result == ZCL_DEV_OBSERVATION_MISS && detail.stale_count == 2);
+
+        /* Reopen the same bytes with a receiver that has retired the key. */
+        char retired[4096];
+        (void)snprintf(retired, sizeof(retired), "%s/retired", g_dpoi_state);
+        ASSERT(platform_directory_ensure(retired, 0700));
+        ASSERT(setenv(DPOI_STATE_ENV, retired, 1) == 0);
+        struct zcl_dev_observation_query_report report;
+        ASSERT(zcl_dev_observation_index_query(path, query.group, &report, why, sizeof(why)));
+        ASSERT(report.ineligible == 2 && !report.eligible && !report.groups_named);
+    }
+    TEST_END
+    zcl_dev_observation_release(leaves);
+    dpoi_restore();
+    (void)test_rm_rf_recursive(g_dpoi_state);
+    return failures;
+}
+
 int test_dev_proof_observation_index(void)
 {
     int failures = 0;
@@ -792,5 +1002,8 @@ int test_dev_proof_observation_index(void)
     failures += test_dpoi_query();
     failures += test_dpoi_unsafe_index();
     failures += test_dpoi_lookup_bitflip();
+    failures += test_dpoi_conflict_capacity();
+    failures += test_dpoi_collision();
+    failures += test_dpoi_warm();
     return failures;
 }

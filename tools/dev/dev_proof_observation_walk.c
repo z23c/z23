@@ -12,22 +12,11 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "platform/directory_compat.h"
+#include "platform/positioned_file.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <unistd.h>
-
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
-#endif
-#ifndef O_NONBLOCK
-#define O_NONBLOCK 0
-#endif
 
 #define OBSERVATION_MAX_ROOTS 8192u
 
@@ -44,51 +33,31 @@ static bool obs_fail(char *why, size_t cap, const char *reason)
 #define OBS_NAME_HEX (OBS_LEAF_HEX - OBS_SHARD_HEX)
 
 
-static bool obs_read_exact(int fd, uint8_t *out, size_t len)
+/* Reopen beneath the store even after listing. A directory exchanged
+ * for a link between those operations must not redirect the wire read. */
+static bool obs_leaf_read(const char *store, const char *path,
+                          uint8_t *wire, size_t len)
 {
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = read(fd, out + got, len - got);
-        if (n > 0) {
-            got += (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static bool obs_read_eof(int fd)
-{
-    uint8_t extra;
-    ssize_t n;
-    do {
-        n = read(fd, &extra, 1);
-    } while (n < 0 && errno == EINTR);
-    return n == 0;
-}
-
-static bool obs_leaf_read(const char *path, uint8_t *wire, size_t len)
-{
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return false;
-    struct stat st;
-    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-              st.st_size == (off_t)len;
-    if (ok) ok = obs_read_exact(fd, wire, len);
-    if (ok) ok = obs_read_eof(fd);
-    if (close(fd) != 0) ok = false;
+    struct platform_positioned_file file;
+    struct platform_positioned_file_snapshot before, after;
+    platform_positioned_file_init(&file);
+    bool ok = platform_positioned_file_open_beneath(&file, store, path) &&
+              platform_positioned_file_snapshot(&file, &before) &&
+              before.size == len &&
+              platform_positioned_file_read(&file, wire, len, 0) == (int64_t)len &&
+              platform_positioned_file_snapshot(&file, &after) &&
+              platform_positioned_file_snapshot_equal(&before, &after);
+    platform_positioned_file_close(&file);
     return ok;
 }
 
-static bool obs_leaf_load(const char *path,
+static bool obs_leaf_load(const char *store, const char *path,
     const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES],
     struct zcl_dev_verdict_leaf_v1 *leaf, bool *eligible)
 {
     *eligible = false;
     uint8_t wire[ZCL_DEV_VERDICT_LEAF_WIRE_BYTES];
-    if (!obs_leaf_read(path, wire, sizeof(wire))) return false;
+    if (!obs_leaf_read(store, path, wire, sizeof(wire))) return false;
     char why[80];
     uint8_t derived[ZCL_DEV_PROOF_ROOT_BYTES];
     if (!zcl_dev_verdict_leaf_parse(wire, sizeof(wire), leaf,
@@ -131,13 +100,18 @@ static bool obs_listing_complete(const char *path, size_t listed_count,
     return ok;
 }
 
-/* One shard of the store: every listed file must be a well-formed addressed
- * leaf; one corrupt object makes the whole projection incomplete. */
-static bool obs_enumerate_shard(struct zcl_dev_observation_leaf **leaves,
+static bool obs_hex_name(const char *name, size_t len)
+{
+    return strlen(name) == len && strspn(name, "0123456789abcdef") == len;
+}
+
+/* One corrupt object makes the whole projection incomplete. */
+static bool obs_enumerate_shard(const char *store,
+    struct zcl_dev_observation_leaf **leaves,
     size_t *count, size_t *cap, const char *shard_path,
     const char *shard_name, char *why, size_t why_len)
 {
-    if (strlen(shard_name) != OBS_SHARD_HEX)
+    if (!obs_hex_name(shard_name, OBS_SHARD_HEX))
         return obs_fail(why, why_len, "observation_store_incomplete");
     struct platform_directory_list files = {0};
     if (!platform_directory_list_regular_sorted(shard_path, &files) ||
@@ -147,7 +121,7 @@ static bool obs_enumerate_shard(struct zcl_dev_observation_leaf **leaves,
     }
     bool ok = true;
     for (size_t i = 0; i < files.count && ok; i++) {
-        if (strlen(files.entries[i].name) != OBS_NAME_HEX) {
+        if (!obs_hex_name(files.entries[i].name, OBS_NAME_HEX)) {
             ok = obs_fail(why, why_len, "observation_store_incomplete");
             break;
         }
@@ -173,11 +147,11 @@ static bool obs_enumerate_shard(struct zcl_dev_observation_leaf **leaves,
                      OBS_NAME_HEX);
         hex[OBS_LEAF_HEX] = 0;
         char leaf_path[4096];
-        int n = snprintf(leaf_path, sizeof(leaf_path), "%s/%s", shard_path,
-                         files.entries[i].name);
+        int n = snprintf(leaf_path, sizeof(leaf_path), OBS_OBJECTS_SUBDIR "/%s/%s",
+                         shard_name, files.entries[i].name);
         if (n < 0 || (size_t)n >= sizeof(leaf_path) ||
             !zcl_hex_decode(hex, slot->root, ZCL_DEV_PROOF_ROOT_BYTES) ||
-            !obs_leaf_load(leaf_path, slot->root, &slot->leaf,
+            !obs_leaf_load(store, leaf_path, slot->root, &slot->leaf,
                            &slot->eligible))
             ok = obs_fail(why, why_len, "observation_store_incomplete");
         else
@@ -187,7 +161,7 @@ static bool obs_enumerate_shard(struct zcl_dev_observation_leaf **leaves,
     return ok;
 }
 
-static bool obs_walk_shard_list(const char *objects_path,
+static bool obs_walk_shard_list(const char *store, const char *objects_path,
     struct platform_directory_list *shards,
     struct zcl_dev_observation_leaf **leaves, size_t *count,
     char *why, size_t why_len)
@@ -209,7 +183,7 @@ static bool obs_walk_shard_list(const char *objects_path,
             ok = obs_fail(why, why_len, "observation_store_incomplete");
             break;
         }
-        ok = obs_enumerate_shard(leaves, count, &cap, shard_path,
+        ok = obs_enumerate_shard(store, leaves, count, &cap, shard_path,
                                  shards->entries[s].name, why, why_len);
     }
     if (!ok) {
@@ -255,7 +229,7 @@ static bool obs_enumerate_shards(const char *store_root, char *objects_path,
         platform_directory_list_free(&shards);
         return obs_fail(why, why_len, "observation_store_incomplete");
     }
-    bool ok = obs_walk_shard_list(objects_path, &shards, leaves, count,
+    bool ok = obs_walk_shard_list(store_root, objects_path, &shards, leaves, count,
                                   why, why_len);
     platform_directory_list_free(&shards);
     return ok;

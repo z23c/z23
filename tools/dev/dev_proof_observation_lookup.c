@@ -152,24 +152,26 @@ static bool decode_object(const struct zcl_dev_observation_object *object,
     return true;
 }
 
-/* 1 = already seen, 0 = recorded, -1 = the seen table is full. */
-static int seen_root(uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32],
-                     size_t *seen_count, const uint8_t root[32])
+/* Root addresses are public. Probe a half-full table at worst and compare
+ * the entire address on collisions. Decode even duplicates before probing. */
+#define OBS_BUCKETS (2u * ZCL_DEV_OBSERVATION_MAX_ROOTS)
+static bool seen_root(uint16_t buckets[OBS_BUCKETS],
+    const struct zcl_dev_observation_object *objects, size_t index)
 {
-    size_t n = *seen_count;
-    if (n > ZCL_DEV_OBSERVATION_MAX_ROOTS) return -1;
-    for (size_t j = 0; j < n; j++) {
-        if (obs_eq32(seen[j], root)) return 1;
+    const uint8_t *root = objects[index].root;
+    size_t slot = ((size_t)root[0] * 256u + root[1]) % OBS_BUCKETS;
+    while (buckets[slot]) {
+        if (obs_eq32(objects[buckets[slot] - 1u].root, root)) return true;
+        slot = (slot + 1u) % OBS_BUCKETS;
     }
-    if (n == ZCL_DEV_OBSERVATION_MAX_ROOTS) return -1;
-    memcpy(seen[n], root, ZCL_DEV_PROOF_ROOT_BYTES);
-    *seen_count = n + 1;
-    return 0;
+    buckets[slot] = (uint16_t)(index + 1u);
+    return false;
 }
 
 struct observation_scan {
     struct zcl_dev_proof_signer_check checks[ZCL_DEV_OBSERVATION_MAX_DOMAINS];
     struct zcl_dev_proof_allowlist_snapshot allowlist;
+    uint8_t domain_roots[ZCL_DEV_OBSERVATION_MAX_DOMAINS][32];
     uint16_t pass_domains;
     uint16_t fail_domains;
 };
@@ -178,8 +180,10 @@ static bool capture_trust(struct observation_scan *scan,
                           const struct zcl_dev_observation_domain *domains,
                           size_t count)
 {
-    for (size_t i = 0; i < count; i++)
+    for (size_t i = 0; i < count; i++) {
         memcpy(scan->checks[i].pubkey, domains[i].producer_pubkey, 32);
+        memcpy(scan->domain_roots[i], domains[i].domain_root, 32);
+    }
     return !count || zcl_dev_proof_signer_snapshot(scan->checks, count,
                                                    &scan->allowlist, NULL);
 }
@@ -193,7 +197,10 @@ static bool trust_unchanged(const struct observation_scan *scan,
         current.allowlist.present != scan->allowlist.present ||
         !obs_eq32(current.allowlist.sha3, scan->allowlist.sha3)) return false;
     for (size_t i = 0; i < count; i++)
-        if (current.checks[i].trusted != scan->checks[i].trusted) return false;
+        if (current.checks[i].trusted != scan->checks[i].trusted ||
+            !obs_eq32(current.checks[i].pubkey, scan->checks[i].pubkey) ||
+            !obs_eq32(current.domain_roots[i], scan->domain_roots[i]))
+            return false;
     return true;
 }
 
@@ -299,13 +306,11 @@ void zcl_dev_observation_lookup_with_hook(
         out->result = ZCL_DEV_OBSERVATION_MISS;
         return;
     }
-    uint8_t seen[ZCL_DEV_OBSERVATION_MAX_ROOTS][32];
-    size_t seen_count = 0;
+    uint16_t seen[OBS_BUCKETS] = {0};
     struct observation_scan scan = {0};
     if (!capture_trust(&scan, domains, domain_count)) return;
     for (size_t i = 0; i < object_count; i++) {
         struct zcl_dev_verdict_leaf_v1 leaf;
-        int seen_state;
         if (i >= ZCL_DEV_OBSERVATION_MAX_ROOTS) {
             obs_refuse(out);
             return;
@@ -314,12 +319,7 @@ void zcl_dev_observation_lookup_with_hook(
             obs_refuse(out);
             return;
         }
-        seen_state = seen_root(seen, &seen_count, objects[i].root);
-        if (seen_state < 0) {
-            obs_refuse(out);
-            return;
-        }
-        if (seen_state > 0) {
+        if (seen_root(seen, objects, i)) {
             if (out->duplicate_roots < UINT32_MAX) out->duplicate_roots++;
             continue;
         }
@@ -368,7 +368,7 @@ void zcl_dev_observation_lookup_local(
     for (size_t i = 0; i < root_count; i++) {
         uint8_t *wire = NULL;
         size_t wire_len = 0;
-        if (vcs_object_load_raw_bounded(store_root, roots[i],
+        if (vcs_object_load_raw_readonly_bounded(store_root, roots[i],
                     ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
                     &wire, &wire_len) != 0) {
             LOG_ERROR(OBS_LOG, "local CAS observation root %zu unavailable", i);

@@ -80,7 +80,7 @@ struct zcl_dev_observation_query_report {
     uint64_t oldest_observed_unix; /* 0 when nothing was observed */
     uint64_t newest_observed_unix;
     uint32_t groups_named;
-    uint32_t conflicted_groups; /* capped at the aggregation capacity */
+    uint32_t conflicted_groups; /* all eligible conflicts, including unnamed groups */
     bool truncated;
     struct zcl_dev_observation_group_summary
         groups[ZCL_DEV_OBSERVATION_QUERY_MAX_GROUPS];

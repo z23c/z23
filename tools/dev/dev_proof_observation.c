@@ -39,7 +39,7 @@ static bool obs_store_exact(const char *store_root,
         return obs_fail(why, why_len, "observation_store_failed");
     uint8_t *stored = NULL;
     size_t stored_len = 0;
-    bool exact = vcs_object_load_raw_bounded(store_root, root,
+    bool exact = vcs_object_load_raw_readonly_bounded(store_root, root,
                     ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
                     &stored, &stored_len) == 0 &&
                  stored != NULL &&
@@ -93,7 +93,7 @@ static bool obs_load_eligible(const char *store_root,
     size_t len = 0;
     *unavailable = false;
     *missing = false;
-    if (vcs_object_load_raw_bounded(store_root, root,
+    if (vcs_object_load_raw_readonly_bounded(store_root, root,
                                     ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
                                     &wire, &len) != 0) {
         *unavailable = true;

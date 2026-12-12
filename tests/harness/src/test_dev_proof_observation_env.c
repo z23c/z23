@@ -12,6 +12,7 @@
 #include "dev_proof.h"
 #include "dev_proof_observation.h"
 #include "dev_proof_observation_walk.h"
+#include "dev_proof_observation_lookup.h"
 #include "base/hex.h"
 
 #include <stdlib.h>
@@ -626,6 +627,53 @@ static int test_dpoe_walk_refuses_wire_tamper(void)
     return failures;
 }
 
+static bool dpoe_confined_reads(enum dpoe_cas_mutation mutation, const char *tag)
+{
+    struct dpoe_cas_fixture f;
+    struct zcl_dev_observation_result_detail detail;
+    struct zcl_dev_observation_query query = {
+        .group = DPOE_WALK_GROUP, .now_unix = 1, .max_future_seconds = UINT64_MAX,
+        .required_independent_domains = 1
+    };
+    uint8_t roots[1][32];
+    char why[128];
+    bool ok = dpoe_cas_fixture_init(&f, tag);
+    if (ok) ok = dpoe_cas_mutate(&f, mutation);
+    if (ok) {
+        memcpy(query.key, f.key, sizeof(query.key));
+        memcpy(roots[0], f.address, sizeof(f.address));
+        zcl_dev_observation_lookup_local(f.store, &query, roots, 1, true, NULL, 0, &detail);
+        ok = detail.result == ZCL_DEV_OBSERVATION_UNAVAILABLE &&
+             zcl_dev_observation_admit(f.store, f.key, query.group, roots, 1,
+                 NULL, why, sizeof(why)) == ZCL_DEV_OBSERVATION_MISSING;
+    }
+    return dpoe_cas_fixture_cleanup(&f) && ok;
+}
+
+static int test_dpoe_confined_reads(void)
+{
+    int failures = 0;
+    struct dpoe_cas_fixture f = {0};
+    char shard[4096];
+    TEST_CASE("proof_obs_env: addressed reads reject redirected stores and walk rejects nonhex shards") {
+#ifndef _WIN32
+        ASSERT(dpoe_confined_reads(DPOE_CAS_VCS_SYMLINK, "read_vcs"));
+        ASSERT(dpoe_confined_reads(DPOE_CAS_OBJECTS_SYMLINK, "read_objects"));
+        ASSERT(dpoe_confined_reads(DPOE_CAS_SHARD_SYMLINK, "read_shard"));
+        ASSERT(dpoe_confined_reads(DPOE_CAS_SYMLINK, "read_link"));
+#endif
+        ASSERT(dpoe_confined_reads(DPOE_CAS_OVERSIZED, "read_large"));
+        ASSERT(dpoe_confined_reads(DPOE_CAS_TRUNCATED, "read_short"));
+        ASSERT(dpoe_cas_fixture_init(&f, "bad_shard"));
+        ASSERT(dpoe_join(shard, sizeof(shard), f.store, ".zvcs/objects/zz"));
+        ASSERT(mkdir(shard, 0700) == 0);
+        ASSERT(dpoe_walk_refused(&f));
+    }
+    TEST_END
+    if (!dpoe_cas_fixture_cleanup(&f)) failures++;
+    return failures;
+}
+
 int test_dev_proof_observation_env(void)
 {
     int failures = 0;
@@ -643,5 +691,6 @@ int test_dev_proof_observation_env(void)
     failures += test_dpoe_walk_refuses_truncated();
     failures += test_dpoe_walk_refuses_root_tamper();
     failures += test_dpoe_walk_refuses_wire_tamper();
+    failures += test_dpoe_confined_reads();
     return failures;
 }
