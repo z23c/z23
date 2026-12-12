@@ -139,11 +139,16 @@ void mesh_distcc_record_quarantine(const uint8_t peer_id[32],
                                    const uint8_t toolchain_fp[32]);
 void mesh_distcc_client_cancel_inflight(void);
 bool mesh_distcc_peer_skip_busy(const uint8_t peer_pk[32]);
-void mesh_distcc_peer_record_busy_result(const uint8_t peer_pk[32], bool busy);
-/* Pass check_busy=false only after checking the peer in IPC dispatch. */
+void mesh_distcc_peer_record_busy_result(const uint8_t peer_pk[32], bool busy,
+                                         const struct vcs_dist_wire_req *refused);
+enum mesh_distcc_attempt {
+    MESH_DISTCC_DIRECT,
+    MESH_DISTCC_RESERVED,
+    MESH_DISTCC_CACHE_ONLY,
+};
 bool mesh_distcc_compile_remote_impl(
     const uint8_t peer_pk[32], const struct vcs_dist_wire_req *req,
-    uint32_t timeout_ms, bool check_busy,
+    uint32_t timeout_ms, enum mesh_distcc_attempt attempt,
     struct mesh_distcc_remote_result *out);
 
 /* Local-only 24-byte observation frame accepted on distcc.sock so zcc local

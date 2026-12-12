@@ -166,8 +166,6 @@ static bool mdc_unpack_response(struct mesh_distcc_session *s,
     }
     out->transport_ok = true;
     out->status = (enum vcs_dist_wire_status)resp.status;
-    if (out->status == VCS_DIST_STATUS_HOST_BUSY)
-        mesh_distcc_peer_record_busy_result(peer_static, true);
     out->exit_code = resp.exit_code;
     out->elapsed_ms = resp.elapsed_ms;
     out->confinement_mask = resp.confinement_mask;
@@ -188,8 +186,6 @@ static bool mdc_unpack_response(struct mesh_distcc_session *s,
                  vcs_dist_wire_status_string(out->status));
         return false;
     }
-    if (out->exit_code == 0 && out->obj_len > 0)
-        mesh_distcc_peer_record_busy_result(peer_static, false);
     return true;
 }
 
@@ -417,9 +413,66 @@ static bool mdc_exchange(const uint8_t peer_noise_static[32],
     return ok;
 }
 
+/* Only normal exchanges can change the compile backoff. A busy response
+ * to the initial probe indicates worker saturation, not a free cache path. */
+static bool mdc_compile_exchange(const uint8_t peer[32],
+                                 const struct vcs_dist_wire_req *req,
+                                 enum vcs_dist_wire_req_mode mode, size_t cap,
+                                 int64_t deadline, struct mesh_distcc_session **pending,
+                                 struct mesh_distcc_remote_result *out)
+{
+    bool ok = mdc_exchange(peer, req, mode, cap, deadline, pending, out);
+    if (out->transport_ok && out->status == VCS_DIST_STATUS_HOST_BUSY) {
+        static const char busy[] = "host_admit_busy";
+        bool slot_busy = mode == VCS_DIST_REQ_ZLIB &&
+            out->stderr_len == sizeof(busy) - 1u &&
+            memcmp(out->stderr_bytes, busy, sizeof(busy) - 1u) == 0;
+        mesh_distcc_peer_record_busy_result(peer, true, slot_busy ? req : NULL);
+    } else if (ok && out->exit_code == 0 && out->obj_len > 0)
+        mesh_distcc_peer_record_busy_result(peer, false, NULL);
+    return ok;
+}
+
+static bool mdc_request(const uint8_t peer_noise_static[32],
+                        const struct vcs_dist_wire_req *req, size_t wire_cap,
+                        int64_t deadline_ms, bool cache_only,
+                        struct mesh_distcc_remote_result *out)
+{
+    enum vcs_dist_wire_req_mode mode = VCS_DIST_REQ_RAW;
+    struct mesh_distcc_session *pending = NULL;
+    size_t probe_cap = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)req->flags_len;
+    bool ok;
+    if (cache_only) {
+        /* Never continue a miss or downgrade a legacy MALFORMED to RAW. */
+        ok = mdc_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
+                          probe_cap, deadline_ms, &pending, out);
+    } else {
+        if (req->preproc_len) {
+            if (mdc_compile_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
+                                     probe_cap, deadline_ms, &pending, out))
+                return true;
+            if (!out->transport_ok)
+                return false;
+            if (out->status == VCS_DIST_STATUS_CACHE_MISS) {
+                mode = VCS_DIST_REQ_ZLIB;
+                wire_cap += VCS_DIST_WIRE_MESH_HDR_LEN - VCS_DIST_WIRE_REQ_HDR_LEN;
+            } else if (out->status != VCS_DIST_STATUS_MALFORMED)
+                return false;
+            mesh_distcc_remote_result_free(out);
+        }
+        ok = mdc_compile_exchange(peer_noise_static, req, mode, wire_cap,
+                                  deadline_ms, &pending, out);
+    }
+    if (pending) {
+        mdc_close_session(pending);
+        mesh_distcc_session_unref(pending);
+    }
+    return ok;
+}
+
 bool mesh_distcc_compile_remote_impl(
     const uint8_t peer_noise_static[32], const struct vcs_dist_wire_req *req,
-    uint32_t timeout_ms, bool check_busy,
+    uint32_t timeout_ms, enum mesh_distcc_attempt attempt,
     struct mesh_distcc_remote_result *out)
 {
     if (!out)
@@ -438,7 +491,7 @@ bool mesh_distcc_compile_remote_impl(
         snprintf(out->error, sizeof(out->error), "peer_toolchain_quarantined");
         return false;
     }
-    if (mdc_refuse_busy_peer(peer_noise_static, check_busy, out))
+    if (mdc_refuse_busy_peer(peer_noise_static, attempt == MESH_DISTCC_DIRECT, out))
         return false;
     size_t wire_cap = vcs_dist_wire_req_encoded_size(req->flags_len,
                                                      req->preproc_len);
@@ -450,31 +503,8 @@ bool mesh_distcc_compile_remote_impl(
 
     int64_t deadline_ms = platform_time_monotonic_ms() +
                           (int64_t)(timeout_ms ? timeout_ms : 30000u);
-    enum vcs_dist_wire_req_mode mode = VCS_DIST_REQ_RAW;
-    struct mesh_distcc_session *pending = NULL;
-    if (req->preproc_len) {
-        size_t probe_cap = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)req->flags_len;
-        if (mdc_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
-                          probe_cap, deadline_ms, &pending, out))
-            return true;
-        if (!out->transport_ok)
-            return false;
-        /* A v1 worker rejects the v2 header with MALFORMED. Only a
-         * decoded reply may trigger another upload on this peer. */
-        if (out->status == VCS_DIST_STATUS_CACHE_MISS) {
-            mode = VCS_DIST_REQ_ZLIB;
-            wire_cap += VCS_DIST_WIRE_MESH_HDR_LEN - VCS_DIST_WIRE_REQ_HDR_LEN;
-        } else if (out->status != VCS_DIST_STATUS_MALFORMED)
-            return false;
-        mesh_distcc_remote_result_free(out);
-    }
-    bool ok = mdc_exchange(peer_noise_static, req, mode, wire_cap,
-                            deadline_ms, &pending, out);
-    if (pending) {
-        mdc_close_session(pending);
-        mesh_distcc_session_unref(pending);
-    }
-    return ok;
+    return mdc_request(peer_noise_static, req, wire_cap, deadline_ms,
+                       attempt == MESH_DISTCC_CACHE_ONLY, out);
 }
 
 bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
@@ -483,5 +513,5 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
                                 struct mesh_distcc_remote_result *out)
 {
     return mesh_distcc_compile_remote_impl(peer_noise_static, req, timeout_ms,
-                                           true, out);
+                                           MESH_DISTCC_DIRECT, out);
 }

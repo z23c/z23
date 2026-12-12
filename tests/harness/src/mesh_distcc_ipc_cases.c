@@ -5,6 +5,7 @@
 
 #include "test/test_core.h"
 
+#include "../../../engine/composition/src/mesh_distcc_internal.h"
 #include "base/safe_alloc.h"
 #include "chain/chainparams.h"
 #include "config/boot_internal.h"
@@ -397,6 +398,157 @@ _test_next:
     return failures;
 }
 
+static bool ipc_busy_unit(struct distcc_ipc_env *e, const struct distcc_ipc_paths *p,
+                          int unit, const char *tag, bool remote)
+{
+    char source[96], cache[160];
+    snprintf(source, sizeof(source), "int ipc_cache_only(void){return %d;}\n", unit);
+    snprintf(cache, sizeof(cache), "%s/cache_only_%s", p->dir, tag);
+    return ipc_write_file_all(p->src, source) && ipc_run_zcc_checked(e, p, cache, remote);
+}
+
+struct ipc_probe_refusal {
+    unsigned calls;
+    unsigned probes;
+    enum vcs_dist_wire_status status;
+};
+
+static bool ipc_refuse_probe(const uint8_t *wire, size_t len, uint8_t **reply,
+                             size_t *reply_len, void *ctx)
+{
+    struct ipc_probe_refusal *trace = ctx;
+    struct vcs_dist_wire_mesh_req mesh;
+    trace->calls++;
+    if (!vcs_dist_wire_mesh_req_decode(wire, len, &mesh) ||
+        mesh.mode != VCS_DIST_REQ_CACHE_PROBE ||
+        len != VCS_DIST_WIRE_MESH_HDR_LEN + mesh.req.flags_len)
+        return false;
+    trace->probes++;
+    struct vcs_dist_wire_resp resp = {
+        .version = VCS_DIST_WIRE_VERSION, .status = trace->status, .exit_code = -1,
+    };
+    size_t cap = vcs_dist_wire_resp_encoded_size(0, 0);
+    *reply = zcl_malloc(cap, "ipc_refuse_probe");
+    return *reply && vcs_dist_wire_resp_encode(&resp, *reply, cap, reply_len);
+}
+
+static int ipc_test_probe_refusal(struct distcc_ipc_env *e)
+{
+    int failures = 0;
+    struct ipc_probe_refusal trace = { .status = VCS_DIST_STATUS_MALFORMED };
+    struct mesh_distcc_remote_result result = {0};
+    TEST("mesh_distcc ipc: busy lookup never downgrades on legacy refusal and quarantines mismatch") {
+        static const uint8_t flags[] = "-std=c23\n-O2\n";
+        static const uint8_t source[] = "int probe(void){return 1;}\n";
+        struct vcs_dist_wire_req req = {
+            .version = VCS_DIST_WIRE_VERSION,
+            .flags_bytes = flags, .flags_len = sizeof(flags) - 1u,
+            .preproc_bytes = source, .preproc_len = sizeof(source) - 1u,
+        };
+        const uint8_t *peer = e->f.resp_noise_pub;
+        ASSERT(mesh_distcc_local_toolchain_fp(req.toolchain_fp));
+        /* The exchange fixture is thread-local. Exercise the same client
+         * entry point as the IPC reservation on this thread. */
+        mesh_distcc_test_set_exchange(ipc_refuse_probe, &trace);
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+                                                MESH_DISTCC_CACHE_ONLY, &result));
+        ASSERT(result.transport_ok && result.status == VCS_DIST_STATUS_MALFORMED);
+        mesh_distcc_remote_result_free(&result);
+        ASSERT_EQ(trace.calls, 1u);
+        ASSERT_EQ(trace.probes, 1u);
+        trace.status = VCS_DIST_STATUS_TOOLCHAIN_MISMATCH;
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+                                                MESH_DISTCC_CACHE_ONLY, &result));
+        ASSERT(result.transport_ok && result.status == VCS_DIST_STATUS_TOOLCHAIN_MISMATCH);
+        mesh_distcc_remote_result_free(&result);
+        ASSERT_EQ(trace.calls, 2u);
+        ASSERT_EQ(trace.probes, 2u);
+        ASSERT(mesh_distcc_peer_is_quarantined(peer, req.toolchain_fp));
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+                                                MESH_DISTCC_CACHE_ONLY, &result));
+        ASSERT_EQ(trace.calls, 2u);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_remote_result_free(&result);
+    mesh_distcc_test_set_exchange(NULL, NULL);
+    mesh_distcc_quarantine_reset();
+    return failures;
+}
+
+static int ipc_test_busy_cache(struct distcc_ipc_env *e,
+                               const struct distcc_ipc_paths *p)
+{
+    int failures = 0;
+    struct platform_host_admit_lease held;
+    platform_host_admit_lease_init(&held);
+    TEST("mesh_distcc ipc: saturated B permits a scoped A hit and bounded C miss") {
+        char admit_dir[160];
+        snprintf(admit_dir, sizeof(admit_dir), "%s/cache_admit", p->dir);
+        mesh_distcc_test_set_admit_policy(admit_dir, 1u);
+        mesh_distcc_quarantine_reset();
+        mesh_distcc_test_set_busy_clock(20000);
+        /* Suppress the reverse loopback leg for a single deterministic peer. */
+        mesh_distcc_test_record_busy_result(e->f.term_peer.noise_pub, true);
+        ASSERT(ipc_busy_unit(e, p, 1, "prime", true));
+        /* Control: the old whole-peer suppression with a warm remote A. */
+        mesh_distcc_test_record_busy_result(e->f.resp_noise_pub, true);
+        mesh_distcc_status_t control;
+        int64_t local_start = platform_time_monotonic_ms();
+        ASSERT(ipc_busy_unit(e, p, 1, "control", false));
+        int64_t local_ms = platform_time_monotonic_ms() - local_start;
+        mesh_distcc_ipc_get_stats(&control);
+        ASSERT_EQ(control.dispatched, 1u);
+        mesh_distcc_test_record_busy_result(e->f.resp_noise_pub, false);
+        printf("busy-cache control: %lld ms local fallback, 0 additional dispatches\n",
+               (long long)local_ms);
+        ASSERT(platform_host_admit_try_acquire(admit_dir,
+                                               PLATFORM_HOST_ADMIT_DISTCC_TU,
+                                               1u, 0, 0, false, &held));
+        struct mesh_distcc_worker_stats prime, busy, after;
+        mesh_distcc_worker_get_stats(&prime);
+        ASSERT(ipc_busy_unit(e, p, 2, "busy", false));
+        mesh_distcc_worker_get_stats(&busy);
+        ASSERT_EQ(busy.admit_busy, prime.admit_busy + 1u);
+        mesh_distcc_status_t before, hit, miss;
+        mesh_distcc_ipc_get_stats(&before);
+        int64_t start = platform_time_monotonic_ms();
+        ASSERT(ipc_busy_unit(e, p, 1, "hit", true));
+        int64_t elapsed = platform_time_monotonic_ms() - start;
+        mesh_distcc_ipc_get_stats(&hit);
+        ASSERT_EQ(hit.dispatched, before.dispatched + 1u);
+        ASSERT_EQ(hit.remote_ok, before.remote_ok + 1u);
+        ASSERT_EQ(hit.remote_compile_ms_total, before.remote_compile_ms_total);
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.cache_hits, busy.cache_hits + 1u);
+        ASSERT_EQ(after.admit_busy, busy.admit_busy);
+        printf("busy-cache hit: %lld ms end-to-end, 1 dispatch, 0 compile ms\n",
+               (long long)elapsed);
+
+        mesh_distcc_test_set_busy_clock(20100);
+        ASSERT(ipc_busy_unit(e, p, 3, "miss", false));
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.cache_misses, busy.cache_misses + 1u);
+        ASSERT_EQ(after.admit_busy, busy.admit_busy);
+        ASSERT_EQ(after.cache_entries, busy.cache_entries);
+        platform_host_admit_release(&held);
+        size_t frames = e->noise_frames;
+        mesh_distcc_test_set_busy_clock(20199);
+        ASSERT(ipc_busy_unit(e, p, 4, "limited", false));
+        ASSERT_EQ(e->noise_frames, frames);
+        mesh_distcc_ipc_get_stats(&miss);
+        ASSERT_EQ(miss.dispatched, hit.dispatched + 1u);
+        ASSERT_EQ(miss.remote_ok, hit.remote_ok);
+        PASS();
+    }
+_test_next:
+    platform_host_admit_release(&held);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+    mesh_distcc_test_set_busy_clock(-1);
+    mesh_distcc_quarantine_reset();
+    return failures;
+}
+
 static int ipc_test_busy_cooldown(struct distcc_ipc_env *e,
                                  const struct distcc_ipc_paths *p)
 {
@@ -459,6 +611,11 @@ static int ipc_test_busy_cooldown(struct distcc_ipc_env *e,
         ASSERT(ipc_run_zcc_checked(e, p, cache, false));
         platform_host_admit_release(&held);
 
+        /* A cache-only miss with admission free must not compile or move expiry. */
+        mesh_distcc_test_set_busy_clock(now + 100);
+        ASSERT(ipc_busy_unit(e, p, 5, "free_miss", false));
+        ASSERT(ipc_write_file_all(p->src,
+                                  "int distcc_busy_fixture(void) { return 24; }\n"));
         mesh_distcc_test_set_busy_clock(now + 499);
         frames = e->noise_frames;
         snprintf(cache, sizeof(cache), "%s/zcc_busy_reset_skip", p->dir);
@@ -536,6 +693,8 @@ int mesh_distcc_test_ipc_cases(void)
         return 1;
     }
     int failures = ipc_test_e2e_parity(&env, &p);
+    failures += ipc_test_busy_cache(&env, &p);
+    failures += ipc_test_probe_refusal(&env);
     failures += ipc_test_busy_cooldown(&env, &p);
     failures += ipc_test_quarantine_failover(&env, &p);
     ipc_env_close(&env);

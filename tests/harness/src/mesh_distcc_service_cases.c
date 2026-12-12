@@ -566,12 +566,27 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
     memset(host_fp, 0x33, sizeof(host_fp));
     mesh_distcc_test_set_toolchain_fp(host_fp);
 
-    TEST("mesh_distcc: STATUS_READ-only and TERMINAL_EXEC-only peers are refused on c23cc OPEN") {
-        const uint8_t *denied[2] = {
+    TEST("mesh_distcc: c23cc OPEN denies unpaired, revoked, status-only and shell-only peers before probes") {
+        uint8_t unknown[32] = { 0x29 };
+        struct db_mesh_pairing revoked = {
+            .auth_mode = MESH_PAIR_AUTH_OWNER_KEY,
+            .capability_mask = MESH_PAIRING_CAP_STATUS_READ | MESH_PAIRING_CAP_COMPILE,
+            .delegation_sequence = 1, .paired_at = 1, .expires_at = INT64_C(4102444800),
+        };
+        memcpy(revoked.network_genesis, e->f.genesis, 32);
+        memcpy(revoked.peer_master_pubkey, e->f.resp_noise_pub, 32);
+        memset(revoked.peer_noise_pubkey, 0x69, 32);
+        ASSERT(mesh_pairing_id_derive(revoked.network_genesis, revoked.peer_master_pubkey,
+                                      revoked.peer_noise_pubkey, revoked.pairing_id));
+        ASSERT(db_mesh_pairing_insert(&e->f.ndb, &revoked));
+        ASSERT(db_mesh_pairing_revoke(&e->f.ndb, revoked.pairing_id, 2000));
+        const uint8_t *denied[] = {
+            unknown,
+            revoked.peer_noise_pubkey,
             e->f.status_peer.noise_pub,
             e->shell_only_pub,
         };
-        for (size_t i = 0; i < 2; i++) {
+        for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++) {
             uint8_t frame[MESH_LOOP_WIRE_MAX];
             size_t flen = mesh_stream_test_open_frame(
                 2u + (uint64_t)(i * 2u), MESH_STREAM_INITIAL_WINDOW,

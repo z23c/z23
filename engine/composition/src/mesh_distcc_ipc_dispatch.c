@@ -36,6 +36,8 @@
 #define DISTCC_IPC_COOLDOWN_MAX_MS 30000
 #define DISTCC_IPC_BUSY_INITIAL_MS 500u
 #define DISTCC_IPC_BUSY_MAX_MS 4000u
+#define DISTCC_IPC_CACHE_INTERVAL_MS 100
+#define DISTCC_IPC_CACHE_TIMEOUT_MS 250u
 #define DISTCC_IPC_SUN_PATH_LIMIT 104u
 #define DISTCC_IPC_MAX_EWMA_MS 60000u
 #define DISTCC_IPC_PROBE_RECHECK_MS 10u
@@ -50,6 +52,9 @@ struct distcc_ipc_cooldown_slot {
     int64_t busy_until_ms;
     int64_t busy_expired_at_ms;
     uint32_t busy_delay_ms;
+    bool allow_cache;
+    uint8_t refused_key[32];
+    int64_t next_cache_ms;
 };
 
 struct distcc_ipc_bucket_perf {
@@ -329,8 +334,14 @@ bool mesh_distcc_peer_skip_busy(const uint8_t pk[32])
     return cooling;
 }
 
-void mesh_distcc_peer_record_busy_result(const uint8_t pk[32], bool busy)
+static bool distcc_ipc_affinity_key(const struct vcs_dist_wire_req *req,
+                                    uint8_t key[32]);
+
+void mesh_distcc_peer_record_busy_result(const uint8_t pk[32], bool busy,
+                                         const struct vcs_dist_wire_req *refused)
 {
+    uint8_t key[32];
+    bool allow_cache = refused && distcc_ipc_affinity_key(refused, key);
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
     int64_t now_ms = platform_time_monotonic_ms();
@@ -340,6 +351,9 @@ void mesh_distcc_peer_record_busy_result(const uint8_t pk[32], bool busy)
         zcl_mutex_unlock(&g_cd_mu);
         return;
     }
+    slot->allow_cache = allow_cache;
+    if (allow_cache)
+        memcpy(slot->refused_key, key, sizeof(key));
     if (busy) {
         /* Expiry allows another probe. A successful compile ends the streak. */
         uint32_t delay = slot->busy_delay_ms
@@ -382,15 +396,27 @@ static bool distcc_ipc_has_peer(const uint8_t peers[][32], size_t count,
     return false;
 }
 
+static bool distcc_ipc_skip_locked(const uint8_t pk[32], int64_t now_ms,
+                                   const uint8_t *key)
+{
+    const struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, false, now_ms);
+    if (slot && key && slot->allow_cache &&
+        distcc_ipc_busy_now(now_ms) >= slot->next_cache_ms &&
+        memcmp(slot->refused_key, key, 32) != 0)
+        return false;
+    return distcc_ipc_peer_skip_busy_locked(pk, now_ms);
+}
+
 static size_t distcc_ipc_filter_peers_locked(uint8_t peers[][32], size_t count,
                                              const uint8_t toolchain_fp[32],
-                                             int64_t now_ms)
+                                             int64_t now_ms, const uint8_t *key)
 {
     size_t ready = 0;
     for (size_t i = 0; i < count; i++) {
         if (mesh_distcc_peer_is_quarantined(peers[i], toolchain_fp) ||
             distcc_ipc_peer_cooling_down_locked(peers[i], now_ms) ||
-            distcc_ipc_peer_skip_busy_locked(peers[i], now_ms))
+            distcc_ipc_skip_locked(peers[i], now_ms, key))
             continue;
         if (ready != i)
             memcpy(peers[ready], peers[i], 32);
@@ -400,12 +426,12 @@ static size_t distcc_ipc_filter_peers_locked(uint8_t peers[][32], size_t count,
 }
 
 static size_t distcc_ipc_filter_peers(uint8_t peers[][32], size_t count,
-                                      const uint8_t toolchain_fp[32])
+                                      const uint8_t toolchain_fp[32], const uint8_t *key)
 {
     distcc_ipc_cd_init();
     zcl_mutex_lock(&g_cd_mu);
     size_t ready = distcc_ipc_filter_peers_locked(
-        peers, count, toolchain_fp, platform_time_monotonic_ms());
+        peers, count, toolchain_fp, platform_time_monotonic_ms(), key);
     zcl_mutex_unlock(&g_cd_mu);
     return ready;
 }
@@ -440,7 +466,8 @@ static bool distcc_ipc_peer_eligible(struct net_manager *nm,
 
 static size_t distcc_ipc_collect_peers(struct boot_svc_ctx *svc,
                                        const uint8_t toolchain_fp[32],
-                                       uint8_t out_peers[][32], size_t cap)
+                                       uint8_t out_peers[][32], size_t cap,
+                                       const uint8_t *key)
 {
     struct node_db *ndb = distcc_ipc_node_db(svc);
     int64_t now_unix = (int64_t)platform_time_wall_time_t();
@@ -469,7 +496,7 @@ static size_t distcc_ipc_collect_peers(struct boot_svc_ctx *svc,
     }
     free(rows);
 
-    return distcc_ipc_filter_peers(out_peers, found, toolchain_fp);
+    return distcc_ipc_filter_peers(out_peers, found, toolchain_fp, key);
 }
 
 static bool distcc_ipc_encode_ok(const struct mesh_distcc_remote_result *res,
@@ -947,7 +974,7 @@ void mesh_distcc_test_set_busy_clock(int64_t now_ms)
 
 void mesh_distcc_test_record_busy_result(const uint8_t pk[32], bool busy)
 {
-    mesh_distcc_peer_record_busy_result(pk, busy);
+    mesh_distcc_peer_record_busy_result(pk, busy, NULL);
 }
 
 void mesh_distcc_test_ipc_peer_begin(const uint8_t peer_pk[32])
@@ -997,7 +1024,7 @@ size_t mesh_distcc_test_ipc_rank_request(uint8_t peers[][32], size_t count,
     zcl_mutex_lock(&g_cd_mu);
     int64_t now_ms = platform_time_monotonic_ms();
     size_t ready = distcc_ipc_filter_peers_locked(peers, count,
-                                                  req->toolchain_fp, now_ms);
+                                                  req->toolchain_fp, now_ms, have_key ? key : NULL);
     distcc_ipc_order_peers_affinity(peers, ready, ticket, have_key ? key : NULL,
                                     have_key);
     if (reserve && ready > 0 &&
@@ -1035,14 +1062,14 @@ void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,
 
 static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
                                 const struct vcs_dist_wire_req *req,
-                                uint32_t attempt_timeout_ms,
+                                uint32_t attempt_timeout_ms, enum mesh_distcc_attempt attempt,
                                 uint8_t **resp_wire_out,
                                 size_t *resp_wire_len_out)
 {
     int64_t t0 = platform_time_monotonic_ms();
     struct mesh_distcc_remote_result res;
     bool ok = mesh_distcc_compile_remote_impl(peer_pk, req, attempt_timeout_ms,
-                                               false, &res);
+                                               attempt, &res);
     int64_t dt = platform_time_monotonic_ms() - t0;
     uint64_t elapsed_ms = dt > 0 ? (uint64_t)dt : 1u;
     bool done = false;
@@ -1113,9 +1140,28 @@ struct distcc_ipc_schedule {
     uint32_t peer_cap;
     uint32_t local_qdepth;
     bool adaptive;
+    enum mesh_distcc_attempt attempt;
     bool tried_any;
     bool skipped_any;
 };
+
+/* Called under g_cd_mu after filtering and reserving. Spend the allowance
+ * before releasing the lock so simultaneous requests cannot share it. */
+static uint32_t distcc_ipc_select_attempt(const uint8_t pk[32], int64_t now_ms,
+                                          struct distcc_ipc_schedule *schedule,
+                                          uint32_t budget)
+{
+    struct distcc_ipc_cooldown_slot *slot =
+        distcc_ipc_cooldown_find_locked(pk, false, now_ms);
+    int64_t now = distcc_ipc_busy_now(now_ms);
+    schedule->attempt = MESH_DISTCC_RESERVED;
+    if (!slot || slot->busy_until_ms <= now)
+        return budget;
+    schedule->attempt = MESH_DISTCC_CACHE_ONLY;
+    slot->next_cache_ms = now > INT64_MAX - DISTCC_IPC_CACHE_INTERVAL_MS
+        ? INT64_MAX : now + DISTCC_IPC_CACHE_INTERVAL_MS;
+    return budget < DISTCC_IPC_CACHE_TIMEOUT_MS ? budget : DISTCC_IPC_CACHE_TIMEOUT_MS;
+}
 
 static uint32_t distcc_ipc_reserve_next(uint8_t peers[][32], size_t *count_io,
                                        size_t *step, bool *probe_pending,
@@ -1129,7 +1175,7 @@ static uint32_t distcc_ipc_reserve_next(uint8_t peers[][32], size_t *count_io,
     zcl_mutex_lock(&g_cd_mu);
     int64_t now_ms = platform_time_monotonic_ms();
     size_t kept = distcc_ipc_filter_peers_locked(
-        peers + *step, *count_io - *step, toolchain_fp, now_ms);
+        peers + *step, *count_io - *step, toolchain_fp, now_ms, schedule->affinity_key);
     *count_io = *step + kept;
     distcc_ipc_order_peers_affinity(peers + *step, kept, schedule->ticket,
                                     schedule->affinity_key,
@@ -1145,9 +1191,13 @@ static uint32_t distcc_ipc_reserve_next(uint8_t peers[][32], size_t *count_io,
         }
         attempt_ms = distcc_ipc_attempt_budget_ms(
             schedule->deadline_ms - now_ms, schedule->peer_cap);
-        if (attempt_ms == 0 ||
-            distcc_ipc_peer_begin_locked(peers[*step], now_ms, affinity))
+        if (attempt_ms == 0)
             break;
+        if (distcc_ipc_peer_begin_locked(peers[*step], now_ms, affinity)) {
+            attempt_ms = distcc_ipc_select_attempt(peers[*step], now_ms,
+                                                   schedule, attempt_ms);
+            break;
+        }
         *probe_pending = true;
         attempt_ms = 0;
     }
@@ -1167,9 +1217,11 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
     if (!distcc_ipc_dispatch_valid(req, resp_wire_out, resp_wire_len_out, svc))
         return false;
 
+    uint8_t key[32];
+    const uint8_t *identity = distcc_ipc_affinity_key(req, key) ? key : NULL;
     uint8_t peers[DISTCC_IPC_MAX_PEERS][32];
     size_t count = distcc_ipc_collect_peers(svc, req->toolchain_fp,
-                                            peers, DISTCC_IPC_MAX_PEERS);
+                                            peers, DISTCC_IPC_MAX_PEERS, identity);
     if (count == 0)
         return false;
 
@@ -1177,9 +1229,8 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
     if (count == 1u && peer_cap <= (UINT32_MAX / 2u))
         peer_cap *= 2u;
 
-    uint8_t key[32];
     struct distcc_ipc_schedule schedule = {
-        .affinity_key = distcc_ipc_affinity_key(req, key) ? key : NULL,
+        .affinity_key = identity,
         .deadline_ms = deadline_ms,
         .preproc_len = req->preproc_len,
         .ticket = atomic_fetch_add(&g_ipc_rr_cursor, 1u),
@@ -1204,7 +1255,7 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
             continue;
         }
         schedule.tried_any = true;
-        if (distcc_ipc_try_peer(peers[step], req, attempt_ms,
+        if (distcc_ipc_try_peer(peers[step], req, attempt_ms, schedule.attempt,
                                 resp_wire_out, resp_wire_len_out))
             return true;
         step++;
