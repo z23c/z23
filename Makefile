@@ -638,13 +638,15 @@ ZCL_WINDOWS_LAUNCHER_GOALS := windows-headless-run windows-headless-run-selftest
 ZCL_BUILD_QUERY_GOALS := print-node-c23-srcs print-zcode-monolith-lib-sources print-game-closure help doctor doctor-env doctor-build timings agent-dev-status print-CFLAGS print-DEV-CFLAGS print-LDFLAGS print-DEV-LDFLAGS print-build-flags t-list test-group-list
 # Public fixture observers link only the platform clock and system libraries.
 ZCL_PUBLIC_FIXTURE_GOALS := rvmachine-public-fixtures-testbin test-rvmachine-public-fixtures
+# The market helper compiles only in-tree sources and links no vendor or Tor archives.
+override ZCL_MARKET_HELPER_GOALS := market-acceptance-helper test-market-acceptance-helper
 # Receipt hooks use in-tree C23 and system libraries, never node archives.
 ZCL_GIT_HOOK_GOALS := git-hook git-hook-selftest install-hooks
 # With no configured kernel this source is only a copy of the empty definition.
 # Keep configured values (including deferred variable references) conservative:
 # the packer links zlib. Mixed node goals still require normal bootstrap.
 ZCL_GUEST_STUB_GOALS := $(if $(strip $(value Z23_GUEST_KERNEL)),,build/gen/guest_kernel_data.c)
-ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe net_perf_lab,$(MAKECMDGOALS))),,1),))
+ZCL_BOOTSTRAP_HELPER_ONLY := $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY)$(ZCL_SUB_ONLY),1,$(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_WINDOWS_LAUNCHER_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_MARKET_HELPER_GOALS) $(ZCL_GUEST_STUB_GOALS) $(ZCL_GENERATED_HEADER_GOALS) check-capability-inventory-generated docs-proof-tools docs-proof-lint-tools lint-docs-proof game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens check-z23-wallet-size game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe net_perf_lab,$(MAKECMDGOALS))),,1),))
 ifneq ($(ZCL_STANDALONE_CLEAN),1)
 ifneq ($(ZCL_WORKTREE_PRIME_ONLY),1)
 ifneq ($(ZCL_PORTABLE_FRONTDOOR_ONLY),1)
@@ -757,6 +759,8 @@ ZCL_ENGINE_UNIT_GOALS := engine-unit $(BIN_DIR)/z23-engine-unit $(BIN_DIR)/zclas
 ZCL_EPOCH_ALL_PROFILES := build-only dev dev-asan dev-tsan test-fast \
 	test-strict test-asan test-tsan coverage node-c23
 ZCL_EPOCH_PROFILES := $(ZCL_EPOCH_ALL_PROFILES)
+override ZCL_DIRECT_HELPER_GOALS := $(ZCL_MARKET_HELPER_GOALS) \
+	zcode-app-server-benchmark z23-zcode-adapter-runner
 ZCL_PROOF_PLAN_GOALS := dev-proof-plan $(BUILD_DIR)/dev-proof/plan.env
 # The prefork bundle already consumes all three profiles needed by z23.
 # Recognize only this closed goal set; any other companion keeps the fallback.
@@ -801,7 +805,7 @@ ifneq ($(filter help dev-package-verifier-ensure gen-stamps-selftest,$(ZCL_EPOCH
 # These goals consume no profile objects. Keep source capture and let child
 # makes select their own profiles without freezing zero toolchain IDs.
 ZCL_EPOCH_PROFILES :=
-else ifneq ($(filter docs-capability-inventory presentation-macos-smoke,$(ZCL_EPOCH_SINGLE_GOAL)),)
+else ifneq ($(filter $(ZCL_DIRECT_HELPER_GOALS) docs-capability-inventory presentation-macos-smoke,$(ZCL_EPOCH_SINGLE_GOAL)),)
 # These standalone targets use direct CC recipes and declared source/header
 # prerequisites, not node object epochs. Keep source/view/vendor preparation.
 ZCL_EPOCH_PROFILES :=
@@ -2188,7 +2192,7 @@ TOR_MISSING_ARCHIVES := $(filter-out $(wildcard $(TOR_ARCHIVE_PATHS)),$(TOR_ARCH
 # default-permit shape this change exists to delete.
 ZCL_TOR_SKIP_GOALS := clean distclean clean-% help tor-full tor-ready c3-mutex-probe c3-speed-bench c3-tip-seam build/bin/c3-mutex-probe.so \
 	vendor vendor-force vendor-ready vendor-provenance worktree-prime \
-	worktree-prime-selftest $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_GUEST_STUB_GOALS) setup \
+	worktree-prime-selftest $(ZCL_GIT_HOOK_GOALS) $(ZCL_PUBLIC_FIXTURE_GOALS) $(ZCL_MARKET_HELPER_GOALS) $(ZCL_GUEST_STUB_GOALS) setup \
 	check-% lint lint-% %-selftest docs docs-% $(ZCL_WINDOWS_LAUNCHER_GOALS) game game-check z23-wallet z23-wallet-check z23-wallet-windows z23-wallet-release-goldens game-platform-probe skycombat-agent-client skycombat-model-replay skycombat-qa-entrypoint p2p-version-probe net_perf_lab \
 	$(ZCL_SUB_GOALS) $(ZCL_TOR_PROVENANCE_GOALS) $(ZCL_DEP_AUDIT_BUILD_GOALS) $(ZCL_BUILD_QUERY_GOALS) $(ZCL_GENERATED_HEADER_GOALS) $(if $(ZCL_AGENT_VERIFY_WRAPPER_ONLY),$(MAKECMDGOALS)) $(ZCL_WINDOWS_STANDALONE_GOALS) $(ZCL_ANDROID_ACCEPTANCE_GOALS) $(if $(ZCL_TIMINGS_HELPER_ONLY)$(ZCL_NODECTL_HELPER_ONLY),$(MAKECMDGOALS))
 ZCL_TOR_LINK_REQUESTED := $(if $(strip $(MAKECMDGOALS)),\
@@ -2729,8 +2733,8 @@ ZCL_DEPFILE_SINGLE_GOAL := $(firstword $(ZCL_PROFILE_GOALS))
 ifneq ($(filter help print-CFLAGS print-DEV-CFLAGS print-LDFLAGS print-DEV-LDFLAGS print-build-flags print-zcode-monolith-lib-sources print-node-c23-srcs print-game-closure,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 # These queries read configuration or list sources, without profile objects.
 ZCL_DEPFILE_PROFILES :=
-else ifneq ($(filter docs-capability-inventory gen-stamps-selftest site-css,$(ZCL_DEPFILE_SINGLE_GOAL)),)
-# Direct generators and their fixture driver consume no profile depfiles.
+else ifneq ($(filter $(ZCL_DIRECT_HELPER_GOALS) docs-capability-inventory gen-stamps-selftest site-css,$(ZCL_DEPFILE_SINGLE_GOAL)),)
+# Direct helpers, generators and their fixture driver consume no profile depfiles.
 ZCL_DEPFILE_PROFILES :=
 else ifeq ($(ZCL_DEPFILE_SINGLE_GOAL),vendor-ready)
 # Keep the audit tool's direct source/header prerequisites, not unrelated
