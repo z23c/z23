@@ -89,6 +89,42 @@ static bool shadow_parse_files(struct zcl_shadow_entry *e, char *list)
     }
 }
 
+static bool shadow_path_valid(const char *path, size_t cap)
+{
+    if (!memchr(path, '\0', cap) || strpbrk(path, "\\:,"))
+        return false;
+    const char *part = path;
+    for (const char *p = path;; p++) {
+        if (*p && (unsigned char)*p < 32) return false;
+        if (*p && *p != '/') continue;
+        size_t n = (size_t)(p - part);
+        if (!n || (n == 1 && *part == '.') ||
+            (n == 2 && memcmp(part, "..", 2) == 0)) return false;
+        if (!*p) return true;
+        part = p + 1;
+    }
+}
+
+static bool shadow_distinct_path(const char files[][ZCL_SHADOW_PATH_MAX],
+                                 size_t index)
+{
+    if (!shadow_path_valid(files[index], ZCL_SHADOW_PATH_MAX)) return false;
+    for (size_t i = 0; i < index; i++)
+        if (strcmp(files[i], files[index]) == 0) return false;
+    return true;
+}
+
+bool zcl_shadow_entry_valid(const struct zcl_shadow_entry *e)
+{
+    if (!e || !e->file_count || e->file_count > ZCL_SHADOW_MAX_FILES ||
+        (unsigned)e->kind >= ZCL_SHADOW_KIND__COUNT ||
+        !shadow_path_valid(e->id, sizeof(e->id)) || strchr(e->id, '/') ||
+        !shadow_path_valid(e->component, sizeof(e->component))) return false;
+    for (size_t i = 0; i < e->file_count; i++)
+        if (!shadow_distinct_path(e->files, i)) return false;
+    return true;
+}
+
 static bool shadow_parse_entry(char **f, struct zcl_shadow_entry *e)
 {
     memset(e, 0, sizeof(*e));
@@ -99,7 +135,7 @@ static bool shadow_parse_entry(char **f, struct zcl_shadow_entry *e)
            shadow_copy(e->commit, sizeof(e->commit), f[3]) &&
            zcl_hex_decode_lower(f[4], e->patch_sha3,
                                 sizeof(e->patch_sha3)) &&
-           shadow_parse_files(e, f[5]);
+           shadow_parse_files(e, f[5]) && zcl_shadow_entry_valid(e);
 }
 
 static bool shadow_id_unique(const struct zcl_shadow_corpus *c, const char *id)
@@ -129,6 +165,7 @@ bool zcl_shadow_corpus_parse(const char *text, size_t len,
             !shadow_parse_entry(f, &out->entries[out->count]) ||
             !shadow_id_unique(out, out->entries[out->count].id)) {
             shadow_why(why, why_len, "corpus_row_invalid_line_%zu", lineno);
+            out->count = 0;
             return false;
         }
         out->count++;
@@ -440,6 +477,12 @@ struct shadow_patch_state {
     struct shadow_buf added;
     struct shadow_buf norm_a;
     struct shadow_buf norm_b;
+    uint32_t old_left;
+    uint32_t new_left;
+    char previous_mark;
+    bool can_mark_eof;
+    bool old_eof_marked;
+    bool new_eof_marked;
     bool in_header;
     bool current_contract;
     bool any_moved;
@@ -469,6 +512,7 @@ static void shadow_hash_side(struct sha3_256_ctx *ctx, const char *path,
 static bool shadow_flush_file(struct shadow_patch_state *st)
 {
     struct zcl_shadow_patch_facts *f = st->facts;
+    if (st->in_header || st->old_left || st->new_left) return false;
     if (f->file_count == 0 || !st->current_contract) return true;
     const char *path = f->files[f->file_count - 1];
     if (!shadow_normalize(st->side_before.bytes, st->side_before.len,
@@ -479,7 +523,8 @@ static bool shadow_flush_file(struct shadow_patch_state *st)
     shadow_hash_side(&st->before, path, &st->norm_a);
     shadow_hash_side(&st->after, path, &st->norm_b);
     bool same = st->norm_a.len == st->norm_b.len &&
-                memcmp(st->norm_a.bytes, st->norm_b.bytes, st->norm_a.len) == 0;
+                (!st->norm_a.len || !memcmp(st->norm_a.bytes, st->norm_b.bytes,
+                                            st->norm_a.len));
     if (!same) {
         st->any_changed = true;
         /* Even deleting a blank/comment line can remove a directive boundary
@@ -496,19 +541,25 @@ static bool shadow_begin_file(struct shadow_patch_state *st, const char *line,
 {
     struct zcl_shadow_patch_facts *f = st->facts;
     if (!shadow_flush_file(st)) return false;
-    const char *b = NULL;
-    for (size_t i = 0; i + 3 <= len; i++)
-        if (memcmp(line + i, " b/", 3) == 0) b = line + i + 3;
-    if (!b || f->file_count >= ZCL_SHADOW_MAX_FILES) return false;
-    size_t plen = (size_t)(line + len - b);
-    if (plen == 0 || plen >= ZCL_SHADOW_PATH_MAX) return false;
+    /* The frozen diff uses --no-renames. Require two identical paths,
+     * including when a path itself contains the separator " b/". */
+    if (len <= 16 || len % 2 || memcmp(line + 11, "a/", 2) != 0 ||
+        f->file_count >= ZCL_SHADOW_MAX_FILES) return false;
+    size_t plen = (len - 16) / 2;
+    const char *b = line + 16 + plen;
+    if (plen >= ZCL_SHADOW_PATH_MAX || memcmp(b - 3, " b/", 3) ||
+        memcmp(line + 13, b, plen)) return false;
     memcpy(f->files[f->file_count], b, plen);
     f->files[f->file_count][plen] = '\0';
+    if (!shadow_distinct_path(f->files, f->file_count)) return false;
     f->created[f->file_count] = false;
     st->current_contract =
         zcl_shadow_path_is_contract(st->component, f->files[f->file_count]);
     f->file_count++;
     st->in_header = true;
+    st->can_mark_eof = false;
+    st->old_eof_marked = false;
+    st->new_eof_marked = false;
     return true;
 }
 
@@ -518,10 +569,90 @@ static bool shadow_put_line(struct shadow_buf *buf, const char *body,
     return shadow_buf_put(buf, body, n) && shadow_buf_put(buf, "\n", 1);
 }
 
+/* Patch lines are bounded slices, not NUL-terminated strings. */
+static bool shadow_hunk_number(const char **p, const char *end, uint32_t *out)
+{
+    const char *start = *p;
+    uint32_t n = 0;
+    while (*p < end && **p >= '0' && **p <= '9') {
+        unsigned digit = (unsigned)(**p - '0');
+        if (n > (UINT32_MAX - digit) / 10u) return false;
+        n = n * 10u + digit;
+        (*p)++;
+    }
+    *out = n;
+    return *p != start;
+}
+
+static bool shadow_hunk_range(const char **p, const char *end, uint32_t *count)
+{
+    uint32_t start;
+    if (!shadow_hunk_number(p, end, &start)) return false;
+    *count = 1;
+    if (*p < end && **p == ',') {
+        (*p)++;
+        if (!shadow_hunk_number(p, end, count)) return false;
+    }
+    return !*count || (start && *count - 1 <= UINT32_MAX - start);
+}
+
+static bool shadow_hunk_header(struct shadow_patch_state *st, const char *line,
+                               size_t len)
+{
+    if (len < 4 || memcmp(line, "@@ -", 4)) return false;
+    const char *p = line + 4, *end = line + len;
+    if (!shadow_hunk_range(&p, end, &st->old_left) ||
+        end - p < 2 || memcmp(p, " +", 2)) return false;
+    p += 2;
+    if (!shadow_hunk_range(&p, end, &st->new_left) ||
+        end - p < 3 || memcmp(p, " @@", 3)) return false;
+    return (end - p == 3 || p[3] == ' ') && (st->old_left || st->new_left);
+}
+
+static bool shadow_begin_hunk(struct shadow_patch_state *st, const char *line,
+                              size_t len)
+{
+    if (st->old_left || st->new_left || !shadow_hunk_header(st, line, len))
+        return false;
+    if ((st->old_eof_marked && st->old_left) ||
+        (st->new_eof_marked && st->new_left)) return false;
+    st->in_header = false;
+    st->can_mark_eof = false;
+    st->facts->hunks++;
+    if (st->current_contract) st->facts->contract_hunks++;
+    return true;
+}
+
+static bool shadow_consume_line(struct shadow_patch_state *st, char mark)
+{
+    if (mark != ' ' && mark != '-' && mark != '+') return false;
+    if (mark != '+' && (!st->old_left || st->old_eof_marked)) return false;
+    if (mark != '-' && (!st->new_left || st->new_eof_marked)) return false;
+    if (mark != '+') st->old_left--;
+    if (mark != '-') st->new_left--;
+    st->previous_mark = mark;
+    st->can_mark_eof = true;
+    return true;
+}
+
+static bool shadow_mark_eof(struct shadow_patch_state *st)
+{
+    if (!st->can_mark_eof) return false;
+    bool old_side = st->previous_mark != '+';
+    bool new_side = st->previous_mark != '-';
+    if (old_side && (st->old_left || st->old_eof_marked)) return false;
+    if (new_side && (st->new_left || st->new_eof_marked)) return false;
+    if (old_side) st->old_eof_marked = true;
+    if (new_side) st->new_eof_marked = true;
+    st->can_mark_eof = false;
+    return true;
+}
+
 static bool shadow_body_line(struct shadow_patch_state *st, const char *line,
                              size_t len)
 {
-    if (!st->current_contract || len == 0) return true;
+    if (!len || !shadow_consume_line(st, line[0])) return false;
+    if (!st->current_contract) return true;
     const char *body = line + 1;
     size_t n = len - 1;
     char mark = line[0];
@@ -539,19 +670,17 @@ static bool shadow_patch_line(struct shadow_patch_state *st, const char *line,
     struct zcl_shadow_patch_facts *f = st->facts;
     if (len >= 11 && memcmp(line, "diff --git ", 11) == 0)
         return shadow_begin_file(st, line, len);
+    static const char marker[] = "\\ No newline at end of file";
+    if (len == sizeof(marker) - 1 && !memcmp(line, marker, len))
+        return shadow_mark_eof(st);
     if (f->file_count == 0) return true; /* preamble before the first diff */
-    if (len >= 2 && memcmp(line, "@@", 2) == 0) {
-        st->in_header = false;
-        f->hunks++;
-        f->contract_hunks += st->current_contract ? 1u : 0u;
-        return true;
-    }
+    if (len >= 2 && memcmp(line, "@@", 2) == 0)
+        return shadow_begin_hunk(st, line, len);
     if (st->in_header) {
         if (len >= 13 && memcmp(line, "new file mode", 13) == 0)
             f->created[f->file_count - 1] = true;
         return true;
     }
-    if (line[0] == '\\') return true;
     return shadow_body_line(st, line, len);
 }
 
@@ -583,7 +712,7 @@ bool zcl_shadow_patch_analyze(const char *component, const uint8_t *bytes,
     shadow_patch_begin(&st, component, out);
     size_t pos = 0, line_len;
     const char *line;
-    bool ok = true;
+    bool ok = !memchr(bytes, '\0', len);
     while (ok && shadow_next_line((const char *)bytes, len, &pos, &line,
                                   &line_len))
         ok = shadow_patch_line(&st, line, line_len);

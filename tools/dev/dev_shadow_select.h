@@ -87,6 +87,10 @@ struct zcl_shadow_entry {
     size_t file_count;
 };
 
+/* Validate bounded strings and a nonempty set of distinct repository paths
+ * even when a caller constructs an entry without the TSV parser. */
+bool zcl_shadow_entry_valid(const struct zcl_shadow_entry *entry);
+
 struct zcl_shadow_corpus {
     struct zcl_shadow_entry entries[ZCL_SHADOW_MAX_ENTRIES];
     size_t count;
@@ -534,6 +538,15 @@ uint32_t zcl_shadow_component_input_key_gaps(void);
 /* Measured per-obligation validation cost: deriving one 19-root proof key
  * and verifying one signed ticket (SHA3 + Ed25519). Microseconds x1000. */
 uint64_t zcl_shadow_validation_ns_per_obligation(void);
+
+/* Match the code index's reverse include rows. Never count a partial path. */
+struct zcl_shadow_tu_set {
+    char (*paths)[256];
+    size_t len;
+    size_t cap;
+};
+
+bool zcl_shadow_tu_add(struct zcl_shadow_tu_set *s, const char *path);
 
 struct zcl_shadow_eval_ctx {
     const char *root;                 /* tree the selector runs against */

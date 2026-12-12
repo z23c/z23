@@ -187,6 +187,13 @@ static void shadow_hops_apply(const struct zcl_devloop_plan *plan,
         *collisions_out += hops[j].legit ? 0u : 1u;
 }
 
+static bool shadow_ledger_valid(const struct zcl_devloop_plan *plan)
+{
+    return !plan->selections_truncated &&
+           plan->selections_len <= ZCL_DEVLOOP_MAX_PLAN_SELECTIONS &&
+           plan->selection_arena_len <= sizeof(plan->selection_arena);
+}
+
 bool zcl_shadow_explained_selections(const char *root,
                                      const struct zcl_shadow_entry *e,
                                      const struct zcl_devloop_plan *plan,
@@ -196,8 +203,10 @@ bool zcl_shadow_explained_selections(const char *root,
     if (!root || !e || !plan || !explained || !hops_out || !collisions_out)
         return false;
     *hops_out = *collisions_out = 0;
+    if (!zcl_shadow_entry_valid(e) || !shadow_ledger_valid(plan)) return false;
+    if (!plan->selections_len) return true;
     for (size_t i = 0; i < plan->selections_len; i++) explained[i] = true;
-    struct shadow_hop *hops = zcl_calloc(ZCL_DEVLOOP_MAX_PLAN_SELECTIONS,
+    struct shadow_hop *hops = zcl_calloc(plan->selections_len,
                                          sizeof(*hops), "shadow_hop");
     if (!hops) return false;
     size_t count = shadow_hops_collect(plan, hops);

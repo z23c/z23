@@ -6,6 +6,8 @@
 #include "test/test_core.h"
 
 #include "dev_shadow_select.h"
+#include "devloop.h"
+#include "platform/clock.h"
 
 #include "base/safe_alloc.h"
 #include "sha3/sha3.h"
@@ -216,7 +218,7 @@ static int ss_test_contract_tokens(void)
             "b/platform/modules/codec/include/codec/cursor.h\n"
             "--- a/platform/modules/codec/include/codec/cursor.h\n"
             "+++ b/platform/modules/codec/include/codec/cursor.h\n"
-            "@@ -1,2 +1,2 @@\n"
+            "@@ -1 +1 @@\n"
             "-/* old words */ int a;\n"
             "+/* new words */  int   a;\n";
         ASSERT(ss_analyze_text(comment_only, &p));
@@ -621,18 +623,24 @@ static bool ss_load_lint_premises(struct zcl_shadow_lint_premises *p)
 static bool ss_evaluate_rows(struct zcl_shadow_eval_ctx *ctx,
                              struct zcl_shadow_tally *tally, size_t *count)
 {
+    int64_t elapsed = 0;
     bool ok = ctx->validation_ns > 0;
     *count = 0;
     for (size_t i = 0; ok && i < ss_corpus.count; i++) {
         char why[160] = "";
         bool real = ss_corpus.entries[i].kind == ZCL_SHADOW_KIND_REAL;
         ctx->tally = real ? tally : NULL;
+        int64_t start = clock_now_monotonic_ns();
         ok = zcl_shadow_evaluate(ctx, &ss_corpus.entries[i], &ss_rows[i],
                                  why, sizeof(why));
+        elapsed += clock_now_monotonic_ns() - start;
         if (!ok) printf("evaluate %s: %s\n", ss_corpus.entries[i].id, why);
         ok = ok && zcl_shadow_render_entry(stdout, &ss_rows[i]);
         *count += ok ? 1u : 0u;
     }
+    if (ok && *count)
+        printf("SHADOW-BENCH evaluations=%zu us/eval=%.3f\n", *count,
+               (double)elapsed / (1000.0 * (double)*count));
     return ok;
 }
 
@@ -1084,9 +1092,292 @@ static int ss_test_decimal_weights(void)
     return failures;
 }
 
+
+static int ss_test_entry_bounds(void)
+{
+    int failures = 0;
+    TEST("shadow select: direct entries require distinct bounded canonical paths") {
+        struct zcl_shadow_entry e = {
+            .id = "x", .component = "tools", .files = {"a.c"}, .file_count = 1};
+        const char *bad[] = {"./a", "a/./b", "a/../b", "..", "a\\b",
+                             "/a", "a//b", "a/", "C:/x", "a\tb", ""};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            (void)snprintf(e.files[0], sizeof(e.files[0]), "%s", bad[i]);
+            ASSERT(!zcl_shadow_entry_valid(&e));
+        }
+        memset(e.files[0], 'x', sizeof(e.files[0]));
+        ASSERT(!zcl_shadow_entry_valid(&e));
+        ASSERT(ss_load_corpus());
+        const struct zcl_shadow_entry *contract = ss_entry("syn-contract");
+        ASSERT(contract != NULL);
+        e = *contract;
+        memcpy(e.files[1], e.files[0], sizeof(e.files[1]));
+        ASSERT(!zcl_shadow_entry_valid(&e));
+        e.file_count = 1;
+        memcpy(e.id, "../x", 5);
+        ASSERT(!zcl_shadow_entry_valid(&e));
+        e = ss_corpus.entries[0];
+        struct zcl_shadow_weights w = {0};
+        struct zcl_shadow_eval_ctx ctx = {
+            .root = ".", .fixture_dir = SS_FIXTURE_DIR, .weights = &w};
+        e.file_count = SIZE_MAX;
+        ASSERT(!zcl_shadow_evaluate(&ctx, &e, ss_rows, NULL, 0));
+        ASSERT_EQ(ss_rows[0].predict_mode, ZCL_SHADOW_PREDICT_ALL);
+        e.file_count = 0;
+        ASSERT(!zcl_shadow_entry_valid(&e));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ss_test_graph_bounds(void)
+{
+    int failures = 0;
+    static struct zcl_devloop_plan plan;
+    TEST("shadow select: refuse corrupt ledger lengths before writing marks") {
+        ASSERT(ss_load_corpus());
+        bool mark = false;
+        uint32_t hops, collisions;
+        plan.selections_len = ZCL_DEVLOOP_MAX_PLAN_SELECTIONS + 1;
+        ASSERT(!zcl_shadow_explained_selections(".", ss_corpus.entries, &plan,
+                                                &mark, &hops, &collisions));
+        ASSERT(!mark);
+        plan.selections_len = 0;
+        plan.selection_arena_len = sizeof(plan.selection_arena) + 1;
+        ASSERT(!zcl_shadow_explained_selections(".", ss_corpus.entries, &plan,
+                                                &mark, &hops, &collisions));
+        plan.selection_arena_len = 0;
+        ASSERT(zcl_shadow_explained_selections(".", ss_corpus.entries, &plan,
+                                               &mark, &hops, &collisions));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ss_test_hunks(void)
+{
+    int failures = 0;
+    TEST("shadow select: both hunk ranges must be well formed and exhausted") {
+        struct zcl_shadow_patch_facts p;
+        static const char *const bad[] = {
+            "@@ -1,2 +1,2 @@\n context\n",
+            "@@ -1,2 +1 @@\n context\n@@ -4 +4 @@\n next\n",
+            "@@ -1 +1,2 @@\n context\ndiff --git a/b b/b\n@@ -1 +1 @@\n x\n",
+            "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n",
+            "@@ -1 +1 @@\n x\n+extra\n",
+            "@@ -0,0 +1 @@\n x\n",
+            "@@ -1 +1 @@\n\\ No newline at end of file\n x\n",
+            "\\ No newline at end of file\n@@ -1 +1 @@\n x\n",
+            "@@ -2,2 +2,2 @@\n x\n\\ No newline at end of file\n y\n",
+            "@@ -1,2 +0,0 @@\n-x\n\\ No newline at end of file\n-y\n",
+            "@@ -0,0 +1,2 @@\n+x\n\\ No newline at end of file\n+y\n",
+            "@@ -1 +0,0 @@\n-x\n\\ No newline at end of file\n@@ -2 +0,0 @@\n-y\n",
+            "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n@@ -0,0 +2 @@\n+y\n",
+            "@@ -1 +1 @@\n x\n\\ No newline at end of file\n\\ No newline at end of file\n",
+            "@@ -1 +1 @@\n x\n\\ bogus\n",
+            "@@\n x\n", "@@ -1, +1 @@\n x\n", "@@ -1 +1,-1 @@\n x\n",
+            "@@ -1 +1 @\n x\n", "@@ -1 +1 @@@\n x\n",
+            "@@ -1,4294967297 +1 @@\n x\n",
+            "@@ -1 +4294967297 @@\n x\n",
+            "@@ -0,0 +0,0 @@\n",
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            char patch[256];
+            int n = snprintf(patch, sizeof(patch), "diff --git a/a b/a\n%s", bad[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(patch));
+            ASSERT(!ss_analyze_text(patch, &p));
+        }
+        ASSERT(ss_analyze_text("diff --git a/a b/a\n@@ -0,0 +1 @@\n+first\n"
+                               "@@ -3 +4,0 @@\n-gone\n@@ -6 +6 @@ section\n"
+                               "-old\n\\ No newline at end of file\n"
+                               "+new\n\\ No newline at end of file\n", &p));
+        ASSERT_EQ(p.hunks, 3);
+        ASSERT(ss_analyze_text("diff --git a/a b/a\n@@ -1 +1 @@\n"
+                               " x\n\\ No newline at end of file\n"
+                               "diff --git a/b b/b\n@@ -1 +0,0 @@\n"
+                               "-old\n\\ No newline at end of file\n"
+                               "@@ -1,0 +1 @@\n+new\n\\ No newline at end of file\n", &p));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ss_test_tu_paths(void)
+{
+    int failures = 0;
+    TEST("shadow select: TU insertion refuses truncation without counting it") {
+        char rows[2][256], path[257];
+        struct zcl_shadow_tu_set set = {.paths = rows, .cap = 2};
+        memset(path, 'x', sizeof(path));
+        memcpy(path + 253, ".c", 3);
+        ASSERT(zcl_shadow_tu_add(&set, path));
+        ASSERT_STR_EQ(rows[0], path);
+        ASSERT(zcl_shadow_tu_add(&set, path));
+        ASSERT_EQ(set.len, 1);
+        memcpy(path + 253, "y.c", 4);
+        ASSERT(!zcl_shadow_tu_add(&set, path));
+        ASSERT_EQ(set.len, 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ss_test_patch_paths(void)
+{
+    int failures = 0;
+    TEST("shadow select: malformed patch paths and incomplete files refuse") {
+        struct zcl_shadow_patch_facts facts;
+        const char *bad[] = {
+            "diff --git a/a b/b\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/./a b/./a\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\ndiff --git a/a b/a\n@@ -0,0 +1 @@\n+y\n",
+            "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\ndiff --git a/b b/b\n",
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+            ASSERT(!zcl_shadow_patch_analyze("x", (const uint8_t *)bad[i],
+                                             strlen(bad[i]), &facts, NULL, 0));
+        const uint8_t nul[] = "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\0y\n";
+        ASSERT(!zcl_shadow_patch_analyze("x", nul, sizeof(nul)-1, &facts, NULL, 0));
+        const char partial[] = "a\treal\tx\t"
+            "7a9f354f3f7996383c0e7c858346ac29a5ad8957\t"
+            "0000000000000000000000000000000000000000000000000000000000000000"
+            "\ta.c\nbroken\n";
+        ASSERT(!zcl_shadow_corpus_parse(partial, sizeof(partial) - 1,
+                                        &ss_corpus, NULL, 0));
+        ASSERT_EQ(ss_corpus.count, (size_t)0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int ss_test_compare_sets(void)
+{
+    int failures = 0;
+    struct zcl_shadow_predictions p = {0};
+    struct zcl_shadow_observations o = {0};
+    struct zcl_shadow_lint_premises lp = {0};
+    TEST("shadow select: exact sets ignore order and duplicate tokens, reject hidden suffixes") {
+        const char pred[] = "x\texact\tab,b,b,a\texact\tab,b,b\n";
+        const char obs[] = "x\ta\tpass\tfail\tlog\nx\tb\tpass\tfail\tlog\n";
+        const char nul[] = "x\texact\ta\0b\tall\t-\n";
+        const char hidden[] = "x\ta\0b\tpass\tfail\tlog\n";
+        const char lint[] = "x\tg\0h\t10\t1\tenabled\t5\t0\n";
+        const char empty[] = "x\texact\ta,,b\tall\t-\n";
+        ASSERT(!zcl_shadow_predictions_parse(nul, sizeof(nul)-1, &p, NULL, 0));
+        ASSERT(!zcl_shadow_predictions_parse(empty, sizeof(empty)-1, &p, NULL, 0));
+        ASSERT(!zcl_shadow_observations_parse(hidden, sizeof(hidden)-1, &o, NULL, 0));
+        ASSERT(!zcl_shadow_observations_parse("#", 1, &o, NULL, 0));
+        ASSERT(!zcl_shadow_lint_premises_parse(lint, sizeof(lint)-1, &lp, NULL, 0));
+        ASSERT(zcl_shadow_predictions_parse(pred, sizeof(pred)-1, &p, NULL, 0));
+        ASSERT(zcl_shadow_observations_parse(obs, sizeof(obs)-1, &o, NULL, 0));
+        struct zcl_shadow_comparison c;
+        ASSERT(zcl_shadow_compare(p.rows, &o, &c));
+        ASSERT_EQ(c.red_selector, 0u);
+        ASSERT_EQ(c.red_rule, 1u);
+        ASSERT_STR_EQ(c.first_red_rule, "a");
+        PASS();
+    } _test_next:;
+    zcl_shadow_predictions_free(&p);
+    zcl_shadow_observations_free(&o);
+    zcl_shadow_lint_premises_free(&lp);
+    return failures;
+}
+
+static bool ss_mixed_unknown(const char *dir)
+{
+    static const char patch[] =
+        "diff --git a/tools/dev/dev_shadow_eval.c b/tools/dev/dev_shadow_eval.c\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+        "diff --git a/unmapped.xyz b/unmapped.xyz\n@@ -1 +1 @@\n-old\n+new\n";
+    struct zcl_shadow_entry e = {
+        .id = "mixed", .component = "tools/dev", .file_count = 2,
+        .files = {"unmapped.xyz", "tools/dev/dev_shadow_eval.c"}};
+    zcl_sha3_256((const uint8_t *)patch, sizeof(patch) - 1, e.patch_sha3);
+    char path[640];
+    (void)snprintf(path, sizeof(path), "%s/mixed.patch", dir);
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fputs(patch, f) >= 0;
+    if (fclose(f) || !ok) return false;
+    struct zcl_shadow_weights w = {0};
+    struct zcl_shadow_eval_ctx ctx = {
+        .root = dir, .fixture_dir = dir, .weights = &w};
+    struct zcl_shadow_result *r = ss_rows;
+    return zcl_shadow_evaluate(&ctx, &e, r, NULL, 0) && r->bytes_verified &&
+           r->selector_universal && !strcmp(r->selector_reason, "unmapped-input") &&
+           r->predict_mode == ZCL_SHADOW_PREDICT_ALL && !r->rule_reusable &&
+           r->predicted_groups == r->groups_reference;
+}
+
+static int ss_test_unknown(void)
+{
+    int failures = 0;
+    char dir[512] = "";
+    bool created = false;
+    TEST("shadow select: unknown sibling and missing graph expand to reference") {
+        created = test_mkdtemp(dir, sizeof(dir), "shadow_unknown") != NULL;
+        ASSERT(created);
+        ASSERT(ss_mixed_unknown(dir));
+        ASSERT(ss_load_corpus());
+        struct zcl_shadow_weights w = {0};
+        struct zcl_shadow_eval_ctx ctx = {
+            .root = dir, .fixture_dir = SS_FIXTURE_DIR, .weights = &w};
+        ASSERT(zcl_shadow_evaluate(&ctx, ss_entry("syn-private-impl"), ss_rows,
+                                   NULL, 0));
+        ASSERT(!ss_rows[0].build_known);
+        ASSERT_EQ(ss_rows[0].predict_mode, ZCL_SHADOW_PREDICT_ALL);
+        ASSERT_EQ(ss_rows[0].predicted_groups, ss_rows[0].groups_reference);
+        struct zcl_shadow_tally t = {0};
+        ctx.tally = &t;
+        ASSERT(!zcl_shadow_evaluate(&ctx, ss_corpus.entries, ss_rows, NULL, 0));
+        PASS();
+    } _test_next:;
+    if (created) test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+#ifndef _WIN32
+static int ss_test_patch_handles(void)
+{
+    int failures = 0;
+    char dir[512] = "";
+    bool created = false;
+    TEST("shadow select: patch opens reject symlinks and FIFOs") {
+        created = test_mkdtemp(dir, sizeof(dir), "shadow_handles") != NULL;
+        ASSERT(created);
+        ASSERT(ss_load_corpus());
+        char path[640], cwd[4096], target[4352];
+        ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
+        (void)snprintf(target, sizeof(target), "%s/" SS_FIXTURE_DIR "/real-01.patch", cwd);
+        (void)snprintf(path, sizeof(path), "%s/real-01.patch", dir);
+        struct zcl_shadow_weights w = {0};
+        struct zcl_shadow_eval_ctx ctx = {
+            .root = ".", .fixture_dir = dir, .weights = &w};
+        ASSERT(symlink(target, path) == 0);
+        ASSERT(!zcl_shadow_evaluate(&ctx, ss_entry("real-01"), ss_rows, NULL, 0));
+        ASSERT(unlink(path) == 0);
+        ASSERT(mkfifo(path, 0600) == 0);
+        ASSERT(!zcl_shadow_evaluate(&ctx, ss_entry("real-01"), ss_rows, NULL, 0));
+        PASS();
+    } _test_next:;
+    if (created) test_cleanup_tmpdir(dir);
+    return failures;
+}
+#endif
+
 int test_dev_shadow_select(void)
 {
     int failures = 0;
+    failures += ss_test_entry_bounds();
+    failures += ss_test_graph_bounds();
+    failures += ss_test_patch_paths();
+    failures += ss_test_hunks();
+    failures += ss_test_tu_paths();
+    failures += ss_test_compare_sets();
+    failures += ss_test_unknown();
+#ifndef _WIN32
+    failures += ss_test_patch_handles();
+#endif
     failures += ss_test_corpus_weights_nul();
     failures += ss_test_lint_premise();
     failures += ss_test_corpus_frozen();

@@ -82,6 +82,7 @@ struct shadow_row {
 static bool shadow_cmp_split(const char *line, size_t len,
                              struct shadow_row *row)
 {
+    if (memchr(line, '\0', len)) return false;
     size_t f = 0, start = 0;
     for (size_t i = 0; i <= len; i++) {
         if (i < len && line[i] != '\t') continue;
@@ -108,8 +109,10 @@ typedef bool (*shadow_row_fn)(const struct shadow_row *row, void *ctx,
 
 static size_t shadow_line_count(const char *text, size_t len)
 {
-    size_t n = 1;
-    for (size_t i = 0; i < len; i++) n += text[i] == '\n';
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++)
+        if ((!i || text[i - 1] == '\n') && text[i] != '\n' && text[i] != '#')
+            n++;
     return n;
 }
 
@@ -159,8 +162,16 @@ static bool shadow_names_parse(const struct shadow_row *row, size_t f,
         dst[0] = '\0';
         return true;
     }
-    return shadow_cmp_copy(dst, cap, row->field[f], row->len[f]) &&
-           !shadow_names_truncated(dst);
+    if (!shadow_cmp_copy(dst, cap, row->field[f], row->len[f])) return false;
+    /* Membership is set-based: order and repeated tokens are immaterial. */
+    for (const char *p = dst;;) {
+        size_t n = strcspn(p, ",");
+        if (!n || n >= ZCL_SHADOW_NAME_MAX ||
+            (n == 1 && *p == '-') || (n >= 3 && !memcmp(p + n - 3, "...", 3)))
+            return false;
+        if (!p[n]) return true;
+        p += n + 1;
+    }
 }
 
 static bool shadow_prediction_row(const struct shadow_row *row, void *ctx,
@@ -196,6 +207,10 @@ bool zcl_shadow_predictions_parse(const char *text, size_t len,
     if (!text || !out) return false;
     memset(out, 0, sizeof(*out));
     size_t cap = shadow_line_count(text, len);
+    if (!cap || cap > ZCL_SHADOW_MAX_ENTRIES) {
+        shadow_cmp_why(why, why_len, "prediction_count_invalid");
+        return false;
+    }
     out->rows = zcl_calloc(cap, sizeof(*out->rows), "shadow_predictions");
     if (!out->rows) return false;
     if (shadow_rows_each(text, len, shadow_prediction_row, out, why, why_len))
@@ -278,6 +293,10 @@ bool zcl_shadow_observations_parse(const char *text, size_t len,
     if (!text || !out) return false;
     memset(out, 0, sizeof(*out));
     size_t cap = shadow_line_count(text, len);
+    if (!cap) {
+        shadow_cmp_why(why, why_len, "observations_empty");
+        return false;
+    }
     out->rows = zcl_calloc(cap, sizeof(*out->rows), "shadow_observations");
     if (!out->rows) return false;
     if (shadow_rows_each(text, len, shadow_observation_row, out, why,

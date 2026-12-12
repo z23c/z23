@@ -89,7 +89,7 @@ static bool shadow_lint_row(const char *line, size_t n,
     const char *f[SHADOW_LINT_FIELDS];
     size_t len[SHADOW_LINT_FIELDS];
     memset(r, 0, sizeof(*r));
-    return shadow_lint_split(line, n, f, len) &&
+    return !memchr(line, '\0', n) && shadow_lint_split(line, n, f, len) &&
            shadow_lint_copy(r->id, sizeof(r->id), f[0], len[0]) &&
            shadow_lint_copy(r->gate, sizeof(r->gate), f[1], len[1]) &&
            shadow_lint_u32(f[2], len[2], &r->units) &&

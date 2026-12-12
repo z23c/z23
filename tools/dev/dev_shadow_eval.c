@@ -11,11 +11,16 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex.h"
+#include "platform/positioned_file.h"
 #include "sha3/sha3.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <unistd.h>
+#endif
 
 #define SHADOW_PATCH_MAX (1024u * 1024u)
 #define SHADOW_REVERSE_CAP 8192
@@ -162,28 +167,50 @@ static bool shadow_mark_explained(const char *root,
 
 /* ── patch bytes ──────────────────────────────────────────────────────── */
 
-static bool shadow_read_file(const char *path, uint8_t *buf, size_t cap,
-                             size_t *len)
+/* Read exactly the pinned size, tolerating short reads but never an early
+ * EOF. The positioned file retains sole ownership of the descriptor. */
+static bool shadow_read_patch(const struct platform_positioned_file *file,
+                              uint8_t *bytes, size_t len)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    *len = fread(buf, 1, cap, f);
-    bool ok = !ferror(f) && *len < cap;
-    if (fclose(f) != 0) ok = false;
-    return ok;
+    size_t off = 0;
+    while (off < len) {
+#ifdef _WIN32
+        int64_t n = platform_positioned_file_read(file, bytes + off,
+                                                  len - off, off);
+#else
+        int fd = (int)platform_positioned_file_native_fd(file);
+        ssize_t n = pread(fd, bytes + off, len - off, (off_t)off);
+        if (n < 0 && errno == EINTR) continue;
+#endif
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
 }
 
 static bool shadow_load_patch(const struct zcl_shadow_eval_ctx *ctx,
-                              const struct zcl_shadow_entry *e, uint8_t *buf,
-                              size_t cap, size_t *len)
+                              const struct zcl_shadow_entry *e,
+                              uint8_t **bytes, size_t *len)
 {
-    /* Frozen inputs must survive source-history baselines and offline clones.
-     * Real rows retain their original commit and exact diff hash as provenance. */
-    char path[1024];
-    int n = snprintf(path, sizeof(path), "%s/%s.patch", ctx->fixture_dir,
-                     e->id);
-    return n > 0 && (size_t)n < sizeof(path) &&
-           shadow_read_file(path, buf, cap, len);
+    char name[ZCL_SHADOW_ID_MAX + sizeof(".patch")];
+    int n = snprintf(name, sizeof(name), "%s.patch", e->id);
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    if (n <= 0 || (size_t)n >= sizeof(name) ||
+        !platform_positioned_file_open_beneath(&file, ctx->fixture_dir, name))
+        return false;
+    struct platform_positioned_file_snapshot before, after;
+    bool ok = platform_positioned_file_snapshot(&file, &before) &&
+              before.size > 0 && before.size < SHADOW_PATCH_MAX;
+    if (ok) {
+        *len = (size_t)before.size;
+        *bytes = zcl_malloc(*len, "shadow_patch");
+        ok = *bytes && shadow_read_patch(&file, *bytes, *len) &&
+             platform_positioned_file_snapshot(&file, &after) &&
+             platform_positioned_file_snapshot_equal(&before, &after);
+    }
+    platform_positioned_file_close(&file);
+    return ok;
 }
 
 static bool shadow_same_file_set(const struct zcl_shadow_entry *e,
@@ -201,18 +228,14 @@ static bool shadow_same_file_set(const struct zcl_shadow_entry *e,
 
 /* ── build actions ────────────────────────────────────────────────────── */
 
-struct shadow_tu_set {
-    char (*paths)[256];
-    size_t len;
-    size_t cap;
-};
-
-static bool shadow_tu_add(struct shadow_tu_set *s, const char *path)
+bool zcl_shadow_tu_add(struct zcl_shadow_tu_set *s, const char *path)
 {
     for (size_t i = 0; i < s->len; i++)
         if (strcmp(s->paths[i], path) == 0) return true;
     if (s->len >= s->cap) return false;
-    (void)snprintf(s->paths[s->len++], 256, "%s", path);
+    int n = snprintf(s->paths[s->len], sizeof(*s->paths), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(*s->paths)) return false;
+    s->len++;
     return true;
 }
 
@@ -220,7 +243,7 @@ static bool shadow_tu_add(struct shadow_tu_set *s, const char *path)
  * of a NON-contract file is a private premise: that TU depends on bytes the
  * contract root does not cover. */
 static bool shadow_tu_add_reverse(struct codeindex *ci, const char *component,
-                                  const char *file, struct shadow_tu_set *set,
+                                  const char *file, struct zcl_shadow_tu_set *set,
                                   char (*tmp)[256], bool *known,
                                   uint32_t *private_readers)
 {
@@ -231,7 +254,7 @@ static bool shadow_tu_add_reverse(struct codeindex *ci, const char *component,
     *known = *known && dim == CODEINDEX_INCLUDE_DIM_COMPLETE;
     bool contract = zcl_shadow_path_is_contract(component, file);
     for (int i = 0; i < n; i++) {
-        if (!shadow_tu_add(set, tmp[i])) return false;
+        if (!zcl_shadow_tu_add(set, tmp[i])) return false;
         if (!contract && strcmp(tmp[i], file) != 0) (*private_readers)++;
     }
     return true;
@@ -247,30 +270,32 @@ static bool shadow_count_build(const char *root,
     size_t total = 0;
     int64_t newest = 0;
     out->build_known = false;
-    if (!codeindex_depfile_graph(root, &total, &newest)) return false;
+    if (!codeindex_depfile_graph(root, &total, &newest) ||
+        !total || total > UINT32_MAX) return true;
     out->build_total = (uint32_t)total;
+    out->build_invalidated = out->build_total;
     for (size_t i = 0; i < e->file_count; i++)
         if (zcl_shadow_path_is_build_graph(e->files[i])) {
-            out->build_invalidated = out->build_total;
-            out->build_known = total > 0;
+            out->build_known = true;
             return true;
         }
     struct codeindex *ci = codeindex_open_existing(root);
     if (!ci) return true;
-    struct shadow_tu_set set = {0};
+    struct zcl_shadow_tu_set set = {0};
     set.cap = SHADOW_REVERSE_CAP + ZCL_SHADOW_MAX_FILES;
     set.paths = zcl_calloc(set.cap, sizeof(*set.paths), "shadow_tus");
     char (*tmp)[256] = zcl_calloc(SHADOW_REVERSE_CAP, sizeof(*tmp),
                                   "shadow_rev");
-    bool known = total > 0, ok = set.paths && tmp;
+    bool known = true, ok = set.paths && tmp;
     for (size_t i = 0; ok && i < e->file_count; i++) {
         if (codeindex_path_is_translation_unit(e->files[i]))
-            ok = shadow_tu_add(&set, e->files[i]);
+            ok = zcl_shadow_tu_add(&set, e->files[i]);
         ok = ok && shadow_tu_add_reverse(ci, e->component, e->files[i], &set,
                                          tmp, &known, &out->private_readers);
     }
-    out->build_invalidated = (uint32_t)set.len;
-    out->build_known = ok && known;
+    out->build_known = ok && known && set.len <= total;
+    out->build_invalidated = out->build_known ? (uint32_t)set.len
+                                              : out->build_total;
     free(set.paths);
     free(tmp);
     codeindex_close(ci);
@@ -348,7 +373,6 @@ static bool shadow_global_premise(uint32_t fields)
 struct shadow_pricing {
     const struct zcl_shadow_weights *w;
     uint32_t median_group;
-    uint32_t median_gate;
     const struct zcl_shadow_lint_premises *premises; /* NULL: full lint */
     struct zcl_shadow_tally *tally;                  /* NULL: no tally */
 };
@@ -571,8 +595,8 @@ static void shadow_keep(const struct shadow_pricing *p,
 static void shadow_layer_names(struct shadow_marks *m,
                                struct zcl_shadow_result *out)
 {
-    bool *bits = zcl_calloc(m->n, sizeof(bool), "shadow_layer_bits");
-    if (!bits) return;
+    /* Collision accounting is finished. Reuse its scratch bitset. */
+    bool *bits = m->name_only;
     for (unsigned layer = 0; layer < ZCL_SHADOW_LAYER__COUNT; layer++) {
         for (size_t i = 0; i < m->n; i++)
             bits[i] = m->predicted[i] && m->selected[i] &&
@@ -580,7 +604,6 @@ static void shadow_layer_names(struct shadow_marks *m,
         shadow_names_of(m, bits, out->fresh_layer_names[layer],
                         sizeof(out->fresh_layer_names[layer]));
     }
-    free(bits);
 }
 
 static void shadow_predict_one(const struct shadow_pricing *p,
@@ -643,26 +666,36 @@ static void shadow_predict(const struct shadow_pricing *p,
 
 /* ── evaluation ───────────────────────────────────────────────────────── */
 
-static bool shadow_plan(const struct zcl_shadow_eval_ctx *ctx,
-                        const struct zcl_shadow_entry *e,
-                        struct zcl_devloop_plan *plan, bool *refused,
-                        char *reason_out, size_t reason_cap)
+/* The batch ledger deduplicates by group. Check each path separately so
+ * a sibling cannot mask an unknown input or steal a shared attribution. */
+static bool shadow_mapped(const struct zcl_devloop_plan *plan)
+{
+    for (size_t i = 0; i < plan->path_groups_len; i++) {
+        const char *group = plan->path_groups[i];
+        if (strcmp(group, ZCL_SHADOW_FLOOR_FAMILY) &&
+            strcmp(group, "test_" ZCL_SHADOW_FLOOR_FAMILY)) return true;
+    }
+    return false;
+}
+
+static const char *shadow_refusal(const struct zcl_shadow_eval_ctx *ctx,
+                                  const struct zcl_shadow_entry *e,
+                                  struct zcl_devloop_plan *plan)
 {
     const char *files[ZCL_SHADOW_MAX_FILES];
-    for (size_t i = 0; i < e->file_count; i++) files[i] = e->files[i];
-    *refused = false;
-    if (!zcl_devloop_plan_files(files, e->file_count, plan)) {
-        *refused = true;
-        (void)snprintf(reason_out, reason_cap, "plan_files_refused");
-        return true;
+    for (size_t i = 0; i < e->file_count; i++) {
+        files[i] = e->files[i];
+        if (!zcl_devloop_plan_files(&files[i], 1, plan))
+            return "plan_files_refused";
+        if (!shadow_mapped(plan)) return "unmapped-input";
     }
+    if (e->file_count > 1 && !zcl_devloop_plan_files(files, e->file_count, plan))
+        return "plan_files_refused";
     if (!zcl_devloop_plan_add_closure(ctx->root, files, e->file_count, plan))
-        return false;
-    const char *reason = "";
-    *refused = !zcl_devloop_plan_proof_admissible(plan, &reason);
-    if (*refused)
-        (void)snprintf(reason_out, reason_cap, "%s", reason ? reason : "");
-    return true;
+        return "closure-unavailable";
+    const char *reason = NULL;
+    if (zcl_devloop_plan_proof_admissible(plan, &reason)) return NULL;
+    return reason ? reason : "plan-refused";
 }
 
 static bool shadow_select(const struct zcl_shadow_eval_ctx *ctx,
@@ -697,7 +730,7 @@ static void shadow_scope(const struct zcl_shadow_entry *e,
 {
     struct zcl_shadow_scope_facts f = {0};
     f.bytes_mismatch = !out->bytes_verified;
-    f.plan_refused = refused && !plan->closure_universal;
+    f.plan_refused = refused || !out->build_known;
     f.consensus_policy = !refused && (plan->consensus_risk || plan->sealed_core);
     f.closure_universal = !refused && plan->closure_universal;
     for (size_t i = 0; i < e->file_count; i++) {
@@ -716,7 +749,8 @@ static void shadow_scope(const struct zcl_shadow_entry *e,
 
 static void shadow_premise_counts(struct zcl_shadow_result *out)
 {
-    if (shadow_global_premise(out->premise_fields) || out->selector_universal)
+    if (shadow_global_premise(out->premise_fields) || out->selector_universal ||
+        !out->build_known)
         out->premise_groups = out->groups_reference;
     else if (out->patch.contract_change != ZCL_SHADOW_CONTRACT_NONE ||
              out->private_readers > 0)
@@ -734,10 +768,9 @@ static bool shadow_load_and_verify(const struct zcl_shadow_eval_ctx *ctx,
                                    struct zcl_shadow_result *out, char *why,
                                    size_t why_len)
 {
-    uint8_t *bytes = zcl_malloc(SHADOW_PATCH_MAX, "shadow_patch");
+    uint8_t *bytes = NULL;
     size_t len = 0;
-    if (!bytes) return false;
-    bool ok = shadow_load_patch(ctx, e, bytes, SHADOW_PATCH_MAX, &len);
+    bool ok = shadow_load_patch(ctx, e, &bytes, &len);
     if (!ok) shadow_eval_why(why, why_len, "patch_bytes_unavailable_%s", e->id);
     if (ok) {
         uint8_t digest[32];
@@ -758,11 +791,13 @@ static bool shadow_evaluate_plan(const struct zcl_shadow_eval_ctx *ctx,
                                  struct zcl_shadow_result *out, char *why,
                                  size_t why_len)
 {
-    bool refused = false;
+    const char *reason = shadow_refusal(ctx, e, plan);
+    bool refused = reason != NULL;
+    if (refused)
+        (void)snprintf(out->selector_reason, sizeof(out->selector_reason),
+                       "%s", reason);
     struct shadow_marks m;
     bool ok = shadow_marks_init(&m) &&
-              shadow_plan(ctx, e, plan, &refused, out->selector_reason,
-                          sizeof(out->selector_reason)) &&
               shadow_select(ctx, e, plan, refused, &m, &out->graph) &&
               shadow_count_build(ctx->root, e, out);
     if (!ok) {
@@ -774,8 +809,6 @@ static bool shadow_evaluate_plan(const struct zcl_shadow_eval_ctx *ctx,
         ctx->weights,
         zcl_shadow_weights_median(ctx->weights,
                                   ZCL_SHADOW_OBLIGATION_TEST_GROUP),
-        zcl_shadow_weights_median(ctx->weights,
-                                  ZCL_SHADOW_OBLIGATION_LINT_GATE),
         ctx->lint_premises,
         ctx->tally,
     };
@@ -794,14 +827,31 @@ static bool shadow_evaluate_plan(const struct zcl_shadow_eval_ctx *ctx,
     return true;
 }
 
+static bool shadow_pricing_valid(const struct zcl_shadow_eval_ctx *ctx)
+{
+    const struct zcl_shadow_tally *t = ctx->tally;
+    if (ctx->weights->count && !ctx->weights->rows) return false;
+    if (ctx->lint_premises && ctx->lint_premises->count &&
+        !ctx->lint_premises->rows) return false;
+    return !t || (t->weights == ctx->weights && t->group_ms &&
+                  t->group_entries && t->lint_ms && t->lint_entries &&
+                  t->lint_premise_ms);
+}
+
 bool zcl_shadow_evaluate(const struct zcl_shadow_eval_ctx *ctx,
                          const struct zcl_shadow_entry *entry,
                          struct zcl_shadow_result *out, char *why,
                          size_t why_len)
 {
-    if (!ctx || !ctx->root || !ctx->fixture_dir || !ctx->weights ||
-        !entry || !out) return false;
+    if (!out) return false;
     memset(out, 0, sizeof(*out));
+    out->predict_mode = ZCL_SHADOW_PREDICT_ALL;
+    out->fallback = ZCL_SHADOW_FALLBACK_UNKNOWN_SCOPE;
+    if (!ctx || !ctx->root || !ctx->fixture_dir || !ctx->weights ||
+        !zcl_shadow_entry_valid(entry) || !shadow_pricing_valid(ctx)) {
+        shadow_eval_why(why, why_len, "invalid_shadow_input");
+        return false;
+    }
     (void)snprintf(out->id, sizeof(out->id), "%s", entry->id);
     (void)snprintf(out->component, sizeof(out->component), "%s",
                    entry->component);
