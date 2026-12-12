@@ -266,6 +266,40 @@ static bool sia_digest_tail(const char *root, const char *helper, unsigned mode)
     fclose(input); return ok;
 }
 
+/* Keep every digest correct. Only the filename, record count or exit
+ * status changes. None may admit even the already-built fixture helper. */
+static bool sia_bootstrap_records(const char *root, const char *scratch, const char *helper)
+{
+    char tool[PATH_MAX], path[16384], tmp[PATH_MAX + 16], bin[PATH_MAX + 24];
+    char executable[PATH_MAX], out[PATH_MAX + 16], expected[PATH_MAX + 16];
+    const char *search = getenv("PATH");
+    if (!search || !sia_fixture_paths(root, scratch, "source-identity-batch-bootstrap.sh",
+                                       tmp, bin, executable) ||
+        snprintf(tool, sizeof tool, "%s/sha256sum", scratch) >= (int)sizeof tool ||
+        snprintf(path, sizeof path, "PATH=%s:%s", scratch, search) >= (int)sizeof path ||
+        snprintf(expected, sizeof expected, "%s\n", helper) >= (int)sizeof expected ||
+        !sia_write_exec(tool,
+            "#!/bin/sh\nset -eu\nPATH=${PATH#*:}\n"
+            "hash() { if command -v sha256sum >/dev/null; then sha256sum \"$@\"; "
+            "else shasum -a 256 \"$@\"; fi; }\n"
+            "if [ \"$#\" = 0 ]; then hash; exit; fi\n"
+            "test \"$#\" -gt 2 && test \"$1\" = -- || exit 1\n"
+            "case $MODE in\n"
+            " ok) hash \"$@\" ;;\n"
+            " path) hash \"$@\" | sed '1s/$/.wrong/' ;;\n"
+            " extra) hash \"$@\"; printf trailing ;;\n"
+            " nul) hash \"$@\"; printf '\\000' ;;\n"
+            " error) hash \"$@\"; exit 1 ;;\n"
+            "esac\n")) return false;
+    const char *modes[] = {"MODE=ok", "MODE=path", "MODE=extra", "MODE=nul", "MODE=error"};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; ++i) {
+        const char *args[] = {"env", path, tmp, bin, modes[i], "ZCL_BOOTSTRAP_CC=false", executable, NULL};
+        if (zcl_spawn_capture_merged_observed(args, out, sizeof out, 30000, NULL) ||
+            strcmp(out, i ? "" : expected)) return false;
+    }
+    return true;
+}
+
 static int sia_selftest_git_isolation(void)
 {
     int failures = 0; char work[PATH_MAX] = {0}, root[PATH_MAX], foreign[PATH_MAX], scratch[PATH_MAX];
@@ -293,6 +327,7 @@ static int sia_selftest_git_isolation(void)
         ASSERT(sia_digest_tail(root, helper, 1));
         ASSERT(sia_digest_tail(root, helper, 2));
         ASSERT(sia_digest_tail(root, helper, 3));
+        ASSERT(sia_bootstrap_records(root, scratch, helper));
         PASS();
     } _test_next:;
     if (work[0]) test_rm_rf_recursive(work);

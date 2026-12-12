@@ -18,42 +18,32 @@ BIN="${ZCL_BIN_DIR:-$REPO_ROOT/build/bin}/source-identity-batch"
 INPUTS=("$0" "$SRC" "$SHA256" "$SHA256_HEADER" "$ALLOC" "$ALLOC_HEADER"
         "$HEX_HEADER")
 
-sha256_stream()
-{
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 | awk '{print $1}'
-    else
-        return 1
-    fi
-}
+# Pass named inputs by argv. The source identity selftest interposes
+# stdin-mode SHA-256 on preimage markers present in the helper's sources.
+if command -v sha256sum >/dev/null 2>&1; then
+    set -- sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+    set -- shasum -a 256
+else
+    exit 0
+fi
 
-# Hash a NAMED file by argv, never by redirecting it through stdin mode: the
-# source-identity selftest's race injector interposes stdin-mode sha256sum and
-# fires on preimage markers. The helper's own sources legitimately contain
-# those marker bytes (it emits them), so a stdin-mode hash of its inputs would
-# arm the injector at bootstrap time, before any capture guard window opens.
-# argv-mode invocations pass straight through the interposer.
-sha256_file()
-{
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -- "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 -- "$1" | awk '{print $1}'
-    else
-        return 1
-    fi
-}
-
-INPUT_ID="$({
+# Require exactly one digest per input, in order, before trusting the helper.
+INPUT_ID="$("$@" -- "${INPUTS[@]}" | {
+    # Only EOF may end the list. A NUL or the 64 KiB limit makes read succeed.
+    if LC_ALL=C IFS= read -r -d '' -n 65536 records; then exit 1; fi
     for input in "${INPUTS[@]}"; do
-        digest="$(sha256_file "$input")" || exit 1
-        [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+        line="${records%%$'\n'*}"
+        records="${records#*$'\n'}"
+        digest="${line%% *}"
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]] &&
+            { [ "$line" = "$digest  $input" ] || [ "$line" = "$digest *$input" ]; } ||
+            exit 1
         printf 'file\0%s\0%s\0' "${input#"$REPO_ROOT"/}" "$digest" ||
             exit 1
     done
-} | sha256_stream)" || exit 0
+    [ -z "$records" ] || exit 1
+} | "$@" | awk '{print $1}')" || exit 0
 [[ "$INPUT_ID" =~ ^[0-9a-f]{64}$ ]] || exit 0
 EXPECTED_IDENTITY="zcl.source_identity_batch.v1 $INPUT_ID"
 
