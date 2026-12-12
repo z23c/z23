@@ -47,7 +47,9 @@
 #include <limits.h>
 #include <pthread.h>
 #include <time.h>
+#include "base/cleanse.h"
 #include "platform/time_compat.h"
+#include "slhdsa/slhdsa_kat.h"
 #define ABC_PATH 900
 struct abc_world { char root[512], src[600]; };
 static bool abc_put(const char *dir, const char *rel, const char *text)
@@ -108,7 +110,7 @@ static bool abc_stub_source(struct abc_world *w)
 struct receive_fixture {
     struct abc_world world;
     char datadir[900], destination[900], file[900], alternate[900], backup[900], key[900];
-    char publisher[67], package[65], release[65];
+    char publisher[67], package[65], release[65], pq_signer[65];
     const char *release_namespace, *chain_id;
     const char *parent_release_hex; /* non-zero parent root, when set */
 };
@@ -178,7 +180,7 @@ static bool rt_setup(struct receive_fixture *f)
         rt_bundle(f, f->alternate, 2);
 }
 enum rt_decision { RT_CANCEL, RT_CLOSE, RT_EARLY, RT_HEADLESS, RT_PAINT_FAIL,
-    RT_CANCEL_AFTER, RT_CLOSE_AFTER, RT_STALE, RT_CONFIRM };
+    RT_CANCEL_AFTER, RT_CLOSE_AFTER, RT_STALE, RT_CONFIRM, RT_DOWNGRADE };
 struct rt_presenter {
     struct receive_fixture *fixture;
     enum rt_decision decision;
@@ -219,7 +221,7 @@ static bool rt_field(const struct zcl_present_model_v1 *m, const char *label, co
 static bool rt_finish(struct rt_presenter *p, const struct zcl_present_window_live_view_v1 *live)
 {
     bool close = false, redraw = false;
-    if (p->decision == RT_STALE) {
+    if (p->decision == RT_STALE || p->decision == RT_DOWNGRADE) {
         if (rename(p->fixture->file, p->fixture->backup)) return false;
         p->swapped = true;
         if (rename(p->fixture->alternate, p->fixture->file)) return false;
@@ -247,12 +249,23 @@ static bool rt_copy_guidance(const struct zcl_present_model_v1 *m)
         !strcmp(m->actions[3].id, "receive") &&
         rt_field(m, "Permission: ", "Allow future requested builds and runs of this exact publisher and package. Receiving this copy runs nothing.");
 }
+static bool rt_signer_display(const struct zcl_present_model_v1 *m, const char *signer)
+{
+    if (!signer[0]) return true;
+    for (uint32_t i = 0; i < m->item_count; ++i) {
+        const char *line = m->items[i].value;
+        if (zcl_present_canvas_text_width(line, strlen(line), 16u) > 636u) return false;
+    }
+    return rt_field(m, "SLH-DSA signer: ", signer) &&
+        rt_field(m, "Trust: ", "Check the publisher, package root and SLH-DSA signer with the sender before confirming.");
+}
 static bool rt_observe(struct rt_presenter *p, const struct zcl_present_model_v1 *m,
     const struct zcl_present_window_pages_v1 *pages, uint32_t *count, char *why, size_t cap)
 {
     return rt_copy_guidance(m) && pages && pages->page_count == 1 && pages->pages->pixels && !m->exact_root[0] &&
         zcl_present_model_page_count_v1(m, count, why, cap) && *count > 1 &&
         rt_field(m, "Publisher: ", p->fixture->publisher) &&
+        rt_signer_display(m, p->fixture->pq_signer) &&
         rt_field(m, "Release: ", p->fixture->release) &&
         rt_field(m, "Package: ", p->fixture->package) &&
         rt_field(m, "Destination: ", p->fixture->destination) &&
@@ -331,13 +344,26 @@ static bool rt_failed_with(const struct zcl_command_reply *reply, const char *co
 {
     return reply->status != ZCL_COMMAND_STATUS_PASSED && !strcmp(reply->error.code, code);
 }
+static bool rt_seal_matches(const struct json_value *data, const char *expected)
+{
+    const struct json_value *sealed = json_get(data, "pq_verified");
+    const struct json_value *executed = json_get(data, "executed");
+    const struct json_value *signer = json_get(data, "pq_signer_fingerprint");
+    if (!sealed || sealed->type != JSON_BOOL || !executed || executed->type != JSON_BOOL ||
+        json_get_bool(executed)) return false;
+    if (!expected[0]) return !json_get_bool(sealed) && !signer;
+    return json_get_bool(sealed) && signer && signer->type == JSON_STR &&
+        !strcmp(json_get_str(signer), expected);
+}
 static bool rt_expected_reply(const struct rt_presenter *p, const struct zcl_command_reply *reply)
 {
     if (p->decision == RT_HEADLESS || p->decision == RT_PAINT_FAIL)
         return rt_failed_with(reply, "CONFIRMATION_UNAVAILABLE");
     if (p->decision == RT_STALE) return rt_failed_with(reply, "PLAN_MISMATCH");
+    if (p->decision == RT_DOWNGRADE) return rt_failed_with(reply, "BUNDLE_REFUSED");
     if (p->decision == RT_CONFIRM)
-        return p->visited && reply->status == ZCL_COMMAND_STATUS_PASSED && reply->error.mutated;
+        return p->visited && reply->status == ZCL_COMMAND_STATUS_PASSED && reply->error.mutated &&
+            rt_seal_matches(&reply->data, p->fixture->pq_signer);
     const char *status = json_get_str(json_get(&reply->data, "status"));
     return reply->status == ZCL_COMMAND_STATUS_PASSED && status && !strcmp(status, "canceled");
 }
@@ -1143,6 +1169,7 @@ static int rd_inputs(void)
     static const char *const bad[] = {"\"datadir\":null", "\"datadir\":\"\"", "\"datadir\":\"relative\"",
         "\"destination\":false", "\"destination\":\"\"", "\"destination\":\"relative\"",
         "\"confirm\":true", "\"trust_publisher\":\"x\"", "\"trust_root\":\"x\"",
+        "\"trust_pq_signer\":\"x\"", "\"pq_verified\":true", "\"pq_signer_fingerprint\":\"x\"",
         "\"file\":\"/duplicate\"", "\"day\":-1", "\"day\":false"};
     TEST("file-only receive rejects malformed and injected authority instead of defaulting it") {
         ASSERT(rd_setup(&f, false));
@@ -2514,6 +2541,58 @@ static bool rt_setup_form(struct receive_fixture *f, bool makefile, bool program
         rt_bundle(f, f->file, 1);
 }
 
+/* Use the same signed release, tree and publisher for both seals and for
+ * the unsealed control. Only the share envelope changes during review. */
+static bool rt_seal(const struct receive_fixture *f, const char *output,
+                    uint8_t variant, char signer[65])
+{
+    size_t len = 0;
+    uint8_t *bytes = zcl_native_source_bundle_read(f->alternate, &len);
+    if (!bytes) return false;
+    struct vcs_package_share share;
+    const char *why = NULL;
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.receive.v1");
+    uint8_t seed[72] = {variant}, pk[appb_key_size], sk[appb_secret_size], fingerprint[32];
+    bool ok = vcs_package_share_load(&share, bytes, len, &why) &&
+        zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof(seed),
+            pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK &&
+        zcl_package_bundle_write_pq(output, f->world.src, share.tree, &share.wires, sk, &reply);
+    memory_cleanse(sk, sizeof(sk));
+    if (ok) {
+        appb_publisher_fingerprint(pk, fingerprint);
+        zcl_hex_encode(fingerprint, sizeof(fingerprint), signer);
+    }
+    zcl_command_reply_free(&reply);
+    vcs_package_share_cleanup(&share);
+    free(bytes);
+    return ok;
+}
+static int rt_sealed_case(void)
+{
+    int failures = 0;
+    struct receive_fixture f = {0};
+    TEST("app.receive requires review of the full SLH-DSA signer and rejects a replaced seal") {
+        char other[sizeof(f.alternate)], signer[65];
+        ASSERT(rt_setup_form(&f, true, false));
+        ASSERT(rename(f.file, f.alternate) == 0);
+        ASSERT(rt_seal(&f, f.file, 1, f.pq_signer));
+        ASSERT(rt_attempt(&f, RT_CANCEL));
+        ASSERT(rt_attempt(&f, RT_EARLY));
+        ASSERT(rt_attempt(&f, RT_DOWNGRADE));
+        int n = snprintf(other, sizeof(other), "%s/other.z23share", f.world.root);
+        ASSERT(n > 0 && (size_t)n < sizeof(other));
+        ASSERT(rt_seal(&f, other, 2, signer) && strcmp(signer, f.pq_signer));
+        memcpy(f.alternate, other, (size_t)n + 1u);
+        ASSERT(rt_attempt(&f, RT_STALE));
+        ASSERT(rt_attempt(&f, RT_CONFIRM));
+        ASSERT(rt_received(&f));
+        PASS();
+    } _test_next:;
+    if (f.world.root[0] && test_rm_rf_recursive(f.world.root) != 0) ++failures;
+    return failures;
+}
+
 static bool rt_setup_tasks(struct receive_fixture *f)
 {
     memset(f, 0, sizeof(*f));
@@ -3074,6 +3153,7 @@ static int rz_portability_case(void)
 int test_app_receive(void)
 {
     int failures = rz_plan_identity_case();
+    failures += rt_sealed_case();
     failures += rz_portability_case();
     failures += rt_wrap_cases();
     failures += rb_cases();

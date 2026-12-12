@@ -26,7 +26,7 @@ struct receive_work {
     struct json_value receiver_args;
     bool default_destination, parents_may_have_changed, preview, desktop_profile;
     char datadir[AR_PATH];
-    char plan[65], release[65], package[65], publisher[67];
+    char plan[65], release[65], package[65], publisher[67], pq_signer[65];
     char name[257], version[257], parent[65], destination[AR_PATH];
 #if defined(_WIN32)
     struct platform_directory_path_pin datadir_pin, destination_pin;
@@ -381,9 +381,18 @@ static bool ar_verified(const struct json_value *data)
     return verified && verified->type == JSON_BOOL && json_get_bool(verified) &&
         executed && executed->type == JSON_BOOL && !json_get_bool(executed);
 }
+/* Only the verified bundle can supply the signer shown to the owner. */
+static bool ar_pq_signer(const struct json_value *data, char signer[65])
+{
+    const struct json_value *sealed = json_get(data, "pq_verified");
+    if (!sealed || sealed->type != JSON_BOOL) return false;
+    signer[0] = 0;
+    if (!json_get_bool(sealed)) return !json_get(data, "pq_signer_fingerprint");
+    return ar_text(signer, 65, data, "pq_signer_fingerprint") && ar_root(signer, 32);
+}
 static bool ar_plan_fields(struct receive_work *w, const struct json_value *data)
 {
-    if (!ar_verified(data)) return false;
+    if (!ar_verified(data) || !ar_pq_signer(data, w->pq_signer)) return false;
     if (!ar_text(w->plan, sizeof(w->plan), data, "plan_id") ||
         !ar_text(w->release, sizeof(w->release), data, "release_id") ||
         !ar_text(w->package, sizeof(w->package), data, "package_root") ||
@@ -492,6 +501,13 @@ static bool ar_plan(const struct zcl_command_request *request,
     zcl_command_reply_free(&plan);
     return ok;
 }
+static bool ar_identity_fields(struct zcl_present_model_v1 *m, const struct receive_work *w)
+{
+    return app_confirm_field(m, "Publisher: ", w->publisher) &&
+        (!w->pq_signer[0] || app_confirm_field(m, "SLH-DSA signer: ", w->pq_signer)) &&
+        app_confirm_field(m, "Release: ", w->release) &&
+        app_confirm_field(m, "Package: ", w->package);
+}
 static bool ar_model(struct receive_work *w, char *why, size_t cap)
 {
     struct zcl_present_model_v1 *m = &w->view.model;
@@ -506,14 +522,25 @@ static bool ar_model(struct receive_work *w, char *why, size_t cap)
     app_confirm_action(&m->actions[3], ZCL_PRESENT_ACTION_CONFIRM, "receive", "Receive copy");
     bool ok = app_confirm_field(m, "Permission: ", "Allow future requested builds and runs of this exact publisher and package. Receiving this copy runs nothing.") &&
         app_confirm_field(m, "Name: ", w->name) && app_confirm_field(m, "Version: ", w->version) &&
-        app_confirm_field(m, "Publisher: ", w->publisher) && app_confirm_field(m, "Release: ", w->release) &&
-        app_confirm_field(m, "Package: ", w->package) && app_confirm_field(m, "Destination: ", w->destination) &&
+        ar_identity_fields(m, w) && app_confirm_field(m, "Destination: ", w->destination) &&
         app_confirm_field(m, "Parent release: ", w->parent[0] ? w->parent : "None (first release)") &&
         app_confirm_field(m, "Changes: ", w->parent[0] ? "Unavailable: this receive plan supplies no parent comparison." : "No parent to compare") &&
-        app_confirm_field(m, "Trust: ", "Check the publisher and package root with the sender before confirming.");
+        app_confirm_field(m, "Trust: ", w->pq_signer[0]
+            ? "Check the publisher, package root and SLH-DSA signer with the sender before confirming."
+            : "Check the publisher and package root with the sender before confirming.");
     return ok && app_confirm_prepare(&w->view, why, cap);
 }
 #if !defined(_WIN32)
+static bool ar_approved_args(struct receive_work *w)
+{
+    struct json_value *args = &w->receiver_args;
+    return json_push_kv_str(args, "plan_id", w->plan) &&
+        json_push_kv_str(args, "trust_publisher", w->publisher) &&
+        json_push_kv_str(args, "trust_root", w->package) &&
+        (!w->pq_signer[0] || (json_push_kv_bool(args, "require_pq", true) &&
+                              json_push_kv_str(args, "trust_pq_signer", w->pq_signer))) &&
+        json_push_kv_bool(args, "confirm", true);
+}
 static bool ar_result_matches(const struct receive_work *w, const struct json_value *data)
 {
     const char *release = zcl_package_copy_str(data, "release_id");
@@ -522,7 +549,9 @@ static bool ar_result_matches(const struct receive_work *w, const struct json_va
     const char *destination = zcl_package_copy_str(data, "destination");
     const char *version = zcl_package_copy_str(data, "version");
     const char *trust = zcl_package_copy_str(data, "trust_record");
+    char signer[65];
     return release && package && publisher && destination && version && trust &&
+        ar_pq_signer(data, signer) && !strcmp(signer, w->pq_signer) &&
         !strcmp(release, w->release) && !strcmp(package, w->package) &&
         !strcmp(publisher, w->publisher) && !strcmp(destination, w->destination) && ar_root(version, 32);
 }
@@ -562,10 +591,7 @@ static void ar_commit(const struct zcl_command_request *request,
         reply->error.mutated |= w->parents_may_have_changed;
         return;
     }
-    if (!json_push_kv_str(&w->receiver_args, "plan_id", w->plan) ||
-        !json_push_kv_str(&w->receiver_args, "trust_publisher", w->publisher) ||
-        !json_push_kv_str(&w->receiver_args, "trust_root", w->package) ||
-        !json_push_kv_bool(&w->receiver_args, "confirm", true)) {
+    if (!ar_approved_args(w)) {
         (void)ar_fail(reply, "OUT_OF_MEMORY", "Cannot submit the approved receive plan.");
         reply->error.mutated |= w->parents_may_have_changed;
         return;
