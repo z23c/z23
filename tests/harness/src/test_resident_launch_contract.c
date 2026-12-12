@@ -3414,6 +3414,30 @@ static bool rlc_snapshot_lease_setup(struct package_resident *app,
     return true;
 }
 
+extern bool zcl_test_task_update_preview_lease(struct task_update *update, const char *path,
+                                              const struct platform_ram_scratch_lease *lease);
+
+static int rlc_preview_lease_cleanup(const char *root)
+{
+    int failures = 0;
+    struct task_update update = {0};
+    struct package_resident fixture;
+    char blocker[160];
+    package_resident_init(&fixture);
+    if (!rlc_snapshot_lease_setup(&fixture, root, blocker) ||
+        !zcl_test_task_update_preview_lease(&update, fixture.snapshot_directory,
+                                           &fixture.snapshot_lease)) return 1;
+    RLC_CHECK("preview cleanup retains reservation while files remain",
+              !task_update_finish(&update).ok && update.images &&
+              access(fixture.snapshot_lease.path, F_OK) == 0);
+    RLC_CHECK("preview blocker removed", unlink(blocker) == 0);
+    RLC_CHECK("preview owner retries cleanup before releasing reservation",
+              task_update_finish(&update).ok && !update.images &&
+              access(fixture.snapshot_directory, F_OK) != 0 && errno == ENOENT &&
+              access(fixture.snapshot_lease.path, F_OK) != 0 && errno == ENOENT);
+    return failures;
+}
+
 static int rlc_snapshot_lease_cleanup(void)
 {
     int failures = 0;
@@ -3432,6 +3456,7 @@ static int rlc_snapshot_lease_cleanup(void)
     RLC_CHECK("retry removes snapshot then releases lease", unlink(blocker) == 0 &&
               package_resident_close(&app).ok && !app.snapshot_lease.held &&
               access(lease_path, F_OK) != 0 && errno == ENOENT);
+    failures += rlc_preview_lease_cleanup(root);
     test_rm_rf_recursive(root);
     return failures;
 }

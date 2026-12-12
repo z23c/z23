@@ -5,6 +5,8 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "platform/os_proc.h"
+#include "platform/ram_scratch.h"
+#include "platform/temp_directory.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 #include "util/spawn.h"
@@ -27,6 +29,9 @@
 struct task_update_images {
     struct package_resident slots[2];
     unsigned next;
+    /* The owner can retry cleanup after the worker has been joined. */
+    char scratch[128];
+    struct platform_ram_scratch_lease scratch_lease;
 };
 
 // supervisor-ok:window-owned-bounded-preview
@@ -34,7 +39,8 @@ struct task_update_job {
     pthread_t thread;
     atomic_bool completed, cancelled;
     bool go_back, keep, refresh, mutated; /* worker-owned until join */
-    char directory[4096], app[256], verifier[4096], scratch[128], nonce[65];
+    char directory[4096], app[256], verifier[4096], nonce[65];
+    const char *scratch;
     struct package_resident_identity target;
     struct task_document_checkpoint checkpoint;
     struct package_resident_record record;
@@ -148,18 +154,21 @@ static struct zcl_result tu_read(const char *directory, const char *name,
     return ZCL_OK;
 }
 
-static void tu_remove(struct task_update_job *job)
+static struct zcl_result tu_remove(struct task_update_images *images)
 {
-    if (!job->scratch[0]) return;
+    if (!images->scratch[0]) return ZCL_OK;
     static const char *const names[] = { "state", "undo", "state.out", "undo.out",
         "view", "child", "cancel" };
     char path[256];
     for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); ++i) {
-        (void)snprintf(path, sizeof(path), "%s/%s", job->scratch, names[i]);
+        (void)snprintf(path, sizeof(path), "%s/%s", images->scratch, names[i]);
         if (unlink(path) != 0 && errno != ENOENT) LOG_ERROR("task-update", "preview cleanup failed");
     }
-    if (rmdir(job->scratch) != 0) LOG_ERROR("task-update", "preview directory cleanup failed");
-    job->scratch[0] = 0;
+    if (rmdir(images->scratch) != 0 && errno != ENOENT)
+        return ZCL_ERR(errno, "Could not remove the private preview directory.");
+    images->scratch[0] = 0;
+    platform_ram_scratch_release(&images->scratch_lease);
+    return ZCL_OK;
 }
 
 /* Ask the live supervisor to kill and reap its exact child. Returning false
@@ -178,10 +187,27 @@ static bool tu_cancel_probe(void *context)
     return false; // raw-return-ok:supervisor-reaps-before-capture-completes
 }
 
+static bool tu_directory(struct task_update_images *images)
+{
+    /* Two state payloads, three outputs bounded at 8 KiB each and two
+     * supervisor records. Allow one 64 KiB page per file on Linux. */
+    char root[128];
+    if (platform_ram_scratch_private_root(root, sizeof(root)) &&
+        platform_ram_scratch_reserve_private(root, 7u * 65536u, &images->scratch_lease)) {
+        if (platform_temp_directory_create_under(root, "z23-task-preview-",
+                images->scratch, sizeof(images->scratch))) return true;
+        platform_ram_scratch_release(&images->scratch_lease);
+    }
+    (void)snprintf(images->scratch, sizeof(images->scratch), "/tmp/z23-task-preview-XXXXXX");
+    if (mkdtemp(images->scratch)) return true;
+    images->scratch[0] = 0;
+    return false;
+}
+
 static struct zcl_result tu_inputs(struct task_update_job *job)
 {
-    (void)snprintf(job->scratch, sizeof(job->scratch), "/tmp/z23-task-preview-XXXXXX");
-    if (!mkdtemp(job->scratch)) { job->scratch[0] = 0; return ZCL_ERR(-1, "Preview storage unavailable."); }
+    if (!tu_directory(job->images)) return ZCL_ERR(-1, "Preview storage unavailable.");
+    job->scratch = job->images->scratch;
     unsigned char bytes[TA_PAYLOAD];
     uint32_t length;
     if (!ta_state_encode(&job->checkpoint.document.state, bytes, &length))
@@ -369,7 +395,7 @@ static struct zcl_result tu_execute(struct task_update_job *job, struct package_
     return tu_compatible(job);
 }
 #else
-static void tu_remove(struct task_update_job *job) { (void)job; }
+static struct zcl_result tu_remove(struct task_update_images *images) { (void)images; return ZCL_OK; }
 static struct zcl_result tu_execute(struct task_update_job *job, struct package_resident *image)
 {
     (void)job; (void)image;
@@ -403,6 +429,7 @@ static struct zcl_result tu_switch(struct task_update_job *job, struct package_r
 
 static struct zcl_result tu_probe(struct task_update_job *job, struct package_resident_store *store)
 {
+    ZCL_CHECK(tu_remove(job->images));
     ZCL_CHECK(package_resident_record_read(store, &job->record));
     if (job->go_back) job->target = job->record.previous;
     if (job->refresh) job->target = job->record.current;
@@ -428,7 +455,8 @@ static struct zcl_result tu_probe(struct task_update_job *job, struct package_re
     struct zcl_result result = tu_image(job, &artifact, &image);
     if (result.ok) result = tu_execute(job, image);
     tu_stage(job, TASK_UPDATE_CLEANUP);
-    tu_remove(job);
+    struct zcl_result cleanup = tu_remove(job->images);
+    if (result.ok && !cleanup.ok) return cleanup;
     if (!result.ok || job->refresh) return result;
     if (job->go_back) return tu_switch(job, store);
     tu_stage(job, TASK_UPDATE_COMMIT);
@@ -487,13 +515,20 @@ struct zcl_result task_update_open(struct task_update *update, const char *direc
     return ZCL_OK;
 }
 
+static struct task_update_images *tu_images_new(void)
+{
+    struct task_update_images *images = zcl_calloc(1, sizeof(*images), "task.preview.images");
+    if (images)
+        for (unsigned i = 0; i < 2; ++i) package_resident_init(&images->slots[i]);
+    return images;
+}
+
 static struct zcl_result tu_new(struct task_update *update, bool go_back, bool refresh)
 {
     if (update->pending) return tu_failure(update, ZCL_ERR(-1, "A preview or update is still running."));
     if (!update->images) {
-        update->images = zcl_calloc(1, sizeof(*update->images), "task.preview.images");
+        update->images = tu_images_new();
         if (!update->images) return tu_failure(update, ZCL_ERR(-1, "Preview image allocation failed."));
-        for (unsigned i = 0; i < 2; ++i) package_resident_init(&update->images->slots[i]);
     }
     struct task_update_job *job = zcl_calloc(1, sizeof(*job), "task.preview");
     if (!job) return tu_failure(update, ZCL_ERR(-1, "Preview allocation failed."));
@@ -605,6 +640,17 @@ struct zcl_result task_update_poll(struct task_update *update, bool *changed)
 }
 
 #ifdef ZCL_TESTING
+bool zcl_test_task_update_preview_lease(struct task_update *update, const char *path,
+                                      const struct platform_ram_scratch_lease *lease)
+{
+    if (update->images || strlen(path) >= sizeof(update->images->scratch)) return false;
+    update->images = tu_images_new();
+    if (!update->images) return false;
+    memcpy(update->images->scratch, path, strlen(path) + 1);
+    update->images->scratch_lease = *lease;
+    return true;
+}
+
 bool zcl_test_task_update_completed(struct task_update *update)
 {
     return update && update->pending &&
@@ -625,6 +671,7 @@ struct zcl_result task_update_finish(struct task_update *update)
     }
     struct zcl_result result = ZCL_OK;
     if (update->images) {
+        result = tu_remove(update->images);
         for (unsigned i = 0; i < 2; ++i) {
             struct zcl_result closed = package_resident_close(&update->images->slots[i]);
             if (!closed.ok) result = closed;
