@@ -47,6 +47,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -991,6 +994,16 @@ static bool de_hole_setup(struct de_state *s)
                     "int early_hole_b(void) { return 1; }\n");
 }
 
+static bool de_record_and_recheck(struct de_state *s)
+{
+    de_hole_decide(s, DE_HOLE_FLAGS);
+    if (!de_hole_is(s, "no-record", "") ||
+        !zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 1000))
+        return false;
+    de_hole_decide(s, DE_HOLE_FLAGS);
+    return de_hole_is(s, "closure-unchanged", "");
+}
+
 static int de_test_skip_linked(struct de_state *s)
 {
     int failures = 0;
@@ -1109,11 +1122,7 @@ static int de_test_skip_suffix(struct de_state *s)
                         "#include \"early_skip_outer.data\"\n"
                         "int early_skip_fixture_group = "
                         "EARLY_SKIP_DEP + EARLY_SKIP_OUTER;\n"));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "no-record", ""));
-        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 1000));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "closure-unchanged", ""));
+        ASSERT(de_record_and_recheck(s));
         ASSERT(de_write(s->fx.root,
                         "tests/harness/src/early_skip_inner.h",
                         "#define EARLY_SKIP_INNER 2\n"));
@@ -1137,11 +1146,7 @@ static int de_test_skip_import(struct de_state *s)
                         "#import \"early_skip_import.h\"\n"
                         "int early_skip_fixture_group = "
                         "EARLY_SKIP_DEP + EARLY_SKIP_OUTER;\n"));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "no-record", ""));
-        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 1000));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "closure-unchanged", ""));
+        ASSERT(de_record_and_recheck(s));
         ASSERT(de_write(s->fx.root,
                         "tests/harness/src/early_skip_import.h",
                         "#define EARLY_SKIP_OUTER 2\n"));
@@ -1165,11 +1170,7 @@ static int de_test_skip_digraph_include(struct de_state *s)
                         "%:include \"early_skip_digraph.h\"\n"
                         "int early_skip_fixture_group = "
                         "EARLY_SKIP_DEP + EARLY_SKIP_OUTER;\n"));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "no-record", ""));
-        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 1000));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "closure-unchanged", ""));
+        ASSERT(de_record_and_recheck(s));
         ASSERT(de_write(s->fx.root,
                         "tests/harness/src/early_skip_digraph.h",
                         "#define EARLY_SKIP_OUTER 2\n"));
@@ -1197,12 +1198,7 @@ static int de_test_skip_directive_space(struct de_state *s)
                             "tools/dev/early_skip_space.h",
                             "#define EARLY_SKIP_SPACE 11\n"));
             ASSERT(de_write(s->fx.root, DE_HOLE_A, directives[i]));
-            de_hole_decide(s, DE_HOLE_FLAGS);
-            ASSERT(de_hole_is(s, "no-record", ""));
-            ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole,
-                                                  "", 1000));
-            de_hole_decide(s, DE_HOLE_FLAGS);
-            ASSERT(de_hole_is(s, "closure-unchanged", ""));
+            ASSERT(de_record_and_recheck(s));
             ASSERT(de_write(s->fx.root,
                             "tools/dev/early_skip_space.h",
                             "#define EARLY_SKIP_SPACE 22\n"));
@@ -1329,11 +1325,7 @@ static int de_test_skip_spliced_directive(struct de_state *s)
                         "#include \"early_skip_outer.h\"\n"
                         "int early_skip_fixture_group = "
                         "EARLY_SKIP_DEP + EARLY_SKIP_OUTER;\n"));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "no-record", ""));
-        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 1000));
-        de_hole_decide(s, DE_HOLE_FLAGS);
-        ASSERT(de_hole_is(s, "closure-unchanged", ""));
+        ASSERT(de_record_and_recheck(s));
         ASSERT(de_write(s->fx.root,
                         "tests/harness/src/early_skip_inner.h",
                         "#define EARLY_SKIP_INNER 2\n"));
@@ -1576,12 +1568,7 @@ static int de_test_skip_inert_literals(struct de_state *s)
         for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
             ASSERT(de_hole_setup(s));
             ASSERT(de_write(s->fx.root, DE_HOLE_A, bodies[i]));
-            de_hole_decide(s, DE_HOLE_FLAGS);
-            ASSERT(de_hole_is(s, "no-record", ""));
-            ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole,
-                                                  "", 1000));
-            de_hole_decide(s, DE_HOLE_FLAGS);
-            ASSERT(de_hole_is(s, "closure-unchanged", ""));
+            ASSERT(de_record_and_recheck(s));
             ASSERT(de_write(s->fx.root, DE_HOLE_A,
                             "int early_hole_a(void) { return \"changed\"[0]; }\n"));
             de_hole_decide(s, DE_HOLE_FLAGS);
@@ -1654,6 +1641,266 @@ static int de_test_skip_flags(struct de_state *s)
     return failures;
 }
 
+static bool de_seed_pass(struct de_state *s)
+{
+    return de_hole_setup(s) && de_record_and_recheck(s);
+}
+
+static int de_test_warm_latency(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: fixed warm workload always rechecks the closure") {
+        ASSERT(de_seed_pass(s));
+        enum { trials = 256 };
+        unsigned hits = 0;
+        int64_t start = platform_time_monotonic_us();
+        for (int i = 0; i < trials; i++) {
+            de_hole_decide(s, DE_HOLE_FLAGS);
+            hits += s->hole.groups_skipped;
+        }
+        int64_t elapsed = platform_time_monotonic_us() - start;
+        ASSERT_EQ(hits, (unsigned)trials);
+        printf("[early warm %u decisions, %lld us, %.2f us/decision] ",
+               hits, (long long)elapsed, (double)elapsed / trials);
+        ASSERT(de_write(s->fx.root, DE_HOLE_A, "int changed;\n"));
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT(de_hole_is(s, "key-changed", ""));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int de_test_input_set(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: ordered sources, selection, and toolchain must match") {
+        const char *src[] = { DE_HOLE_A, DE_HOLE_B };
+        struct zcl_devloop_early_toolchain tc = {
+            .compiler_id = "fixture-cc", .base_generation = "fixture-base",
+            .cflags = DE_HOLE_FLAGS, .ldflags = "-pthread", .libs = "-lm",
+            .sources = src, .source_count = 2
+        };
+        ASSERT(de_seed_pass(s));
+        struct zcl_devloop_early_skip *d = &s->hole;
+        d->n = 2;
+        memcpy(d->rows[1].group, DE_UNVOUCHED, sizeof(DE_UNVOUCHED));
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+        ASSERT_EQ(d->groups_skipped, 0u);
+        ASSERT(platform_environment_set(DE_SKIP_ENV, "verify", 1) == 0);
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+        ASSERT(platform_environment_set(DE_SKIP_ENV, "on", 1) == 0);
+        ASSERT_EQ(d->groups_skipped, 0u);
+        ASSERT_EQ(d->saved_us, 0);
+        ASSERT_EQ(d->probe_matches, 1u);
+        d->n = ZCL_DEVLOOP_EARLY_SKIP_GROUP_MAX + 1;
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+        ASSERT_EQ(d->groups_skipped, 0u);
+        d->n = 1;
+        const char **fields[] = { &tc.compiler_id, &tc.base_generation, &tc.cflags,
+                                  &tc.ldflags, &tc.libs };
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            const char *orig = *fields[i];
+            *fields[i] = "-DNEW_PROFILE";
+            zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+            ASSERT_EQ(d->groups_skipped, 0u);
+            *fields[i] = NULL;
+            zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+            ASSERT(!d->rows[0].vouched);
+            *fields[i] = orig;
+        }
+        src[0] = DE_HOLE_B;
+        src[1] = DE_HOLE_A;
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+        ASSERT_EQ(d->groups_skipped, 0u);
+        const char *bad[] = { DE_HOLE_A, "./" DE_HOLE_B,
+                              "tools/../" DE_HOLE_B, "", NULL };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            src[0] = bad[i];
+            zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+            ASSERT(!d->rows[0].vouched);
+        }
+        tc.source_count = ZCL_DEVLOOP_EARLY_SKIP_SOURCE_MAX + 1;
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, d);
+        ASSERT(!d->rows[0].vouched);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool de_store_miss(struct de_state *s, const char *path,
+                          const char *bytes, size_t n)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    bool ok = fwrite(bytes, 1, n, f) == n;
+    if (fclose(f) || !ok)
+        return false;
+    de_hole_decide(s, DE_HOLE_FLAGS);
+    return s->hole.groups_run == 1 && !s->hole.rows[0].skip;
+}
+
+static int de_test_store_damage(struct de_state *s)
+{
+    int failures = 0;
+    char *image = NULL;
+    TEST("devloop_early: partial, corrupt, linked and nonregular stores miss") {
+        char path[PATH_MAX], backup[PATH_MAX + 8];
+        ASSERT(de_seed_pass(s));
+        ASSERT(snprintf(path, sizeof(path), "%s/" ZCL_DEVLOOP_EARLY_SKIP_STORE,
+                        s->fx.root) < (int)sizeof(path));
+        image = de_read(path);
+        ASSERT(image != NULL);
+        size_t n = strlen(image);
+        ASSERT(n > 130 && n < 32000);
+        ASSERT(de_store_miss(s, path, image, n - 1));
+        ASSERT(de_store_miss(s, path, image, n - 65));
+        ASSERT(de_store_miss(s, path, image, n + 1));
+        char *large = zcl_malloc(n + 16384, "early.oversized");
+        ASSERT(large != NULL);
+        memcpy(large, image, n);
+        memset(large + n, 'x', 16384);
+        bool missed = de_store_miss(s, path, large, n + 16384);
+        free(large);
+        ASSERT(missed);
+        image[n - 67] = '9';
+        ASSERT(de_store_miss(s, path, image, n));
+        image[n - 67] = '0';
+        ASSERT(de_write(s->fx.root, ZCL_DEVLOOP_EARLY_SKIP_STORE, image));
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT_EQ(s->hole.groups_skipped, 1u);
+        (void)snprintf(backup, sizeof(backup), "%s.bak", path);
+        ASSERT(rename(path, backup) == 0);
+        ASSERT(symlink(backup, path) == 0);
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT_EQ(s->hole.groups_run, 1u);
+        ASSERT(unlink(path) == 0);
+        ASSERT(mkfifo(path, 0600) == 0);
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT_EQ(s->hole.groups_run, 1u);
+        ASSERT(unlink(path) == 0);
+        ASSERT(unlink(backup) == 0);
+        PASS();
+    } _test_next:;
+    free(image);
+    return failures;
+}
+
+static int de_test_unmodeled_inputs(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: incomplete flags and hidden runtime inputs cannot vouch") {
+        const char *flags[] = { "-I", "-iquote", "-I -DOTHER", "-Xclang -foo",
+                                "-fmodules", "-DVALUE=1\nlibs:-lm" };
+        ASSERT(de_seed_pass(s));
+        for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+            de_hole_decide(s, flags[i]);
+            ASSERT(!s->hole.rows[0].vouched);
+        }
+        ASSERT(de_write(s->fx.root, DE_HOLE_A, "void f(void){getenv /**/ (\"A\");}\n"));
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT(de_hole_is(s, "unvouched", "reads-environment"));
+        ASSERT(de_write(s->fx.root, DE_HOLE_A, "#include <tests>\n"));
+        de_hole_decide(s, "-I.");
+        ASSERT(de_hole_is(s, "unvouched", "unreadable"));
+        char body[PATH_MAX + 64], absolute[PATH_MAX];
+        ASSERT(platform_directory_canonical_real(s->fx.root, absolute, sizeof(absolute)));
+        (void)snprintf(body, sizeof(body), "#include <%s/" DE_HOLE_B ">\n", absolute);
+        ASSERT(de_write(s->fx.root, DE_HOLE_A, body));
+        const char *one[] = { DE_HOLE_A };
+        struct zcl_devloop_early_toolchain tc = {
+            .compiler_id = "cc", .base_generation = "base", .cflags = "",
+            .ldflags = "", .libs = "", .sources = one, .source_count = 1
+        };
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT(s->hole.rows[0].vouched);
+        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, "", 10));
+        ASSERT(de_write(s->fx.root, DE_HOLE_B, "int changed;\n"));
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT(de_hole_is(s, "key-changed", ""));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int de_test_bound_candidate(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: candidate and full selection bind production records") {
+        const char *src[] = { DE_HOLE_A, DE_HOLE_B };
+        char hash[65];
+        memset(hash, 'a', 64);
+        hash[64] = 0;
+        struct zcl_devloop_early_toolchain tc = {
+            .compiler_id = "fixture-cc", .base_generation = "fixture-base",
+            .cflags = DE_HOLE_FLAGS, .ldflags = "-pthread", .libs = "-lm",
+            .sources = src, .source_count = 2, .candidate_sha256 = hash,
+            .full_groups = DE_VOUCHED "," DE_UNVOUCHED
+        };
+        ASSERT(de_seed_pass(s));
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT_EQ(s->hole.groups_run, 1u);
+        ASSERT(zcl_devloop_early_skip_record(s->fx.root, &s->hole, hash, 1));
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT_EQ(s->hole.groups_skipped, 1u);
+        hash[0] = 'b';
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT_EQ(s->hole.groups_run, 1u);
+        hash[0] = 'a';
+        tc.full_groups = DE_UNVOUCHED;
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT_EQ(s->hole.groups_run, 1u);
+        tc.candidate_sha256 = "short";
+        zcl_devloop_early_skip_decide(s->fx.root, &tc, &s->hole);
+        ASSERT(!s->hole.rows[0].vouched);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int de_test_retire_denied(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: denied retirement prevents reuse of a readable PASS") {
+        char dir[PATH_MAX];
+        ASSERT(de_seed_pass(s));
+        ASSERT(snprintf(dir, sizeof(dir), "%s/build/dev-loop", s->fx.root) < (int)sizeof(dir));
+        ASSERT(chmod(dir, 0555) == 0);
+        bool denied = access(dir, W_OK) != 0;
+        bool retired = zcl_devloop_early_skip_forget(s->fx.root, &s->hole);
+        de_hole_decide(s, DE_HOLE_FLAGS);
+        ASSERT(chmod(dir, 0755) == 0);
+        ASSERT(denied ? !retired : retired);
+        ASSERT_EQ(s->hole.groups_skipped, 0u);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int de_test_forced_red(struct de_state *s)
+{
+    int failures = 0;
+    TEST("devloop_early: a forced failure retires the earlier PASS") {
+        ASSERT(de_skip_setup(s));
+        ASSERT(de_prove(s, &s->early_plan));
+        ASSERT_EQ(s->early.skip.records_written, 1u);
+        ASSERT(platform_environment_set(DE_SKIP_ENV, "off", 1) == 0);
+        ASSERT(platform_environment_set(DE_FAIL_ENV, "1", 1) == 0);
+        ASSERT(de_prove(s, &s->early_plan));
+        ASSERT_STR_EQ(s->early.status, "red");
+        ASSERT_EQ(s->early.skip.records_forgotten, 1u);
+        ASSERT(platform_environment_set(DE_FAIL_ENV, "0", 1) == 0);
+        ASSERT(platform_environment_set(DE_SKIP_ENV, "on", 1) == 0);
+        ASSERT(de_prove(s, &s->early_plan));
+        ASSERT_EQ(s->early.run_count, 2u);
+        ASSERT(de_same_proof(&s->base, &s->with));
+        PASS();
+    } _test_next:;
+    (void)unsetenv(DE_FAIL_ENV);
+    (void)unsetenv(DE_SKIP_ENV);
+    return failures;
+}
+
 #endif /* __linux__ */
 
 static int de_test_restart(void)
@@ -1697,6 +1944,13 @@ static int de_test_restart(void)
         failures += de_test_skip_volatile_macros(s);
         failures += de_test_skip_inert_literals(s);
         failures += de_test_skip_flags(s);
+        failures += de_test_input_set(s);
+        failures += de_test_bound_candidate(s);
+        failures += de_test_unmodeled_inputs(s);
+        failures += de_test_store_damage(s);
+        failures += de_test_warm_latency(s);
+        failures += de_test_retire_denied(s);
+        failures += de_test_forced_red(s);
     }
     if (s)
         de_fixture_close(&s->fx);

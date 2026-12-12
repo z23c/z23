@@ -17,6 +17,7 @@ struct json_value;
  *
  * KEY. key(G) is SHA3-256 over
  *     "zcl.dev_early_skip.key.v1\n" "identity:<identity>\n" "group:<G>\n"
+ *     "candidate:<artifact SHA256 or empty for a direct probe>\n"
  * then one "<path>:<SHA3-256 of the file's bytes>\n" line per closure file
  * in byte order of path. Unlike dev.agent.ticketkey's committed-blob
  * heuristic, this feedback key reads the working tree the candidate was
@@ -40,7 +41,8 @@ struct json_value;
  * and skipped G (test_devloop_early "holes").
  *
  * IDENTITY is SHA3-256 over the harness version, the compiler id, the base
- * generation, and the test compile flags, link flags and libraries. Any of
+ * generation, checkout, ordered restart sources, full selection, test
+ * compile flags, link flags and libraries. Any of
  * them changing reruns every group. Base objects outside the restart set
  * reach the key through the base generation only.
  *
@@ -70,19 +72,19 @@ struct json_value;
  * Without a toolchain identity nothing is skipped or recorded.
  *
  * MODES (ZCL_DEVLOOP_EARLY_SKIP_ENV): unset or "on" skips; "off" skips
- * nothing, for A/B measurement, and still records passes; "verify" decides
- * exactly as "on", then runs the skipped groups anyway in a second uncached
- * process and counts every failure there as a false narrow. Any other value
- * is "off".
+ * nothing, for A/B measurement, and still records passes; "verify"
+ * reruns exact matches uncached. A changed selection runs normally and
+ * can itself serve as a probe. Any other value is "off".
  *
  * STORE. ZCL_DEVLOOP_EARLY_SKIP_STORE under the checkout root: a header
- * line, then "<group>\t<key>\t<identity>\t<candidate sha256>\t<run us>\n"
- * per group, replaced whole through a temporary file and a rename. A store
+ * line, early selection digest, then "<group>\t<key>\t<identity>\t<candidate sha256>\t<run us>\n"
+ * per vouched group and a mandatory SHA3-256 trailer over the preceding
+ * bytes. Only the latest selection is retained, replaced whole through a temporary file and a rename. A store
  * that does not parse is treated as empty. */
 
 #define ZCL_DEVLOOP_EARLY_SKIP_ENV "ZCL_DEVLOOP_EARLY_SKIP"
 #define ZCL_DEVLOOP_EARLY_SKIP_STORE "build/dev-loop/early-skip.v1.tsv"
-#define ZCL_DEVLOOP_EARLY_SKIP_HARNESS "zcl.dev_early_skip.v1"
+#define ZCL_DEVLOOP_EARLY_SKIP_HARNESS "zcl.dev_early_skip.v2"
 #define ZCL_DEVLOOP_EARLY_SKIP_GROUP_MAX 32
 #define ZCL_DEVLOOP_EARLY_SKIP_SOURCE_MAX 64
 
@@ -102,6 +104,9 @@ struct zcl_devloop_early_toolchain {
     const char *libs;
     const char *const *sources;
     size_t source_count;
+    /* The keyed runner supplies both. Direct closure probes omit both. */
+    const char *candidate_sha256;
+    const char *full_groups;
 };
 
 struct zcl_devloop_early_skip_row {
@@ -121,6 +126,7 @@ struct zcl_devloop_early_skip {
     const char *mode_name;   /* "on", "off" or "verify" */
     const char *store_state; /* "absent", "loaded" or "malformed" */
     char identity[65];
+    char selection[65];
     size_t n;
     struct zcl_devloop_early_skip_row rows[ZCL_DEVLOOP_EARLY_SKIP_GROUP_MAX];
     uint32_t groups_selected;
@@ -134,6 +140,7 @@ struct zcl_devloop_early_skip {
     uint32_t records_forgotten;
     bool verify_ran;
     const char *verify_status;     /* "", "green" or "red" */
+    uint32_t probe_matches; /* matching keys in a different selection */
     uint32_t verify_groups;
     uint32_t false_narrows;
     int64_t verify_wall_us;
@@ -158,8 +165,9 @@ bool zcl_devloop_early_skip_record(const char *root,
                                    const char *candidate_sha256,
                                    int64_t run_wall_us);
 
-/* Drop the records of every skipped row: a verify run found a failure the
- * skip would have hidden. */
+/* Retire the previous snapshot BEFORE executing any test. If permissions
+ * prevent removal, refuse early execution so no intervening failure can
+ * leave a stale PASS valid after permissions are restored or on restart. */
 bool zcl_devloop_early_skip_forget(const char *root,
                                    struct zcl_devloop_early_skip *s);
 

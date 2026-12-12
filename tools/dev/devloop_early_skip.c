@@ -10,6 +10,7 @@
 #include "platform/directory_compat.h"
 #include "platform/file_sync.h"
 #include "platform/path_replace.h"
+#include "platform/positioned_file.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 
@@ -27,8 +28,10 @@
 #define ES_ARGV_MAX 4096u
 #define ES_NONE UINT32_MAX
 #define ES_STORE_HEADER "zcl.dev_early_skip_store.v1"
-#define ES_STORE_MAX_BYTES (1u << 20)
-#define ES_STORE_MAX_RECS 4096u
+#define ES_PROBE_HEADER "zcl.dev_early_probe_only.v1"
+static_assert(sizeof(ES_PROBE_HEADER) == sizeof(ES_STORE_HEADER));
+#define ES_STORE_MAX_RECS ZCL_DEVLOOP_EARLY_SKIP_GROUP_MAX
+#define ES_STORE_MAX_BYTES (256u + ES_STORE_MAX_RECS * 320u)
 
 /* ── a string -> index map (open addressing, owned keys) ──────────────── */
 
@@ -57,7 +60,7 @@ static size_t es_map_slot(char *const *keys, size_t cap, const char *key)
 
 static bool es_map_grow(struct es_map *m)
 {
-    size_t cap = m->cap ? m->cap * 2 : 256;
+    size_t cap = m->cap ? m->cap * 2 : 32;
     char **keys = zcl_calloc(cap, sizeof(*keys), "early_skip.map");
     uint32_t *vals = zcl_calloc(cap, sizeof(*vals), "early_skip.map");
     if (!keys || !vals) {
@@ -93,6 +96,8 @@ static bool es_map_get(const struct es_map *m, const char *key, uint32_t *out)
 
 static bool es_map_put(struct es_map *m, const char *key, uint32_t val)
 {
+    if (m->n >= ES_NODE_MAX)
+        return false;
     if ((m->n + 1) * 2 > m->cap && !es_map_grow(m))
         return false;
     size_t i = es_map_slot(m->keys, m->cap, key);
@@ -117,42 +122,34 @@ static void es_map_free(struct es_map *m)
 
 /* ── files ─────────────────────────────────────────────────────────────── */
 
-static bool es_read(const char *path, size_t cap, char **out, size_t *len)
+/* One bounded allocation, with both metadata samples on the same handle.
+ * Never block on a FIFO or scan a NUL-truncated prefix as C text. */
+static bool es_read(const char *root, const char *path, size_t cap,
+                    char **out, size_t *len)
 {
-    *out = NULL;
-    *len = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    struct platform_positioned_file f;
+    struct platform_positioned_file_snapshot a, b;
+    platform_positioned_file_init(&f);
+    bool opened = root ? platform_positioned_file_open_beneath(&f, root, path)
+                       : platform_positioned_file_open(&f, path);
+    if (!opened)
         return false;
-    size_t size = 0, alloc = 0;
     char *buf = NULL;
-    bool ok = true;
-    for (;;) {
-        if (size + 4096 + 1 > alloc) {
-            size_t next = alloc ? alloc * 2 : 16384;
-            char *grown = next <= cap + 4096 + 1
-                ? zcl_realloc(buf, next, "early_skip.read") : NULL;
-            if (!grown) {
-                ok = false;
-                break;
-            }
-            buf = grown;
-            alloc = next;
-        }
-        size_t got = fread(buf + size, 1, 4096, f);
-        size += got;
-        if (got < 4096)
-            break;
-    }
-    ok = ok && !ferror(f) && size <= cap;
-    (void)fclose(f);
+    if (platform_positioned_file_snapshot(&f, &a) && a.size <= cap)
+        buf = zcl_malloc((size_t)a.size + 1, "early_skip.read");
+    bool ok = buf && platform_positioned_file_read(&f, buf, (size_t)a.size, 0)
+                         == (int64_t)a.size &&
+              platform_positioned_file_snapshot(&f, &b) &&
+              platform_positioned_file_snapshot_equal(&a, &b) &&
+              !memchr(buf, 0, (size_t)a.size);
+    platform_positioned_file_close(&f);
     if (!ok) {
         free(buf);
         return false;
     }
-    buf[size] = '\0';
+    buf[a.size] = '\0';
     *out = buf;
-    *len = size;
+    *len = (size_t)a.size;
     return true;
 }
 
@@ -274,7 +271,7 @@ struct es_graph {
     es_vet_fn vet;
     void *vet_arg;
     struct es_node *nodes;
-    size_t n, cap;
+    size_t n, cap, edges;
     struct es_map paths;    /* path -> node */
     struct es_map searched; /* "q:name" or "a:name" -> node or ES_NONE */
 };
@@ -288,12 +285,15 @@ static bool es_full(const struct es_graph *g, const char *path,
     return n > 0 && n < ES_PATH_MAX * 2;
 }
 
-static bool es_regular(const struct es_graph *g, const char *path)
+static bool es_probe_required(const struct es_graph *g, const char *path)
 {
     char full[ES_PATH_MAX * 2];
     struct stat st;
-    return es_full(g, path, full) && stat(full, &st) == 0 &&
-           S_ISREG(st.st_mode);
+    /* Only ENOENT permits continuing the search. Other errors must
+     * reach the reader and block reuse, even for angle includes. */
+    if (!es_full(g, path, full))
+        return true;
+    return stat(full, &st) == 0 || errno != ENOENT;
 }
 
 /* One flag's directory: "-Xdir" or "-X dir". */
@@ -312,6 +312,10 @@ static void es_graph_dirs_pass(struct es_graph *g, const char *const *argv,
                                size_t argc, const char *flag)
 {
     for (size_t i = 0; i < argc && !g->unmodeled; i++) {
+        if (!strcmp(argv[i], flag) && (i + 1 == argc || argv[i + 1][0] == '-')) {
+            g->unmodeled = argv[i];
+            return;
+        }
         const char *dir = es_flag_dir(argv, argc, &i, flag);
         if (!dir || !dir[0])
             continue;
@@ -336,11 +340,14 @@ static bool es_flag_unmodeled(const char *arg)
     if (strncmp(arg, "-Wp,", 4) == 0 ||
         strcmp(arg, "-Xpreprocessor") == 0)
         return true;
-    if (strstr(arg, "_Pragma") ||
-        strstr(arg, "__has_include") || strstr(arg, "__has_embed") ||
-        strstr(arg, "__DATE__") || strstr(arg, "__TIME__") ||
-        strstr(arg, "__TIMESTAMP__") || strstr(arg, "##") ||
-        strstr(arg, "%:%:"))
+    static const char *const volatile_tokens[] = {
+        "_Pragma", "__has_include", "__has_embed", "__DATE__", "__TIME__",
+        "__TIMESTAMP__", "##", "%:%:", NULL
+    };
+    for (size_t i = 0; volatile_tokens[i]; i++)
+        if (strstr(arg, volatile_tokens[i]))
+            return true;
+    if (!strcmp(arg, "-Xclang") || !strncmp(arg, "-fmodule", 8))
         return true;
     if (strncmp(arg, "-iquote", 7) == 0)
         return false;
@@ -353,17 +360,21 @@ static bool es_graph_init(struct es_graph *g, const char *root,
 {
     memset(g, 0, sizeof(*g));
     g->root = root;
-    g->flags = zcl_strdup(cflags ? cflags : "", "early_skip.flags");
-    const char **argv = zcl_calloc(ES_ARGV_MAX, sizeof(*argv),
-                                   "early_skip.argv");
-    g->dirs = zcl_calloc(ES_DIRS_MAX, sizeof(*g->dirs), "early_skip.dirs");
+    /* At most one token per byte. Short profiles need neither of the
+     * maximum-sized pointer arrays. Leave one slot for the terminator. */
+    size_t slots = strlen(cflags) + 2;
+    size_t argc_cap = slots < ES_ARGV_MAX ? slots : ES_ARGV_MAX;
+    size_t dir_cap = slots < ES_DIRS_MAX ? slots : ES_DIRS_MAX;
+    g->flags = zcl_strdup(cflags, "early_skip.flags");
+    const char **argv = zcl_calloc(argc_cap, sizeof(*argv), "early_skip.argv");
+    g->dirs = zcl_calloc(dir_cap, sizeof(*g->dirs), "early_skip.dirs");
     if (!g->flags || !argv || !g->dirs) {
         free(argv);
         return false;
     }
-    size_t argc = zcl_argv_split(g->flags, argv, ES_ARGV_MAX);
+    size_t argc = zcl_argv_split(g->flags, argv, argc_cap);
     /* A split that filled argv may have dropped flags it never saw. */
-    if (argc >= ES_ARGV_MAX - 1)
+    if (argc >= argc_cap - 1)
         g->unmodeled = "(flags past their bound)";
     for (size_t i = 0; i < argc && !g->unmodeled; i++)
         if (es_flag_unmodeled(argv[i]))
@@ -396,7 +407,7 @@ static bool es_node_of(struct es_graph *g, const char *path, uint32_t *out)
     if (g->n >= ES_NODE_MAX)
         return false;
     if (g->n == g->cap) {
-        size_t cap = g->cap ? g->cap * 2 : 256;
+        size_t cap = g->cap ? g->cap * 2 : 16;
         struct es_node *grown = zcl_realloc(g->nodes, cap * sizeof(*grown),
                                             "early_skip.nodes");
         if (!grown)
@@ -428,6 +439,8 @@ static void es_node_bad(struct es_graph *g, uint32_t idx, const char *why,
 static bool es_node_dep(struct es_graph *g, uint32_t idx, uint32_t dep)
 {
     struct es_node *node = &g->nodes[idx];
+    if (++g->edges > ES_NODE_MAX * 16u)
+        return false;
     if (node->ndeps == node->capdeps) {
         size_t cap = node->capdeps ? node->capdeps * 2 : 8;
         uint32_t *grown = zcl_realloc(node->deps, cap * sizeof(*grown),
@@ -520,7 +533,7 @@ static bool es_search(struct es_graph *g, enum es_inc kind, const char *name,
     for (size_t i = kind == ES_INC_QUOTE ? 0 : g->nquote; i < g->ndirs; i++) {
         if (!es_path_join(g->dirs[i], name, path))
             return false;
-        if (es_regular(g, path))
+        if (es_probe_required(g, path))
             return es_node_of(g, path, out) &&
                    es_map_put(&g->searched, cache_key, *out);
     }
@@ -533,6 +546,8 @@ static bool es_resolve(struct es_graph *g, uint32_t idx, enum es_inc kind,
                        const char *name, uint32_t *out)
 {
     *out = ES_NONE;
+    if (name[0] == '/')
+        return es_node_of(g, name, out);
     if (kind == ES_INC_QUOTE) {
         char dir[ES_PATH_MAX], path[ES_PATH_MAX];
         (void)snprintf(dir, sizeof(dir), "%s", g->nodes[idx].path);
@@ -543,7 +558,7 @@ static bool es_resolve(struct es_graph *g, uint32_t idx, enum es_inc kind,
             dir[0] = '\0';
         if (!es_path_join(dir, name, path))
             return false;
-        if (es_regular(g, path))
+        if (es_probe_required(g, path))
             return es_node_of(g, path, out);
     }
     return es_search(g, kind, name, out);
@@ -783,7 +798,7 @@ static void es_node_load(struct es_graph *g, uint32_t idx)
     size_t len = 0;
     g->nodes[idx].loaded = true;
     if (!es_full(g, g->nodes[idx].path, full) ||
-        !es_read(full, ES_FILE_MAX, &text, &len)) {
+        !es_read(NULL, full, ES_FILE_MAX, &text, &len)) {
         es_node_bad(g, idx, "unreadable", g->nodes[idx].path);
         return;
     }
@@ -903,7 +918,7 @@ static int es_line_cmp(const void *a, const void *b)
 
 static bool es_walk_key(const struct es_graph *g, const struct es_walk *w,
                         const char *identity, const char *group,
-                        char out[65])
+                        const char *candidate, char out[65])
 {
     struct es_line *lines = zcl_calloc(w->n ? w->n : 1, sizeof(*lines),
                                        "early_skip.lines");
@@ -921,6 +936,7 @@ static bool es_walk_key(const struct es_graph *g, const struct es_walk *w,
                    strlen("zcl.dev_early_skip.key.v1\n"));
     es_sha3_line(&ctx, "identity", identity);
     es_sha3_line(&ctx, "group", group);
+    es_sha3_line(&ctx, "candidate", candidate);
     for (size_t i = 0; i < w->n; i++)
         es_sha3_line(&ctx, lines[i].path, lines[i].digest);
     sha3_256_finalize(&ctx, digest);
@@ -939,39 +955,95 @@ struct es_rec {
     long long run_us;
 };
 
+/* One complete selection, never a union of passes from different plans. */
 struct es_store {
-    struct es_rec *recs;
+    bool probe_only;
+    struct es_rec recs[ES_STORE_MAX_RECS];
+    char selection[65];
     size_t n;
     const char *state;
 };
 
 static bool es_hex64(const char *s)
 {
-    return strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
+    return s && strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
 }
 
-static bool es_store_line(const char *line, struct es_rec *rec)
+static struct es_rec *es_store_find(struct es_store *st, const char *group)
 {
-    char extra;
-    int got = sscanf(line, "%95[^\t]\t%64[^\t]\t%64[^\t]\t%64[^\t]\t%lld%c",
-                     rec->group, rec->key, rec->identity, rec->candidate,
-                     &rec->run_us, &extra);
-    return got == 5 && es_hex64(rec->key) && es_hex64(rec->identity) &&
-           (es_hex64(rec->candidate) || strcmp(rec->candidate, "-") == 0) &&
-           rec->run_us >= 0;
+    for (size_t i = 0; i < st->n; i++)
+        if (strcmp(st->recs[i].group, group) == 0)
+            return &st->recs[i];
+    return NULL;
 }
 
-static bool es_store_parse(char *text, struct es_store *st)
+static bool es_field(char **at, char *out, size_t cap)
 {
-    char *save = NULL;
-    char *line = strtok_r(text, "\n", &save);
-    if (!line || strcmp(line, ES_STORE_HEADER) != 0)
+    char *tab = strchr(*at, '\t');
+    if (!tab || tab == *at || (size_t)(tab - *at) >= cap)
         return false;
-    while ((line = strtok_r(NULL, "\n", &save)) != NULL) {
-        if (st->n >= ES_STORE_MAX_RECS || strlen(line) >= 512 ||
-            !es_store_line(line, &st->recs[st->n]))
+    *tab = '\0';
+    memcpy(out, *at, (size_t)(tab - *at) + 1);
+    *at = tab + 1;
+    return true;
+}
+
+static bool es_runtime(const char *p, long long *out)
+{
+    if (!*p || (*p == '0' && p[1]))
+        return false;
+    long long n = 0;
+    for (; *p; p++) {
+        int d = *p - '0';
+        if (d < 0 || d > 9 || n > (INT64_MAX - d) / 10)
+            return false;
+        n = n * 10 + d;
+    }
+    *out = n;
+    return true;
+}
+
+static bool es_store_line(char *p, struct es_rec *rec)
+{
+    if (!es_field(&p, rec->group, sizeof(rec->group)) ||
+        !es_field(&p, rec->key, sizeof(rec->key)) ||
+        !es_field(&p, rec->identity, sizeof(rec->identity)) ||
+        !es_field(&p, rec->candidate, sizeof(rec->candidate)))
+        return false;
+    return zcl_test_group_catalog_contains(rec->group) &&
+           es_hex64(rec->key) && es_hex64(rec->identity) &&
+           (es_hex64(rec->candidate) || strcmp(rec->candidate, "-") == 0) &&
+           es_runtime(p, &rec->run_us);
+}
+
+static bool es_store_parse(char *text, size_t len, struct es_store *st)
+{
+    const size_t start = sizeof(ES_STORE_HEADER);
+    if (len < start + 130)
+        return false;
+    st->probe_only = !memcmp(text, ES_PROBE_HEADER "\n", start);
+    if ((!st->probe_only && memcmp(text, ES_STORE_HEADER "\n", start)) ||
+        text[start + 64] != '\n' || text[len - 1] != '\n')
+        return false;
+    char digest[65];
+    es_sha3_hex(text, len - 65, digest);
+    char *end = text + len - 65;
+    if (memcmp(end, digest, 64))
+        return false;
+    *end = '\0';
+    memcpy(st->selection, text + start, 64);
+    if (!es_hex64(st->selection))
+        return false;
+    for (char *p = text + start + 65; p < end;) {
+        char *nl = strchr(p, '\n');
+        if (!nl || st->n == ES_STORE_MAX_RECS)
+            return false;
+        *nl = '\0';
+        struct es_rec *rec = &st->recs[st->n];
+        if (!es_store_line(p, rec) || es_store_find(st, rec->group))
             return false;
         st->n++;
+        p = nl + 1;
     }
     return true;
 }
@@ -983,46 +1055,51 @@ static bool es_store_path(const char *root, char out[ES_PATH_MAX * 2])
     return n > 0 && n < ES_PATH_MAX * 2;
 }
 
-static bool es_store_load(const char *root, struct es_store *st)
+/* A read-only cache cannot be retired. Never rely on it, even in a
+ * fresh process. The actual unlink before execution is authoritative. */
+static bool es_store_writable(const char *root)
 {
-    char path[ES_PATH_MAX * 2];
+    char dir[ES_PATH_MAX * 2];
+    int n = snprintf(dir, sizeof(dir), "%s/build/dev-loop", root);
+    return n > 0 && (size_t)n < sizeof(dir) && access(dir, W_OK) == 0;
+}
+
+static void es_store_load(const char *root, struct es_store *st)
+{
     char *text = NULL;
     size_t len = 0;
-    memset(st, 0, sizeof(*st));
     st->state = "absent";
-    st->recs = zcl_calloc(ES_STORE_MAX_RECS, sizeof(*st->recs),
-                          "early_skip.store");
-    if (!st->recs)
-        return false;
-    if (!es_store_path(root, path) ||
-        !es_read(path, ES_STORE_MAX_BYTES, &text, &len))
-        return true;
+    if (!es_store_writable(root) ||
+        !es_read(root, ZCL_DEVLOOP_EARLY_SKIP_STORE, ES_STORE_MAX_BYTES,
+                 &text, &len))
+        return;
     st->state = "loaded";
-    if (!es_store_parse(text, st)) {
+    if (!es_store_parse(text, len, st)) {
         st->state = "malformed";
         st->n = 0;
     }
     free(text);
-    return true;
-}
-
-static struct es_rec *es_store_find(struct es_store *st, const char *group)
-{
-    for (size_t i = 0; i < st->n; i++)
-        if (strcmp(st->recs[i].group, group) == 0)
-            return &st->recs[i];
-    return NULL;
 }
 
 static bool es_store_write(FILE *f, const struct es_store *st)
 {
-    bool ok = fprintf(f, "%s\n", ES_STORE_HEADER) > 0;
-    for (size_t i = 0; ok && i < st->n; i++) {
+    char buf[ES_STORE_MAX_BYTES], digest[65];
+    int n = snprintf(buf, sizeof(buf), "%s\n%s\n",
+                     st->probe_only ? ES_PROBE_HEADER : ES_STORE_HEADER, st->selection);
+    if (n <= 0 || (size_t)n >= sizeof(buf))
+        return false;
+    size_t used = (size_t)n;
+    for (size_t i = 0; i < st->n; i++) {
         const struct es_rec *r = &st->recs[i];
-        ok = fprintf(f, "%s\t%s\t%s\t%s\t%lld\n", r->group, r->key,
-                     r->identity, r->candidate, r->run_us) > 0;
+        n = snprintf(buf + used, sizeof(buf) - used, "%s\t%s\t%s\t%s\t%lld\n",
+                     r->group, r->key, r->identity, r->candidate, r->run_us);
+        if (n <= 0 || (size_t)n >= sizeof(buf) - used)
+            return false;
+        used += (size_t)n;
     }
-    return ok && fflush(f) == 0 && platform_file_sync(fileno(f)) == 0;
+    es_sha3_hex(buf, used, digest);
+    return fwrite(buf, 1, used, f) == used && fprintf(f, "%s\n", digest) == 65 &&
+           fflush(f) == 0 && platform_file_sync(fileno(f)) == 0;
 }
 
 static bool es_store_dir(const char *root)
@@ -1047,7 +1124,7 @@ static bool es_store_save(const char *root, const struct es_store *st)
     int n = snprintf(temp, sizeof(temp), "%s.%ld.tmp", path, (long)getpid());
     if (n <= 0 || (size_t)n >= sizeof(temp))
         return false;
-    FILE *f = fopen(temp, "wb");
+    FILE *f = fopen(temp, "wbx");
     if (!f)
         return false;
     bool ok = es_store_write(f, st);
@@ -1090,11 +1167,18 @@ static bool es_test_file(const char *group, char *out, size_t cap)
 
 static const char *es_host_need(const char *group, char *detail, size_t cap)
 {
+    /* Only the immutable compiled catalog is memoized. No host facts,
+     * file contents or admission decisions survive a call. */
+    static _Thread_local char last[ZCL_TEST_GROUP_FULL_MAX];
+    if (!strcmp(group, last))
+        return NULL;
     struct zcl_test_group_host_need need = {0};
     if (!zcl_test_group_host_need(group, &need))
         return "group-unregistered";
-    if (need.kind == ZCL_HOST_NEED_NONE)
+    if (need.kind == ZCL_HOST_NEED_NONE) {
+        (void)snprintf(last, sizeof(last), "%s", group);
         return NULL;
+    }
     const char *kind = zcl_test_group_host_need_kind_name(need.kind);
     (void)snprintf(detail, cap, "%s %s", kind ? kind : "unknown",
                    need.value ? need.value : "");
@@ -1214,14 +1298,20 @@ static const char *es_open_call(const char *text, char *detail, size_t cap)
 static const char *es_text_unvouched(struct es_ctx *c, const char *text,
                                      char *detail, size_t cap)
 {
-    static const char *const env[] = { "getenv(", "environment_get", NULL };
+    static const char *const env[] = { "getenv", "environment_get", NULL };
     static const char *const proc[] = { "execv", "execl", "posix_spawn",
-                                        "zcl_spawn", "popen(", "system(",
+                                        "zcl_spawn", "popen", "system(",
                                         "process_run", NULL };
     const char *hit = es_marker(text, env);
     const char *why = hit ? "reads-environment" : NULL;
     if (!why && (hit = es_marker(text, proc)) != NULL)
         why = "starts-process";
+    if (!why && strchr(text, '"') && !c->tops.listed) {
+        c->tops.listed = platform_directory_list_children_sorted(
+            c->root, &c->tops.dirs, &c->tops.files);
+        if (!c->tops.listed)
+            return "checkout-unlisted";
+    }
     if (!why && (hit = es_top_literal(text, &c->tops.dirs)) != NULL)
         why = "names-checkout-path";
     if (!why && (hit = es_top_literal(text, &c->tops.files)) != NULL)
@@ -1244,6 +1334,8 @@ static const char *es_vet(void *arg, const char *text, char *detail,
 static void es_row_unvouched(struct zcl_devloop_early_skip_row *row,
                              const char *why, const char *what)
 {
+    row->skip = false;
+    row->last_run_us = 0;
     row->vouched = false;
     row->key[0] = '\0';
     row->reason = "unvouched";
@@ -1269,7 +1361,7 @@ static bool es_row_key(struct es_ctx *c, struct zcl_devloop_early_skip_row *row,
     if (!w->bad)
         es_walk_run(&c->g, w);
     if (!w->bad && !es_walk_key(&c->g, w, c->s->identity, row->group,
-                                row->key))
+                                c->tc->candidate_sha256, row->key))
         w->bad = "closure-bound";
     if (w->bad) {
         es_row_unvouched(row, w->bad, w->detail);
@@ -1288,10 +1380,6 @@ static bool es_row_vouch(struct es_ctx *c,
         return false;
     }
     const char *why = es_host_need(row->group, detail, sizeof(detail));
-    if (!why && !es_regular(&c->g, test_file)) {
-        why = "no-test-file";
-        (void)snprintf(detail, sizeof(detail), "%s", test_file);
-    }
     if (!why && c->tc->source_count == 0)
         why = "no-restart-source";
     if (why) {
@@ -1309,9 +1397,16 @@ static void es_row_compare(struct es_ctx *c,
         row->reason = "no-record";
     else if (strcmp(rec->identity, c->s->identity) != 0)
         row->reason = "identity-changed";
-    else if (strcmp(rec->key, row->key) != 0)
+    else if (strcmp(rec->key, row->key) != 0 ||
+             strcmp(rec->candidate, c->tc->candidate_sha256 ?
+                    c->tc->candidate_sha256 : "-") != 0 ||
+             (c->store.probe_only && c->s->mode != ZCL_DEVLOOP_EARLY_SKIP_VERIFY))
         row->reason = "key-changed";
-    else {
+    else if (strcmp(c->store.selection, c->s->selection) != 0) {
+        row->reason = "key-changed";
+        if (c->s->mode == ZCL_DEVLOOP_EARLY_SKIP_VERIFY)
+            c->s->probe_matches++;
+    } else {
         row->last_run_us = rec->run_us;
         row->skip = c->s->mode != ZCL_DEVLOOP_EARLY_SKIP_OFF;
         row->reason = row->skip ? "closure-unchanged" : "skip-off";
@@ -1337,17 +1432,64 @@ const char *zcl_devloop_early_skip_mode_name(
          : mode == ZCL_DEVLOOP_EARLY_SKIP_VERIFY ? "verify" : "off";
 }
 
-static bool es_identity(const struct zcl_devloop_early_toolchain *tc,
+static bool es_sources(const struct zcl_devloop_early_toolchain *tc)
+{
+    if (!tc->sources || tc->source_count > ZCL_DEVLOOP_EARLY_SKIP_SOURCE_MAX)
+        return false;
+    for (size_t i = 0; i < tc->source_count; i++) {
+        const char *p = tc->sources[i];
+        char folded[ES_PATH_MAX];
+        if (!p || *p == '/' || strpbrk(p, "\\\r\n\t") ||
+            !es_path_fold(p, folded) || strcmp(p, folded))
+            return false;
+        for (size_t j = 0; j < i; j++)
+            if (!strcmp(p, tc->sources[j]))
+                return false;
+    }
+    return true;
+}
+
+static bool es_selection(struct zcl_devloop_early_skip *s)
+{
+    struct sha3_256_ctx ctx;
+    unsigned char digest[32];
+    sha3_256_init(&ctx);
+    for (size_t i = 0; i < s->n; i++) {
+        const char *name = s->rows[i].group;
+        if (!name[0] || strpbrk(name, "\r\n\t,"))
+            return false;
+        for (size_t j = 0; j < i; j++)
+            if (!strcmp(name, s->rows[j].group))
+                return false;
+        es_sha3_line(&ctx, "selected", name);
+    }
+    sha3_256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), s->selection);
+    return true;
+}
+
+static bool es_identity(const char *root, const struct zcl_devloop_early_toolchain *tc,
                         char out[65])
 {
-    out[0] = '\0';
-    if (!tc || !tc->compiler_id || !tc->compiler_id[0] ||
-        !tc->base_generation || !tc->base_generation[0])
-        return false;
+    const char *fields[] = { root, tc->compiler_id, tc->base_generation,
+                             tc->cflags, tc->ldflags, tc->libs };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        if (!fields[i] || (i < 3 && !*fields[i]) ||
+            strlen(fields[i]) > 65536 || strpbrk(fields[i], "\r\n"))
+            return false;
+    if (tc->candidate_sha256 || tc->full_groups) {
+        if (!es_hex64(tc->candidate_sha256) || !tc->full_groups ||
+            !*tc->full_groups || strpbrk(tc->full_groups, "\r\n"))
+            return false;
+    }
     struct sha3_256_ctx ctx;
     unsigned char digest[32];
     sha3_256_init(&ctx);
     es_sha3_line(&ctx, "harness", ZCL_DEVLOOP_EARLY_SKIP_HARNESS);
+    es_sha3_line(&ctx, "root", root);
+    es_sha3_line(&ctx, "full", tc->full_groups);
+    for (size_t i = 0; i < tc->source_count; i++)
+        es_sha3_line(&ctx, "source", tc->sources[i]);
     es_sha3_line(&ctx, "compiler", tc->compiler_id);
     es_sha3_line(&ctx, "base", tc->base_generation);
     es_sha3_line(&ctx, "cflags", tc->cflags);
@@ -1364,11 +1506,17 @@ static const char *es_ctx_open(struct es_ctx *c, const char *root,
 {
     c->root = root;
     c->tc = tc;
-    if (!root || !es_identity(tc, c->s->identity))
+    if (!tc)
         return "identity-unknown";
-    if (tc->source_count > ZCL_DEVLOOP_EARLY_SKIP_SOURCE_MAX ||
-        (tc->source_count && !tc->sources))
-        return "source-set-exceeds-bound";
+    if (!es_sources(tc))
+        return "invalid-source-set";
+    if (!es_selection(c->s))
+        return "invalid-selection";
+    char checkout[ES_PATH_MAX * 2];
+    if (!root || !*root ||
+        !platform_directory_canonical_real(root, checkout, sizeof(checkout)) ||
+        !es_identity(checkout, tc, c->s->identity))
+        return "identity-unknown";
     /* A cached restart.env can retain its compiler ID while a long-lived
      * watcher's external include root changes. This closure only resolves
      * explicit -I/-iquote paths, so it cannot vouch for ambient roots. */
@@ -1378,8 +1526,7 @@ static const char *es_ctx_open(struct es_ctx *c, const char *root,
         c->blocked_detail = ambient;
         return "ambient-include-path";
     }
-    if (!es_graph_init(&c->g, root, tc->cflags) ||
-        !es_store_load(root, &c->store))
+    if (!es_graph_init(&c->g, root, tc->cflags))
         return "out-of-memory";
     c->g.vet = es_vet;
     c->g.vet_arg = c;
@@ -1387,9 +1534,8 @@ static const char *es_ctx_open(struct es_ctx *c, const char *root,
         c->blocked_detail = c->g.unmodeled;
         return "cflags-unmodeled";
     }
-    c->tops.listed = platform_directory_list_children_sorted(
-        root, &c->tops.dirs, &c->tops.files);
-    return c->tops.listed ? NULL : "checkout-unlisted";
+    es_store_load(root, &c->store);
+    return NULL;
 }
 
 static void es_ctx_close(struct es_ctx *c)
@@ -1399,7 +1545,6 @@ static void es_ctx_close(struct es_ctx *c)
         platform_directory_list_free(&c->tops.files);
     }
     es_graph_free(&c->g);
-    free(c->store.recs);
     free(c->walk.list);
 }
 
@@ -1411,7 +1556,9 @@ static void es_count(struct zcl_devloop_early_skip *s)
         s->groups_skipped += row->skip;
         s->groups_unvouched += strcmp(row->reason, "unvouched") == 0;
         s->groups_skip_disabled += strcmp(row->reason, "skip-off") == 0;
-        s->saved_us += row->skip ? row->last_run_us : 0;
+        if (row->skip)
+            s->saved_us += row->last_run_us > INT64_MAX - s->saved_us
+                         ? INT64_MAX - s->saved_us : row->last_run_us;
     }
 }
 
@@ -1442,6 +1589,7 @@ static void es_reset(struct zcl_devloop_early_skip *s)
     s->mode = zcl_devloop_early_skip_mode_env();
     s->mode_name = zcl_devloop_early_skip_mode_name(s->mode);
     s->store_state = "absent";
+    s->selection[0] = '\0';
     s->identity[0] = '\0';
     s->groups_selected = (uint32_t)s->n;
     s->groups_run = s->groups_skipped = s->groups_unvouched = 0;
@@ -1451,7 +1599,7 @@ static void es_reset(struct zcl_devloop_early_skip *s)
     s->records_written = s->records_forgotten = 0;
     s->verify_ran = false;
     s->verify_status = "";
-    s->verify_groups = s->false_narrows = 0;
+    s->probe_matches = s->verify_groups = s->false_narrows = 0;
     s->verify_wall_us = 0;
 }
 
@@ -1461,7 +1609,15 @@ void zcl_devloop_early_skip_decide(const char *root,
 {
     if (!s)
         return;
+    bool invalid = s->n > ZCL_DEVLOOP_EARLY_SKIP_GROUP_MAX;
     es_reset(s);
+    for (size_t i = 0; i < s->n; i++) {
+        char *name = s->rows[i].group;
+        if (!memchr(name, 0, sizeof(s->rows[i].group))) {
+            name[0] = '\0';
+            invalid = true;
+        }
+    }
     struct es_ctx *c = zcl_calloc(1, sizeof(*c), "early_skip.ctx");
     if (!c) {
         for (size_t i = 0; i < s->n; i++)
@@ -1470,7 +1626,7 @@ void zcl_devloop_early_skip_decide(const char *root,
         return;
     }
     c->s = s;
-    const char *blocked = es_ctx_open(c, root, tc);
+    const char *blocked = invalid ? "invalid-selection" : es_ctx_open(c, root, tc);
     s->store_state = c->store.state ? c->store.state : "absent";
     es_decide_rows(c, blocked ? blocked : "");
     es_count(s);
@@ -1480,32 +1636,34 @@ void zcl_devloop_early_skip_decide(const char *root,
 
 /* ── recording ────────────────────────────────────────────────────────── */
 
-static bool es_store_upsert(struct es_store *st,
-                            const struct zcl_devloop_early_skip_row *row,
-                            const char *identity, const char *candidate,
-                            int64_t run_us)
+/* Build the next snapshot from the decision. Never merge stale disk rows
+ * into a fresh PASS. Skipped rows keep their original measured cost. */
+static uint32_t es_collect(struct es_store *st, const struct zcl_devloop_early_skip *s,
+                           const char *candidate, int64_t share)
 {
-    struct es_rec *rec = es_store_find(st, row->group);
-    if (!rec && st->n >= ES_STORE_MAX_RECS)
-        return false;
-    if (!rec)
-        rec = &st->recs[st->n++];
-    memset(rec, 0, sizeof(*rec));
-    (void)snprintf(rec->group, sizeof(rec->group), "%s", row->group);
-    (void)snprintf(rec->key, sizeof(rec->key), "%s", row->key);
-    (void)snprintf(rec->identity, sizeof(rec->identity), "%s", identity);
-    (void)snprintf(rec->candidate, sizeof(rec->candidate), "%s",
-                   es_hex64(candidate) ? candidate : "-");
-    rec->run_us = run_us;
-    return true;
+    uint32_t written = 0;
+    memcpy(st->selection, s->selection, sizeof(st->selection));
+    for (size_t i = 0; i < s->n; i++) {
+        const struct zcl_devloop_early_skip_row *row = &s->rows[i];
+        if ((st->probe_only && !row->skip) || !row->vouched || !es_hex64(row->key))
+            continue;
+        struct es_rec *rec = &st->recs[st->n++];
+        memcpy(rec->group, row->group, sizeof(rec->group));
+        memcpy(rec->key, row->key, sizeof(rec->key));
+        memcpy(rec->identity, s->identity, sizeof(rec->identity));
+        (void)snprintf(rec->candidate, sizeof(rec->candidate), "%s",
+                       candidate[0] ? candidate : "-");
+        rec->run_us = row->skip ? row->last_run_us : share;
+        written += !row->skip;
+    }
+    return written;
 }
 
-static bool es_record_finish(const char *root, struct zcl_devloop_early_skip *s,
-                             const struct es_store *st, uint32_t changed)
+static bool es_record_valid(const struct zcl_devloop_early_skip *s,
+                            const char *candidate, int64_t wall_us)
 {
-    bool ok = changed == 0 || es_store_save(root, st);
-    s->record_state = changed == 0 ? "none" : ok ? "written" : "failed";
-    return ok;
+    return candidate && (!*candidate || es_hex64(candidate)) &&
+           wall_us >= 0 && es_hex64(s->selection);
 }
 
 bool zcl_devloop_early_skip_record(const char *root,
@@ -1513,27 +1671,22 @@ bool zcl_devloop_early_skip_record(const char *root,
                                    const char *candidate_sha256,
                                    int64_t run_wall_us)
 {
-    if (!root || !s || !s->identity[0] || s->groups_run == 0)
+    if (!root || !s || s->n > ES_STORE_MAX_RECS)
+        return false;
+    s->records_written = 0;
+    if (!s->identity[0] || (!s->groups_run && !s->verify_groups))
         return true;
-    struct es_store st;
-    if (!es_store_load(root, &st)) {
+    if (!es_record_valid(s, candidate_sha256, run_wall_us)) {
         s->record_state = "failed";
         return false;
     }
-    int64_t share = run_wall_us > 0 ? run_wall_us / s->groups_run : 0;
-    uint32_t written = 0;
-    bool ok = true;
-    for (size_t i = 0; ok && i < s->n; i++) {
-        const struct zcl_devloop_early_skip_row *row = &s->rows[i];
-        if (row->skip || !row->vouched || !es_hex64(row->key))
-            continue;
-        ok = es_store_upsert(&st, row, s->identity,
-                             candidate_sha256 ? candidate_sha256 : "", share);
-        written += ok;
-    }
-    ok = ok && es_record_finish(root, s, &st, written);
+    struct es_store st = {0};
+    st.probe_only = s->verify_status && !strcmp(s->verify_status, "incomplete");
+    int64_t share = s->groups_run ? run_wall_us / s->groups_run : 0;
+    uint32_t written = es_collect(&st, s, candidate_sha256, share);
+    bool ok = !st.n || es_store_save(root, &st);
+    s->record_state = !st.n ? "none" : ok ? "written" : "failed";
     s->records_written = ok ? written : 0;
-    free(st.recs);
     return ok;
 }
 
@@ -1542,22 +1695,17 @@ bool zcl_devloop_early_skip_forget(const char *root,
 {
     if (!root || !s)
         return false;
-    struct es_store st;
-    if (!es_store_load(root, &st))
+    struct es_store st = {0};
+    es_store_load(root, &st);
+    char path[ES_PATH_MAX * 2];
+    if (!es_store_path(root, path) || !es_store_dir(root) ||
+        (unlink(path) != 0 && errno != ENOENT)) {
+        s->record_state = "failed";
         return false;
-    uint32_t dropped = 0;
-    for (size_t i = 0; i < s->n; i++) {
-        struct es_rec *rec = s->rows[i].skip
-            ? es_store_find(&st, s->rows[i].group) : NULL;
-        if (!rec)
-            continue;
-        *rec = st.recs[--st.n];
-        dropped++;
     }
-    bool ok = dropped == 0 || es_store_save(root, &st);
-    s->records_forgotten = ok ? dropped : 0;
-    free(st.recs);
-    return ok;
+    s->records_forgotten = (uint32_t)st.n;
+    s->records_written = 0;
+    return true;
 }
 
 /* ── the receipt ──────────────────────────────────────────────────────── */

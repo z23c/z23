@@ -244,6 +244,9 @@ static const char *early_select(const struct zcl_devloop_plan *plan,
     size_t id_count = 0;
     if (plan->closure_universal)
         return "facts_plan_universal";
+    if (plan->path_groups_len > ZCL_DEVLOOP_MAX_PLAN_GROUPS ||
+        plan->closure_groups_len > ZCL_DEVLOOP_MAX_CLOSURE_GROUPS)
+        return "facts_plan_exceeds_bound";
     for (size_t i = 0; i < plan->path_groups_len; i++)
         ids[id_count++] = plan->path_groups[i];
     for (size_t i = 0; i < plan->closure_groups_len; i++)
@@ -424,6 +427,14 @@ static void early_execute(const char *root, const char *artifact,
     bool ran = zcl_devloop_process_run_test(root, argv, EARLY_TIMEOUT_MS, p);
     r->wall_us = platform_time_monotonic_us() - started;
     early_judge(p, ran, r);
+    /* Changed selection: the ordinary uncached run is the probe. No
+     * skip or saved time, and a failure here is an ordinary failure. */
+    if (r->skip.probe_matches == r->run_count) {
+        r->skip.verify_groups = r->run_count;
+        r->skip.verify_ran = ran;
+        r->skip.verify_wall_us = r->wall_us;
+        r->skip.verify_status = r->groups_cached ? "incomplete" : r->status;
+    }
     early_report(r);
     free(p);
 }
@@ -447,8 +458,16 @@ static void early_split(const char *list, struct zcl_devloop_early_skip *s)
  * which groups run early, not what a group reads. */
 static void early_skip_prepare(const char *root,
                                const struct zcl_devloop_early_toolchain *tc,
+                               const char *artifact_sha256, const char *full_groups,
                                struct zcl_devloop_early_receipt *r)
 {
+    struct zcl_devloop_early_toolchain bound = {0};
+    if (tc) {
+        bound = *tc;
+        bound.candidate_sha256 = artifact_sha256 ? artifact_sha256 : "";
+        bound.full_groups = full_groups;
+        tc = &bound;
+    }
     early_split(r->groups, &r->skip);
     zcl_devloop_early_skip_decide(root, tc, &r->skip);
 }
@@ -516,8 +535,6 @@ static void early_verify(const char *root, const char *artifact,
     s->verify_wall_us = platform_time_monotonic_us() - started;
     if (p)
         early_verify_judge(p, s->verify_ran, s);
-    if (s->false_narrows)
-        (void)zcl_devloop_early_skip_forget(root, s);
     fprintf(stderr,
             "[devloop] early feedback verify (not proof) %s: %u skipped "
             "groups rerun, %u false narrow(s)\n",
@@ -530,6 +547,11 @@ static void early_execute_selected(const char *root, const char *artifact,
 {
     char run[sizeof(r->groups)];
     r->run_count = early_join_rows(&r->skip, false, run, sizeof(run));
+    bool verify = r->skip.mode == ZCL_DEVLOOP_EARLY_SKIP_VERIFY;
+    if ((r->run_count || verify) && !zcl_devloop_early_skip_forget(root, &r->skip)) {
+        zcl_devloop_early_skip(r, "retirement_failed", "cannot retire prior PASS");
+        return;
+    }
     early_report_skips(&r->skip);
     if (r->run_count == 0) {
         zcl_devloop_early_skip(r, "closure_unchanged",
@@ -538,12 +560,16 @@ static void early_execute_selected(const char *root, const char *artifact,
         early_report(r);
     } else {
         early_execute(root, artifact, run, r);
-        if (strcmp(r->status, "green") == 0)
-            (void)zcl_devloop_early_skip_record(root, &r->skip,
-                                                r->artifact_sha256,
-                                                r->wall_us);
     }
     early_verify(root, artifact, r);
+    if (r->run_count && (strcmp(r->status, "green") || r->groups_cached))
+        return;
+    if (r->skip.verify_groups && strcmp(r->skip.verify_status, "green") &&
+        strcmp(r->skip.verify_status, "incomplete"))
+        return;
+    if (r->run_count || verify)
+        (void)zcl_devloop_early_skip_record(root, &r->skip,
+                                            r->artifact_sha256, r->wall_us);
 }
 
 void zcl_devloop_early_run(const char *root, const char *artifact,
@@ -588,7 +614,7 @@ void zcl_devloop_early_run_keyed(const char *root, const char *artifact,
                                plan->detail);
         return;
     }
-    early_skip_prepare(root, tc, r);
+    early_skip_prepare(root, tc, artifact_sha256, full_groups, r);
     early_execute_selected(root, artifact, r);
 }
 
