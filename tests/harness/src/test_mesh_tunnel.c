@@ -112,6 +112,271 @@ _test_next:
     return failures;
 }
 
+static int tunnel_capacity_case(const char *peer)
+{
+    int failures = 0;
+    uint64_t ids[MESH_TUNNEL_LISTENERS_MAX] = {0}, extra = 0;
+    uint16_t port = 0, other = 0;
+    size_t total = 0;
+    TEST("mesh tunnel: invalid and duplicate binds consume no capacity, closed slots reuse immediately") {
+        ASSERT_EQ(mesh_tunnel_listen("*", 22, 0, &extra, &port),
+                  MESH_TUNNEL_REFUSED_MALFORMED);
+        ASSERT_EQ(mesh_tunnel_listen(peer, 0, 0, &extra, &port),
+                  MESH_TUNNEL_REFUSED_MALFORMED);
+        for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++) {
+            ASSERT_EQ(mesh_tunnel_listen(peer, 22, 0, &ids[i], &port), MESH_TUNNEL_OK);
+            ASSERT_EQ(mesh_tunnel_listen(peer, 23, port, &extra, &other),
+                      MESH_TUNNEL_REFUSED_LOCAL_BIND_FAILED);
+        }
+        ASSERT_EQ(mesh_tunnel_listen(peer, 22, 0, &extra, &other), MESH_TUNNEL_REFUSED_CAP);
+        mesh_tunnel_list(NULL, 0, &total);
+        ASSERT_EQ(total, (size_t)MESH_TUNNEL_LISTENERS_MAX);
+        uint64_t retired = ids[MESH_TUNNEL_LISTENERS_MAX - 1];
+        ASSERT(mesh_tunnel_close(retired));
+        ASSERT_EQ(mesh_tunnel_listen(peer, 23, port, &extra, &other), MESH_TUNNEL_OK);
+        ASSERT_EQ(other, port);
+        ASSERT(!mesh_tunnel_close(retired));
+        ASSERT(mesh_tunnel_close(extra));
+        PASS();
+    }
+_test_next:
+    (void)mesh_tunnel_close(extra);
+    for (size_t i = 0; i < MESH_TUNNEL_LISTENERS_MAX; i++)
+        (void)mesh_tunnel_close(ids[i]);
+    return failures;
+}
+
+static bool tunnel_bad_request(const struct rpc_command *cmd, const char *peer,
+                               const char *field)
+{
+    char text[256];
+    int n = snprintf(text, sizeof(text), "[{\"peer\":\"%s\",\"remote_port\":22,%s}]",
+                     peer, field);
+    struct json_value params = {0}, result = {0};
+    bool ok = n > 0 && (size_t)n < sizeof(text) &&
+              json_read(&params, text, (size_t)n) && cmd->actor(&params, false, &result);
+    const struct json_value *reason = json_get(&result, "refusal");
+    bool refused = ok && reason && reason->type == JSON_STR &&
+                   strcmp(json_get_str(reason), "tunnel_malformed") == 0;
+    const struct json_value *id = json_get(&result, "tunnel_id");
+    if (id)
+        (void)mesh_tunnel_close((uint64_t)json_get_int(id));
+    json_free(&result);
+    json_free(&params);
+    return refused;
+}
+
+static int tunnel_invalid_rpc_case(const char *peer)
+{
+    int failures = 0;
+    struct rpc_table *table = zcl_calloc(1, sizeof(*table), "tunnel_invalid_rpc");
+    TEST("mesh tunnel: malformed optional ports and unsupported address overrides fail closed") {
+        ASSERT(table);
+        rpc_table_init(table);
+        mesh_tunnel_register_rpc(table);
+        const struct rpc_command *cmd = rpc_table_find(table, "mesh_tunnel_open");
+        ASSERT(cmd);
+        ASSERT(tunnel_bad_request(cmd, peer, "\"local_port\":-1"));
+        ASSERT(tunnel_bad_request(cmd, peer, "\"local_port\":\"0\""));
+        ASSERT(tunnel_bad_request(cmd, peer, "\"local_port\":65536"));
+        ASSERT(tunnel_bad_request(cmd, peer, "\"local_host\":\"0.0.0.0\""));
+        ASSERT(tunnel_bad_request(cmd, peer, "\"target\":\"127.0.0.1\""));
+        size_t count = 1;
+        mesh_tunnel_list(NULL, 0, &count);
+        ASSERT_EQ(count, (size_t)0);
+        PASS();
+    }
+_test_next:
+    free(table);
+    return failures;
+}
+
+static bool tunnel_status_matches(const struct rpc_command *cmd, const char *peer,
+                                  int64_t active, int64_t failed, int64_t rejected)
+{
+    struct json_value params = {0}, result = {0};
+    json_set_array(&params);
+    bool ok = cmd->actor(&params, false, &result);
+    const struct json_value *list = json_get(&result, "tunnels");
+    const struct json_value *row = list ? json_at(list, 0) : NULL;
+    const struct json_value *binding = row ? json_get(row, "peer") : NULL;
+    ok = ok && binding && binding->type == JSON_STR &&
+         strcmp(json_get_str(binding), peer) == 0;
+    const char *keys[] = {"streams_open", "streams_failed_total", "streams_rejected_total"};
+    int64_t expected[] = {active, failed, rejected};
+    for (size_t i = 0; ok && i < 3; i++) {
+        const struct json_value *value = json_get(row, keys[i]);
+        ok = value && value->type == JSON_INT && json_get_int(value) == expected[i];
+    }
+    char text[8192];
+    size_t n = json_write(&result, text, sizeof(text));
+    ok = ok && n && n < sizeof(text) && strstr(text, "[redacted]") &&
+         !strstr(text, "fixture-private-value");
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static bool tunnel_socket_eof(platform_socket_t sock)
+{
+    char byte;
+    return platform_socket_wait_readable(sock, TUNNEL_TEST_IO_WAIT_MS) > 0 &&
+           platform_socket_receive_nonblocking(sock, &byte, 1) == 0;
+}
+
+static int tunnel_disconnect_case(struct tunnel_test_wire *wire, const char *peer)
+{
+    int failures = 0;
+    struct net_manager *nm = wire->mp->net_mgr;
+    size_t saved = nm->num_nodes;
+    const char *paired = wire->f->term_peer.pairing.pairing_id;
+    struct tunnel_live_conn c;
+    tunnel_live_init(&c);
+    struct rpc_table *table = zcl_calloc(1, sizeof(*table), "tunnel_disconnect_rpc");
+    TEST("mesh tunnel: repeated session loss releases both sockets and reports failures and rejections") {
+        ASSERT(table);
+        rpc_table_init(table);
+        mesh_tunnel_register_rpc(table);
+        const struct rpc_command *cmd = rpc_table_find(table, "mesh_tunnel_list");
+        ASSERT(cmd);
+        mesh_stream_test_reset();
+        ASSERT(tunnel_live_open(paired, peer, "PSK=fixture-private-value", &c));
+        for (int64_t i = 0; i < 4; i++) {
+            tunnel_beat(wire, 2);
+            ASSERT(tunnel_live_accept(&c));
+            tunnel_beat(wire, 2);
+            ASSERT(tunnel_status_matches(cmd, peer, 1, i, 0));
+            nm->num_nodes = 0;
+            (void)mesh_stream_test_pump_tick();
+            ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)0);
+            ASSERT_EQ(mesh_tunnel_test_draining_count(), (size_t)0);
+            ASSERT(tunnel_budget_matches(0, 0));
+            ASSERT(tunnel_socket_eof(c.served));
+            ASSERT(tunnel_socket_eof(c.client));
+            tunnel_drop(&c.served);
+            tunnel_drop(&c.client);
+            ASSERT(tunnel_status_matches(cmd, peer, 0, i + 1, 0));
+            nm->num_nodes = saved;
+            c.client = tunnel_dial_local(c.entrance);
+            ASSERT(c.client != PLATFORM_SOCKET_INVALID);
+        }
+        nm->num_nodes = 0;
+        tunnel_beat(wire, 2);
+        ASSERT(tunnel_socket_eof(c.client));
+        ASSERT(tunnel_status_matches(cmd, peer, 0, 5, 1));
+        PASS();
+    }
+_test_next:
+    nm->num_nodes = saved;
+    (void)mesh_tunnel_close(c.id);
+    tunnel_live_drop(&c);
+    if (c.port)
+        (void)mesh_tunnel_deny(paired, c.port);
+    free(table);
+    return failures;
+}
+
+static bool tunnel_has_grant(const char *peer, uint16_t port)
+{
+    struct mesh_tunnel_allow_row rows[MESH_TUNNEL_ALLOW_MAX];
+    size_t n = mesh_tunnel_allow_list(rows, MESH_TUNNEL_ALLOW_MAX, NULL);
+    for (size_t i = 0; i < n; i++)
+        if (rows[i].port == port && !strcmp(rows[i].peer, peer))
+            return true;
+    return false;
+}
+
+static int tunnel_retry_case(struct tunnel_test_wire *wire, const char *peer)
+{
+    int failures = 0;
+    const char *paired = wire->f->term_peer.pairing.pairing_id;
+    struct tunnel_live_conn c;
+    tunnel_live_init(&c);
+    size_t live = SIZE_MAX;
+    TEST("mesh tunnel: revoke before failed write, retry repairs disk and keeps other grants") {
+        mesh_stream_test_reset();
+        ASSERT(tunnel_live_open(paired, peer, "retry fixture", &c));
+        ASSERT_EQ(mesh_tunnel_allow(paired, 17, "other service"), MESH_TUNNEL_OK);
+        tunnel_beat(wire, 2);
+        ASSERT(tunnel_live_accept(&c));
+        tunnel_beat(wire, 2);
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TUNNEL_SERVICE_NAME), (size_t)2);
+        mesh_tunnel_test_fail_write(&live);
+        ASSERT(!mesh_tunnel_deny(paired, c.port));
+        ASSERT_EQ(live, (size_t)1);
+        ASSERT(tunnel_socket_eof(c.served));
+        ASSERT(!tunnel_has_grant(paired, c.port));
+        ASSERT(mesh_tunnel_deny(paired, c.port));
+        ASSERT(!mesh_tunnel_deny(paired, c.port));
+        tunnel_beat(wire, 2);
+        ASSERT(mesh_tunnel_close(c.id));
+        c.id = 0;
+        mesh_tunnel_test_reset();
+        ASSERT(!tunnel_has_grant(paired, c.port));
+        ASSERT(tunnel_has_grant(paired, 17));
+        PASS();
+    }
+_test_next:
+    mesh_tunnel_test_fail_write(NULL);
+    if (c.id)
+        (void)mesh_tunnel_close(c.id);
+    tunnel_live_drop(&c);
+    (void)mesh_tunnel_deny(paired, 17);
+    return failures;
+}
+
+static bool tunnel_note_matches(const struct rpc_command *cmd, const char *peer,
+                                const char *note, const char *expected)
+{
+    if (mesh_tunnel_allow(peer, 18, note) != MESH_TUNNEL_OK)
+        return false;
+    struct json_value params = {0}, result = {0};
+    json_set_array(&params);
+    bool matched = false;
+    if (cmd->actor(&params, false, &result)) {
+        const struct json_value *list = json_get(&result, "allow");
+        for (size_t i = 0; list && i < json_size(list); i++) {
+            const struct json_value *row = json_at(list, i);
+            if (json_get_int(json_get(row, "port")) == 18) {
+                const struct json_value *why = json_get(row, "why");
+                matched = why && why->type == JSON_STR && !strcmp(json_get_str(why), expected);
+            }
+        }
+    }
+    json_free(&params);
+    json_free(&result);
+    return matched;
+}
+
+static int tunnel_label_case(const char *peer)
+{
+    int failures = 0;
+    struct rpc_table *table = zcl_calloc(1, sizeof(*table), "tunnel_label_rpc");
+    TEST("mesh tunnel: list redacts credential labels and bare tokens but keeps notes") {
+        ASSERT(table);
+        rpc_table_init(table);
+        mesh_tunnel_register_rpc(table);
+        const struct rpc_command *cmd = rpc_table_find(table, "mesh_tunnel_list");
+        ASSERT(cmd);
+        const char *hidden[] = {"api_key: abc", "AuTh=abc", "Pass: xyz",
+                                "0123456789abcdef0123456789abcdef",
+                                "note Zx_1-Yw2Zx_1-Yw2Zx_1-Yw2 here"};
+        for (size_t i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++)
+            ASSERT(tunnel_note_matches(cmd, peer, hidden[i], "[redacted]"));
+        const char *safe = "Office key pickup at noon";
+        ASSERT(tunnel_note_matches(cmd, peer, safe, safe));
+        ASSERT(tunnel_note_matches(cmd, peer, "api_key : abc", "[redacted]"));
+        ASSERT(tunnel_note_matches(cmd, peer, "auth\t= abc", "[redacted]"));
+        safe = "internationalizationservices";
+        ASSERT(tunnel_note_matches(cmd, peer, safe, safe));
+        PASS();
+    }
+_test_next:
+    (void)mesh_tunnel_deny(peer, 18);
+    free(table);
+    return failures;
+}
+
 int test_mesh_tunnel(void)
 {
     extern int mesh_tunnel_schema_cases(void);
@@ -442,6 +707,11 @@ int test_mesh_tunnel(void)
         PASS();
     }
 
+    failures += tunnel_capacity_case(peer_b);
+    failures += tunnel_invalid_rpc_case(peer_b);
+    failures += tunnel_disconnect_case(&wire, peer_b);
+    failures += tunnel_retry_case(&wire, peer_b);
+    failures += tunnel_label_case(peer_b);
     failures += tunnel_deny_live_case(&wire, peer_b);
     failures += tunnel_hint_case(&wire);
     failures += tunnel_health_flow_case(&wire, peer_b);

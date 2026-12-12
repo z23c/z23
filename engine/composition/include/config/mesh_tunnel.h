@@ -170,6 +170,7 @@ struct mesh_tunnel_row {
     int64_t last_stream_end_unix;                          /* 0 = none */
     uint64_t streams_failed_total;
     enum mesh_tunnel_peer_session peer_session;
+    uint64_t streams_rejected_total; /* pre-OPEN failures, included in failed */
 };
 
 /* One allow row: what this node will let one peer reach on its loopback. */
@@ -197,8 +198,8 @@ bool mesh_tunnel_close(uint64_t tunnel_id);
 size_t mesh_tunnel_list(struct mesh_tunnel_row *out, size_t cap,
                         size_t *total);
 
-/* Write one allow row, or remove it. Both rewrite the datadir file and
- * reload the table, so the answer is what the next OPEN will read. */
+/* Write one allow row, or remove it. Grants publish after persistence.
+ * Deny closes streams before writing. Retry a failed rewrite before restart. */
 enum mesh_tunnel_refusal mesh_tunnel_allow(const char *peer_pairing_id,
                                            uint16_t port, const char *why);
 bool mesh_tunnel_deny(const char *peer_pairing_id, uint16_t port);
@@ -237,6 +238,7 @@ void mesh_tunnel_register_rpc(struct rpc_table *table);
  * the real wall clock. */
 void mesh_tunnel_test_bind(struct boot_svc_ctx *svc);
 void mesh_tunnel_test_reset(void);
+void mesh_tunnel_test_fail_write(size_t *live);
 void mesh_tunnel_test_set_now(int64_t now_unix);
 void mesh_tunnel_test_tick(int64_t now_unix);
 struct mesh_buffer_budget_stats;

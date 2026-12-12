@@ -22,20 +22,30 @@ static int64_t tun_int(const struct json_value *in, const char *key)
     return value && value->type == JSON_INT ? json_get_int(value) : -1;
 }
 
-/* A port the caller named: 1..65535, or -1 for "absent". Anything else is
- * not a port and is refused rather than clamped. */
+/* Only omission or explicit integer zero requests an ephemeral port. */
 static bool tun_port(const struct json_value *in, const char *key,
                      bool required, uint16_t *out)
 {
-    int64_t raw = tun_int(in, key);
-    if (raw < 0)
-        return !required && (*out = 0, true);
-    if (raw == 0)
-        return !required && (*out = 0, true);
-    if (raw > 65535)
+    const struct json_value *value = in ? json_get(in, key) : NULL;
+    *out = 0;
+    if (!value)
+        return !required;
+    if (value->type != JSON_INT)
+        return false;
+    int64_t raw = json_get_int(value);
+    if (raw < (required ? 1 : 0) || raw > UINT16_MAX)
         return false;
     *out = (uint16_t)raw;
     return true;
+}
+
+/* The tunnel wire format has no host field. Never silently reinterpret
+ * an explicit address as a request for the peer's loopback. */
+static bool tun_has_address(const struct json_value *in)
+{
+    return in && (json_get(in, "host") || json_get(in, "target") ||
+                  json_get(in, "address") || json_get(in, "local_host") ||
+                  json_get(in, "remote_host") || json_get(in, "target_host"));
 }
 
 /* One named refusal, in the tunnel's own vocabulary. */
@@ -74,7 +84,7 @@ static bool rpc_tunnel_open(const struct json_value *params, bool help,
     }
     const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t remote = 0, local = 0;
-    if (!tun_port(in, "remote_port", true, &remote) ||
+    if (tun_has_address(in) || !tun_port(in, "remote_port", true, &remote) ||
         !tun_port(in, "local_port", false, &local)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
@@ -121,6 +131,51 @@ static bool rpc_tunnel_close(const struct json_value *params, bool help,
     json_push_kv_bool(result, "ok", true);
     json_push_kv_int(result, "tunnel_id", id);
     return true;
+}
+
+static bool tun_bare_token(const char *p)
+{
+    while (*p) {
+        size_t run = strspn(p, "abcdefghijklmnopqrstuvwxyz0123456789_+-/=");
+        if (run >= 24 && strcspn(p, "0123456789+/=") < run)
+            return true;
+        p += run ? run : 1;
+    }
+    return false;
+}
+
+static bool tun_assignment(const char *label, const char *word)
+{
+    const char *p = label;
+    while ((p = strstr(p, word)) != NULL) {
+        p += strlen(word);
+        p += strspn(p, " \t");
+        if (*p == '=' || *p == ':')
+            return true;
+    }
+    return false;
+}
+
+/* Keep ordinary operator labels but suppress credential-bearing notes. */
+static const char *tun_label(const char *label)
+{
+    char lower[MESH_TUNNEL_WHY_MAX];
+    size_t i = 0;
+    for (; label[i] && i + 1 < sizeof(lower); i++) {
+        char c = label[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+    }
+    lower[i] = '\0';
+    if (tun_bare_token(lower) || tun_assignment(lower, "key") ||
+        tun_assignment(lower, "pass") || tun_assignment(lower, "auth"))
+        return "[redacted]";
+    static const char *const markers[] = {
+        "psk", "token", "secret", "password", "bearer", "private key"
+    };
+    for (size_t j = 0; j < sizeof(markers) / sizeof(markers[0]); j++)
+        if (strstr(lower, markers[j]))
+            return "[redacted]";
+    return label;
 }
 
 static bool rpc_tunnel_list(const struct json_value *params, bool help,
@@ -171,6 +226,8 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
                          rows[i].last_stream_end_unix);
         json_push_kv_int(&row, "streams_failed_total",
                          (int64_t)rows[i].streams_failed_total);
+        json_push_kv_int(&row, "streams_rejected_total",
+                         (int64_t)rows[i].streams_rejected_total);
         json_push_kv_str(&row, "peer_session",
                          mesh_tunnel_peer_session_string(
                              rows[i].peer_session));
@@ -192,7 +249,7 @@ static bool rpc_tunnel_list(const struct json_value *params, bool help,
         json_push_kv_str(&row, "alias",
                          mesh_vpn_alias_for_hex(otbl, allow[i].peer));
         json_push_kv_int(&row, "port", (int64_t)allow[i].port);
-        json_push_kv_str(&row, "why", allow[i].why);
+        json_push_kv_str(&row, "why", tun_label(allow[i].why));
         json_push_back(&rules, &row);
         json_free(&row);
     }
@@ -217,7 +274,7 @@ static bool rpc_tunnel_allow(const struct json_value *params, bool help,
     }
     const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t port = 0;
-    if (!tun_port(in, "port", true, &port)) {
+    if (tun_has_address(in) || !tun_port(in, "port", true, &port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
@@ -249,7 +306,7 @@ static bool rpc_tunnel_deny(const struct json_value *params, bool help,
     }
     const struct json_value *in = boot_rpc_input_obj(params);
     uint16_t port = 0;
-    if (!tun_port(in, "port", true, &port)) {
+    if (tun_has_address(in) || !tun_port(in, "port", true, &port)) {
         tun_refuse(result, MESH_TUNNEL_REFUSED_MALFORMED);
         return true;
     }
