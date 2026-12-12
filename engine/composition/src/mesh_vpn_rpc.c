@@ -195,6 +195,8 @@ static void vpn_push_status_json(struct json_value *out,
                      (int64_t)st->distcc_worker.cache_bytes);
     json_push_kv_int(out, "distcc_worker_admit_busy",
                      (int64_t)st->distcc_worker.admit_busy);
+    json_push_kv_int(out, "distcc_worker_single_flight_coalesced",
+                     (int64_t)st->distcc_worker.single_flight_coalesced);
     json_push_kv_int(out, "ping_handled", (int64_t)st->ping_handled);
 
     struct json_value peers;

@@ -3167,6 +3167,7 @@ static int run_vpn_relay_splice_tests(void)
         ASSERT(json_get(&res_j, "distcc_worker_cache_entries") != NULL);
         ASSERT(json_get(&res_j, "distcc_worker_cache_bytes") != NULL);
         ASSERT(json_get(&res_j, "distcc_worker_admit_busy") != NULL);
+        ASSERT(json_get(&res_j, "distcc_worker_single_flight_coalesced") != NULL);
         json_free(&res_j);
 
         /* Sustained small writes exercise both independently backed receive
