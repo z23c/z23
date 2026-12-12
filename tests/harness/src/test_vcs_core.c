@@ -43,6 +43,7 @@
 #include "slhdsa/slhdsa_envelope.h"
 #include "vcs/package_recipe.h"
 #include "vcs/package_prepare.h"
+#include "../../../contexts/commons/modules/vcs/src/package_manifest_internal.h"
 #include "util/file_tree_ops.h"
 #include "vcs/package_swarm.h"
 #include "vcs/source_bundle.h"
@@ -2817,6 +2818,51 @@ static int package_parse_allocation_controls(const uint8_t *wire, size_t wire_le
     return failures;
 }
 
+/* Populate the private prepare builder out of order using the exact-limit
+ * fixture. A failed insertion must consume neither bytes nor chunks. */
+static int package_prepare_builder_controls(const struct vcs_package_manifest *fixture,
+                                            const uint8_t *wire, size_t wire_len)
+{
+    int failures = 0;
+    struct prepare_manifest builder = {0};
+    const size_t order[] = {3, 1, 0, 2};
+    const uint32_t mode = VCS_PACKAGE_MODE_FILE;
+    uint8_t hash[32] = {1};
+    bool ok = fixture->count == 4;
+    for (size_t i = 0; ok && i < 4; i++) {
+        const struct vcs_package_file *f = &fixture->files[order[i]];
+        ok = prepare_manifest_add(&builder, f->path, f->mode, f->size,
+                                  f->chunk_hashes, f->chunk_count);
+        if (i == 1) {
+            VC_CHECK("package: prepare rejects duplicate with room left",
+                     !prepare_manifest_add(&builder, f->path, mode, 1, hash, 1));
+            VC_CHECK("package: prepare rejects invalid chunk count",
+                     !prepare_manifest_add(&builder, "extra", mode, 1, hash, 0));
+        }
+    }
+    VC_CHECK("package: prepare accepts exact aggregate limits",
+             ok && builder.bytes == VCS_PACKAGE_MAX_TOTAL_BYTES &&
+             builder.chunks == VCS_PACKAGE_MAX_TOTAL_CHUNKS);
+    uint8_t *built = NULL;
+    size_t len = 0;
+    VC_CHECK("package: prepare preserves canonical bytes",
+             vcs_package_manifest_serialize(&builder.manifest, &built, &len) &&
+             len == wire_len && memcmp(built, wire, len) == 0);
+    free(built);
+    VC_CHECK("package: prepare refuses aggregate overflow",
+             !prepare_manifest_add(&builder, "extra", mode, 1, hash, 1));
+    VC_CHECK("package: prepare still accepts empty file",
+             prepare_manifest_add(&builder, "empty", mode, 0, NULL, 0));
+    if (ok && builder.manifest.count > 0) {
+        builder.manifest.files[0].mode = 0;
+        VC_CHECK("package: public add rechecks mutated prior file",
+                 !vcs_package_manifest_add(&builder.manifest, "more", mode,
+                                           0, NULL, 0));
+    }
+    vcs_package_manifest_free(&builder.manifest);
+    return failures;
+}
+
 /* Exercise both aggregate limits with distinct canonical records. */
 static int package_parse_aggregate_limits(void)
 {
@@ -2850,6 +2896,7 @@ static int package_parse_aggregate_limits(void)
                          parsed.files[i].chunk_hashes[0] == i + 1);
         }
         vcs_package_manifest_free(&parsed);
+        failures += package_prepare_builder_controls(&fixture, wire, wire_len);
         failures += package_parse_overflow_controls(wire, wire_len);
         failures += package_parse_allocation_controls(wire, wire_len);
     }

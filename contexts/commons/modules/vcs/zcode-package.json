@@ -35,6 +35,7 @@
     "include/vcs/package_reproduce.h",
     "src/package_build.c",
     "src/package_manifest.c",
+    "src/package_manifest_internal.h",
     "src/package_recipe.c",
     "src/package_reproduce.c",
     "src/vcs_priv.h",

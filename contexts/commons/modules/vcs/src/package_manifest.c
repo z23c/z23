@@ -3,6 +3,7 @@
  * package_manifest — implementation. See vcs/package_manifest.h. */
 
 #include "vcs/package_manifest.h"
+#include "package_manifest_internal.h"
 
 #include "base/log_macros.h"
 #include "base/safe_alloc.h"
@@ -184,6 +185,7 @@ static bool package_manifest_copy(const char *path, const uint8_t *chunk_hashes,
 }
 
 static bool package_manifest_validate_add(const struct vcs_package_manifest *manifest,
+                                          const struct prepare_manifest *builder,
                                           const char *path, uint32_t mode, uint64_t size,
                                           const uint8_t *chunk_hashes, uint32_t chunk_count)
 {
@@ -203,18 +205,21 @@ static bool package_manifest_validate_add(const struct vcs_package_manifest *man
 
     uint64_t total_bytes = 0;
     uint64_t total_chunks = 0;
-    if (!package_manifest_totals(manifest, &total_bytes, &total_chunks) ||
-        size > VCS_PACKAGE_MAX_TOTAL_BYTES - total_bytes ||
+    if (builder) {
+        total_bytes = builder->bytes;
+        total_chunks = builder->chunks;
+    } else if (!package_manifest_totals(manifest, &total_bytes, &total_chunks)) {
+        LOG_FAIL("vcs.package", "package aggregate limit exceeded");
+    }
+    if (size > VCS_PACKAGE_MAX_TOTAL_BYTES - total_bytes ||
         chunk_count > VCS_PACKAGE_MAX_TOTAL_CHUNKS - total_chunks)
         LOG_FAIL("vcs.package", "package aggregate limit exceeded");
     return true;
 }
 
-const struct vcs_package_file *vcs_package_manifest_find(
+static size_t package_manifest_lower_bound(
     const struct vcs_package_manifest *manifest, const char *path)
 {
-    if (!manifest || !path)
-        return NULL;
     size_t lo = 0, hi = manifest->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2u;
@@ -224,6 +229,15 @@ const struct vcs_package_file *vcs_package_manifest_find(
         else
             hi = mid;
     }
+    return lo;
+}
+
+const struct vcs_package_file *vcs_package_manifest_find(
+    const struct vcs_package_manifest *manifest, const char *path)
+{
+    if (!manifest || !path)
+        return NULL;
+    size_t lo = package_manifest_lower_bound(manifest, path);
     return lo < manifest->count &&
                    strcmp(manifest->files[lo].path, path) == 0
         ? &manifest->files[lo] : NULL;
@@ -234,6 +248,9 @@ static bool package_manifest_insert(struct vcs_package_manifest *manifest,
                                     uint32_t mode, uint64_t size,
                                     const uint8_t *chunk_hashes, uint32_t chunk_count)
 {
+    if (insert_at < manifest->count &&
+        strcmp(manifest->files[insert_at].path, path) == 0)
+        LOG_FAIL("vcs.package", "duplicate package path %s", path);
     if (!package_manifest_reserve(manifest))
         return false;
 
@@ -258,20 +275,38 @@ static bool package_manifest_insert(struct vcs_package_manifest *manifest,
     return true;
 }
 
+/* Private construction starts empty and every insertion preserves path order.
+ * The public API below must still validate all caller-mutable rows. */
+bool prepare_manifest_add(struct prepare_manifest *builder, const char *path,
+                          uint32_t mode, uint64_t size,
+                          const uint8_t *chunk_hashes, uint32_t chunk_count)
+{
+    if (!builder)
+        return false;
+    struct vcs_package_manifest *manifest = &builder->manifest;
+    if (!package_manifest_validate_add(manifest, builder, path, mode, size,
+                                       chunk_hashes, chunk_count))
+        return false;
+    size_t pos = package_manifest_lower_bound(manifest, path);
+    if (!package_manifest_insert(manifest, pos, path, mode, size,
+                                 chunk_hashes, chunk_count))
+        return false;
+    builder->bytes += size;
+    builder->chunks += chunk_count;
+    return true;
+}
+
 bool vcs_package_manifest_add(struct vcs_package_manifest *manifest,
                               const char *path, uint32_t mode, uint64_t size,
                               const uint8_t *chunk_hashes, uint32_t chunk_count)
 {
-    if (!package_manifest_validate_add(manifest, path, mode, size,
+    if (!package_manifest_validate_add(manifest, NULL, path, mode, size,
                                        chunk_hashes, chunk_count))
         return false;
     size_t insert_at = 0;
     while (insert_at < manifest->count &&
            strcmp(manifest->files[insert_at].path, path) < 0)
         insert_at++;
-    if (insert_at < manifest->count &&
-        strcmp(manifest->files[insert_at].path, path) == 0)
-        LOG_FAIL("vcs.package", "duplicate package path %s", path);
     return package_manifest_insert(manifest, insert_at, path, mode, size,
                                    chunk_hashes, chunk_count);
 }

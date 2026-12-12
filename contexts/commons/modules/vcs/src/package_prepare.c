@@ -7,6 +7,7 @@
 #include "json/json.h"
 #include "util/safe_alloc.h"
 
+#include "package_manifest_internal.h"
 #include "package_prepare_internal.h"
 
 #include <errno.h>
@@ -22,6 +23,7 @@
 #define PREPARE_TEST_MEMORY (UINT64_C(512) * 1024u * 1024u)
 
 struct prepare_walk {
+    struct prepare_manifest pending;
     struct vcs_package_prepared *out;
     uint8_t *meta;
     size_t meta_len;
@@ -240,8 +242,7 @@ static bool prepare_apply_file_selection(struct prepare_walk *walk,
         return false;
     }
 
-    struct vcs_package_manifest selected;
-    vcs_package_manifest_init(&selected);
+    struct prepare_manifest selected = {0};
     bool has_config = false;
     const char *previous = NULL;
     for (size_t i = 0; i < files->num_children; i++) {
@@ -250,16 +251,16 @@ static bool prepare_apply_file_selection(struct prepare_walk *walk,
             (previous && strcmp(previous, path) >= 0)) {
             prepare_detail(walk, "files[%zu] is not strict canonical order",
                            i);
-            vcs_package_manifest_free(&selected);
+            vcs_package_manifest_free(&selected.manifest);
             return false;
         }
         const struct vcs_package_file *source =
             vcs_package_manifest_find(&walk->out->manifest, path);
-        if (!source || !vcs_package_manifest_add(
+        if (!source || !prepare_manifest_add(
                 &selected, source->path, source->mode, source->size,
                 source->chunk_hashes, source->chunk_count)) {
             prepare_detail(walk, "files[%zu] is absent: %s", i, path);
-            vcs_package_manifest_free(&selected);
+            vcs_package_manifest_free(&selected.manifest);
             return false;
         }
         if (strcmp(path, VCS_PACKAGE_DEPS_META_PATH) == 0)
@@ -269,18 +270,18 @@ static bool prepare_apply_file_selection(struct prepare_walk *walk,
     if (!has_config) {
         prepare_detail(walk, "files must include %s",
                        VCS_PACKAGE_DEPS_META_PATH);
-        vcs_package_manifest_free(&selected);
+        vcs_package_manifest_free(&selected.manifest);
         return false;
     }
 
     vcs_package_manifest_free(&walk->out->manifest);
-    walk->out->manifest = selected;
+    walk->out->manifest = selected.manifest;
     vcs_package_recipe_free(&walk->out->recipe);
     vcs_package_recipe_init(&walk->out->recipe);
-    for (size_t i = 0; i < selected.count; i++) {
-        if (!prepare_recipe_file(walk, selected.files[i].path)) {
+    for (size_t i = 0; i < walk->out->manifest.count; i++) {
+        if (!prepare_recipe_file(walk, walk->out->manifest.files[i].path)) {
             prepare_detail(walk, "files recipe admission: %s",
-                           selected.files[i].path);
+                           walk->out->manifest.files[i].path);
             return false;
         }
     }
@@ -965,8 +966,8 @@ static bool prepare_regular(struct prepare_walk *walk, HANDLE handle,
     close(fd);
     uint32_t mode = (mode_info.st_mode & 0111u)
         ? VCS_PACKAGE_MODE_EXECUTABLE : VCS_PACKAGE_MODE_FILE;
-    bool ok = vcs_package_manifest_add(&walk->out->manifest, pkg_path, mode,
-                                       size, hashes, chunks) &&
+    bool ok = prepare_manifest_add(&walk->pending, pkg_path, mode,
+                                   size, hashes, chunks) &&
               prepare_recipe_file(walk, pkg_path);
     free(hashes); free(buf);
     if (!ok) {
@@ -1273,8 +1274,8 @@ static bool prepare_regular(struct prepare_walk *walk, int parent_fd,
     close(fd);
     uint32_t mode = (before.st_mode & 0111u)
         ? VCS_PACKAGE_MODE_EXECUTABLE : VCS_PACKAGE_MODE_FILE;
-    bool ok = vcs_package_manifest_add(&walk->out->manifest, path, mode,
-                                       size, hashes, chunks) &&
+    bool ok = prepare_manifest_add(&walk->pending, path, mode,
+                                   size, hashes, chunks) &&
               prepare_recipe_file(walk, path);
     free(hashes); free(buf);
     if (!ok) {
@@ -1407,6 +1408,8 @@ static enum vcs_package_prepare_error prepare_run(
     struct prepare_walk walk = { .out = out, .error = VCS_PACKAGE_PREPARE_OK,
         .detail = detail, .detail_cap = cap };
     enum vcs_package_prepare_error err = prepare_walk_root(dir, &walk);
+    /* Transfer partial results too, so the normal failure cleanup owns them. */
+    out->manifest = walk.pending.manifest;
     if (err == VCS_PACKAGE_PREPARE_OK)
         err = layout ? prepare_scan_recipe(&walk) : prepare_finish(options, &walk);
     if (layout) *layout = err == VCS_PACKAGE_PREPARE_OK && walk.meta != NULL;
