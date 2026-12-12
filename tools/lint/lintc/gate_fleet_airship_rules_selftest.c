@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_fleet_airship_rules_priv.h"
 
 static const char k_gate[] = "check_fleet_airship_rules";
@@ -42,9 +43,9 @@ static int far_st_case(struct far_st *st, const char *label, int want_pass,
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         bad = 1;
-    if (bad || setenv("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
-        || setenv("ZCL_AIRSHIP_DEF", "rules.def", 1) != 0
-        || setenv("ZCL_AIRSHIP_FLOOR", "1", 1) != 0) {
+    if (bad || lct_env_set("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
+        || lct_env_set("ZCL_AIRSHIP_DEF", "rules.def", 1) != 0
+        || lct_env_set("ZCL_AIRSHIP_FLOOR", "1", 1) != 0) {
         fputs("check_fleet_airship_rules selftest: fixture setup failed\n",
               stderr);
         if (out)
@@ -71,9 +72,9 @@ static int far_st_missing(struct far_st *st)
 {
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err
-        || setenv("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
-        || setenv("ZCL_AIRSHIP_DEF", "missing.def", 1) != 0
-        || setenv("ZCL_AIRSHIP_FLOOR", "1", 1) != 0) {
+        || lct_env_set("ZCL_AIRSHIP_ROOT", st->tmp, 1) != 0
+        || lct_env_set("ZCL_AIRSHIP_DEF", "missing.def", 1) != 0
+        || lct_env_set("ZCL_AIRSHIP_FLOOR", "1", 1) != 0) {
         fputs("check_fleet_airship_rules selftest: fixture setup failed\n",
               stderr);
         return 1;
@@ -174,9 +175,9 @@ int check_fleet_airship_rules_selftest(void)
                        "AIRSHIP_RULE(\"reachable\", \"airship\", 1, "
                        "OBSERVED, \"w\")\n");
     bad |= far_st_missing(&st);
-    (void)unsetenv("ZCL_AIRSHIP_ROOT");
-    (void)unsetenv("ZCL_AIRSHIP_DEF");
-    (void)unsetenv("ZCL_AIRSHIP_FLOOR");
+    (void)lct_env_unset("ZCL_AIRSHIP_ROOT");
+    (void)lct_env_unset("ZCL_AIRSHIP_DEF");
+    (void)lct_env_unset("ZCL_AIRSHIP_FLOOR");
     (void)rap_rm_rf(st.tmp);
     if (bad) {
         fprintf(stderr, "[%s] SELFTEST FAIL\n", k_gate);

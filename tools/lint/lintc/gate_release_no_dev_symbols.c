@@ -29,7 +29,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc_text.h"
@@ -473,8 +473,8 @@ static int rnd_layer2(const char *root, const char *bin, FILE *out, FILE *err,
                      "artifact-level nm proof.)\n");
         return 0;
     }
-    struct utsname un;
-    int darwin = uname(&un) == 0 && strcmp(un.sysname, "Darwin") == 0;
+    lint_host_info un;
+    int darwin = lint_host_read(&un) == 0 && strcmp(un.sysname, "Darwin") == 0;
     const char *nm_read = darwin ? "nm -gU" : "nm -D --defined-only";
     struct rnd_nmres res;
     memset(&res, 0, sizeof res);

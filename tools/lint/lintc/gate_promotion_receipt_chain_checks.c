@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "gate_promotion_receipt_chain_priv.h"
+#include "lintc.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 

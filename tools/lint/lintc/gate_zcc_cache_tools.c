@@ -13,15 +13,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <unistd.h>
 #include "lintc.h"
 #include "gate_zcc_cache_priv.h"
 
 static int is_linux(void)
 {
-    struct utsname un;
-    return uname(&un) == 0 && strcmp(un.sysname, "Linux") == 0;
+    lint_host_info un;
+    return lint_host_read(&un) == 0 && strcmp(un.sysname, "Linux") == 0;
 }
 
 static char lt_cc[ZC_PATH];

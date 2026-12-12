@@ -54,6 +54,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 static const char k_cphw_name[] = "check_controller_private_headers";
 static const char k_cphw_gate[] = "check-controller-private-headers";
@@ -73,13 +74,13 @@ static int cphw_env(const char *scan_root)
     if (rc == 0)
         rc = cphw_path(base, sizeof base, "empty-baseline.txt");
     if (rc == 0
-        && setenv("ZCL_CONTROLLER_PRIVATE_SCAN_ROOT", scan_root, 1) != 0)
+        && lct_env_set("ZCL_CONTROLLER_PRIVATE_SCAN_ROOT", scan_root, 1) != 0)
         rc = die("z23-lint: setenv failed\n", "");
     if (rc == 0
-        && setenv("ZCL_CONTROLLER_PRIVATE_HEADER_ROOT", hroot, 1) != 0)
+        && lct_env_set("ZCL_CONTROLLER_PRIVATE_HEADER_ROOT", hroot, 1) != 0)
         rc = die("z23-lint: setenv failed\n", "");
     if (rc == 0
-        && setenv("ZCL_CONTROLLER_PRIVATE_BASELINE", base, 1) != 0)
+        && lct_env_set("ZCL_CONTROLLER_PRIVATE_BASELINE", base, 1) != 0)
         rc = die("z23-lint: setenv failed\n", "");
     return rc;
 }
@@ -375,18 +376,18 @@ static int cphw_ext_probe(const char *sig, char *sink, size_t cap,
         unlink(path);
         return die("z23-lint: write failed\n", "");
     }
-    int rc = setenv("GIT_INDEX_FILE", path, 1);
+    int rc = lct_env_set("GIT_INDEX_FILE", path, 1);
     if (rc == 0)
-        rc = setenv("ZCL_CONTROLLER_PRIVATE_SCAN_ROOT", ".", 1);
+        rc = lct_env_set("ZCL_CONTROLLER_PRIVATE_SCAN_ROOT", ".", 1);
     if (rc == 0)
-        rc = unsetenv("ZCL_CONTROLLER_PRIVATE_HEADER_ROOT");
+        rc = lct_env_unset("ZCL_CONTROLLER_PRIVATE_HEADER_ROOT");
     if (rc == 0)
-        rc = unsetenv("ZCL_CONTROLLER_PRIVATE_BASELINE");
+        rc = lct_env_unset("ZCL_CONTROLLER_PRIVATE_BASELINE");
     if (rc != 0)
         rc = die("z23-lint: setenv failed\n", "");
     else
         rc = cic_invoke(k_cphw_gate, 1, sink, cap, code);
-    (void)unsetenv("GIT_INDEX_FILE");
+    (void)lct_env_unset("GIT_INDEX_FILE");
     if (unlink(path) != 0)
         return die("z23-lint: unlink failed: %s\n", path);
     return rc;

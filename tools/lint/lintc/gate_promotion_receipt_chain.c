@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "gate_promotion_receipt_chain_priv.h"
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -157,7 +158,7 @@ int prc_gate(const struct prc_cfg *cfg)
 {
     struct prc_run g = { .cfg = cfg };
     int rc, sig;
-    setenv("LC_ALL", "C", 1);
+    lct_env_set("LC_ALL", "C", 1);
     if (lsc_install() != 0 || chdir(cfg->root) != 0) {
         fprintf(stderr, "z23-lint: check-promotion-receipt-chain: cannot enter %s\n", cfg->root);
         return 1;

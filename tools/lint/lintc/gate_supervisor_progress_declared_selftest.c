@@ -23,6 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 int spd_run_for_selftest(FILE *out, int file_floor, int child_floor);
 
@@ -50,9 +51,9 @@ static int spd_st_plant(const char *root, const char *decl)
 
 static int spd_st_setenv(const char *root, const char *baseline)
 {
-    return setenv("ZCL_SUPERVISOR_PROGRESS_SCAN_ROOTS", root, 1) != 0
-        || setenv("ZCL_SUPERVISOR_PROGRESS_BASELINE", baseline, 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0;
+    return lct_env_set("ZCL_SUPERVISOR_PROGRESS_SCAN_ROOTS", root, 1) != 0
+        || lct_env_set("ZCL_SUPERVISOR_PROGRESS_BASELINE", baseline, 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0;
 }
 
 static int spd_st_expect(const char *root, const char *baseline, int decl_ix,
@@ -123,9 +124,9 @@ int check_supervisor_progress_declared_selftest(void)
                              "armed");
     }
     (void)rap_rm_rf(root);
-    unsetenv("ZCL_SUPERVISOR_PROGRESS_SCAN_ROOTS");
-    unsetenv("ZCL_SUPERVISOR_PROGRESS_BASELINE");
-    unsetenv("ZCL_LINT_MODE");
+    lct_env_unset("ZCL_SUPERVISOR_PROGRESS_SCAN_ROOTS");
+    lct_env_unset("ZCL_SUPERVISOR_PROGRESS_BASELINE");
+    lct_env_unset("ZCL_LINT_MODE");
     return st_ok(bad, "[check_supervisor_progress_declared] SELFTEST PASS "
                  "(undeclared/zero-window/zero-store fail; armed, "
                  "raw-armed and exempt pass)\n");

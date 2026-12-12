@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_source_identity_authority_priv.h"
 
 static const char k_gate[] = "check_source_identity_authority";
@@ -59,12 +60,12 @@ static int sia_st_env(struct sia_st *st, const char *scan_root)
         || ovf(snprintf(bl, sizeof bl, "%s/empty_baseline.txt", st->tmp),
                sizeof bl))
         return 2;
-    if (setenv("ZCL_SOURCE_AUTHORITY_SCAN_ROOT", tools, 1) != 0
-        || setenv("ZCL_SOURCE_AUTHORITY_MAKEFILE", mk, 1) != 0
-        || setenv("ZCL_SOURCE_AUTHORITY_BASELINE", bl, 1) != 0
-        || setenv("ZCL_SOURCE_AUTHORITY_CEILING", "0", 1) != 0
-        || setenv("ZCL_SOURCE_AUTHORITY_FILE_FLOOR", "1", 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0)
+    if (lct_env_set("ZCL_SOURCE_AUTHORITY_SCAN_ROOT", tools, 1) != 0
+        || lct_env_set("ZCL_SOURCE_AUTHORITY_MAKEFILE", mk, 1) != 0
+        || lct_env_set("ZCL_SOURCE_AUTHORITY_BASELINE", bl, 1) != 0
+        || lct_env_set("ZCL_SOURCE_AUTHORITY_CEILING", "0", 1) != 0
+        || lct_env_set("ZCL_SOURCE_AUTHORITY_FILE_FLOOR", "1", 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     return 0;
 }
@@ -224,12 +225,12 @@ int check_source_identity_authority_selftest(void)
             bad = 1;
         }
     }
-    (void)unsetenv("ZCL_SOURCE_AUTHORITY_SCAN_ROOT");
-    (void)unsetenv("ZCL_SOURCE_AUTHORITY_MAKEFILE");
-    (void)unsetenv("ZCL_SOURCE_AUTHORITY_BASELINE");
-    (void)unsetenv("ZCL_SOURCE_AUTHORITY_CEILING");
-    (void)unsetenv("ZCL_SOURCE_AUTHORITY_FILE_FLOOR");
-    (void)unsetenv("ZCL_LINT_MODE");
+    (void)lct_env_unset("ZCL_SOURCE_AUTHORITY_SCAN_ROOT");
+    (void)lct_env_unset("ZCL_SOURCE_AUTHORITY_MAKEFILE");
+    (void)lct_env_unset("ZCL_SOURCE_AUTHORITY_BASELINE");
+    (void)lct_env_unset("ZCL_SOURCE_AUTHORITY_CEILING");
+    (void)lct_env_unset("ZCL_SOURCE_AUTHORITY_FILE_FLOOR");
+    (void)lct_env_unset("ZCL_LINT_MODE");
     (void)rap_rm_rf(st.tmp);
     if (bad)
         return 2;

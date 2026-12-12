@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 
 /* The shared parser supports 128 calls and refuses additional input. A
@@ -367,10 +368,10 @@ static int empty_run_is_2(const char *env, int (*fn)(int, char **))
     int bad = 0;
     if (lint_mkdtemp(tmpl, sizeof tmpl, "def")) return 2;
     if (ovf(snprintf(empty, sizeof empty, "%s/empty.def", tmp), sizeof empty)
-        || csr_write(empty, "") || setenv(env, empty, 1) != 0
+        || csr_write(empty, "") || lct_env_set(env, empty, 1) != 0
         || hush_run(fn) != 2)
         bad = 1;
-    (void)unsetenv(env);
+    (void)lct_env_unset(env);
     (void)rap_rm_rf(tmp);
     return bad;
 }

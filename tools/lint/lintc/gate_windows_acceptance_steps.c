@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
@@ -135,12 +135,9 @@ static const char *wa_cc(void)
 
 static const char *wa_compile_target(void)
 {
-    struct utsname u;
-    if (uname(&u) == 0) {
-        if (!strncmp(u.sysname, "MINGW", 5) || !strncmp(u.sysname, "MSYS", 4) ||
-            !strncmp(u.sysname, "CYGWIN", 6))
-            return "windows-acceptance";
-    }
+    lint_host_info u;
+    if (lint_host_read(&u) == 0 && lint_host_windows(&u))
+        return "windows-acceptance";
     return "windows-acceptance-compile";
 }
 

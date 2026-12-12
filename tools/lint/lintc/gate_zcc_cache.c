@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -504,7 +504,7 @@ int zc_changed_relevant(const struct lint_changed *ch)
 
 int check_zcc_cache_run(int argc, char **argv)
 {
-    struct utsname un;
+    lint_host_info un;
     struct lint_changed ch;
     if (lint_changed_bind(&argc, &argv, &ch) != 0)
         return 2;
@@ -514,7 +514,7 @@ int check_zcc_cache_run(int argc, char **argv)
     }
     lint_changed_free(&ch);
     unsetenv("ZCC_VERIFIED");
-    if (uname(&un) == 0 && strncmp(un.sysname, "MINGW", 5) == 0) {
+    if (lint_host_read(&un) == 0 && strncmp(un.sysname, "MINGW", 5) == 0) {
         puts("check_zcc_cache: SKIP — POSIX compile-cache process backend is unavailable on native Windows");
         return 0;
     }

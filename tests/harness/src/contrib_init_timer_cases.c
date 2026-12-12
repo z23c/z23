@@ -94,6 +94,7 @@ static bool refused_at(const char *out, const char *more, const char *code)
     return refused;
 }
 
+#if !defined(_WIN32)
 static bool put_sentinel(const char *path, const char *text)
 {
     char resolved[4096];
@@ -101,6 +102,7 @@ static bool put_sentinel(const char *path, const char *text)
     return zcl_contrib_init_write(path, text, strlen(text), true, &occupied,
                                   resolved, sizeof resolved);
 }
+#endif
 
 static int timer_with_unit(void)
 {
@@ -216,9 +218,8 @@ static int timer_service_names(void)
 static int timer_unsafe_paths(void)
 {
     char dir[4096], cfg[4200], unit[4200], timer[4200], target[4200];
-    char link[4200], evil[4200], raw[8192], more[4600];
+    char link[4200], evil[4200], more[4600];
     struct json_value answer = {0};
-    size_t n = 0;
     int failures = 0;
     if (!test_mkdtemp(dir, sizeof dir, "contrib_timer_bad")) return 1;
     snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
@@ -250,6 +251,8 @@ static int timer_unsafe_paths(void)
         ASSERT(platform_private_path_absent(cfg));
         ASSERT(platform_private_path_absent(unit));
 #if !defined(_WIN32)
+        char raw[8192];
+        size_t n = 0;
         ASSERT(put_sentinel(target, "sentinel\n"));
         ASSERT(symlink(target, link) == 0);
         snprintf(more, sizeof more, ",\"systemd_timer_out\":\"%s\"", link);
@@ -321,9 +324,8 @@ static int plist_unsafe(void)
 {
     char dir[4096], cfg[4200], unit[4200], timer[4200], plist[4200];
     char badcfg[4200], target[4200], link[4200], evil[4200];
-    char raw[8192], more[4600];
+    char more[4600];
     struct json_value answer = {0};
-    size_t n = 0;
     int failures = 0;
     if (!test_mkdtemp(dir, sizeof dir, "contrib_plist_bad")) return 1;
     snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
@@ -370,6 +372,8 @@ static int plist_unsafe(void)
         ASSERT(platform_private_path_absent(unit));
         ASSERT(platform_private_path_absent(timer));
 #if !defined(_WIN32)
+        char raw[8192];
+        size_t n = 0;
         ASSERT(put_sentinel(target, "sentinel\n"));
         ASSERT(symlink(target, link) == 0);
         snprintf(more, sizeof more, ",\"launchd_plist_out\":\"%s\"", link);

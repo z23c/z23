@@ -27,6 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -43,12 +44,11 @@ static int agc_fail(const char *msg)
     return 1;
 }
 
-/* Fixed-substring field check in the captured stdout (memmem, so an
- * embedded NUL cannot hide a missing field). */
+/* Search the entire capture, including bytes beyond embedded NULs. */
 static int agc_field(const struct lcp_buf *out, const char *file,
                      const char *pat)
 {
-    if (out->data && memmem(out->data, out->len, pat, strlen(pat)))
+    if (out->data && lct_bytes_contains(out->data, out->len, pat, strlen(pat)))
         return 0;
     fprintf(stderr, "%s: FAIL: missing pattern %s in %s; check that the node binary supports agentdeployguard and returns the expected JSON fields\n", k_agc_gate, pat,
             file);

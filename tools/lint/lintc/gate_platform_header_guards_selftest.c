@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_stream.h"
 #include "gate_platform_header_guards_priv.h"
 
 static const char k_phgs_mk[] =
@@ -193,12 +194,12 @@ static int phgs_run(const char *root, char letter, const struct phgs_case *c)
     if (rc)
         return rc;
     char *buf = NULL;
-    size_t n = 0;
-    FILE *f = open_memstream(&buf, &n);
-    if (!f)
-        return die("z23-lint: open_memstream failed\n", "");
-    int got = phg_run_scan(d, 10, 5, 10, 5, 10, "quiet", f, f);
-    fclose(f);
+    FILE *f = lintc_tmpfile();
+    int got = f ? phg_run_scan(d, 10, 5, 10, 5, 10, "quiet", f, f) : 2;
+    if (lintc_collect_report(f, &buf, NULL)) {
+        rap_rm_rf(d);
+        return 2;
+    }
     int bad = 0;
     if (c->reject) {
         if (got == 0) {

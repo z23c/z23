@@ -17,8 +17,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "platform/process_lifecycle.h"
+#include "platform/windows_path.h"
+#include <process.h>
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
+#include "platform/environment_compat.h"
 
 #include "lintc.h"
 #include "lint_narrow_hook.h"
@@ -249,17 +256,44 @@ static int lint_changed_add(struct lint_changed *c, char *s)
     return 0;
 }
 
+#if defined(_WIN32)
+/* UCRT lacks getline. Never split a long line into two changed paths or
+ * accept a prefix on an embedded NUL, read error or text-mode EOF. */
+static int lint_changed_line(FILE *file, char *line, size_t cap)
+{
+    size_t n = 0;
+    int ch;
+    while ((ch = fgetc(file)) != EOF && ch != '\n') {
+        if (!ch || n + 1 >= cap)
+            return -1;
+        line[n++] = (char)ch;
+    }
+    line[n] = 0;
+    return ferror(file) ? -1 : ch != EOF || n != 0;
+}
+#endif
+
 static int lint_changed_load(struct lint_changed *c, const char *path)
 {
+#if defined(_WIN32)
+    FILE *f = fopen(path, "rb");
+    char line[4096 + 2];
+#else
     FILE *f = fopen(path, "r");
     char *line = NULL;
     size_t cap = 0;
+#endif
     int rc = 0;
     if (!f) {
         fprintf(stderr, "z23-lint: cannot open changed-file list\n");
         return 2;
     }
+#if defined(_WIN32)
+    int read_rc = 0;
+    while (rc == 0 && (read_rc = lint_changed_line(f, line, sizeof line)) > 0) {
+#else
     while (rc == 0 && getline(&line, &cap, f) >= 0) {
+#endif
         char *copy;
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
@@ -287,7 +321,12 @@ static int lint_changed_load(struct lint_changed *c, const char *path)
     }
     if (ferror(f))
         rc = 2;
+#if defined(_WIN32)
+    if (read_rc < 0)
+        rc = 2;
+#else
     free(line);
+#endif
     if (fclose(f) != 0)
         rc = 2;
     return rc;
@@ -556,9 +595,43 @@ int lint_fast_gate_narrow(const char *name, int set_supplied)
     return lint_fast_gate_narrow_base(name, set_supplied, sha);
 }
 
+#if defined(_WIN32)
+static bool lint_scope_capture(const char *const *args, char *buf, size_t cap)
+{
+    const char *image = getenv("ZCL_DEV_GIT_EXE");
+    if (!image || !image[0]) image = "C:/msys64/usr/bin/git.exe";
+    static const char *const env[] = {
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=",
+        "GIT_TERMINAL_PROMPT=0", "LANG=C", "LC_ALL=C", "MSYS=noglob", NULL
+    };
+    const struct platform_process_options options = {
+        .image = image, .argv = args, .env = env
+    };
+    struct platform_process_capture_result result = {0};
+    struct platform_process_evidence evidence = {0};
+    return platform_process_capture_evidence(&options, buf, cap, 30000,
+                                             &result, &evidence) &&
+        !result.timed_out && !result.output_truncated && !result.exit_code &&
+        evidence.stdout_complete && evidence.stdout_observed < cap &&
+        evidence.stdout_observed == strlen(buf);
+}
+#endif
+
 /* The run driver's --base scope: git's stdout for ARGS appended to FD. */
 static int lint_scope_git_to_fd(const char *const *args, int fd)
 {
+#if defined(_WIN32)
+    enum { LIMIT = 4 * 1024 * 1024 };
+    char *buf = malloc(LIMIT); // raw-alloc-ok:lint-runtime
+    if (!buf)
+        return -1;
+    bool ok = lint_scope_capture(args, buf, LIMIT);
+    unsigned n = ok ? (unsigned)strlen(buf) : 0;
+    if (n)
+        ok = _write(fd, buf, n) == (int)n;
+    free(buf);
+    return ok ? 0 : -1;
+#else
     int st = 0;
     fflush(NULL);
     pid_t pid = fork();
@@ -570,20 +643,70 @@ static int lint_scope_git_to_fd(const char *const *args, int fd)
         execvp("git", (char *const *)args);
         _exit(127);
     }
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
-        ;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR)
+            return -1;
     return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+#endif
+}
+
+#if defined(_WIN32)
+/* The Windows child receives an explicit environment. Never silently
+ * substitute a different repository or index for one selected by the caller. */
+static bool lint_scope_git_overridden(void)
+{
+    static const char *const names[] = {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR",
+        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH", "GIT_WORK_TREE", "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (getenv(names[i]))
+            return true;
+    return false;
+}
+#endif
+
+/* A path, option or revision range can produce an empty successful diff
+ * despite modified files. Pin one commit before asking for the scope. */
+static bool lint_scope_commit(const char *base, char sha[72])
+{
+    char revision[4096];
+    if (!base || !base[0] || base[0] == '-')
+        return false;
+    int n = snprintf(revision, sizeof revision, "%s^{commit}", base);
+    if (n < 0 || (size_t)n >= sizeof revision)
+        return false;
+    const char *args[] = {
+        "git", "rev-parse", "--verify", "--end-of-options", revision, NULL
+    };
+#if defined(_WIN32)
+    if (lint_scope_git_overridden() || !lint_scope_capture(args, sha, 72))
+        return false;
+#else
+    if (precheck_base_git(NULL, args + 1, sha, 72) != 0)
+        return false;
+#endif
+    size_t len = strspn(sha, "0123456789abcdef");
+    if ((len != 40 && len != 64) || sha[len + strspn(sha + len, "\r\n")])
+        return false;
+    sha[len] = 0;
+    return true;
 }
 
 int lint_changed_scope_from_base(const char *base, char *out, size_t cap)
 {
-    const char *diff[] = { "git", "diff", "--name-only", base, NULL };
+    char sha[72];
+    const char *diff[] = { "git", "diff", "--name-only", sha, "--", NULL };
     static const char *const k_untracked[] = {
         "git", "ls-files", "--others", "--exclude-standard", NULL
     };
     char path[PATH_MAX], cwd[PATH_MAX];
     int fd, rc, n;
-    if (!base || !base[0] || lr_mkdir_p("build/scratch") != 0)
+    if (!out || !lint_scope_commit(base, sha) || lr_mkdir_p("build/scratch") != 0)
         return 2;
     /* Absolute: the scope file is handed to gates and readers that may not
      * share the driver's working directory. */
@@ -591,9 +714,14 @@ int lint_changed_scope_from_base(const char *base, char *out, size_t cap)
         return 2;
     n = snprintf(path, sizeof path, "%s/build/scratch/lint-changed-%ld.txt",
                  cwd, (long)getpid());
-    if (n < 0 || (size_t)n >= sizeof path)
+    if (n < 0 || (size_t)n >= sizeof path || (size_t)n >= cap)
         return 2;
+#if defined(_WIN32)
+    fd = _open(path, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT,
+               _S_IREAD | _S_IWRITE);
+#else
     fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+#endif
     if (fd < 0)
         return 2;
     rc = lint_scope_git_to_fd(diff, fd);
@@ -663,13 +791,29 @@ int lint_narrow_collect(const struct lint_changed *ch, char repo[4096],
     for (int i = 0; i < ch->n; i++) {
         const char *path = lint_narrow_form(g, ch->path[i], repo);
         size_t len = strlen(path);
-        struct stat st;
         if (len < 2 || path[len - 2] != '.' ||
             (path[len - 1] != 'c' && path[len - 1] != 'h'))
             continue;
         if (g->collect_skip && g->collect_skip(ctx, path))
             continue;
         if (g->collect_stat) {
+#if defined(_WIN32)
+            wchar_t wide[32768];
+            if (!platform_windows_wide_path(path, wide))
+                return 2;
+            DWORD attrs = GetFileAttributesW(wide);
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                DWORD error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+                    continue;
+                fprintf(stderr, "z23-lint: cannot stat %s: Win32 %lu\n", path, error);
+                return 2;
+            }
+            if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                         FILE_ATTRIBUTE_DEVICE))
+                continue;
+#else
+            struct stat st;
             if (lstat(path, &st) != 0) {
                 if (errno == ENOENT)
                     continue;
@@ -679,6 +823,7 @@ int lint_narrow_collect(const struct lint_changed *ch, char repo[4096],
             }
             if (!S_ISREG(st.st_mode))
                 continue;
+#endif
         }
         int rc = emit(ctx, path);
         if (rc)
@@ -796,25 +941,48 @@ int lint_narrow_relevant(const struct lint_changed *ch,
     return 0;
 }
 
+static int lint_narrow_env_supported(const char *value)
+{
+#if defined(_WIN32)
+    /* UCRT deletes a variable on an empty assignment. Reject that state
+     * before the caller clears anything, and never restore it as absent. */
+    return !value || value[0];
+#else
+    (void)value;
+    return 1;
+#endif
+}
+
 int lint_narrow_env_save(const char *const *names, char *values[], int n)
 {
     memset(values, 0, (size_t)n * sizeof values[0]);
     for (int i = 0; names[i] && i < n; i++) {
         const char *value = getenv(names[i]);
-        if (value && !(values[i] = strdup(value))) {
-            for (int j = 0; j < i; j++)
+        if (!lint_narrow_env_supported(value) || (value && !(values[i] = strdup(value)))) {
+            for (int j = 0; j < i; j++) {
                 free(values[j]);
+                values[j] = NULL;
+            }
             return 1;
         }
     }
     return 0;
 }
 
+static int lint_narrow_unset(const char *name)
+{
+#if defined(_WIN32)
+    return platform_environment_set(name, "", 1);
+#else
+    return unsetenv(name);
+#endif
+}
+
 int lint_narrow_env_clear(const char *const *names, int n)
 {
     int bad = 0;
     for (int i = 0; names[i] && i < n; i++)
-        bad |= unsetenv(names[i]) != 0;
+        bad |= lint_narrow_unset(names[i]) != 0;
     return bad;
 }
 
@@ -823,10 +991,12 @@ int lint_narrow_env_restore(const char *const *names,
 {
     int bad = 0;
     for (int i = 0; names[i] && i < n; i++) {
-        if (values[i])
-            bad |= setenv(names[i], values[i], 1) != 0;
+        if (!lint_narrow_env_supported(values[i]))
+            bad = 1;
+        else if (values[i])
+            bad |= platform_environment_set(names[i], values[i], 1) != 0;
         else
-            bad |= unsetenv(names[i]) != 0;
+            bad |= lint_narrow_unset(names[i]) != 0;
         free(values[i]);
     }
     return bad;
@@ -835,6 +1005,14 @@ int lint_narrow_env_restore(const char *const *names,
 int lint_narrow_wait_pid(pid_t pid, const char *what)
 {
     int status = 0;
+#if defined(_WIN32)
+    /* MinGW's asynchronous CRT spawn returns an owned process handle.
+     * Do not reopen a numeric PID, which might have been recycled. */
+    if (pid <= 0 || !GetProcessId((HANDLE)(intptr_t)pid) ||
+        _cwait(&status, (intptr_t)pid, 0) == -1)
+        return die("z23-lint: %s child wait failed\n", what);
+    return status >= 0 && status <= 255 ? status : 2;
+#else
     while (waitpid(pid, &status, 0) < 0) {
         if (errno == EINTR)
             continue;
@@ -849,4 +1027,5 @@ int lint_narrow_wait_pid(pid_t pid, const char *what)
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 2;
+#endif
 }

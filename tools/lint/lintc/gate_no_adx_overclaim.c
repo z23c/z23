@@ -30,7 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <unistd.h>
 #include "lintc.h"
 #include "lint_compiler_argv.h"
@@ -334,8 +334,8 @@ static int ao_get_includes(struct ao_incset *set)
 
 static int ao_is_x86(void)
 {
-    struct utsname u;
-    if (uname(&u) != 0)
+    lint_host_info u;
+    if (lint_host_read(&u) != 0)
         return 0;
     return strcmp(u.machine, "x86_64") == 0;
 }

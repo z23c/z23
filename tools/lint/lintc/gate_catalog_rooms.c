@@ -11,7 +11,8 @@
  * rendered. Both directions of the generator comparison refuse.
  *
  * The comparison runs over text streams, so the selftest plants omitted,
- * extra and directly-included rooms in memory without temporary files.
+ * extra and directly-included rooms in memory on POSIX. Windows uses
+ * anonymous temporary streams for these synthetic inputs and reports.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -21,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lintc.h"
+#include "lintc_stream.h"
+#include "platform/memory_stream.h"
 
 enum { CRM_ROOMS = 128, CRM_PATH = 96, CRM_FLOOR = 20 };
 
@@ -239,32 +242,44 @@ static const char crm_gen[] =
 
 enum { CRM_FIXTURE = 1024 };
 
-/* A read stream over a private copy of a fixture; fmemopen needs a mutable
- * buffer. */
-static FILE *crm_mem(const char *text, char copy[CRM_FIXTURE])
+static FILE *crm_mem(const char *text)
 {
     size_t len = strlen(text);
     if (len >= CRM_FIXTURE)
         return NULL;
-    memcpy(copy, text, len + 1);
-    return fmemopen(copy, len, "r");
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return len ? platform_memory_stream_open_read(text, len) : lintc_tmpfile();
+#else
+    return fmemopen((void *)text, len, "r");
+#endif
 }
 
 static int crm_run_case(const struct crm_case *c)
 {
-    char keep[4][CRM_FIXTURE], *report = NULL;
-    size_t report_len = 0;
+    char *report = NULL;
     struct crm_files in = {
-        crm_mem(c->catalog, keep[0]), crm_mem(c->source, keep[1]),
-        crm_mem(c->budget, keep[2]), crm_mem(c->generator, keep[3]) };
+        crm_mem(c->catalog), crm_mem(c->source),
+        crm_mem(c->budget), crm_mem(c->generator) };
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    FILE *out = lintc_tmpfile();
+#else
+    size_t report_len = 0;
     FILE *out = open_memstream(&report, &report_len);
+#endif
     int rc = -1;
     if (in.catalog && in.source && in.budget && in.generator && out)
         rc = crm_check(&in, 2, out, out);
     else
         crm_close_all(&in);
-    if (out)
-        fclose(out);
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (lintc_collect_report(out, &report, NULL))
+        return 2;
+#else
+    if (!out || fclose(out) != 0) {
+        free(report);
+        return 2;
+    }
+#endif
     int ok = rc == c->want && (!c->needle || (report && strstr(report, c->needle)));
     if (!ok)
         fprintf(stderr, "check-catalog-rooms selftest: %s: exit %d, want %d\n%s\n",

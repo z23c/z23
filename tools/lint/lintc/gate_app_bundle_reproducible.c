@@ -29,7 +29,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
+#include "lintc_env.h"
 #include <unistd.h>
 #include "gate_app_bundle_reproducible_priv.h"
 #include "lintc.h"
@@ -118,8 +119,8 @@ static int abr_on_path(const char *name)
 
 static int abr_host_ok(void)
 {
-    struct utsname u;
-    return uname(&u) == 0 && strcmp(u.sysname, "Darwin") == 0
+    lint_host_info u;
+    return lint_host_read(&u) == 0 && strcmp(u.sysname, "Darwin") == 0
         && abr_on_path("codesign");
 }
 
@@ -279,7 +280,7 @@ static int abr_main(int argc, char **argv)
 {
     struct abr_ctx c = { .app = "jsonq" };
     int selftest = 0, rc;
-    setenv("LC_ALL", "C", 1);
+    lct_env_set("LC_ALL", "C", 1);
     if (!abr_host_ok()) {
         puts(ABR_GATE ": SKIP — .app bundles are a macOS artifact (need Darwin + codesign)");
         return 0;

@@ -17,6 +17,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 
 enum { SR_MAX = 4096, SR_LINE = 8192 };
 
@@ -85,13 +87,13 @@ static int sr_unreadable(const char *path)
 static int sr_walk_root(const char *root, struct sr_files *s)
 {
     struct dirent **names = NULL;
-    int n = scandir(root, &names, NULL, alphasort);
+    int n = lint_scan_names(root, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : sr_unreadable(root);
     for (i = 0; i < n; i++) {
         char path[4096];
-        struct stat st;
+        enum lint_path_kind kind;
         size_t kn = strlen(names[i]->d_name);
         if (rc == 0 && kn >= 2
             && strcmp(names[i]->d_name + kn - 2, ".c") == 0) {
@@ -100,8 +102,9 @@ static int sr_walk_root(const char *root, struct sr_files *s)
             if (rc)
                 fprintf(stderr, "z23-lint: cannot scan %s/%s: path too long\n",
                         root, names[i]->d_name);
-            else if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)
-                     && !lint_path_is_excluded(path))
+            else if (lint_path_classify(path, &kind) != 0)
+                rc = sr_unreadable(path);
+            else if (kind == LINT_PATH_REGULAR && !lint_path_is_excluded(path))
                 rc = srg_add(s, path);
         }
         free(names[i]);
@@ -491,8 +494,8 @@ int check_supervisor_registration_selftest(void)
     int nr = 0, rc;
     if (repo_shape_room_dirs("services", rooms, RS_MAX, &nr) || nr < 2)
         return 2;
-    if (setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1)
-        || setenv("ZCL_SUPREG_COVERAGE_ONLY", "1", 1))
+    if (lct_env_set("ZCL_LINT_PRODUCTION_SCAN", "1", 1)
+        || lct_env_set("ZCL_SUPREG_COVERAGE_ONLY", "1", 1))
         return 2;
     rc = sr_st_want(sr_quiet(), 0,
                     "the complete scan did not pass its coverage expectation");
@@ -500,21 +503,21 @@ int check_supervisor_registration_selftest(void)
         return rc;
     if (ovf(snprintf(two, sizeof two, "%s/src %s/src", rooms[0], rooms[1]),
             sizeof two)
-        || setenv("ZCL_SERVICES_DIR", two, 1))
+        || lct_env_set("ZCL_SERVICES_DIR", two, 1))
         return 2;
     rc = sr_st_want(sr_quiet(), 2,
                     "a scan missing whole declared roots was not UNPROVEN");
-    unsetenv("ZCL_SERVICES_DIR");
+    lct_env_unset("ZCL_SERVICES_DIR");
     if (rc)
         return rc;
-    if (setenv("ZCL_SUPREG_COVERAGE_ALLOWANCE", "1", 1))
+    if (lct_env_set("ZCL_SUPREG_COVERAGE_ALLOWANCE", "1", 1))
         return 2;
     rc = sr_st_want(sr_quiet(), 1,
                     "an allowance above the true shortfall was silently "
                     "tolerated");
-    unsetenv("ZCL_SUPREG_COVERAGE_ALLOWANCE");
-    unsetenv("ZCL_SUPREG_COVERAGE_ONLY");
-    unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    lct_env_unset("ZCL_SUPREG_COVERAGE_ALLOWANCE");
+    lct_env_unset("ZCL_SUPREG_COVERAGE_ONLY");
+    lct_env_unset("ZCL_LINT_PRODUCTION_SCAN");
     if (rc)
         return rc;
     fputs("[check_supervisor_registration] SELFTEST PASS (a full scan passes "

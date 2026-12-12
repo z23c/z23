@@ -44,6 +44,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 
 enum {
@@ -180,19 +182,19 @@ struct rv_walk_ctx { struct rv_str_list *raw; int rc; };
 static int rv_walk_md_dir(const char *dir, struct rv_walk_ctx *ctx)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0) return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     for (int i = 0; i < n && ctx->rc == 0; i++) {
         const char *name = names[i]->d_name;
         if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[RV_PATH_CAP];
-            struct stat st;
+            enum lint_path_kind kind;
             size_t nl = strlen(name);
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path) ctx->rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0) ctx->rc = die("z23-lint: cannot stat %s\n", path);
-            else if (S_ISDIR(st.st_mode)) ctx->rc = rv_walk_md_dir(path, ctx);
-            else if (S_ISREG(st.st_mode) && nl >= 3
+            else if (lint_path_classify(path, &kind) != 0) ctx->rc = die("z23-lint: cannot stat %s\n", path);
+            else if (kind == LINT_PATH_DIRECTORY) ctx->rc = rv_walk_md_dir(path, ctx);
+            else if (kind == LINT_PATH_REGULAR && nl >= 3
                      && memcmp(name + nl - 3, ".md", 3) == 0)
                 ctx->rc = rv_scan_md_file(path, ctx->raw);
         }
@@ -652,9 +654,9 @@ static int rv_st_empty_run(void)
     char empty[RV_PATH_CAP];
     rv_concat_trunc(empty, sizeof empty, g_rv_dir, '/', "empty.def");
     if (csr_write(empty, "")) return 1;
-    if (setenv("ZCL_RULE_VOCAB_DEF", empty, 1) != 0) return 1;
+    if (lct_env_set("ZCL_RULE_VOCAB_DEF", empty, 1) != 0) return 1;
     int rc = lct_hush(rv_st_run_noargs);
-    (void)unsetenv("ZCL_RULE_VOCAB_DEF");
+    (void)lct_env_unset("ZCL_RULE_VOCAB_DEF");
     return rc != 2;
 }
 

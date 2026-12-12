@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "kpi/kpi.h"
 #include "lintc.h"
+#include "lintc_stream.h"
 
 enum { KFG_MISS_MAX = KPI_METRIC_MAX, KFG_DUP_CHANGED_MAX = 256,
        KFG_DUP_PATH_CAP = 256, KFG_DUP_PRINT_MAX = 8 };
@@ -360,11 +361,10 @@ static int kfg_case(const char *id, uint64_t floor, enum kpi_state s,
     struct kpi_frame f;
     kfg_frame(&f, id, s, cur);
     char *text = NULL;
-    size_t len = 0;
-    FILE *out = open_memstream(&text, &len);
+    FILE *out = lintc_tmpfile();
     size_t got = out ? kfg_report(&fl, &f, out) : (size_t)-1;
-    if (out)
-        fclose(out);
+    if (lintc_collect_report(out, &text, NULL))
+        return 2;
     int ok = got == want && (want == 0 || (text && strstr(text, id) &&
                                            strstr(text, "rows: ")));
     if (!ok)

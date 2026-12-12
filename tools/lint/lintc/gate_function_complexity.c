@@ -63,6 +63,7 @@
 #include <unistd.h>
 #include "codeindex/cyclomatic.h"
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_function_complexity_priv.h"
 #include "lint_narrow_hook.h"
 
@@ -435,14 +436,14 @@ static int cyc_selected_file(const char *root, const char *path,
                              struct cyc_walk *w)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (path[0] == '/' || cyc_excluded(path))
         return 0;
     if (ovf(snprintf(full, sizeof full, "%s/%s", root, path), sizeof full))
         return die("z23-lint: path too long: %s\n", path);
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     w->files++;
     return cyc_scan_open(full, path, w);

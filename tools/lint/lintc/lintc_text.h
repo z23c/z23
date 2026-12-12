@@ -9,8 +9,29 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/types.h>
 #include "lintc.h"
+
+/* Bounded byte search. Neither span needs a terminator and an empty
+ * needle matches even an empty span. Only probe complete candidates. */
+static inline bool lct_bytes_contains(const void *data, size_t len,
+                                      const void *needle, size_t n)
+{
+    if (!n)
+        return true;
+    const unsigned char *p = data, *key = needle;
+    while (len >= n) {
+        const unsigned char *hit = memchr(p, key[0], len - n + 1);
+        if (!hit)
+            return false;
+        if (memcmp(hit, key, n) == 0)
+            return true;
+        len -= (size_t)(hit - p) + 1;
+        p = hit + 1;
+    }
+    return false;
+}
 
 /* Append the formatted text to buf[0..cap) at *used, the length of the text
  * already there. Returns 0 and moves *used past the new text; 2 when it does

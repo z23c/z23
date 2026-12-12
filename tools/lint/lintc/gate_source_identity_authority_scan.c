@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 #include "gate_source_identity_authority_priv.h"
 
 static const char k_gate[] = "check_source_identity_authority";
@@ -34,7 +35,7 @@ static const char k_pkey[] = "\"source_id_sha256\":";
 int sia_walk(struct sia_rx *rx, const char *dir, struct sia_list *files)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
@@ -43,15 +44,15 @@ int sia_walk(struct sia_rx *rx, const char *dir, struct sia_list *files)
         size_t nl = strlen(name);
         if (rc == 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[4096];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0)
+            else if (lint_path_classify(path, &kind) != 0)
                 rc = die("z23-lint: cannot stat %s\n", path);
-            else if (S_ISDIR(st.st_mode))
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = sia_walk(rx, path, files);
-            else if (S_ISREG(st.st_mode) && nl > 3
+            else if (kind == LINT_PATH_REGULAR && nl > 3
                      && memcmp(name + nl - 3, ".sh", 3) == 0
                      && regexec(&rx->excl, path, 0, NULL, 0) != 0)
                 rc = sia_add(files, path);

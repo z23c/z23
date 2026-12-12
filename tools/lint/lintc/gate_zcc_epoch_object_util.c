@@ -22,7 +22,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -560,12 +560,10 @@ int zeo_dir_has_entry_prefix(const char *dir, const char *prefix)
 
 int zeo_is_windows(void)
 {
-    struct utsname u;
-    if (uname(&u) != 0)
+    lint_host_info u;
+    if (lint_host_read(&u) != 0)
         return 0;
-    return strncmp(u.sysname, "MSYS", 4) == 0 ||
-           strncmp(u.sysname, "MINGW", 5) == 0 ||
-           strncmp(u.sysname, "CYGWIN", 6) == 0;
+    return lint_host_windows(&u);
 }
 
 static int zeo_cygpath(const char *p, char *out, size_t cap)

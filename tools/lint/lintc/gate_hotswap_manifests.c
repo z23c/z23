@@ -20,10 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
 #include "lintc_text.h"
+#include "platform/memory_stream.h"
 
 /* check-hotswap-eligible-scope — port of tools/lint/lintc/gate_hotswap_manifests.c
  * (now a shim). Every TU in the Tier-1 hot-swap eligibility manifest must be
@@ -447,12 +447,12 @@ static int hes_st_collect(const struct hes_re *r)
     static char paths[HES_MAX][HES_PATH];
     static struct hes_pair pairs[HES_MAX];
     int np = 0, nq = 0, bad = 0;
-    FILE *mf = fmemopen((void *)mfst, sizeof mfst - 1, "r");
+    FILE *mf = platform_memory_stream_open_read(mfst, sizeof mfst - 1);
     if (!mf)
         bad = 1;
     else {
         bad |= hes_collect(mf, r, paths, &np, pairs, &nq) != 0;
-        fclose(mf);
+        bad |= fclose(mf) != 0;
     }
     if (np != 3 || nq != 2 || strcmp(paths[0], "engine/controllers/src/a.c")
         || strcmp(pairs[1].probe, "ops.metrics")) {
@@ -473,15 +473,15 @@ static int hes_st_export(const struct hes_re *r)
     static const char without[] =
         "/* ZCL_HOTSWAP_EXPORT_" "LEAVES without paren */\n";
     int bad = 0;
-    FILE *ef = fmemopen((void *)with_exp, sizeof with_exp - 1, "r");
+    FILE *ef = platform_memory_stream_open_read(with_exp, sizeof with_exp - 1);
     bad |= !ef || !hes_has_export(ef, r);
-    if (ef) fclose(ef);
-    ef = fmemopen((void *)with_end, sizeof with_end - 1, "r");
+    if (ef) bad |= fclose(ef) != 0;
+    ef = platform_memory_stream_open_read(with_end, sizeof with_end - 1);
     bad |= !ef || !hes_has_export(ef, r);
-    if (ef) fclose(ef);
-    ef = fmemopen((void *)without, sizeof without - 1, "r");
+    if (ef) bad |= fclose(ef) != 0;
+    ef = platform_memory_stream_open_read(without, sizeof without - 1);
     bad |= !ef || hes_has_export(ef, r);
-    if (ef) fclose(ef);
+    if (ef) bad |= fclose(ef) != 0;
     return bad;
 }
 
@@ -505,7 +505,7 @@ int check_hotswap_eligible_scope_selftest(void)
         "HOTSWAP_PROBE_CASE(\"core.status\", x)\n"
         "two \"core.status\", needles one line\n"
         "HOTSWAP_PROBE_CASE(\"ops.metrics\", y)\n";
-    FILE *cf = fmemopen((void *)cases, sizeof cases - 1, "r");
+    FILE *cf = platform_memory_stream_open_read(cases, sizeof cases - 1);
     if (!cf)
         bad = 1;
     else {
@@ -515,7 +515,7 @@ int check_hotswap_eligible_scope_selftest(void)
         bad |= hes_case_count(cf, "ops.metrics") != 1;
         rewind(cf);
         bad |= hes_case_count(cf, "no.such") != 0;
-        fclose(cf);
+        bad |= fclose(cf) != 0;
     }
     /* Forbidden roots keep the original's exact anchoring. */
     bad |= regexec(&r.forbid, "core/consensus/src/x.c", 0, NULL, 0) != 0;

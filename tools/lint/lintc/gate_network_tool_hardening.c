@@ -35,7 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -58,8 +58,8 @@ enum { NTH_NTOOLS = (int)(sizeof k_nth_tools / sizeof k_nth_tools[0]) };
 
 static bool nth_on_linux(void)
 {
-    struct utsname u;
-    if (uname(&u) != 0)
+    lint_host_info u;
+    if (lint_host_read(&u) != 0)
         return false;
     return strcmp(u.sysname, "Linux") == 0;
 }

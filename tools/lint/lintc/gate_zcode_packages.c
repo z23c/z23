@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #if !defined(_WIN32)
@@ -424,8 +424,8 @@ static int zpr_run_host_optional(char mono[][RS_PATH], int nm)
 {
     char msg[1024];
     char host[64] = "";
-    struct utsname u;
-    if (uname(&u) == 0 && ovf(snprintf(host, sizeof host, "%s", u.sysname), sizeof host))
+    lint_host_info u;
+    if (lint_host_read(&u) == 0 && ovf(snprintf(host, sizeof host, "%s", u.sysname), sizeof host))
         return 2;
     for (size_t i = 0; i < sizeof k_zpr_optional / sizeof k_zpr_optional[0]; i++) {
         int count = zpr_hits(mono, nm, k_zpr_optional[i]), expected = zpr_host_expected(host);

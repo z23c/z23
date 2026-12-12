@@ -42,6 +42,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 
 enum { BRF_MAX_FILES = 8192, BRF_PATH = 384, BRF_VAL = 320, BRF_NAME = 96,
        BRF_MAX_ROWS = 16384, BRF_MAX_IDS = 8192, BRF_MAX_MACRO = 2048,
@@ -185,7 +187,7 @@ static int brf_add_file(const char *path)
 static int brf_walk(const char *dir)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
@@ -193,15 +195,15 @@ static int brf_walk(const char *dir)
         const char *name = names[i]->d_name;
         if (rc == 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[4096];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0)
+            else if (lint_path_classify(path, &kind) != 0)
                 rc = die("z23-lint: cannot stat %s\n", path);
-            else if (S_ISDIR(st.st_mode))
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = brf_walk(path);
-            else if (S_ISREG(st.st_mode) && brf_scan_name(name))
+            else if (kind == LINT_PATH_REGULAR && brf_scan_name(name))
                 rc = brf_add_file(path);
         }
         free(names[i]);
@@ -1359,13 +1361,13 @@ static int brf_st_structural_cases(const char *root, int *step, char *cwd)
                      "blocker_remedy_bindings.def",
                      "ZCL_BLOCKER_REMEDY(utxo.demo, OWNER)\n"
                      "ZCL_BLOCKER_REMEDY(split.id, OWNER)\n");
-    bad |= setenv("ZCL_BLOCKER_REMEDY_SCAN_FILES",
+    bad |= lct_env_set("ZCL_BLOCKER_REMEDY_SCAN_FILES",
                   "engine/jobs/src/a.c", 1) != 0;
     bad |= brf_st_case((*step)++, "env file-list override",
                        brf_st_run(0, "2 bound blocker id(s)/pattern(s) "
                      "(0 condition-remedied, 0 escape-remedied, 2 OWNER), "
                      "2 discovered in source", NULL));
-    bad |= unsetenv("ZCL_BLOCKER_REMEDY_SCAN_FILES") != 0;
+    bad |= lct_env_unset("ZCL_BLOCKER_REMEDY_SCAN_FILES") != 0;
     if (chdir(cwd) != 0)
         return 1;
     return bad;
@@ -1401,7 +1403,7 @@ int check_blocker_remedy_selftest(void)
         | brf_st_remedy_cases(root, &step, cwd)
         | brf_st_structural_cases(root, &step, cwd)
         | brf_st_edge_cases(root, &step, cwd);
-    (void)unsetenv("ZCL_BLOCKER_REMEDY_SCAN_FILES");
+    (void)lct_env_unset("ZCL_BLOCKER_REMEDY_SCAN_FILES");
     if (chdir(cwd) != 0)
         bad = 1;
     (void)rap_rm_rf(root);

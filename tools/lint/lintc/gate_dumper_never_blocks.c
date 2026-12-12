@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 enum { DNB_MAX = 4096, DNB_PRIM = 32, DNB_LINE = 8192, DNB_KEY = RS_PATH + 96 };
 
@@ -549,8 +550,8 @@ static int dnb_st_prep(char *tmp, char *root, char *empty, char *basep,
         return 2;
     if (csr_mkdirs(root) || csr_mkdirs(empty) || csr_write(basep, ""))
         return 2;
-    if (setenv("ZCL_DUMPER_BLOCKING_SCAN_ROOTS", root, 1)
-        || setenv("ZCL_DUMPER_BLOCKING_BASELINE", basep, 1))
+    if (lct_env_set("ZCL_DUMPER_BLOCKING_SCAN_ROOTS", root, 1)
+        || lct_env_set("ZCL_DUMPER_BLOCKING_BASELINE", basep, 1))
         return 2;
     return 0;
 }
@@ -599,14 +600,14 @@ int check_dumper_never_blocks_selftest(void)
         return rap_rm_rf(tmp), 2;
     bad |= rc;
     dnb_st_rm(root, "json_dumper.c");
-    if (setenv("ZCL_DUMPER_BLOCKING_SCAN_ROOTS", empty, 1))
+    if (lct_env_set("ZCL_DUMPER_BLOCKING_SCAN_ROOTS", empty, 1))
         return rap_rm_rf(tmp), 2;
     rc = dnb_st_one(NULL, NULL, NULL, "5 empty scan root is FATAL", 2);
     if (rc == 2)
         return rap_rm_rf(tmp), 2;
     bad |= rc;
-    unsetenv("ZCL_DUMPER_BLOCKING_SCAN_ROOTS");
-    unsetenv("ZCL_DUMPER_BLOCKING_BASELINE");
+    lct_env_unset("ZCL_DUMPER_BLOCKING_SCAN_ROOTS");
+    lct_env_unset("ZCL_DUMPER_BLOCKING_BASELINE");
     rc = dnb_st_one(NULL, NULL, NULL, "6 real tree", 0);
     if (rc == 2)
         return rap_rm_rf(tmp), 2;

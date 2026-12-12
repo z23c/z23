@@ -273,12 +273,20 @@ static bool cleanup_decoy(const struct decoy_fixture *fixture)
 static bool verify_loader_refusal(struct mesh_tun_device_port port, const wchar_t *dll,
                                   bool report)
 {
-    /* A search that reaches this file returns BAD_EXE_FORMAT, not MOD_NOT_FOUND. */
+    /* The deliberately malformed control must report BAD_EXE_FORMAT without
+     * waiting for someone to dismiss a Windows loader dialog. Leave the
+     * adapter lookup below under the caller's original error mode. */
+    DWORD previous;
+    if (!check_win32(SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS,
+                                        &previous) != 0, "silence decoy loader dialog"))
+        return false;
     HMODULE control = LoadLibraryExW(dll, NULL, 0);
     DWORD control_error = GetLastError();
+    bool restored = check_win32(SetThreadErrorMode(previous, NULL) != 0,
+                                "restore loader error mode");
     if (control)
         FreeLibrary(control);
-    if (!check(!control && control_error == ERROR_BAD_EXE_FORMAT,
+    if (!restored || !check(!control && control_error == ERROR_BAD_EXE_FORMAT,
                "explicit decoy lookup must fail with ERROR_BAD_EXE_FORMAT"))
         return false;
     struct mesh_tun_error error = {0};

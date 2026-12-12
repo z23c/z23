@@ -17,7 +17,6 @@
 
 #if !defined(_WIN32)
 #include <unistd.h>
-#endif
 
 static char sv_raw[73728];
 static const char sv_pub[] =
@@ -73,6 +72,7 @@ static bool sv_exec(const char *path, struct json_value *in, struct json_value *
     if (len == 0 || len >= sizeof sv_raw) return false;
     return json_read(out, sv_raw, len);
 }
+#endif
 
 static int sv_bad_byte(const char *s)
 {

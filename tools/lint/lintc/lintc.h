@@ -13,6 +13,66 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <fcntl.h>
+#include <io.h>
+#include <limits.h>
+#include <sys/types.h>
+
+/* UCRT has no getline/getdelim. Some gates treat every negative result
+ * as clean EOF, so a failed or truncated read must stop the lint run. */
+static inline void lint_reader_fail(const char *reason)
+{
+    fprintf(stderr, "z23-lint: record read failed: %s\n", reason);
+    exit(2);
+}
+
+static inline ssize_t getdelim(char **buf, size_t *cap, int delim, FILE *stream)
+{
+    enum { max_record = 16 * 1024 * 1024 };
+    if (!buf || !cap || !stream || delim < 0 || delim > UCHAR_MAX)
+        lint_reader_fail("invalid argument");
+    /* Text mode silently ends a scan at Ctrl-Z and translates CRLF. */
+    int fd = _fileno(stream);
+    if (fd < 0 || _setmode(fd, _O_BINARY) == -1)
+        lint_reader_fail("cannot select binary mode");
+
+    size_t n = 0;
+    for (;;) {
+        int c = fgetc(stream);
+        if (c == EOF) {
+            if (ferror(stream) || !feof(stream))
+                lint_reader_fail("stream error");
+            if (!n)
+                return -1;
+            break;
+        }
+        if (n == max_record)
+            lint_reader_fail("record exceeds 16 MiB");
+        if (!*buf || *cap < n + 2) {
+            size_t next = !*buf || *cap < 256 ? 256 : *cap * 2;
+            if (next > max_record + 1)
+                next = max_record + 1;
+            char *p = realloc(*buf, next); // raw-alloc-ok:lint-runtime
+            if (!p)
+                lint_reader_fail("out of memory");
+            *buf = p;
+            *cap = next;
+        }
+        (*buf)[n++] = (char)c;
+        if (c == delim)
+            break;
+    }
+    (*buf)[n] = '\0';
+    return (ssize_t)n;
+}
+
+static inline ssize_t getline(char **buf, size_t *cap, FILE *stream)
+{
+    return getdelim(buf, cap, '\n', stream);
+}
+#endif
+
 struct lint_gate {
     const char *name;
     int (*run)(int argc, char **argv);

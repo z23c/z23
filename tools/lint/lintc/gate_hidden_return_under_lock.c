@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lint_narrow_hook.h"
 #include "gate_hidden_return_under_lock_priv.h"
 
@@ -469,12 +470,12 @@ static int hrl_selected_file(const char *root, const char *path,
                              struct hrl_walk *w)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s", root, path), sizeof full))
         return die("z23-lint: path too long: %s\n", path);
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     w->files++;
     return hrl_scan_file_at(full, path, w->out, &w->findings);

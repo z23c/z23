@@ -2739,6 +2739,15 @@ static bool aco_miss(struct zcl_action_root_result *out, const char *code,
     return false;
 }
 
+#if defined(_WIN32)
+/* Neither driver capture nor depfile freshness is qualified on Windows.
+ * Refuse before allocating an observation or exposing a replay request. */
+static bool aco_unavailable(struct zcl_action_root_result *out)
+{
+    return aco_miss(out, "driver_facts_unavailable",
+                    "Windows compile observation requires driver and depfile evidence");
+}
+#else
 static bool aco_push(struct ars_vector *v, const char *word)
 {
     size_t n = strlen(word) + 1;
@@ -2763,15 +2772,10 @@ static bool aco_flag(const char *s)
  * a trusted caller, not a filesystem sandbox or a race-free execution grant. */
 static bool aco_leaf_ok(const char *path)
 {
-#if defined(_WIN32)
-    (void)path;
-    return false;
-#else
     struct stat metadata;
     if (lstat(path, &metadata) == 0)
         return S_ISREG(metadata.st_mode);
     return errno == ENOENT;
-#endif
 }
 
 static bool aco_path(const char *cwd, const char *root, const char *path,
@@ -3000,13 +3004,8 @@ static bool aco_copy_arguments(struct zcl_compile_observation *o,
 
 static bool aco_dep_before(struct zcl_compile_observation *o)
 {
-#if defined(_WIN32)
-    (void)o;
-    return false;
-#else
     o->had_dep = lstat(o->depfile, &o->previous_dep) == 0;
     return o->had_dep ? S_ISREG(o->previous_dep.st_mode) : errno == ENOENT;
-#endif
 }
 
 static bool aco_capture_before(struct zcl_compile_observation *o,
@@ -3019,6 +3018,7 @@ static bool aco_capture_before(struct zcl_compile_observation *o,
            ars_hook_env(&o->hook, &k, miss) &&
            aco_facts(o, &o->hook, o->identity, miss) && aco_dep_before(o);
 }
+#endif
 
 static bool aco_request_complete(const char *root, const char *const *argv,
                                   size_t argc, const char *depfile)
@@ -3039,6 +3039,9 @@ bool zcl_compile_observation_begin_outputs(const char *root,
         return false;
     if (!out || !output_root || !aco_request_complete(root, argv, argc, depfile))
         return aco_miss(diagnostic, "request_incomplete", "missing compile inputs");
+#if defined(_WIN32)
+    return aco_unavailable(diagnostic);
+#else
     struct zcl_compile_observation *o = zcl_calloc(1, sizeof(*o), "compile observation");
     if (!o)
         return aco_miss(diagnostic, "out_of_memory", "compile observation");
@@ -3057,6 +3060,7 @@ bool zcl_compile_observation_begin_outputs(const char *root,
     zcl_action_root_t0_take(&o->hook.req.compile_t0);
     *out = o;
     return true;
+#endif
 }
 
 bool zcl_compile_observation_begin(const char *source_root,
@@ -3086,6 +3090,9 @@ bool zcl_compile_observation_prepare_replay(const char *root,
         return false;
     if (!out || !aco_request_complete(root, argv, argc, depfile))
         return aco_miss(diagnostic, "request_incomplete", "missing compile inputs");
+#if defined(_WIN32)
+    return aco_unavailable(diagnostic);
+#else
     struct zcl_compile_observation *o = zcl_calloc(1, sizeof(*o), "replay observation");
     if (!o)
         return aco_miss(diagnostic, "out_of_memory", "compile observation");
@@ -3103,8 +3110,10 @@ bool zcl_compile_observation_prepare_replay(const char *root,
     }
     *out = o;
     return true;
+#endif
 }
 
+#if !defined(_WIN32)
 static bool aco_outputs_bound(const struct zcl_compile_observation *o)
 {
     char resolved[PATH_MAX];
@@ -3116,10 +3125,6 @@ static bool aco_outputs_bound(const struct zcl_compile_observation *o)
 
 static bool aco_dep_fresh(const struct zcl_compile_observation *o)
 {
-#if defined(_WIN32)
-    (void)o;
-    return false;
-#else
     struct stat now;
     if (lstat(o->depfile, &now) != 0 || !S_ISREG(now.st_mode) || now.st_size <= 0)
         return false;
@@ -3137,7 +3142,6 @@ static bool aco_dep_fresh(const struct zcl_compile_observation *o)
         now.st_dev != o->previous_dep.st_dev || changed.tv_sec != old.tv_sec ||
         changed.tv_nsec != old.tv_nsec;
     return after && different;
-#endif
 }
 
 static bool aco_dep_target_matches(const struct zcl_compile_observation *o)
@@ -3169,10 +3173,6 @@ static bool aco_dep_verified(const struct zcl_compile_observation *o,
  * the same file they resolved to when the compile started. */
 static bool aco_exec_stable(const struct zcl_compile_observation *o)
 {
-#if defined(_WIN32)
-    (void)o;
-    return true;
-#else
     const struct zcl_action_root_t0 *t0 = &o->hook.req.compile_t0;
     if (!ars_exec_path_stable(o->argv[0], t0, NULL))
         return false;
@@ -3180,8 +3180,8 @@ static bool aco_exec_stable(const struct zcl_compile_observation *o)
         if (!ars_exec_path_stable(o->hook.driver.backend[i], t0, NULL))
             return false;
     return true;
-#endif
 }
+#endif
 
 bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
     bool compile_succeeded, struct zcl_action_root_result *result)
@@ -3198,6 +3198,9 @@ bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
                         "replay facts capture is not a completed compile");
     if (!compile_succeeded)
         return aco_miss(result, "closure_unobserved", "compile did not succeed");
+#if defined(_WIN32)
+    return aco_unavailable(result);
+#else
     if (!aco_dep_verified(o, result))
         return false;
     struct ars_hook *current = zcl_calloc(1, sizeof(*current), "finish driver facts");
@@ -3214,6 +3217,7 @@ bool zcl_compile_observation_finish(struct zcl_compile_observation *o,
         return aco_miss(result, "toolchain_changed", "driver/capsule changed during compile");
     o->accepted = zcl_action_root_derive(&o->hook.req, result);
     return o->accepted;
+#endif
 }
 
 const char *zcl_compile_observation_cwd(const struct zcl_compile_observation *o)

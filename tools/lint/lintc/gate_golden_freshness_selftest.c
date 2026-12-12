@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_golden_freshness_priv.h"
 
@@ -82,21 +83,21 @@ static int gfs_write_fixture(const char *root, int fixture)
 
 static void gfs_clear_env(void)
 {
-    unsetenv("ZCL_GOLDEN_FRESHNESS");
-    unsetenv("ZCL_GOLDEN_FRESHNESS_LAG_MAX");
-    unsetenv("ZCL_GOLDEN_FRESHNESS_TIP");
-    unsetenv("ZCL_CLI");
+    lct_env_unset("ZCL_GOLDEN_FRESHNESS");
+    lct_env_unset("ZCL_GOLDEN_FRESHNESS_LAG_MAX");
+    lct_env_unset("ZCL_GOLDEN_FRESHNESS_TIP");
+    lct_env_unset("ZCL_CLI");
 }
 
 static int gfs_run_case(const char *root, const struct gfs_case *c)
 {
     gfs_clear_env();
-    if (c->enable && setenv("ZCL_GOLDEN_FRESHNESS", "1", 1))
+    if (c->enable && lct_env_set("ZCL_GOLDEN_FRESHNESS", "1", 1))
         return die("z23-lint: setenv failed\n", "");
-    if (c->tip && setenv("ZCL_GOLDEN_FRESHNESS_TIP", c->tip, 1))
+    if (c->tip && lct_env_set("ZCL_GOLDEN_FRESHNESS_TIP", c->tip, 1))
         return die("z23-lint: setenv failed\n", "");
     if (c->lag_max &&
-        setenv("ZCL_GOLDEN_FRESHNESS_LAG_MAX", c->lag_max, 1))
+        lct_env_set("ZCL_GOLDEN_FRESHNESS_LAG_MAX", c->lag_max, 1))
         return die("z23-lint: setenv failed\n", "");
     int rc = gfs_write_fixture(root, c->fixture);
     if (rc)

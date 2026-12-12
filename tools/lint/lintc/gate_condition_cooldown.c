@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lintc_text.h"
 
 enum { CCD_FILES = 512, CCD_PATH = 1024, CCD_LINE = 4096,
@@ -326,12 +327,12 @@ static int ccd_entry(const char *dir, const char *name,
         fprintf(stderr, "%s: path too long: %s/%s\n", k_ccd_gate, dir, name);
         return 2;
     }
-    struct stat st;
-    if (lstat(path, &st) != 0) {
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0) {
         fprintf(stderr, "%s: cannot stat %s\n", k_ccd_gate, path);
         return 2;
     }
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     if (n >= cap) {
         fprintf(stderr, "%s: file list exceeds %d\n", k_ccd_gate, cap);

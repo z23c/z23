@@ -12,6 +12,7 @@
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "platform/directory_transaction.h"
 #include "platform/path_compat.h"
 #include "platform/private_directory.h"
 #include "platform/private_file.h"
@@ -536,6 +537,11 @@ struct dlr_send {
     char lane_buf[256];
     bool remote_dir_attempted;
     const char *range_base;
+#if defined(_WIN32)
+    struct platform_directory_path_pin parent_pin, bundle_pin, offer_pin;
+    struct platform_private_file_identity published_bundle, published_offer;
+    struct platform_private_file bundle_lock, offer_lock;
+#endif
 };
 
 static bool dlr_send_fail(struct zcl_command_reply *reply, const char *code, const char *phase, const char *msg,
@@ -573,10 +579,31 @@ static bool dlr_commit_ok(const char *s)
                      "0123456789._/~^-") == n;
 }
 
+#if defined(_WIN32)
+static bool dlr_win_resolve(const char *p, char parent[DLR_PATH])
+{
+    if (!p || !platform_path_drive_absolute(p) || strlen(p) >= DLR_PATH || strchr(p + 2, ':'))
+        return false;
+    char path[DLR_PATH], resolved[DLR_PATH];
+    memcpy(path, p, strlen(p) + 1);
+    for (char *c = path; *c; ++c)
+        if (*c == '\\') *c = '/';
+    if (!zcl_dlr_arg_ok(path, true)) return false;
+    for (char *c = path; *c; ++c)
+        if (*c == '/') *c = '\\';
+    return platform_private_path_resolve(path, resolved, sizeof(resolved), parent, DLR_PATH) &&
+           !strcmp(path, resolved);
+}
+#endif
+
 static bool dlr_out_ok(const char *p)
 {
-    return !p || (p[0] == '/' && strlen(p) < DLR_PATH &&
-                  zcl_dlr_arg_ok(p, true));
+#if defined(_WIN32)
+    char parent[DLR_PATH];
+    return !p || dlr_win_resolve(p, parent);
+#else
+    return !p || (p[0] == '/' && strlen(p) < DLR_PATH && zcl_dlr_arg_ok(p, true));
+#endif
 }
 
 static bool dlr_out_absent(const char *out, const char *offer, struct zcl_command_reply *reply)
@@ -710,15 +737,37 @@ static bool dlr_send_tip(struct dlr_send *s, struct zcl_command_reply *reply)
     return dlr_send_fail(reply, "SEND_NOT_SINGLE", "tree", msg, name);
 }
 
+static bool dlr_send_root(struct dlr_send *s)
+{
+#if defined(_WIN32)
+    /* MSYS Git's absolute /c/... is not a native drive path. Ask Git for
+     * the relative checkout root, then let the platform resolve it. */
+    const char *top[] = {"rev-parse", "--path-format=relative", "--show-toplevel", NULL};
+    char relative[DLR_PATH];
+    if (dlr_git(".", top, relative, sizeof(relative)) != 0)
+        return false;
+    dlr_trim(relative);
+    if (platform_path_separator(relative[0]) || strchr(relative, ':') ||
+        !platform_path_identity(s->root, sizeof(s->root), relative) ||
+        !platform_path_drive_absolute(s->root))
+        return false;
+    size_t n = strlen(s->root);
+    while (n > 3 && platform_path_separator(s->root[n - 1]))
+        s->root[--n] = 0;
+    return true;
+#else
+    const char *top[] = {"rev-parse", "--show-toplevel", NULL};
+    return dlr_git(".", top, s->root, sizeof(s->root)) == 0 && dlr_trim(s->root)[0];
+#endif
+}
+
 static bool dlr_send_prepare(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    const char *top[] = {"rev-parse", "--show-toplevel", NULL};
     const char *fetch_plain[] = {"fetch", "--quiet", "origin", "main", NULL};
     const char *fetch_no_ssh[] = {"-c", "protocol.ssh.allow=never", "fetch", "--quiet", "origin", "main", NULL};
     char out[2048];
-    if (dlr_git(".", top, s->root, sizeof(s->root)) != 0)
+    if (!dlr_send_root(s))
         return dlr_send_fail(reply, "SEND_NO_CHECKOUT", "checkout", "run this inside the git checkout to send", "cwd");
-    dlr_trim(s->root);
     if (!s->commit && !dlr_send_clean(s, reply))
         return false;
     if (!dlr_send_git(s, s->offer_mode ? fetch_no_ssh : fetch_plain,
@@ -801,10 +850,24 @@ static bool dlr_send_unpin(const struct dlr_send *s)
     return dlr_git(s->root, del, sink, sizeof(sink)) == 0;
 }
 
-static void dlr_send_cleanup(const struct dlr_send *s, struct zcl_command_reply *reply)
+#if defined(_WIN32)
+static void dlr_win_release_pair(struct dlr_send *s)
+{
+    if (s->offer_lock.native) platform_private_file_close(&s->offer_lock);
+    if (s->bundle_lock.native) platform_private_file_close(&s->bundle_lock);
+    platform_directory_path_pin_close(&s->offer_pin);
+    platform_directory_path_pin_close(&s->bundle_pin);
+}
+#endif
+
+static void dlr_send_cleanup(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     bool removed = dlr_clear_scratch(s->bundle, s->tmpdir);
     bool unpinned = !s->tmpref[0] || dlr_send_unpin(s);
+#if defined(_WIN32)
+    dlr_win_release_pair(s);
+    platform_directory_path_pin_close(&s->parent_pin);
+#endif
     if (!removed || !unpinned)
         dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup",
                   "cannot remove local bundle or temporary ref", removed ? s->tmpref : s->tmpdir);
@@ -867,7 +930,95 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
     return ok;
 }
 
-[[maybe_unused]] static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
+#if defined(_WIN32)
+/* Keep the original directory chain stable through Git, publication and
+ * rollback. Reject aliases instead of following a reparse point to its target. */
+static bool dlr_win_parent(struct dlr_send *s, char parent[DLR_PATH])
+{
+    return dlr_win_resolve(s->out, parent) &&
+           platform_directory_path_pin_parent(parent, &s->parent_pin);
+}
+
+static bool dlr_win_retire(const char *path, const struct platform_private_file_identity *id)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool ok = platform_private_file_open_locked(path, &file) &&
+              platform_private_file_retire_if_identity(&file, path, id);
+    platform_private_file_close(&file);
+    return ok;
+}
+
+static bool dlr_win_pin(const char *path, struct platform_directory_path_pin *pin,
+                        struct platform_private_file *file,
+                        const struct platform_private_file_identity *expected)
+{
+    struct platform_private_file_identity id;
+    platform_private_file_init(file);
+    return platform_directory_path_pin_observe_file(path, pin) &&
+           platform_private_file_open_observation(path, file) &&
+           platform_private_file_validate_owner_private(file) &&
+           platform_private_file_identity(file, &id) &&
+           (!expected || (id.volume == expected->volume && id.file == expected->file));
+}
+
+/* Git-created files inherit the scratch directory's ACL. Copy into a
+ * protected file, hashing the very bytes written to the retained handle. */
+static bool dlr_win_copy(struct dlr_send *s, struct platform_private_file *dest)
+{
+    struct platform_private_file src;
+    struct sha256_ctx ctx;
+    unsigned char buf[16384], digest[SHA256_OUTPUT_SIZE];
+    uint64_t size = 0;
+    platform_private_file_init(&src);
+    bool ok = platform_private_file_open_locked(s->bundle, &src) &&
+              platform_private_file_size(&src, &size) && size;
+    sha256_init(&ctx);
+    for (uint64_t off = 0; ok && off < size; ) {
+        size_t n = size - off > sizeof(buf) ? sizeof(buf) : (size_t)(size - off);
+        ok = platform_private_file_read_at(&src, buf, n, off) &&
+             platform_private_file_write_at(dest, buf, n, off);
+        if (ok) sha256_write(&ctx, buf, n);
+        off += n;
+    }
+    platform_private_file_close(&src);
+    if (!ok) return false;
+    sha256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), s->bsha);
+    return true;
+}
+
+static bool dlr_win_publish(struct dlr_send *s, const struct json_value *doc,
+                            struct zcl_command_reply *reply)
+{
+    struct platform_private_file file;
+    const char *dest = doc ? s->offer : s->out;
+    const char *phase = doc ? "offer" : "bundle";
+    const char *failed = doc ? "SEND_OFFER_FAILED" : "SEND_BUNDLE_FAILED";
+    char stage[PLATFORM_TEMP_PATH_MAX + 24], bytes[1024];
+    bool exists = false;
+    platform_private_file_init(&file);
+    if (!DLR_FITS(stage, "%s/%s.part", s->tmpdir, phase) ||
+        !platform_private_file_create(stage, &file))
+        return dlr_send_fail(reply, failed, phase, "cannot create private staging file", dest);
+    size_t n = doc ? json_write(doc, bytes, sizeof(bytes) - 1) : 0;
+    bool ok = doc ? n && n < sizeof(bytes) - 1 : dlr_win_copy(s, &file);
+    if (ok && doc) {
+        bytes[n++] = '\n';
+        ok = platform_private_file_write_at(&file, bytes, n, 0);
+    }
+    ok = ok && platform_private_file_identity(&file, doc ? &s->published_offer : &s->published_bundle) &&
+         platform_private_file_publish_no_clobber(&file, stage, dest, &exists) && !exists;
+    bool clean = ok || platform_private_file_retire(&file, stage);
+    platform_private_file_close(&file);
+    if (!clean)
+        return dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot retire staging file", stage);
+    if (exists) failed = doc ? "SEND_OFFER_EXISTS" : "SEND_BUNDLE_EXISTS";
+    return ok || dlr_send_fail(reply, failed, phase, "cannot publish private file exclusively", dest);
+}
+#endif
+
+static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
 {
     char prerequisite[48];
     int count = 0;
@@ -887,7 +1038,15 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
          json_push_kv_str(&doc, "base", s->base) &&
          json_push_kv_str(&doc, "bundle_sha256", s->bsha) &&
          json_push_kv_str(&doc, "lane", s->lane);
+#if defined(_WIN32)
+    if (ok) {
+        bool published = dlr_win_publish(s, &doc, reply);
+        json_free(&doc);
+        return published;
+    }
+#else
     ok = ok && zcl_dlr_json_write_new(&doc, s->offer);
+#endif
     json_free(&doc);
     if (!ok)
         dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer", "cannot write the offer manifest beside bundle_out",
@@ -895,22 +1054,41 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
     return ok;
 }
 
-/* Link from a private same-filesystem directory so publish is exclusive. */
+/* Stage in a private same-filesystem directory so publication is exclusive. */
 static bool dlr_stage_out(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-#if defined(_WIN32)
-    return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "exclusive bundle placement requires link", s->out);
-#else
     char parent[DLR_PATH];
+#if defined(_WIN32)
+    if (!dlr_win_parent(s, parent))
+        return dlr_send_fail(reply, "SEND_TEMP_FAILED", "bundle", "cannot pin bundle destination", s->out);
+#else
     size_t n = (size_t)(strrchr(s->out, '/') - s->out);
     memcpy(parent, s->out, n ? n : 1u);
     parent[n ? n : 1u] = 0;
+#endif
     if (!platform_temp_directory_create_under(parent, "z23-land-send-", s->tmpdir, sizeof(s->tmpdir)) ||
         !DLR_FITS(s->bundle, "%s/bundle", s->tmpdir)) {
+        s->bundle[0] = 0;
         return dlr_send_fail(reply, "SEND_TEMP_FAILED", "bundle", "cannot stage bundle beside destination", s->out);
     }
     if (!dlr_send_make(s, s->bundle, reply))
         return false;
+#if defined(_WIN32)
+    if (!dlr_win_publish(s, NULL, reply))
+        return false;
+    if (!dlr_win_pin(s->out, &s->bundle_pin, &s->bundle_lock, &s->published_bundle))
+        dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot bind published bundle", s->out);
+    bool offered = !reply->error.code[0] && dlr_send_offer(s, reply);
+    if (offered && dlr_win_pin(s->offer, &s->offer_pin, &s->offer_lock, &s->published_offer))
+        return true;
+    if (offered)
+        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer", "cannot bind published offer", s->offer);
+    dlr_win_release_pair(s);
+    bool clean = !offered || dlr_win_retire(s->offer, &s->published_offer);
+    if (!dlr_win_retire(s->out, &s->published_bundle) || !clean)
+        return dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot retire unpublished bundle", s->out);
+    return false;
+#else
     if (zcl_dlr_file_sha256(s->bundle, s->bsha) && link(s->bundle, s->out) == 0) {
         if (dlr_send_offer(s, reply))
             return true;
@@ -1021,8 +1199,14 @@ static void dlr_send_out_with_grant(struct dlr_send *s, struct zcl_command_reply
     if (!dlr_send_grant_read(s, &sidecar, reply) || !dlr_stage_out(s, reply))
         return;
     if (sidecar.len && !dlr_send_grant_publish(s, &sidecar, reply)) {
+#if defined(_WIN32)
+        dlr_win_release_pair(s);
+        bool removed_offer = dlr_win_retire(s->offer, &s->published_offer);
+        bool removed_bundle = dlr_win_retire(s->out, &s->published_bundle);
+#else
         bool removed_offer = remove(s->offer) == 0;
         bool removed_bundle = remove(s->out) == 0;
+#endif
         if (!removed_offer || !removed_bundle)
             dlr_send_fail(reply, "SEND_CLEANUP_FAILED", "cleanup", "cannot roll back bundle and offer", s->out);
         return;
@@ -1058,7 +1242,7 @@ bool zcl_dlr_bundle_pair(const char *root, const char *commit, const char *base,
     if (!dlr_pair_args(s, root, commit, base, lane)) {
         dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
                   "an exact pair needs a checkout, 40-hex commit and base and a lane name", "bundle pair");
-    } else if (!out || out[0] != '/' || !dlr_out_ok(out)) {
+    } else if (!out || !dlr_out_ok(out)) {
         dlr_send_fail(reply, "SEND_BAD_ARGUMENT", "input",
                   "bundle_out must be an absolute path of [A-Za-z0-9 ._,:/+=-]", "input.bundle_out");
     } else {
@@ -1419,6 +1603,13 @@ static bool dlr_offer_prepare_bundle(struct dlr_send *s, struct zcl_command_repl
                       "input.bundle_out");
     bool has_b = zcl_dlr_exists(s->out);
     bool has_o = zcl_dlr_exists(s->offer);
+#if defined(_WIN32)
+    char parent[DLR_PATH];
+    if (has_b && has_o && (!dlr_win_parent(s, parent) ||
+                            !dlr_win_pin(s->out, &s->bundle_pin, &s->bundle_lock, NULL) ||
+                            !dlr_win_pin(s->offer, &s->offer_pin, &s->offer_lock, NULL)))
+        return dlr_send_fail(reply, "SEND_BUNDLE_FAILED", "bundle", "cannot pin private bundle and offer", s->out);
+#endif
     s->reused_bundle = has_b && has_o && dlr_offer_matches_existing(s);
     if (s->reused_bundle)
         return true;

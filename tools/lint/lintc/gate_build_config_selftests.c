@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_build_config_priv.h"
 
@@ -329,7 +330,7 @@ static int aae_prepare(char *tmp, size_t tmpsz, const char *mk, char *copy,
         (void)rap_rm_rf(tmp);
         return 2;
     }
-    if (setenv("ZCL_ASAN_ADX_MAKEFILE", copy, 1) != 0) {
+    if (lct_env_set("ZCL_ASAN_ADX_MAKEFILE", copy, 1) != 0) {
         (void)rap_rm_rf(tmp);
         return die("z23-lint: setenv failed\n", "");
     }

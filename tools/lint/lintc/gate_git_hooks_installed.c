@@ -13,7 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
+#include "lintc_env.h"
 #include <unistd.h>
 #include "lintc.h"
 
@@ -45,16 +46,15 @@ static int gh_unreadable(const char *path)
 static int gh_host(char *out, size_t cap)
 {
     const char *e = env_or("ZCL_GIT_HOOK_HOST_FOR_TEST", "");
-    struct utsname u;
+    lint_host_info u;
     if (e[0]) {
         if (ovf(snprintf(out, cap, "%s", e), cap))
             return 2;
         return 0;
     }
-    if (uname(&u) != 0)
+    if (lint_host_read(&u) != 0)
         return gh_fail("unknown host selection ''");
-    if (!strncmp(u.sysname, "MINGW", 5) || !strncmp(u.sysname, "MSYS", 4)
-        || !strncmp(u.sysname, "CYGWIN", 6))
+    if (lint_host_windows(&u))
         return ovf(snprintf(out, cap, "%s", "windows"), cap) ? 2 : 0;
     return ovf(snprintf(out, cap, "%s", "posix"), cap) ? 2 : 0;
 }
@@ -336,27 +336,43 @@ static int gh_check_binary(const char *root, int win, char *binary, size_t cap)
     return 0;
 }
 
-static int gh_dev_proof(void)
+static int gh_quiet(int (*run)(void))
 {
-    int nfd, oldo, olde, rc;
+    int nfd, oldo, olde, rc = 2;
     fflush(stdout);
     fflush(stderr);
+#if defined(_WIN32)
+    nfd = _open("NUL", _O_WRONLY | _O_NOINHERIT);
+#else
     nfd = open("/dev/null", O_WRONLY);
+#endif
     if (nfd < 0)
         return 2;
+    if (nfd == 1 || nfd == 2) {
+        close(nfd);
+        return 2;
+    }
     oldo = dup(1);
     olde = dup(2);
-    dup2(nfd, 1);
-    dup2(nfd, 2);
+    if (oldo >= 0 && olde >= 0 && dup2(nfd, 1) >= 0 && dup2(nfd, 2) >= 0)
+        rc = run();
     close(nfd);
-    rc = check_dev_proof_native_fast_path_run(0, NULL);
     fflush(stdout);
     fflush(stderr);
-    dup2(oldo, 1);
-    dup2(olde, 2);
-    close(oldo);
-    close(olde);
+    if (oldo >= 0) {
+        if (dup2(oldo, 1) < 0) rc = 2;
+        close(oldo);
+    }
+    if (olde >= 0) {
+        if (dup2(olde, 2) < 0) rc = 2;
+        close(olde);
+    }
     return rc;
+}
+
+static int gh_dev_proof(void)
+{
+    return check_dev_proof_native_fast_path_run(0, NULL);
 }
 
 static int gh_check_src(const char *src_root)
@@ -375,7 +391,7 @@ static int gh_check_src(const char *src_root)
         return 2;
     if (rc)
         return gh_fail("native hook source lacks exact receipt admission");
-    return gh_dev_proof();
+    return gh_quiet(gh_dev_proof);
 }
 
 static int gh_run(void)
@@ -426,29 +442,6 @@ static int gh_run(void)
     return 0;
 }
 
-static int gh_quiet(void)
-{
-    int nfd, oldo, olde, rc;
-    fflush(stdout);
-    fflush(stderr);
-    nfd = open("/dev/null", O_WRONLY);
-    if (nfd < 0)
-        return 2;
-    oldo = dup(1);
-    olde = dup(2);
-    dup2(nfd, 1);
-    dup2(nfd, 2);
-    close(nfd);
-    rc = gh_run();
-    fflush(stdout);
-    fflush(stderr);
-    dup2(oldo, 1);
-    dup2(olde, 2);
-    close(oldo);
-    close(olde);
-    return rc;
-}
-
 int check_git_hooks_installed_selftest(void)
 {
     char tmp[4096];
@@ -456,12 +449,12 @@ int check_git_hooks_installed_selftest(void)
     int rc, bad = 0;
     if (lint_mkdtemp(tmp, sizeof tmp, "gh"))
         return 2;
-    if (setenv("ZCL_GIT_HOOK_ROOT", tmp, 1)
-        || setenv("ZCL_GIT_HOOK_SOURCE_ROOT", ".", 1)) {
+    if (lct_env_set("ZCL_GIT_HOOK_ROOT", tmp, 1)
+        || lct_env_set("ZCL_GIT_HOOK_SOURCE_ROOT", ".", 1)) {
         rap_rm_rf(tmp);
         return 2;
     }
-    rc = gh_quiet();
+    rc = gh_quiet(gh_run);
     if (rc != 0) {
         fprintf(stderr, "check_git_hooks_installed selftest: FAIL — missing "
                         ".git rc=%d want=0 (UNOBSERVED)\n", rc);
@@ -471,19 +464,19 @@ int check_git_hooks_installed_selftest(void)
         || csr_mkdirs(git)
         || ovf(snprintf(cfg, sizeof cfg, "%s/config", git), sizeof cfg)
         || csr_write(cfg, "[core]\n\trepositoryformatversion = 0\n")) {
-        unsetenv("ZCL_GIT_HOOK_ROOT");
-        unsetenv("ZCL_GIT_HOOK_SOURCE_ROOT");
+        lct_env_unset("ZCL_GIT_HOOK_ROOT");
+        lct_env_unset("ZCL_GIT_HOOK_SOURCE_ROOT");
         rap_rm_rf(tmp);
         return 2;
     }
-    rc = gh_quiet();
+    rc = gh_quiet(gh_run);
     if (rc != 1) {
         fprintf(stderr, "check_git_hooks_installed selftest: FAIL — empty "
                         "hooksPath rc=%d want=1\n", rc);
         bad = 1;
     }
-    unsetenv("ZCL_GIT_HOOK_ROOT");
-    unsetenv("ZCL_GIT_HOOK_SOURCE_ROOT");
+    lct_env_unset("ZCL_GIT_HOOK_ROOT");
+    lct_env_unset("ZCL_GIT_HOOK_SOURCE_ROOT");
     rap_rm_rf(tmp);
     if (bad)
         return 1;

@@ -194,11 +194,6 @@ static int failed_msg(const struct zcl_command_reply *reply, const char *needle)
     if (!reply->error.message[0]) return 0;
     return strstr(reply->error.message, needle) != NULL;
 }
-static int failed_code(const struct zcl_command_reply *reply, const char *code)
-{
-    if (reply->status != ZCL_COMMAND_STATUS_FAILED) return 0;
-    return strcmp(reply->error.code, code) == 0;
-}
 struct ap_fx {
     char dir[PATH_MAX];
     char cfg[PATH_MAX];
@@ -330,6 +325,11 @@ static int t_reject(void)
 }
 
 #if !defined(_WIN32)
+static int failed_code(const struct zcl_command_reply *reply, const char *code)
+{
+    if (reply->status != ZCL_COMMAND_STATUS_FAILED) return 0;
+    return strcmp(reply->error.code, code) == 0;
+}
 static const char k_base[] = "int owned_ok(void) { return 1; }\n";
 static const char k_happy[] =
     "#!/bin/sh\n"

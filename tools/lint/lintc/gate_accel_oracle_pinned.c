@@ -38,7 +38,11 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "lintc_scan.h"
+#else
 #include <glob.h>
+#endif
 #include <regex.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -283,6 +287,49 @@ static struct aop_ent *aop_ent_slot(struct aop_ctx *c, const char *key)
     return e;
 }
 
+#if defined(_WIN32) && !defined(__CYGWIN__)
+/* The generated pattern has exactly one wildcard, between stem and .c.
+ * Do not silently reinterpret a second glob in a tracked path as literal. */
+static int aop_win_impl(struct aop_ent *e, const char *dir, const char *name,
+                        const char *stem, size_t prefix)
+{
+    size_t len = strlen(name);
+    if (len < prefix + 2 || memcmp(name, stem, prefix) ||
+        strcmp(name + len - 2, ".c") || (!prefix && name[0] == '.'))
+        return 0;
+    char path[RS_PATH * 2];
+    if (ovf(snprintf(path, sizeof path, "%s/%s", dir, name), sizeof path))
+        return die("z23-lint: implementation path too long under %s\n", dir);
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0 || kind != LINT_PATH_REGULAR)
+        return die("z23-lint: glob match %s exists but is not a regular file\n", path);
+    return aop_vec_push(&e->impls, path);
+}
+
+static int aop_add_impls(struct aop_ent *e, const char *libdir, const char *stem)
+{
+    char dir[RS_PATH * 2];
+    if (strpbrk(libdir, "*?[\\") || strpbrk(stem, "*?[\\/"))
+        return die("z23-lint: unsupported glob in module path under %s\n", libdir);
+    if (ovf(snprintf(dir, sizeof dir, "%s/src", libdir), sizeof dir))
+        return 2;
+    struct dirent **names = NULL;
+    int n = lint_scan_names(dir, &names);
+    if (n < 0)
+        return errno == ENOENT ? 0 : die("z23-lint: glob failed for %s (read error)\n", dir);
+    size_t prefix = strlen(stem), before = e->impls.n;
+    int rc = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!rc)
+            rc = aop_win_impl(e, dir, names[i]->d_name, stem, prefix);
+        free(names[i]);
+    }
+    free(names);
+    while (rc && e->impls.n > before)
+        free(e->impls.v[--e->impls.n]);
+    return rc;
+}
+#else
 /* An absent src directory is valid for a header-only module. All other
  * traversal errors must abort glob instead of silently shrinking discovery. */
 static int aop_glob_error(const char *path, int error)
@@ -321,6 +368,7 @@ static int aop_add_impls(struct aop_ent *e, const char *libdir, const char *stem
     globfree(&g);
     return rc;
 }
+#endif
 
 /* A tracked header lib/<x>/include/<inc>/<stem>.h. */
 static int aop_header_cb(const char *h, void *vctx)

@@ -22,9 +22,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#if defined(_WIN32)
+#include "lintc_stream.h"
+#endif
 #include "gate_lib_module_order_graph.h"
 #include "gate_lib_module_order_priv.h"
 
@@ -653,11 +656,19 @@ static int lmo_graph_dispatch(int grc, const char *measured, const char *diag,
 }
 
 /* Measures the summary graph into *graph / *gn and its diagnostics into
- * *diag (both open_memstream buffers the caller frees). Returns the LMG_
- * result, or -1 when a buffer cannot be opened. */
+ * *diag (both buffers owned by the caller). Returns the LMG_ result,
+ * or -1 when the reports cannot be collected. */
 static int lmo_measure(const struct lmg_req *rq, char **graph, size_t *gn,
                        char **diag)
 {
+#if defined(_WIN32)
+    FILE *gf = lintc_tmpfile();
+    FILE *df = lintc_tmpfile();
+    int grc = gf && df ? lmg_run(rq, gf, df) : -1;
+    int graph_error = lintc_collect_report(gf, graph, gn);
+    int diag_error = lintc_collect_report(df, diag, NULL);
+    return graph_error || diag_error ? -1 : grc;
+#else
     size_t dn = 0;
     FILE *gf = open_memstream(graph, gn);
     FILE *df = open_memstream(diag, &dn);
@@ -669,6 +680,7 @@ static int lmo_measure(const struct lmg_req *rq, char **graph, size_t *gn,
     if (df)
         fclose(df);
     return grc;
+#endif
 }
 
 static int lmo_measure_grade(const char *root, struct lmo_grade *g, FILE *out)
@@ -778,7 +790,7 @@ int lmo_check_root(const char *root, FILE *out)
                 k_lmo_gate, k_lmo_def_rel);
         return 1;
     }
-    if (setenv("ZCL_REPO_SHAPE_ROOT", root, 1) != 0)
+    if (lct_env_set("ZCL_REPO_SHAPE_ROOT", root, 1) != 0)
         return 2;
     rc = rs_init();
     if (rc)

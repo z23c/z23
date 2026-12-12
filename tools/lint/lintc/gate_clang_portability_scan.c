@@ -8,11 +8,12 @@
  * repo_shape.sh and gate_lib.sh (the script and its allowlist row are removed by the wiring; the shared shell helpers stay).
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -150,8 +151,8 @@ static void cp_addflag(struct cp_ctx *c, const char *fmt, ...)
 
 static int cp_add_darwin(struct cp_ctx *c)
 {
-    struct utsname u;
-    if (uname(&u) != 0 || strcmp(u.sysname, "Darwin") != 0)
+    lint_host_info u;
+    if (lint_host_read(&u) != 0 || strcmp(u.sysname, "Darwin") != 0)
         return 0;
     cp_addflag(c, "-D_DARWIN_C_SOURCE");
     cp_addflag(c, "-Dst_atim=st_atimespec");
@@ -184,8 +185,10 @@ static int cp_family_flags(struct cp_ctx *c)
             sizeof capture))
         return 2;
     cp_version_line(c, capture, ver, sizeof ver);
+    for (char *p = ver; *p; p++)
+        *p = (char)tolower((unsigned char)*p);
     snprintf(c->family, sizeof c->family, "%s",
-             strcasestr(ver, "clang") ? "clang" : "gcc");
+             strstr(ver, "clang") ? "clang" : "gcc");
     cp_add_all(c, warn, sizeof warn / sizeof warn[0]);
     if (!strcmp(c->family, "clang"))
         cp_add_all(c, clangx, sizeof clangx / sizeof clangx[0]);

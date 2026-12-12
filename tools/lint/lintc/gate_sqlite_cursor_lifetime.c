@@ -197,10 +197,11 @@ static void scl_macro(struct scl *s, const char *name)
     for (i = 0; i < s->nvars; i++) {
         if (!s->vars[i].live)
             continue;
-        fprintf(s->out,
-                "%s:%d: %s returns while sqlite cursor '%s' is live "
-                "(stepped, not finalized); finalize or reset it before this macro to release the database read snapshot.\n",
-                s->path, s->lineno, name, s->vars[i].name);
+        if (s->out)
+            fprintf(s->out,
+                    "%s:%d: %s returns while sqlite cursor '%s' is live "
+                    "(stepped, not finalized); finalize or reset it before this macro to release the database read snapshot.\n",
+                    s->path, s->lineno, name, s->vars[i].name);
         s->hits++;
         return;
     }
@@ -319,22 +320,25 @@ static void scl_walk(struct scl *s, const char *clean)
     }
 }
 
+static int scl_scan_line(struct scl *fs, const char *line, size_t len)
+{
+    char clean[SCL_LINE];
+    fs->lineno++;
+    if (!cstrip_line(&fs->strip, line, len, clean, sizeof clean))
+        return 2;
+    scl_walk(fs, clean);
+    if (fs->prep > 0)
+        fs->prep--;
+    return 0;
+}
+
 static int scl_scan(struct scl *fs, FILE *f)
 {
     char line[SCL_LINE];
-    char clean[SCL_LINE];
-    while (fgets(line, (int)sizeof line, f)) {
-        fs->lineno++;
-        /* cstrip_line returns 1 on success, 0 on overflow (out untouched).
-         * SCL_LINE-sized fgets reads keep n < cap, so 0 is defensive. */
-        if (cstrip_line(&fs->strip, line, strlen(line), clean,
-                        sizeof clean) == 0)
+    while (fgets(line, (int)sizeof line, f))
+        if (scl_scan_line(fs, line, strlen(line)))
             return 2;
-        scl_walk(fs, clean);
-        if (fs->prep > 0)
-            fs->prep--;
-    }
-    return 0;
+    return ferror(f) ? 2 : 0;
 }
 
 static int scl_file(const char *path, FILE *out, int *hits)
@@ -433,22 +437,23 @@ static int scl_run(void)
     return 1;
 }
 
-/* ── selftest: planted shapes over in-memory streams ─────────────────── */
+/* Match fgets's chunk size and newline inclusion on the synthetic text.
+ * The fixtures check the hit count and do not need a diagnostic sink. */
 
 static int scl_expect(const char *label, const char *src, int want)
 {
-    struct scl fs;
-    FILE *sink = fopen("/dev/null", "w");
-    FILE *f = fmemopen((void *)src, strlen(src), "r");
-    int rc;
-    if (!sink || !f)
-        return die("z23-lint: cursor-lifetime selftest stream\n", "");
-    memset(&fs, 0, sizeof fs);
-    fs.out = sink;
-    fs.path = label;
-    rc = scl_scan(&fs, f);
-    fclose(f);
-    fclose(sink);
+    struct scl fs = {.path = label};
+    int rc = 0;
+    size_t left = strlen(src);
+    while (left && !rc) {
+        size_t len = left < SCL_LINE ? left : SCL_LINE - 1;
+        const char *nl = memchr(src, '\n', len);
+        if (nl)
+            len = (size_t)(nl - src) + 1;
+        rc = scl_scan_line(&fs, src, len);
+        src += len;
+        left -= len;
+    }
     if (rc != 0 || fs.hits != want) {
         fprintf(stderr, "check_sqlite_cursor_lifetime selftest: FAIL — %s "
                 "hits=%d want=%d rc=%d\n", label, fs.hits, want, rc);

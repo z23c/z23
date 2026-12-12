@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_blocker_handoff_declared_priv.h"
 
 static const char k_bhs_gate[] = "check_blocker_handoff_declared";
@@ -103,14 +104,14 @@ static int bh_walk(const char *rel, int depth);
 static int bh_walk_entry(const char *sub, int depth)
 {
     char full[BH_PATH];
-    struct stat st;
+    enum lint_path_kind kind;
     if (bh_path(full, sizeof full, sub))
         return 2;
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return 0;
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return bh_walk(sub, depth + 1);
-    if (S_ISREG(st.st_mode))
+    if (kind == LINT_PATH_REGULAR)
         return bh_add_file(sub);
     return 0;
 }

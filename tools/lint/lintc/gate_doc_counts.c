@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_doc_counts_priv.h"
 
 enum { DCN_KEYS = 7, DCN_LISTMAX = 512, DCN_DEFS = 128 };
@@ -393,8 +394,8 @@ static int dcn_check_block(const struct dcn_counts *c, struct dcn_viol *v)
 static int dcn_add_file(const char *path, void *ctx)
 {
     int *n = ctx;
-    struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0 || kind != LINT_PATH_REGULAR)
         return 0;
     if (*n >= DCN_FILES || ovf(snprintf(g_dcn_files[*n], DCN_PATH, "%s", path),
                                DCN_PATH)) {

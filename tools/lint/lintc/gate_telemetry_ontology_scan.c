@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include "lintc_text.h"
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_telemetry_ontology_priv.h"
 
 static regex_t g_sc_push, g_sc_cnt;
@@ -501,12 +502,12 @@ static int to_fill_walk(struct to_state *st, const char *dir)
             rc = 2;
             break;
         }
-        struct stat sb;
-        if (lstat(sub, &sb) != 0)
+        enum lint_path_kind kind;
+        if (lint_path_classify(sub, &kind) != 0)
             continue;
-        if (S_ISDIR(sb.st_mode))
+        if (kind == LINT_PATH_DIRECTORY)
             rc = to_fill_walk(st, sub);
-        else if (S_ISREG(sb.st_mode) && to_fill_wanted(sub))
+        else if (kind == LINT_PATH_REGULAR && to_fill_wanted(sub))
             rc = to_list_add(st->fill_file, &st->fill_n, TO_MAX_FILL,
                              "fill file list", st->err, sub);
     }

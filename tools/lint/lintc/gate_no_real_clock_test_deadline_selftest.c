@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 int nrc_run_for_selftest(FILE *out, FILE *err);
 
@@ -28,15 +29,15 @@ static int nrc_st_setenv(const struct nrc_st_env *e, const char *glob_pat,
                          const char *floor)
 {
     (void)e;
-    return setenv("ZCL_REAL_CLOCK_GATE_SCAN_GLOB", glob_pat, 1) != 0
-        || setenv("ZCL_REAL_CLOCK_GATE_FILE_FLOOR", floor, 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0;
+    return lct_env_set("ZCL_REAL_CLOCK_GATE_SCAN_GLOB", glob_pat, 1) != 0
+        || lct_env_set("ZCL_REAL_CLOCK_GATE_FILE_FLOOR", floor, 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0;
 }
 
 static int nrc_st_run(const struct nrc_st_env *e, const char *mode, int *rc_out, char *both,
                       size_t cap)
 {
-    if (nrc_st_setenv(e, e->glob, "1") || setenv("ZCL_LINT_MODE", mode, 1))
+    if (nrc_st_setenv(e, e->glob, "1") || lct_env_set("ZCL_LINT_MODE", mode, 1))
         return die("z23-lint: setenv failed\n", "");
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
@@ -208,9 +209,9 @@ int check_no_real_clock_test_deadline_selftest(void)
         bad |= nrc_st_warn(&e);
     }
     (void)rap_rm_rf(root);
-    unsetenv("ZCL_REAL_CLOCK_GATE_SCAN_GLOB");
-    unsetenv("ZCL_REAL_CLOCK_GATE_FILE_FLOOR");
-    unsetenv("ZCL_LINT_MODE");
+    lct_env_unset("ZCL_REAL_CLOCK_GATE_SCAN_GLOB");
+    lct_env_unset("ZCL_REAL_CLOCK_GATE_FILE_FLOOR");
+    lct_env_unset("ZCL_LINT_MODE");
     return st_ok(bad, "[check_no_real_clock_test_deadline] SELFTEST PASSED "
                  "(bare assertion, bare poll loop, marked assertion, "
                  "marked poll loop, virtual-time clean file, hollow "

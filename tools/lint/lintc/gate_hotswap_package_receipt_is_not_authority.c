@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_hotswap_package_receipt_is_not_authority_priv.h"
 
 enum { HPR_MAX = 64, HPR_LINE = 8192 };
@@ -125,10 +126,10 @@ static int hpr_list_dir_entry(const char *dir, const char *nm,
     char path[4096];
     if (ovf(snprintf(path, sizeof path, "%s/%s", dir, nm), sizeof path))
         return 2;
-    struct stat st;
-    if (lstat(path, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     if (*n >= cap)
         return die("z23-lint: hotswap-receipt scan overflow\n", "");
@@ -393,12 +394,12 @@ static int hpr_name_walk_entry(const char *dir, const char *nm,
     char path[4096];
     if (ovf(snprintf(path, sizeof path, "%s/%s", dir, nm), sizeof path))
         return 2;
-    struct stat st;
-    if (lstat(path, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return hpr_name_walk(path, w);
-    if (S_ISREG(st.st_mode) && strcmp(nm, w->base) == 0) {
+    if (kind == LINT_PATH_REGULAR && strcmp(nm, w->base) == 0) {
         w->any = 1;
         if (fprintf(w->hits, "%s\n", path) < 0)
             return die("z23-lint: write failed\n", "");

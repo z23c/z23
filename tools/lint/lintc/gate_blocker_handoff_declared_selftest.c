@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_blocker_handoff_declared_priv.h"
 
@@ -41,7 +42,7 @@ static const char k_bhx_src[] =
 
 static void bhx_env(const char *name, const char *val)
 {
-    setenv(name, val, 1);
+    lct_env_set(name, val, 1);
 }
 
 static int bhx_write_table(const char *root)
@@ -211,15 +212,15 @@ int check_blocker_handoff_declared_selftest(void)
     for (size_t i = 0; i < n; i++)
         bad |= bhx_run_case(root, (int)i) != 0;
     rap_rm_rf(root);
-    unsetenv("ZCL_BLOCKER_HANDOFF_SCAN_ROOTS");
-    unsetenv("ZCL_BLOCKER_HANDOFF_REMEDY_TABLE");
-    unsetenv("ZCL_BLOCKER_HANDOFF_DECISION_TABLE");
-    unsetenv("ZCL_BLOCKER_HANDOFF_BASELINE");
-    unsetenv("ZCL_BLOCKER_HANDOFF_FILE_FLOOR");
-    unsetenv("ZCL_BLOCKER_HANDOFF_SITE_FLOOR");
-    unsetenv("ZCL_BLOCKER_HANDOFF_REMEDY_FLOOR");
-    unsetenv("ZCL_BLOCKER_HANDOFF_DECISION_FLOOR");
-    unsetenv("ZCL_LINT_MODE");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_SCAN_ROOTS");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_REMEDY_TABLE");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_DECISION_TABLE");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_BASELINE");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_FILE_FLOOR");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_SITE_FLOOR");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_REMEDY_FLOOR");
+    lct_env_unset("ZCL_BLOCKER_HANDOFF_DECISION_FLOOR");
+    lct_env_unset("ZCL_LINT_MODE");
     if (bad)
         fputs("FAIL: check_blocker_handoff_declared selftest\n", stderr);
     return st_ok(bad, "check_blocker_handoff_declared selftest: OK\n");

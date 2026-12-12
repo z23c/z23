@@ -160,12 +160,17 @@ static int64_t fj_win_limit(int64_t now, uint32_t ms, int64_t ceiling)
 
 static short fj_win_wait(platform_socket_t socket, short events, int64_t deadline)
 {
-    int64_t now = clock_now_monotonic_ns();
-    if (now <= 0 || now >= deadline) return 0;
-    int remaining_ms = (int)((deadline - now + 999999) / 1000000);
-    platform_socket_pollfd fd = {.fd = socket, .events = events};
-    if (platform_socket_poll(&fd, 1, remaining_ms) <= 0) return 0;
-    return fd.revents & (events | POLLHUP | POLLERR);
+    /* An empty WSAPoll can precede the monotonic deadline. Wait again for
+     * the remaining budget, rounded up so a sub-millisecond tail blocks. */
+    for (;;) {
+        int64_t now = clock_now_monotonic_ns();
+        if (now <= 0 || now >= deadline) return 0;
+        int remaining_ms = (int)((deadline - now + 999999) / 1000000);
+        platform_socket_pollfd fd = {.fd = socket, .events = events};
+        int ready = platform_socket_poll(&fd, 1, remaining_ms);
+        if (ready < 0) return 0;
+        if (ready > 0) return fd.revents & (events | POLLHUP | POLLERR);
+    }
 }
 
 static bool fj_win_connected(platform_socket_t socket, const struct sockaddr_in *address)

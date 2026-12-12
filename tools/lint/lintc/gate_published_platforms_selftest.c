@@ -25,6 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_stream.h"
 
 #define ST_Z64 "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -164,16 +165,21 @@ static int st_mutate(const char *path, const char *prefix, const char *repl,
 static int st_probe(const struct st_paths *pp, int want_fail,
                     const char *what, char *errbuf, size_t cap)
 {
-    FILE *eo = fmemopen(errbuf, cap, "w");
+    FILE *eo = lintc_tmpfile();
     FILE *oo = lintc_tmpfile();
     if (!eo || !oo) {
         if (eo)
             fclose(eo);
-        return die("z23-lint: tmpfile or fmemopen failed\n", "");
+        if (oo)
+            fclose(oo);
+        return die("z23-lint: tmpfile failed\n", "");
     }
     int rc = ppp_check(pp->dsh, pp->dps1, pp->dfdc, pp->cutter, oo, eo);
-    fclose(oo);
-    fclose(eo);
+    int bad = ferror(oo);
+    if (fclose(oo) != 0)
+        bad = 1;
+    if (lintc_close_report(eo, errbuf, cap, NULL) || bad)
+        return 2;
     if (want_fail && rc == 0) {
         fprintf(stderr, "selftest FAIL: %s should have been refused\n", what);
         return 1;

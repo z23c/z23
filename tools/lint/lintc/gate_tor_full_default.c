@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 
 enum {
     TFD_CAP = 2 * 1024 * 1024,
@@ -376,22 +377,22 @@ static int tfd_walk_all(const char *dir, int (*fn)(const char *, void *),
                         void *ctx)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0) return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
     for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
         if (rc == 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[TFD_PATH];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0)
+            else if (lint_path_classify(path, &kind) != 0)
                 rc = errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", path);
-            else if (S_ISDIR(st.st_mode))
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = tfd_walk_all(path, fn, ctx);
-            else if (S_ISREG(st.st_mode))
+            else if (kind == LINT_PATH_REGULAR)
                 rc = fn(path, ctx);
         }
         free(names[i]);

@@ -51,7 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <unistd.h>
 #include "lintc.h"
 #include "gate_macos_acceptance_priv.h"
@@ -554,9 +554,9 @@ static int mac_check_root(void)
     printf("  %s: OK — capability matrix validates; %d evidence group(s), "
           "every one registered.\n", k_gate, union_count);
 
-    struct utsname uts;
+    lint_host_info uts;
     const char *host_os = "unknown", *host_arch = "unknown";
-    if (uname(&uts) == 0) { host_os = uts.sysname; host_arch = uts.machine; }
+    if (lint_host_read(&uts) == 0) { host_os = uts.sysname; host_arch = uts.machine; }
     printf("  %s: UNOBSERVED — the native leg (%d exact groups plus an\n",
           k_gate, union_count);
     printf("  audited/checksummed temporary runtime cut and packaged-node "

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_status_reason_single_priv.h"
 
 static const char k_st_gate[] = "check_status_reason_single";
@@ -168,11 +169,11 @@ static int srs_st_setup(struct srs_st *st)
         return 2;
     if (csr_mkdirs(st->src) || csr_write(st->base, ""))
         return 2;
-    if (setenv("ZCL_STATUS_REASON_GATE_SCAN_GLOB", st->glob, 1) != 0
-        || setenv("ZCL_STATUS_REASON_GATE_BASELINE", st->base, 1) != 0
-        || setenv("ZCL_STATUS_REASON_GATE_CEILING", "0", 1) != 0
-        || setenv("ZCL_STATUS_REASON_GATE_FILE_FLOOR", "1", 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0)
+    if (lct_env_set("ZCL_STATUS_REASON_GATE_SCAN_GLOB", st->glob, 1) != 0
+        || lct_env_set("ZCL_STATUS_REASON_GATE_BASELINE", st->base, 1) != 0
+        || lct_env_set("ZCL_STATUS_REASON_GATE_CEILING", "0", 1) != 0
+        || lct_env_set("ZCL_STATUS_REASON_GATE_FILE_FLOOR", "1", 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     return 0;
 }

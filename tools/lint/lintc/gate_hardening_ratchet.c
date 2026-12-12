@@ -38,6 +38,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_stream.h"
 
 enum { HR_MAX = 8192, HR_PATH = 512, HR_LINES = 6, HR_RULES = 3,
        HR_FILE_FLOOR = 400 };
@@ -641,6 +642,31 @@ int check_hardening_ratchet_run(int argc, char **argv)
 
 static int hr_st_fails;
 
+/* Keep the synthetic judgements in memory on POSIX. Only native Windows
+ * needs a temporary stream to capture the bounded report. */
+static FILE *hr_st_open(char *buf, size_t cap)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    (void)buf;
+    (void)cap;
+    return lintc_tmpfile();
+#else
+    return fmemopen(buf, cap - 1, "w");
+#endif
+}
+
+static int hr_st_close(FILE *out, char *buf, size_t cap)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return lintc_close_report(out, buf, cap, NULL);
+#else
+    (void)buf;
+    (void)cap;
+    int bad = ferror(out);
+    return fclose(out) != 0 || bad;
+#endif
+}
+
 /* Scan `text` as file `path`, judge against baseline rows `brows`
  * ("RULE PATH COUNT\n" text), expect `want_rc`, and (optionally) that the
  * judgement output contains `want_out`. */
@@ -656,7 +682,7 @@ static void hr_st_case(const char *tag, const char *path, const char *text,
          l = strtok(NULL, "\n"))
         rc = hr_base_line(&base, l);
     free(copy);
-    FILE *o = fmemopen(outbuf, sizeof outbuf - 1, "w");
+    FILE *o = hr_st_open(outbuf, sizeof outbuf);
     if (!o || rc) {
         printf("hardening-ratchet selftest FAIL: %s (setup rc=%d)\n", tag, rc);
         hr_st_fails++;
@@ -665,8 +691,8 @@ static void hr_st_case(const char *tag, const char *path, const char *text,
         return;
     }
     rc = hr_judge(&live, &base, o);
-    fclose(o);
-    int ok = rc == want_rc && (!want_out || strstr(outbuf, want_out));
+    int ok = !hr_st_close(o, outbuf, sizeof outbuf) &&
+             rc == want_rc && (!want_out || strstr(outbuf, want_out));
     printf("hardening-ratchet selftest %s: %s\n", ok ? "ok" : "FAIL", tag);
     hr_st_fails += !ok;
 }
@@ -807,7 +833,7 @@ static void hr_st_shrink_case(const char *tag, const char *cur_rows,
             rc = hr_base_line(pass ? &old : &cur, l);
         free(copy);
     }
-    FILE *o = fmemopen(outbuf, sizeof outbuf - 1, "w");
+    FILE *o = hr_st_open(outbuf, sizeof outbuf);
     if (!o || rc) {
         printf("hardening-ratchet selftest FAIL: %s (setup)\n", tag);
         hr_st_fails++;
@@ -816,8 +842,8 @@ static void hr_st_shrink_case(const char *tag, const char *cur_rows,
         return;
     }
     rc = hr_shrink_judge(&cur, &old, o);
-    fclose(o);
-    int ok = rc == want_rc && (!want_out || strstr(outbuf, want_out));
+    int ok = !hr_st_close(o, outbuf, sizeof outbuf) &&
+             rc == want_rc && (!want_out || strstr(outbuf, want_out));
     printf("hardening-ratchet selftest %s: %s\n", ok ? "ok" : "FAIL", tag);
     hr_st_fails += !ok;
 }

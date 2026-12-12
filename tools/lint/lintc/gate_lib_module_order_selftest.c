@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_lib_module_order_priv.h"
 
@@ -93,16 +94,16 @@ static int lmos_write_baseline(const char *root, const char *body)
 static int lmos_point_repo_shape(const char *root)
 {
     char path[LMOS_PATH];
-    if (setenv("ZCL_REPO_SHAPE_ROOT", root, 1) != 0)
+    if (lct_env_set("ZCL_REPO_SHAPE_ROOT", root, 1) != 0)
         return 2;
     if (ovf(snprintf(path, sizeof path, "%s/Makefile", root), sizeof path))
         return 2;
-    if (setenv("ZCL_REPO_SHAPE_MAKEFILE", path, 1) != 0)
+    if (lct_env_set("ZCL_REPO_SHAPE_MAKEFILE", path, 1) != 0)
         return 2;
     if (ovf(snprintf(path, sizeof path, "%s/engine/composition/"
                      "lib_module_order.def", root), sizeof path))
         return 2;
-    return setenv("ZCL_REPO_SHAPE_MODULE_DEF", path, 1) != 0 ? 2 : 0;
+    return lct_env_set("ZCL_REPO_SHAPE_MODULE_DEF", path, 1) != 0 ? 2 : 0;
 }
 
 static int lmos_fixture(const char *root)
@@ -148,7 +149,7 @@ static int lmos_arm(const char *root, const struct lmos_case *c)
         rc = lmos_write_graph(dir, c->edges);
     if (rc)
         return rc;
-    return setenv("ZCL_LINKGRAPH_OBJ_DIR", dir, 1) != 0 ? 2 : 0;
+    return lct_env_set("ZCL_LINKGRAPH_OBJ_DIR", dir, 1) != 0 ? 2 : 0;
 }
 
 static int lmos_run_case_in(const char *root, const struct lmos_case *c);
@@ -226,7 +227,7 @@ int check_lib_module_order_selftest(void)
             bad |= lmos_run_case(root, &k_lmos_cases[i]) != 0;
     else
         bad = 1;
-    (void)unsetenv("ZCL_LINKGRAPH_OBJ_DIR");
+    (void)lct_env_unset("ZCL_LINKGRAPH_OBJ_DIR");
     if (rc == 0) {
         char sub[LMOS_PATH];
         if (ovf(snprintf(sub, sizeof sub, "%s/graphfix", root), sizeof sub))

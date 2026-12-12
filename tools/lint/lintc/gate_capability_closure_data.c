@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include "gate_capability_closure_priv.h"
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -213,7 +214,10 @@ static int ccd_epoch_consider(const char *base, const char *name, char *best, si
         return 0;
     if (!best[0] || st.st_mtime > bst->st_mtime
         || (st.st_mtime == bst->st_mtime && strcmp(name, best) < 0)) {
-        snprintf(best, best_cap, "%s", name);
+        size_t len = strlen(name);
+        if (len >= best_cap)
+            return -1;
+        memcpy(best, name, len + 1);
         *bst = st;
     }
     return 0;
@@ -1046,10 +1050,10 @@ static int ccd_sidecar(struct ccd_mods *m, const char *root, const char *sc)
 {
     static const char k_suffix[] = ".capabilities.def";
     struct ccd_modctx one = { .m = m };
-    struct stat st;
+    enum lint_path_kind kind;
     size_t rl = strlen(root) + 1, el = strlen(sc) - rl - (sizeof k_suffix - 1);
     int rc;
-    if (lstat(sc, &st) != 0 || !S_ISREG(st.st_mode))
+    if (lint_path_classify(sc, &kind) != 0 || kind != LINT_PATH_REGULAR)
         return ccd_sidecar_fail(m, sc, "");
     rc = ccd_def_each(sc, 1, ccd_mod_row, NULL, &one);
     if (rc == 0) {
@@ -1128,17 +1132,17 @@ static int ccd_scan_stat(const char *path, struct stat *st)
     return stat(path, st);
 }
 
-static int ccd_scan_lstat(const char *path, struct stat *st)
+static int ccd_scan_lstat(const char *path, enum lint_path_kind *kind)
 {
     if (ccd_scan_fault(CCD_SCAN_LSTAT, path)) { errno = EIO; return -1; }
-    return lstat(path, st);
+    return lint_path_classify(path, kind);
 }
 #else
 #define ccd_scan_open opendir
 #define ccd_scan_read(d, path) readdir(d)
 #define ccd_scan_close(d, path) closedir(d)
 #define ccd_scan_stat stat
-#define ccd_scan_lstat lstat
+#define ccd_scan_lstat lint_path_classify
 #endif
 
 static int ccd_walk(const char *dir, struct ccd_list *l);
@@ -1148,11 +1152,11 @@ static int ccd_walk_entry(const char *dir, const char *name, struct ccd_list *l)
 {
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
     char path[CCD_PATH];
-    struct stat st;
+    enum lint_path_kind kind;
     int n = snprintf(path, sizeof path, "%s/%s", dir, name);
-    if (n < 0 || n >= (int)sizeof path || ccd_scan_lstat(path, &st) != 0) return 1;
+    if (n < 0 || n >= (int)sizeof path || ccd_scan_lstat(path, &kind) != 0) return 1;
     int rc = ccd_is_sidecar_name(name) ? ccd_list_add(l, path) : 0;
-    if (rc == 0 && S_ISDIR(st.st_mode)) rc = ccd_walk(path, l);
+    if (rc == 0 && kind == LINT_PATH_DIRECTORY) rc = ccd_walk(path, l);
     return rc;
 }
 

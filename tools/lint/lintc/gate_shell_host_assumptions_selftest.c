@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_shell_host_assumptions_priv.h"
 
 /* ── selftest ─────────────────────────────────────────────────────────── */
@@ -59,29 +60,29 @@ struct shl_selftest_env {
 
 static int shl_setenv_common(const struct shl_selftest_env *e)
 {
-    return setenv("ZCL_SHELL_HOST_SCAN_DIR", e->work, 1) != 0
-        || setenv("ZCL_SHELL_HOST_FILE_FLOOR", "1", 1) != 0
-        || setenv("ZCL_SHELL_HOST_BASELINE", e->baseline, 1) != 0
-        || setenv("ZCL_SHELL_HOST_SS_CEILING", "8", 1) != 0
-        || setenv("ZCL_SHELL_HOST_NPROC_CEILING", "8", 1) != 0
-        || setenv("ZCL_SHELL_HOST_STAT_CEILING", "8", 1) != 0
-        || setenv("ZCL_SHELL_HOST_SED_CEILING", "8", 1) != 0;
+    return lct_env_set("ZCL_SHELL_HOST_SCAN_DIR", e->work, 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_FILE_FLOOR", "1", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_BASELINE", e->baseline, 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_SS_CEILING", "8", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_NPROC_CEILING", "8", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_STAT_CEILING", "8", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_SED_CEILING", "8", 1) != 0;
 }
 
 static void shl_unsetenv_all(void)
 {
-    unsetenv("ZCL_SHELL_HOST_SCAN_DIR"); unsetenv("ZCL_SHELL_HOST_FILE_FLOOR");
-    unsetenv("ZCL_SHELL_HOST_BASELINE"); unsetenv("ZCL_SHELL_HOST_SS_CEILING");
-    unsetenv("ZCL_SHELL_HOST_NPROC_CEILING"); unsetenv("ZCL_SHELL_HOST_STAT_CEILING");
-    unsetenv("ZCL_SHELL_HOST_SED_CEILING"); unsetenv("ZCL_LINT_MODE");
-    unsetenv("ZCL_SHELL_HOST_BOOTSTRAP"); unsetenv("ZCL_SHELL_HOST_INJECT_SCAN_FAILURE");
-    unsetenv("ZCL_SHELL_HOST_INJECT_SCAN_PATH"); unsetenv("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE");
+    lct_env_unset("ZCL_SHELL_HOST_SCAN_DIR"); lct_env_unset("ZCL_SHELL_HOST_FILE_FLOOR");
+    lct_env_unset("ZCL_SHELL_HOST_BASELINE"); lct_env_unset("ZCL_SHELL_HOST_SS_CEILING");
+    lct_env_unset("ZCL_SHELL_HOST_NPROC_CEILING"); lct_env_unset("ZCL_SHELL_HOST_STAT_CEILING");
+    lct_env_unset("ZCL_SHELL_HOST_SED_CEILING"); lct_env_unset("ZCL_LINT_MODE");
+    lct_env_unset("ZCL_SHELL_HOST_BOOTSTRAP"); lct_env_unset("ZCL_SHELL_HOST_INJECT_SCAN_FAILURE");
+    lct_env_unset("ZCL_SHELL_HOST_INJECT_SCAN_PATH"); lct_env_unset("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE");
 }
 
 static int shl_bootstrap_baseline(const struct shl_selftest_env *e)
 {
-    if (shl_setenv_common(e) || setenv("ZCL_LINT_MODE", "UPDATE", 1) != 0
-        || setenv("ZCL_SHELL_HOST_BOOTSTRAP", "1", 1) != 0)
+    if (shl_setenv_common(e) || lct_env_set("ZCL_LINT_MODE", "UPDATE", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_BOOTSTRAP", "1", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     int rc = shl_hush_run();
     shl_unsetenv_all();
@@ -128,7 +129,7 @@ static int shl_expect_rc(const struct shl_selftest_env *e, const char *extra_nam
                          int *fails)
 {
     if (shl_setenv_common(e)) return die("z23-lint: setenv failed\n", "");
-    if (extra_name && setenv(extra_name, extra_val, 1) != 0)
+    if (extra_name && lct_env_set(extra_name, extra_val, 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     int rc = shl_hush_run();
     shl_unsetenv_all();
@@ -172,8 +173,8 @@ static int shl_copy_file(const char *from, const char *to)
 static int shl_expect_ceiling_refusal(const struct shl_selftest_env *e, int *fails)
 {
     if (shl_setenv_common(e)) return die("z23-lint: setenv failed\n", "");
-    if (setenv("ZCL_LINT_MODE", "UPDATE", 1) != 0
-        || setenv("ZCL_SHELL_HOST_NPROC_CEILING", "5", 1) != 0)
+    if (lct_env_set("ZCL_LINT_MODE", "UPDATE", 1) != 0
+        || lct_env_set("ZCL_SHELL_HOST_NPROC_CEILING", "5", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     int rc = shl_hush_run();
     shl_unsetenv_all();
@@ -231,11 +232,11 @@ static int shl_selftest_injection_phase(const struct shl_selftest_env *e, int *f
 static int shl_selftest_deleted_baseline_phase(const struct shl_selftest_env *e, int *fails)
 {
     if (unlink(e->baseline) != 0 && errno != ENOENT) return 1;
-    if (setenv("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE", "1", 1) != 0) return 1;
+    if (lct_env_set("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE", "1", 1) != 0) return 1;
     if (shl_expect_rc(e, "ZCL_SHELL_HOST_BOOTSTRAP", "1", 1,
                       "recreated a deleted tracked baseline", fails))
         return 1;
-    unsetenv("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE");
+    lct_env_unset("ZCL_SHELL_HOST_INJECT_TRACKED_BASELINE");
     struct stat st;
     if (stat(e->baseline, &st) == 0) {
         fprintf(stderr, "[%s] FATAL — selftest deleted-baseline refusal wrote a file\n",

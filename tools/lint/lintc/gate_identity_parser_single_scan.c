@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_identity_parser_single_priv.h"
 
 const char k_ips_gate[] = "check_identity_parser_single";
@@ -352,15 +353,15 @@ static int ips_walk(const char *dir, struct ips_scanres *r, int depth)
             rc = 2;
             break;
         }
-        struct stat st;
-        if (lstat(sub, &st) != 0) {
+        enum lint_path_kind kind;
+        if (lint_path_classify(sub, &kind) != 0) {
             fprintf(stderr, "%s: cannot stat %s\n", k_ips_gate, sub);
             rc = 2;
             break;
         }
-        if (S_ISDIR(st.st_mode))
+        if (kind == LINT_PATH_DIRECTORY)
             rc = ips_walk(sub, r, depth + 1);
-        else if (S_ISREG(st.st_mode))
+        else if (kind == LINT_PATH_REGULAR)
             rc = ips_walk_add(r, sub);
     }
     closedir(d);

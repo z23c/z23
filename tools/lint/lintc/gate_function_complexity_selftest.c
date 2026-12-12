@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lint_narrow_hook.h"
 #include "gate_function_complexity_priv.h"
 
@@ -760,7 +761,7 @@ static int cyc_st_scope_git_clean(const char *root)
     struct cyc_st_env env;
     if (cyc_st_env_save(&env)) return 1;
     int bad = 0;
-    for (int i = 0; k_cyc_saved_env[i]; i++) bad |= unsetenv(k_cyc_saved_env[i]) != 0;
+    for (int i = 0; k_cyc_saved_env[i]; i++) bad |= lct_env_unset(k_cyc_saved_env[i]) != 0;
     if (!getcwd(old, sizeof old) || chdir(root)) {
         (void)cyc_st_env_restore(&env);
         return 1;
@@ -779,7 +780,7 @@ static int cyc_st_scope_git(const char *root)
 {
     struct cyc_st_env env;
     if (cyc_st_env_save(&env)) return 1;
-    int bad = setenv("GIT_DIR", "conflicting-git-dir", 1) != 0;
+    int bad = lct_env_set("GIT_DIR", "conflicting-git-dir", 1) != 0;
     if (!bad) bad = cyc_st_scope_git_clean(root);
     const char *value = getenv("GIT_DIR");
     if (!value || strcmp(value, "conflicting-git-dir")) bad = 1;
@@ -993,7 +994,7 @@ static int cyc_st_baseline_guard(void)
         return 1;
     struct lint_changed empty = { NULL, 0, 1 };
     if (!cyc_narrow_ok(&empty, path) ||
-        setenv("ZCL_LINT_REPO_ROOT", "relative", 1) != 0)
+        lct_env_set("ZCL_LINT_REPO_ROOT", "relative", 1) != 0)
         return 1;
     return cyc_narrow_ok(&edit, "/repo/tools/lint/cyclomatic_complexity_baseline.txt") != 0;
 }
@@ -1007,9 +1008,9 @@ static int cyc_st_mutations(const char *root)
     int bad = ovf(snprintf(base, sizeof base, "%s/baseline.txt", root), sizeof base)
             || ovf(snprintf(list, sizeof list, "%s/changed.txt", root), sizeof list)
             || ovf(snprintf(flag, sizeof flag, "--changed-files=%s", list), sizeof flag)
-            || setenv("ZCL_CYCLOMATIC_ROOT", root, 1) != 0
-            || setenv("ZCL_CYCLOMATIC_BASELINE", base, 1) != 0
-            || setenv("ZCL_LINT_MODE", "RATCHET", 1) != 0
+            || lct_env_set("ZCL_CYCLOMATIC_ROOT", root, 1) != 0
+            || lct_env_set("ZCL_CYCLOMATIC_BASELINE", base, 1) != 0
+            || lct_env_set("ZCL_LINT_MODE", "RATCHET", 1) != 0
             || csr_write(base, "case.c:over_cap:16\n")
             || csr_write(list, "case.c\n");
     if (!bad) {

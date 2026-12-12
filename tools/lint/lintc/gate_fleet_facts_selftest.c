@@ -16,6 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 int check_fleet_facts_run(int argc, char **argv);
 
@@ -70,8 +71,8 @@ static int ffs_write_stub(const char *stub, const char *extra_rows)
 
 static int ffs_run_stub(const char *stub, const char *row)
 {
-    if (setenv("ZCL_FLEET_FACTS_ROOT", stub, 1)
-        || setenv("ZCL_FLEET_FACTS_FLOOR", "1", 1))
+    if (lct_env_set("ZCL_FLEET_FACTS_ROOT", stub, 1)
+        || lct_env_set("ZCL_FLEET_FACTS_FLOOR", "1", 1))
         return die("z23-lint: setenv failed\n", "");
     if (ffs_write_stub(stub, row)) return 2;
     /* Rewrite the doc block from whatever the table says first, so the case
@@ -133,13 +134,13 @@ static int ffs_row_checks(const char *stub, int *fails)
 
 static int ffs_missing_table(const char *stub, int *fails)
 {
-    if (setenv("ZCL_FLEET_FACTS_ROOT", stub, 1)
-        || setenv("ZCL_FLEET_FACTS_DEF", "missing.def", 1)
-        || setenv("ZCL_FLEET_FACTS_FLOOR", "1", 1))
+    if (lct_env_set("ZCL_FLEET_FACTS_ROOT", stub, 1)
+        || lct_env_set("ZCL_FLEET_FACTS_DEF", "missing.def", 1)
+        || lct_env_set("ZCL_FLEET_FACTS_FLOOR", "1", 1))
         return die("z23-lint: setenv failed\n", "");
     int rc = 0;
     if (ffs_hushed(0, NULL, &rc)) return 2;
-    unsetenv("ZCL_FLEET_FACTS_DEF");
+    lct_env_unset("ZCL_FLEET_FACTS_DEF");
     if (rc != 2) {
         fprintf(stderr,
                "check_fleet_facts: SELFTEST FAILED — a missing table did not "
@@ -163,8 +164,8 @@ int check_fleet_facts_selftest(void)
     int fails = 0, rc = 0;
     rc = ffs_row_checks(stub, &fails);
     if (rc == 0) rc = ffs_missing_table(stub, &fails);
-    unsetenv("ZCL_FLEET_FACTS_ROOT");
-    unsetenv("ZCL_FLEET_FACTS_FLOOR");
+    lct_env_unset("ZCL_FLEET_FACTS_ROOT");
+    lct_env_unset("ZCL_FLEET_FACTS_FLOOR");
     rap_rm_rf(stub);
     if (rc) return rc;
     if (fails) return 1;

@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 
 enum { ORT_MAX = 4096 };
 struct ort_set { char p[ORT_MAX][RS_PATH]; int n; };
@@ -74,7 +75,7 @@ static int ort_on_index(const char *path, int stage, void *ctx)
 static int ort_walk(const char *dir, struct ort_set *s)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
@@ -82,15 +83,15 @@ static int ort_walk(const char *dir, struct ort_set *s)
         const char *nm = names[i]->d_name;
         if (rc == 0 && strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0) {
             char path[4096];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, nm);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0)
+            else if (lint_path_classify(path, &kind) != 0)
                 rc = die("z23-lint: cannot stat %s\n", path);
-            else if (S_ISDIR(st.st_mode))
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = ort_walk(path, s);
-            else if (S_ISREG(st.st_mode) && ort_is_c(path)
+            else if (kind == LINT_PATH_REGULAR && ort_is_c(path)
                      && !lint_path_is_excluded(path))
                 rc = ort_add(s, path);
         }

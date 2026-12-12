@@ -66,13 +66,18 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 
 static const char k_sds_name[] = "check_supervisor_domain";
 
@@ -121,11 +126,26 @@ static int sd_excluded_dir(const char *base)
     return 0;
 }
 
+/* Only the three fixed basename patterns used by the scan. An explicit
+ * root can be longer than the platform matcher accepts. Refuse that scan. */
+static int sd_name_match(const char *pattern, const char *base)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (strlen(base) > PLATFORM_GLOB_INPUT_MAX) {
+        sd_scan_diag(base, ENAMETOOLONG);
+        return 0;
+    }
+    return platform_glob_match(pattern, base, false);
+#else
+    return fnmatch(pattern, base, 0) == 0;
+#endif
+}
+
 /* scan_exclusions.sh as grep's --exclude globs: basename fnmatch. */
 static int sd_excluded_file(const char *base)
 {
-    return fnmatch("_*fixture*.c", base, 0) == 0
-        || fnmatch("_*fixture*.h", base, 0) == 0;
+    return sd_name_match("_*fixture*.c", base)
+        || sd_name_match("_*fixture*.h", base);
 }
 
 /* One grep -n output row: "path:N:content\n", content bytes verbatim. */
@@ -217,17 +237,17 @@ static int sd_scan_child(const char *dir, const char *nm)
                      dl > 0 && dir[dl - 1] == '/' ? "" : "/", nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    struct stat st;
-    if (lstat(path, &st) != 0) {
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0) {
         sd_scan_diag(path, errno);
         return 0;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (kind == LINT_PATH_DIRECTORY) {
         if (g_sds_prod && sd_excluded_dir(nm))
             return 0;
         return sd_scan_dir(path);
     }
-    if (!S_ISREG(st.st_mode) || fnmatch("*.c", nm, 0) != 0)
+    if (kind != LINT_PATH_REGULAR || !sd_name_match("*.c", nm))
         return 0;
     if (g_sds_prod && sd_excluded_file(nm))
         return 0;
@@ -275,7 +295,7 @@ static int sd_scan_root(const char *root)
             return 0;
         return sd_scan_dir(root);
     }
-    if (!S_ISREG(st.st_mode) || fnmatch("*.c", base, 0) != 0)
+    if (!S_ISREG(st.st_mode) || !sd_name_match("*.c", base))
         return 0;
     if (g_sds_prod && sd_excluded_file(base))
         return 0;

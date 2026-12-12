@@ -41,7 +41,11 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <regex.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -382,9 +386,19 @@ static const char *const k_hsi_member_pats[] = {
 
 static int hsi_glob_any(const char *path, const char *const *pats, size_t np)
 {
-    for (size_t i = 0; i < np; i++)
+    /* Only the fixed owner/member tables above. Their stars cross slashes. */
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    static_assert(HSI_SRC - 1 <= PLATFORM_GLOB_INPUT_MAX &&
+                  HSI_BIG - 1 <= PLATFORM_GLOB_INPUT_MAX);
+#endif
+    for (size_t i = 0; i < np; i++) {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        if (platform_glob_match(pats[i], path, false))
+#else
         if (fnmatch(pats[i], path, 0) == 0)
+#endif
             return 1;
+    }
     return 0;
 }
 

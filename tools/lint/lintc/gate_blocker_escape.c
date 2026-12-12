@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 enum { BER_MAX = 8192, BER_NAME = 96, BER_LINE = 8192, BER_HIT = 256,
        BER_PATH = 4096 };
@@ -458,7 +459,7 @@ int check_blocker_escape_registered_selftest(void)
         rap_rm_rf(tmp);
         return 2;
     }
-    if (setenv("ZCL_BLOCKER_ESCAPE_SCAN_FILES", plant, 1)) {
+    if (lct_env_set("ZCL_BLOCKER_ESCAPE_SCAN_FILES", plant, 1)) {
         rap_rm_rf(tmp);
         return 2;
     }
@@ -473,7 +474,7 @@ int check_blocker_escape_registered_selftest(void)
                   "    snprintf(b.escape_action, 64, "
                   "\"re-run script_validate for selected block hash\");\n"
                   "}\n")) {
-        unsetenv("ZCL_BLOCKER_ESCAPE_SCAN_FILES");
+        lct_env_unset("ZCL_BLOCKER_ESCAPE_SCAN_FILES");
         rap_rm_rf(tmp);
         return 2;
     }
@@ -483,7 +484,7 @@ int check_blocker_escape_registered_selftest(void)
                         "whitespace remedy rc=%d want=0\n", rc);
         bad = 1;
     }
-    unsetenv("ZCL_BLOCKER_ESCAPE_SCAN_FILES");
+    lct_env_unset("ZCL_BLOCKER_ESCAPE_SCAN_FILES");
     rap_rm_rf(tmp);
     rc = ber_quiet();
     if (rc != 0) {

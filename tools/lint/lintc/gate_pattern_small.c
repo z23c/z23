@@ -285,7 +285,7 @@ static int scan_mal(const char *path, void *ctx)
     struct mal_acc *a = ctx;
     if (mal_is_exempt_seam(path))
         return 0;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f)
         return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
@@ -541,10 +541,11 @@ static int mal_seam_exempt_proof(void)
 static int mal_other_header_caught_proof(void)
 {
     const char *probe_path = "tools/lint/_malloc_seam_selftest_probe.h";
-    FILE *f = fopen(probe_path, "w");
+    FILE *f = fopen(probe_path, "wbx");
     if (!f)
         return 1;
-    int wok = fputs("void *p = malloc(1);\n", f) >= 0;
+    /* The raw pre-scan must see past a Windows text-mode EOF byte. */
+    int wok = fputs("/* \x1a */\nvoid *p = malloc(1);\n", f) >= 0;
     int cerr = fin(f, NULL, probe_path, 0);
     if (!wok || cerr) {
         unlink(probe_path);

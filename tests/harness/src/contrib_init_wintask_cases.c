@@ -96,6 +96,7 @@ static bool refused_at(const char *out, const char *more, const char *code)
     return refused;
 }
 
+#if !defined(_WIN32)
 static bool put_sentinel(const char *path, const char *text)
 {
     char resolved[4096];
@@ -104,7 +105,6 @@ static bool put_sentinel(const char *path, const char *text)
                                   resolved, sizeof resolved);
 }
 
-#if !defined(_WIN32)
 static int mode0600(const char *path)
 {
     struct stat st;
@@ -180,9 +180,8 @@ static int wintask_unsafe(void)
 {
     char dir[4096], cfg[4200], unit[4200], timer[4200], plist[4200];
     char badcfg[4200], task[4200], target[4200], link[4200], evil[4200];
-    char raw[8192], more[4600];
+    char more[4600];
     struct json_value answer = {0};
-    size_t n = 0;
     int failures = 0;
     if (!test_mkdtemp(dir, sizeof dir, "contrib_wintask_bad")) return 1;
     snprintf(cfg, sizeof cfg, "%s/worker.json", dir);
@@ -253,6 +252,8 @@ static int wintask_unsafe(void)
         ASSERT(platform_private_path_absent(plist));
         ASSERT(platform_private_path_absent(task));
 #if !defined(_WIN32)
+        char raw[8192];
+        size_t n = 0;
         ASSERT(put_sentinel(target, "sentinel\n"));
         ASSERT(symlink(target, link) == 0);
         snprintf(more, sizeof more, ",\"windows_task_xml_out\":\"%s\"", link);

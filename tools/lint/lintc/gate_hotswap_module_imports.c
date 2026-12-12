@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
@@ -667,8 +667,8 @@ static int hmi_list_sos(const char *dir, char out[][HMI_PATH], int *n, int max,
 
 static int hmi_host_darwin(void)
 {
-    struct utsname u;
-    return uname(&u) == 0 && strcmp(u.sysname, "Darwin") == 0;
+    lint_host_info u;
+    return lint_host_read(&u) == 0 && strcmp(u.sysname, "Darwin") == 0;
 }
 
 static void hmi_nm_fail(struct hmi_ctx *c, const char *mod, int code,

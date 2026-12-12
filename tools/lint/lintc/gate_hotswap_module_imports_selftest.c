@@ -20,7 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
+#include "lintc_env.h"
 #include <unistd.h>
 #include "lintc.h"
 #include "lintc_text.h"
@@ -53,11 +54,11 @@ static const char k_bad_src[] =
 
 static void hms_clear_env(void)
 {
-    unsetenv("ZCL_HOTSWAP_IMPORTS_SELFTEST");
-    unsetenv("ZCL_HOTSWAP_IMPORTS_SANDBOX_DIR");
-    unsetenv("ZCL_HOTSWAP_IMPORTS_DEF_OVERRIDE");
-    unsetenv("ZCL_HOTSWAP_IMPORTS_CAPFILE_OVERRIDE");
-    unsetenv("ZCL_HOTSWAP_IMPORTS_CLASSFILE_OVERRIDE");
+    lct_env_unset("ZCL_HOTSWAP_IMPORTS_SELFTEST");
+    lct_env_unset("ZCL_HOTSWAP_IMPORTS_SANDBOX_DIR");
+    lct_env_unset("ZCL_HOTSWAP_IMPORTS_DEF_OVERRIDE");
+    lct_env_unset("ZCL_HOTSWAP_IMPORTS_CAPFILE_OVERRIDE");
+    lct_env_unset("ZCL_HOTSWAP_IMPORTS_CLASSFILE_OVERRIDE");
 }
 
 /* Runs the gate core with the given overrides, capturing its combined
@@ -67,15 +68,15 @@ static int hms_run(const char *def, const char *capf, const char *cls,
 {
     hms_clear_env();
     if (def)
-        setenv("ZCL_HOTSWAP_IMPORTS_DEF_OVERRIDE", def, 1);
+        lct_env_set("ZCL_HOTSWAP_IMPORTS_DEF_OVERRIDE", def, 1);
     if (capf)
-        setenv("ZCL_HOTSWAP_IMPORTS_CAPFILE_OVERRIDE", capf, 1);
+        lct_env_set("ZCL_HOTSWAP_IMPORTS_CAPFILE_OVERRIDE", capf, 1);
     if (cls)
-        setenv("ZCL_HOTSWAP_IMPORTS_CLASSFILE_OVERRIDE", cls, 1);
+        lct_env_set("ZCL_HOTSWAP_IMPORTS_CLASSFILE_OVERRIDE", cls, 1);
     if (sodir)
-        setenv("ZCL_HOTSWAP_IMPORTS_SANDBOX_DIR", sodir, 1);
+        lct_env_set("ZCL_HOTSWAP_IMPORTS_SANDBOX_DIR", sodir, 1);
     if (marker)
-        setenv("ZCL_HOTSWAP_IMPORTS_SELFTEST", k_gate, 1);
+        lct_env_set("ZCL_HOTSWAP_IMPORTS_SELFTEST", k_gate, 1);
     FILE *tf = lintc_tmpfile();
     if (!tf) {
         hms_clear_env();
@@ -360,8 +361,8 @@ static int hms_setup(struct hms_st *s)
         return die("check_hotswap_module_imports: cannot create selftest sandbox\n", "");
     if (hms_find_cc(s->cc, sizeof s->cc))
         return die("check_hotswap_module_imports: no C compiler on PATH; cannot build the fixture modules\n", "");
-    struct utsname u;
-    s->darwin = uname(&u) == 0 && strcmp(u.sysname, "Darwin") == 0;
+    lint_host_info u;
+    s->darwin = lint_host_read(&u) == 0 && strcmp(u.sysname, "Darwin") == 0;
     int rc = hms_build_fixtures(s->sandbox, s->cc, s->darwin, s->clean_so,
                                 s->bad_so);
     if (rc)

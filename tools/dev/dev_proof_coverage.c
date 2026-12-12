@@ -12,14 +12,20 @@
 #include "platform/directory_compat.h"
 #include "sha3/sha3.h"
 
-#include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "platform/positioned_file.h"
+#include "platform/windows_path.h"
+#include <io.h>
+#else
+#include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 /* Envelope wire layout, little-endian integers (see header):
  *   0   magic[8] = "Z23COV1\0"
@@ -94,6 +100,69 @@ static bool cov_root_is_zero(const uint8_t root[ZCL_DEV_PROOF_ROOT_BYTES])
     return cov_ct_eq(root, zero, sizeof(zero));
 }
 
+#if defined(_WIN32)
+/* The platform's no-follow open is overlapped. Obtain a synchronous handle
+ * to that same file for stdio, without a second pathname lookup. Binary
+ * mode preserves every leaf byte and avoids interpreting Ctrl-Z as EOF. */
+static FILE *cov_open_regular(const char *path)
+{
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    if (!platform_positioned_file_open(&file, path)) return NULL;
+    HANDLE source = (HANDLE)platform_positioned_file_native_fd(&file);
+    HANDLE stream = GetFileType(source) == FILE_TYPE_DISK
+        ? ReOpenFile(source, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)
+        : INVALID_HANDLE_VALUE;
+    platform_positioned_file_close(&file);
+    if (stream == INVALID_HANDLE_VALUE) return NULL;
+    int fd = _open_osfhandle((intptr_t)stream, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(stream);
+        return NULL;
+    }
+    FILE *f = _fdopen(fd, "rb");
+    if (!f) (void)_close(fd);
+    return f;
+}
+
+/* The regular-file listing omits reparse points. Inspect every entry on
+ * the retained shard directory, refusing a partial or malformed walk. */
+static bool cov_shard_entries_plain(HANDLE dir)
+{
+    alignas(FILE_ID_BOTH_DIR_INFO) unsigned char block[16384];
+    while (GetFileInformationByHandleEx(dir, FileIdBothDirectoryInfo,
+                                         block, sizeof(block))) {
+        size_t offset = 0;
+        for (;;) {
+            const FILE_ID_BOTH_DIR_INFO *entry = (const void *)(block + offset);
+            if (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+            DWORD next = entry->NextEntryOffset;
+            if (!next) break;
+            if (next < sizeof(*entry) || next % alignof(FILE_ID_BOTH_DIR_INFO) ||
+                next > sizeof(block) - offset - sizeof(*entry))
+                return false;
+            offset += next;
+        }
+    }
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+static bool cov_shard_symlink(const char *shard_path)
+{
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(shard_path, wide)) return true;
+    HANDLE dir = CreateFileW(wide, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return true;
+    FILE_ATTRIBUTE_TAG_INFO info;
+    bool plain = GetFileInformationByHandleEx(dir, FileAttributeTagInfo, &info, sizeof(info)) &&
+                 (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                 !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                 cov_shard_entries_plain(dir);
+    return !CloseHandle(dir) || !plain;
+}
+#else
 /* Read-only open of one regular file. A final symlink is not followed
  * (O_NOFOLLOW). FIFOs are opened nonblocking and then refused, with
  * directories, by the S_ISREG check. The caller owns the FILE and fclose
@@ -149,6 +218,7 @@ static bool cov_shard_symlink(const char *shard_path)
     if (closedir(dir) != 0) return true;
     return bad;
 }
+#endif
 
 /* ── Runner-log parsing ────────────────────────────────────────────────
  * The runner prints one canonical line per executed group (see

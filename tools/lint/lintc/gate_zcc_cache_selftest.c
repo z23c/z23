@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <time.h>
 #include <unistd.h>
 #include "lintc_text.h"
@@ -267,8 +267,8 @@ static int zs_observation_symlink(const char *cc, const char *ledger)
 
 static int zs_observations(void)
 {
-    struct utsname un;
-    if (uname(&un) == 0 && strncmp(un.sysname, "MINGW", 5) == 0)
+    lint_host_info un;
+    if (lint_host_read(&un) == 0 && strncmp(un.sysname, "MINGW", 5) == 0)
         return 0;
     char cc[ZC_PATH];
     const char *configured = getenv("CC");

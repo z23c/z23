@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
@@ -551,6 +551,6 @@ void zc_append(char *dst, size_t cap, const char *sep, const char *s, size_t n)
 
 int zc_on(const char *sysname)
 {
-    struct utsname un;
-    return uname(&un) == 0 && strcmp(un.sysname, sysname) == 0;
+    lint_host_info un;
+    return lint_host_read(&un) == 0 && strcmp(un.sysname, sysname) == 0;
 }

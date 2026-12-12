@@ -20,8 +20,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "util/spawn.h"
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include "lintc.h"
 #include "gate_read_leaf_no_boot_ceremony_priv.h"
 
@@ -36,7 +40,16 @@ static const char *const k_corpus[] = {
 };
 enum { RLB_NCORPUS = 5, RLB_GITBUF = 2u * 1024u * 1024u };
 
+#if defined(_WIN32)
+/* Empty Git pathspec magic keeps MSYS from expanding a wildcard against
+ * the current directory before Git can match nested paths. */
+#define RLB_SPEC_PREFIX ":()"
+/* Evidence capture reserves one byte beyond the 2 MiB listing for NUL. */
+static char rlb_gitout[RLB_GITBUF + 1];
+#else
+#define RLB_SPEC_PREFIX ""
 static char rlb_gitout[RLB_GITBUF];
+#endif
 static char rlb_hp[RLB_READS][160];
 
 struct rlb_ent {
@@ -51,6 +64,34 @@ static struct rlb_readset rlb_rs;
 static struct rlb_fatalset rlb_fs;
 static int rlb_gn;
 
+#if defined(_WIN32)
+/* Git grep exits 1 for an empty match set. Accept that status only after
+ * observing the exit and both EOFs, never from a partial capture. */
+static int rlb_git(char *out, size_t cap, size_t *olen, char *const argv[])
+{
+    struct zcl_spawn_evidence e = {0};
+    *olen = 0;
+    int rc = zcl_spawn_capture_evidence((const char *const *)argv, out, cap,
+                                        60000, &e);
+    if (e.stderr_observed > e.stderr_len)
+        fprintf(stderr, "%s: git diagnostics truncated to final %zu bytes\n",
+                RLB_GATE, e.stderr_len);
+    if (e.stderr_len && fwrite(e.stderr_tail, 1, e.stderr_len, stderr) != e.stderr_len)
+        return -1;
+    if (rc < 0 || e.timed_out || !e.exit_observed || rc != e.exit_code ||
+        !e.stdout_complete || !e.stderr_complete) {
+        fprintf(stderr, "%s: git capture %s\n", RLB_GATE,
+                e.timed_out ? "timed out" : "incomplete");
+        return -1;
+    }
+    if (e.stdout_truncated || e.stdout_observed >= cap) {
+        fprintf(stderr, "%s: git output exceeds %zu bytes\n", RLB_GATE, cap - 1);
+        return 2;
+    }
+    *olen = (size_t)e.stdout_observed;
+    return rc;
+}
+#else
 /* Reads the child's stdout into out until EOF. Excess bytes are drained and
  * dropped. Returns -1 on a read error, 1 when the output overflowed, else 0. */
 static int rlb_drain(int fd, char *out, size_t cap, size_t *olen)
@@ -120,6 +161,7 @@ static int rlb_git(char *out, size_t cap, size_t *olen, char *const argv[])
     }
     return WIFEXITED(st) ? WEXITSTATUS(st) : 4;
 }
+#endif
 
 static int rlb_ent_add(const char *path)
 {
@@ -225,7 +267,7 @@ static int rlb_grep_handlers(const char *root, int nh)
         ga[a++] = rlb_hp[i];
     }
     ga[a++] = (char *)"--";
-    ga[a++] = (char *)"*.c";
+    ga[a++] = (char *)RLB_SPEC_PREFIX "*.c";
     ga[a] = NULL;
     int grc = rlb_git(rlb_gitout, sizeof rlb_gitout, &olen, ga);
     if (grc < 0 || grc >= 2) {
@@ -251,7 +293,7 @@ static int rlb_list_corpus(const char *root)
     la[b++] = (char *)"ls-files";
     la[b++] = (char *)"--";
     for (int k = 0; k < RLB_NCORPUS; k++) {
-        if (ovf(snprintf(spec[k], sizeof spec[k], "%s/*.c", k_corpus[k]),
+        if (ovf(snprintf(spec[k], sizeof spec[k], RLB_SPEC_PREFIX "%s/*.c", k_corpus[k]),
                 sizeof spec[k]))
             return 2;
         la[b++] = spec[k];

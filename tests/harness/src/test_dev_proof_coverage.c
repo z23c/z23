@@ -29,12 +29,82 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#include <winioctl.h>
+#endif
 
 /* 40 hex chars: a 20-byte commit digest. oid_decode accepts only 20 or 32. */
 #define DPC_LOCAL "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 #define DPC_BASE "cafecafecafecafecafecafecafecafecafecafe"
 #define DPC_GROUPS 3u
 
+#if defined(_WIN32)
+/* Windows proof identities resolve ZCL_STATE_ROOT via the wide environment.
+ * Never let an XDG-only fixture touch the operator's signer directory. */
+static wchar_t g_dpc_saved_state[32768], g_dpc_reparse[32768];
+static bool g_dpc_had_state;
+
+static void dpc_isolate(const char *tag)
+{
+    char base[4096];
+    wchar_t wide[32768];
+    test_fmt_tmpdir(base, sizeof(base), "dev_proof_coverage", tag);
+    g_dpc_saved_state[0] = 0;
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(L"ZCL_STATE_ROOT", g_dpc_saved_state, 32768);
+    DWORD error = GetLastError();
+    if (n >= 32768 || (!n && error != ERROR_ENVVAR_NOT_FOUND && error != ERROR_SUCCESS) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, base, -1, wide, 32768) ||
+        !SetEnvironmentVariableW(L"ZCL_STATE_ROOT", wide))
+        abort();
+    g_dpc_had_state = n || error == ERROR_SUCCESS;
+}
+
+static void dpc_restore(void)
+{
+    if (!SetEnvironmentVariableW(L"ZCL_STATE_ROOT",
+                                 g_dpc_had_state ? g_dpc_saved_state : NULL))
+        abort();
+    /* Windows test-tree cleanup deliberately refuses reparse points. */
+    if (g_dpc_reparse[0] && !DeleteFileW(g_dpc_reparse)) abort();
+    g_dpc_reparse[0] = 0;
+}
+
+static bool dpc_link(const char *target, const char *path)
+{
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(target, wide) ||
+        !platform_windows_wide_path(path, g_dpc_reparse)) {
+        g_dpc_reparse[0] = 0;
+        return false;
+    }
+    if (CreateSymbolicLinkW(g_dpc_reparse, wide, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return true;
+    if (GetLastError() != ERROR_PRIVILEGE_NOT_HELD) {
+        g_dpc_reparse[0] = 0;
+        return false;
+    }
+    /* A private file reparse tag exercises refusal on hosts without the
+     * symlink privilege, as in pair_state_epoch_windows_acceptance. */
+    HANDLE file = CreateFileW(g_dpc_reparse, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        g_dpc_reparse[0] = 0;
+        return false;
+    }
+    struct {
+        DWORD tag;
+        WORD length, reserved;
+        GUID id;
+        DWORD payload;
+    } data = {0x42, sizeof(DWORD), 0, {0x67a21c42, 0xb5fc, 0x4c92, {0x91}}, 0};
+    DWORD bytes;
+    bool ok = DeviceIoControl(file, FSCTL_SET_REPARSE_POINT, &data, sizeof(data),
+                              NULL, 0, &bytes, NULL) != 0;
+    return CloseHandle(file) && ok;
+}
+#else
 static char g_dpc_state[4096];
 static char g_dpc_saved_xdg[4096];
 static bool g_dpc_had_xdg;
@@ -61,6 +131,12 @@ static void dpc_restore(void)
     else
         unsetenv("XDG_STATE_HOME");
 }
+
+static bool dpc_link(const char *target, const char *path)
+{
+    return symlink(target, path) == 0;
+}
+#endif
 
 static bool dpc_binding(struct zcl_dev_coverage_binding *binding)
 {
@@ -594,6 +670,15 @@ static int test_dpc_nul_record(void)
         ASSERT(zcl_dev_coverage_log_rows(log_path, 1, rows, DPC_GROUPS,
                                          &count, why, sizeof(why)));
         ASSERT(count == 1 && rows[0].unqualified);
+        /* Text-mode CRT reads stop at Ctrl-Z and could hide a refusal. */
+        f = fopen(log_path, "ab");
+        ASSERT(f != NULL);
+        ASSERT(fputs("\n\x1a\nOBSERVATION REFUSE group=test_coverage_beta "
+                     "reason=bad\n", f) >= 0);
+        ASSERT(fclose(f) == 0);
+        ASSERT(!zcl_dev_coverage_log_rows(log_path, 1, rows, DPC_GROUPS,
+                                          &count, why, sizeof(why)));
+        ASSERT(strcmp(why, ZCL_DEV_COVERAGE_WHY_OBSERVATION_REFUSED) == 0);
     }
     TEST_END
     dpc_restore();
@@ -1037,7 +1122,7 @@ static bool dpc_plant_leaf_symlink(const char *store, const uint8_t root[32])
                      "0123456789abcdef0123456789abcd",
                      store, hex[0], hex[1]);
     if (n < 0 || (size_t)n >= sizeof(link_path)) return false;
-    return symlink("outside-the-store", link_path) == 0;
+    return dpc_link("outside-the-store", link_path);
 }
 
 static int test_dpc_symlink_log(void)
@@ -1054,7 +1139,7 @@ static int test_dpc_symlink_log(void)
     (void)dpc_binding(&binding); /* fixed valid fixture OIDs; cannot fail */
     TEST_CASE("dev_proof_coverage: a symlinked runner log is refused") {
         ASSERT(dpc_fixture(store, real_log, emitted));
-        ASSERT(symlink(real_log, link_log) == 0);
+        ASSERT(dpc_link(real_log, link_log));
         char why[160] = {0};
         uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES];
         uint8_t *blob = NULL;

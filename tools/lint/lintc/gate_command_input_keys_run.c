@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include "gate_command_input_keys_priv.h"
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -33,14 +34,14 @@ static bool cik_is_def(const char *path)
  * are not followed and unreadable directories are skipped. */
 static void cik_walk(const char *path, struct cik_list *out)
 {
-    struct stat st;
+    enum lint_path_kind kind;
     DIR *d;
     struct dirent *e;
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return;
-    if (S_ISREG(st.st_mode) && cik_is_def(path))
+    if (kind == LINT_PATH_REGULAR && cik_is_def(path))
         cik_list_add(out, path, strlen(path));
-    if (!S_ISDIR(st.st_mode) || !(d = opendir(path)))
+    if (kind != LINT_PATH_DIRECTORY || !(d = opendir(path)))
         return;
     while ((e = readdir(d))) {
         struct cik_buf child = { 0 };

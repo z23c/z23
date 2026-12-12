@@ -13,16 +13,16 @@
 #include "platform/windows_path.h"
 #include "services/device_host_psk.h"
 #include "services/device_identity.h"
-#include "util/thread_registry.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Public fixture bytes from the production profile, pairing and credential
  * encoders. Windows can reopen these stores; publication requires directory
  * durability that Windows has yet to qualify. Private scalars are repeated
  * 0x11 and 0x22, the PSK is repeated 0x44, and the grant is valid at wall
- * time 150. The test uses the live monotonic clock for all network deadlines. */
+ * time 150. Only the early-poll case scales the live monotonic clock. */
 static const char fixture_credential_id[] =
     "3333333333333333333333333333333333333333333333333333333333333333";
 static const char fixture_psk[] =
@@ -66,7 +66,8 @@ static const char fixture_server_grant[] =
     "7f74892cb0f73f1300000000000000000d015dba3bf0b243f4b115a2e44b56d7"
     "b6aac95d30bc72c497cb36c28e9f4676";
 
-enum { FIXTURE_PORT = 2222, SERVER_MS = 5000, SLICED_STALL_MS = 35000, PATH_CAP = 1024 };
+enum { FIXTURE_PORT = 2222, SERVER_MS = 5000, STALL_MS = 250, SLICED_STALL_MS = 35000,
+       PATH_CAP = 1024 };
 static const uint8_t job_key[FJ_SVC_KEY_BYTES] = {0x55};
 static const uint8_t wrong_key[FJ_SVC_KEY_BYTES] = {0x56};
 static const char happy[] = "{\"ok\":true,\"data\":{\"state\":\"exited\",\"exit_code\":0}}";
@@ -462,7 +463,7 @@ static const char *fixture_connection(platform_socket_t sock, struct fixture_pee
     return failed;
 }
 
-static void *fixture_serve(void *arg)
+static DWORD WINAPI fixture_serve(LPVOID arg)
 {
     struct fixture_server *server = arg;
     size_t sessions = server->test == SLICED ? 2u : 1u;
@@ -483,7 +484,7 @@ static void *fixture_serve(void *arg)
         platform_socket_close(sock);
         if (server->failed) break;
     }
-    return NULL;
+    return 0;
 }
 
 static bool fixture_make_junction(const char *root)
@@ -546,7 +547,7 @@ static int fixture_rpc(const struct fixture *fixture, enum fixture_case test,
     }
     const char *key = test == BAD_MAC ? fixture->wrong_key : fixture->key;
     return zcl_fj_svc_tunnel_rpc(NULL, fixture->route, key, json, response, 128,
-                                  test == STALL ? 250 : SERVER_MS, timeout);
+                                  test == STALL ? STALL_MS : SERVER_MS, timeout);
 }
 
 static bool fixture_expect_result(enum fixture_case test, int result, bool timeout,
@@ -556,25 +557,44 @@ static bool fixture_expect_result(enum fixture_case test, int result, bool timeo
         printf("stalled 1s slice elapsed = %lld ms\n", (long long)elapsed_ms);
         return result == -1 && timeout && !response[0] && elapsed_ms < SERVER_MS;
     }
-    if (test == BAD_MAC || test == BAD_ROOT || test == STALL)
-        return result == -1 && timeout == (test == STALL) && !response[0];
+    if (test == STALL) {
+        printf("response stall elapsed = %lld ms, timed out = %d\n", (long long)elapsed_ms, timeout);
+        return result == -1 && timeout && !response[0] && elapsed_ms >= STALL_MS;
+    }
+    if (test == BAD_MAC || test == BAD_ROOT)
+        return result == -1 && !timeout && !response[0];
     return result == (test == BUSY ? 1 : 0) && !timeout &&
            !strcmp(response, fixture_response(test, 1));
 }
 
 static bool fixture_round_trip(struct fixture *fixture, struct fixture_server *server)
 {
-    pthread_t tid;
-    // thread-supervision-ok:joined-test-fixture
-    if (thread_registry_spawn("fleet-job-rpc-fixture", fixture_serve, server, &tid) != 0)
+    /* Winpthreads can retain a process-wide event on first contention.
+     * Own this fixture thread directly so the handle check measures the RPC. */
+    HANDLE thread = CreateThread(NULL, 0, fixture_serve, server, 0, NULL);
+    if (!thread) {
+        fprintf(stderr, "server thread creation failed (win32=%lu)\n", GetLastError());
         return false;
+    }
     char response[128];
     bool timeout = true;
     enum fixture_case test = server->test;
     int64_t start = clock_now_monotonic_ns();
     int result = fixture_rpc(fixture, test, response, &timeout);
     int64_t elapsed_ms = (clock_now_monotonic_ns() - start) / 1000000;
-    if (pthread_join(tid, NULL) != 0) return false;
+    DWORD wait = WaitForSingleObject(thread, (DWORD)fixture_session_ms(test));
+    DWORD code = 1;
+    bool exited = wait == WAIT_OBJECT_0 && GetExitCodeThread(thread, &code);
+    bool closed = CloseHandle(thread) != 0;
+    if (wait != WAIT_OBJECT_0) {
+        /* The worker may still be using the caller's stack and listener. */
+        fprintf(stderr, "server thread wait failed (wait=%lu, closed=%d)\n", wait, closed);
+        exit(EXIT_FAILURE);
+    }
+    if (!exited || code || !closed) {
+        fprintf(stderr, "server thread failed (status=%lu, closed=%d)\n", code, closed);
+        return false;
+    }
     if (server->failed) {
         fprintf(stderr, "server failed at %s (client result %d, timeout %d)\n",
                 server->failed, result, timeout);
@@ -597,6 +617,27 @@ static bool fixture_case_run(struct fixture *fixture, enum fixture_case test)
     return fixture_unlink(fixture->route) && ok;
 }
 
+/* WSAPoll uses real milliseconds. With the client clock at half speed its
+ * first empty poll returns well before the absolute response deadline. */
+static int64_t fixture_half_speed(void *self)
+{
+    const clock_iface_t *clock = self;
+    return clock->now_monotonic_ns(clock->self) / 2;
+}
+
+static bool fixture_early_poll(struct fixture *fixture)
+{
+    const clock_iface_t *prior = clock_default();
+    clock_iface_t native = *prior;
+    clock_iface_t slow = {.now_monotonic_ns = fixture_half_speed,
+                          .now_wall_ms = native.now_wall_ms, .self = &native};
+    clock_set_default(&slow);
+    bool ok = fixture_case_run(fixture, STALL);
+    clock_set_default(prior);
+    printf("%s empty poll before response deadline\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool fixture_run(bool warmup)
 {
     static const char *const names[] = {"happy path and legacy record chunking", "application BUSY",
@@ -612,6 +653,7 @@ static bool fixture_run(bool warmup)
             ok = fixture_case_run(&fixture, (enum fixture_case)i);
             printf("%s %s\n", ok ? "PASS" : "FAIL", names[i]);
         }
+        if (ok) ok = fixture_early_poll(&fixture);
     }
     bool clean = fixture_remove(&fixture);
     if (!warmup || !clean) printf("temp leftovers = %d\n", clean ? 0 : 1);
@@ -630,7 +672,7 @@ int main(void)
     clock_iface_t fixture_clock = *native;
     fixture_clock.now_wall_ms = fixture_wall;
     clock_set_default(&fixture_clock);
-    /* Warm up WinSock, pthread and the first CreateProcessW before measuring. */
+    /* Warm up WinSock, the server thread and the first CreateProcessW before measuring. */
     bool warmed = fixture_run(true);
     if (!warmed) fputs("FAIL one-shot fixture warmup\n", stderr);
     DWORD before = 0, after = 0;

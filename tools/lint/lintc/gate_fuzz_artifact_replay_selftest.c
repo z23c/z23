@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_fuzz_artifact_replay_priv.h"
 
 static const char k_fars_fixture[] =
@@ -78,8 +79,8 @@ int check_fuzz_artifact_replay_selftest(void)
 {
     FILE *o, *e;
     int rc;
-    unsetenv("ZCL_FUZZ_REPLAY_SELFTEST");
-    unsetenv("ZCL_FUZZ_REPLAY_LEDGER_ONLY");
+    lct_env_unset("ZCL_FUZZ_REPLAY_SELFTEST");
+    lct_env_unset("ZCL_FUZZ_REPLAY_LEDGER_ONLY");
     unlink(k_fars_fixture);
     o = lintc_tmpfile();
     e = lintc_tmpfile();

@@ -59,6 +59,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 static const char k_mcdw_gate[] = "check-model-column-drift";
 static char g_mcdw_tmp[4096];
@@ -116,9 +117,9 @@ static void mcdw_dump(void)
 static int mcdw_expect(const char *label, int want_fail, const char *needle,
                        const char *root, const char *baseline)
 {
-    if (setenv("ZCL_LINT_MODE", "RATCHET", 1) != 0
-        || setenv("ZCL_MODEL_DRIFT_ROOT", root, 1) != 0
-        || setenv("ZCL_MODEL_DRIFT_BASELINE", baseline, 1) != 0)
+    if (lct_env_set("ZCL_LINT_MODE", "RATCHET", 1) != 0
+        || lct_env_set("ZCL_MODEL_DRIFT_ROOT", root, 1) != 0
+        || lct_env_set("ZCL_MODEL_DRIFT_BASELINE", baseline, 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     int code = 0;
     g_mcdw_sink[0] = '\0';

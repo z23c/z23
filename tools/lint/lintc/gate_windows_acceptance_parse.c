@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "gate_windows_acceptance_priv.h"
 
 static const char k_wa_gate[] = "check-windows-acceptance";
@@ -498,11 +499,11 @@ static int wa_scan_one(const char *root, const char *dir, const char *name,
                        struct wa_names *out)
 {
     char full[WA_PATH];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s/%s", root, dir, name),
             sizeof full))
         return 2;
-    if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
+    if (lint_path_classify(full, &kind) != 0 || kind != LINT_PATH_REGULAR)
         return 0;
     if (out->n >= WA_NAMES)
         return 2;

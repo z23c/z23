@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 
 enum { VCS_PATH = 4096, VCS_LINE = 8192, VCS_HEADER = 1024, VCS_MKBUF = 8192 };
 
@@ -114,7 +115,7 @@ static int vcs_walk(const char *dir, const char *top, const regex_t *re,
                     FILE *out, FILE *err, int *hits, int show)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : vcs_grep_fail(dir, errno, top, err);
     int rc = 0;
@@ -122,15 +123,15 @@ static int vcs_walk(const char *dir, const char *top, const regex_t *re,
         const char *name = names[i]->d_name;
         if (rc == 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[VCS_PATH];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = vcs_fatal_path("path too long: ", dir, err);
-            else if (lstat(path, &st) != 0)
+            else if (lint_path_classify(path, &kind) != 0)
                 rc = vcs_grep_fail(path, errno, top, err);
-            else if (S_ISDIR(st.st_mode))
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = vcs_walk(path, top, re, out, err, hits, show);
-            else if (S_ISREG(st.st_mode) && vcs_scannable(name))
+            else if (kind == LINT_PATH_REGULAR && vcs_scannable(name))
                 rc = vcs_grep_file(path, top, re, out, err, hits, show, 1);
         }
         free(names[i]);

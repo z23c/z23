@@ -20,7 +20,6 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <fnmatch.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lint_narrow_hook.h"
 #include "gate_byte_order_codec_single_priv.h"
 
@@ -371,18 +371,18 @@ int bo_collect_changed(const char roots[][RS_PATH], int nroots,
     for (int i = 0; i < ch->n; i++) {
         const char *path = bo_path_form(ch->path[i], repo);
         size_t n = strlen(path);
-        struct stat st;
+        enum lint_path_kind kind;
         if (n < 2 || (path[n - 2] != '.' ||
                       (path[n - 1] != 'c' && path[n - 1] != 'h')) ||
             bo_excluded(path) || !bo_under_roots(path, roots, nroots, repo))
             continue;
-        if (lstat(path, &st) != 0) {
+        if (lint_path_classify(path, &kind) != 0) {
             if (errno == ENOENT)
                 continue;
             fprintf(stderr, "z23-lint: cannot stat %s: %s\n", path, strerror(errno));
             return 2;
         }
-        if (S_ISREG(st.st_mode) && bo_pathset_add(set, path) != 0)
+        if (kind == LINT_PATH_REGULAR && bo_pathset_add(set, path) != 0)
             return 2;
     }
     return 0;

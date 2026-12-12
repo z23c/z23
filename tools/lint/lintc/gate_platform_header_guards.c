@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_platform_header_guards_priv.h"
 
 static const char k_phg_gate[] = "check-platform-header-guards";
@@ -461,16 +462,18 @@ static int phg_collect(const char *root, FILE *err)
 static int phg_is_cand(const char *path)
 {
     static char buf[1 << 20];
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f)
         return -1;
     size_t n = fread(buf, 1, sizeof buf, f);
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed)
+        return -1;
     if (n == sizeof buf)
         return 1;
     for (size_t i = 0; i < sizeof k_phg_table / sizeof k_phg_table[0]; i++)
-        if (memmem(buf, n, k_phg_table[i].pref,
-                   strlen(k_phg_table[i].pref)))
+        if (lct_bytes_contains(buf, n, k_phg_table[i].pref,
+                               strlen(k_phg_table[i].pref)))
             return 1;
     return 0;
 }

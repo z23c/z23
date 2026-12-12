@@ -23,7 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/utsname.h>
+#include "lintc_host.h"
 #include <unistd.h>
 #include "base/safe_alloc.h"
 #include "gate_capability_closure_priv.h"
@@ -1009,15 +1009,14 @@ int ccg_check_root(const struct ccg_cfg *cfg, const char *root)
 
 static enum ccd_os ccg_host_os(void)
 {
-    struct utsname u;
-    if (uname(&u) != 0)
+    lint_host_info u;
+    if (lint_host_read(&u) != 0)
         return CCD_OTHER;
     if (strcmp(u.sysname, "Linux") == 0)
         return CCD_LINUX;
     if (strcmp(u.sysname, "Darwin") == 0)
         return CCD_DARWIN;
-    if (strncmp(u.sysname, "MINGW", 5) == 0 || strncmp(u.sysname, "MSYS", 4) == 0
-        || strncmp(u.sysname, "CYGWIN", 6) == 0)
+    if (lint_host_windows(&u))
         return CCD_WINDOWS;
     return CCD_OTHER;
 }

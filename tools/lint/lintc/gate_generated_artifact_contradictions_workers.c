@@ -48,6 +48,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 static const char k_gacw_gate[] = "check-generated-artifact-contradictions";
 static char g_gacw_tmp[4096];
@@ -68,8 +69,8 @@ static int gacw_path(char *buf, size_t cap, const char *rel)
  * name a flag nothing reads. */
 static int gacw_run(const char *arm, const char *cap, int *code)
 {
-    if (setenv("ZCL_ARTIFACT_ARM_BASELINE", arm, 1) != 0
-        || setenv("ZCL_ARTIFACT_CAPABILITY_INVENTORY", cap, 1) != 0)
+    if (lct_env_set("ZCL_ARTIFACT_ARM_BASELINE", arm, 1) != 0
+        || lct_env_set("ZCL_ARTIFACT_CAPABILITY_INVENTORY", cap, 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     return cic_invoke(k_gacw_gate, 1, g_gacw_sink, sizeof g_gacw_sink, code);
 }

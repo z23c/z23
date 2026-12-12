@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_path.h"
 
 enum {
     HDL_LEAF = 128, HDL_REASON = 1024, HDL_PATH = 320, HDL_TOK = 200,
@@ -368,15 +369,15 @@ static int hdl_dir_has_leaf(const char *dir, const char *needle, int *found, FIL
             rc = 2;
             break;
         }
-        struct stat st;
-        if (lstat(path, &st) != 0) {
+        enum lint_path_kind kind;
+        if (lint_path_classify(path, &kind) != 0) {
             fprintf(err, "check_hotswap_denied_leaves: cannot open %s\n", path);
             rc = 2;
             break;
         }
-        if (S_ISDIR(st.st_mode))
+        if (kind == LINT_PATH_DIRECTORY)
             rc = hdl_dir_has_leaf(path, needle, found, err);
-        else if (S_ISREG(st.st_mode))
+        else if (kind == LINT_PATH_REGULAR)
             rc = hdl_file_has_leaf(path, needle, found, err);
     }
     closedir(d);

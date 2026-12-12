@@ -56,6 +56,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lintc_text.h"
 #include "gate_arm_symbol_single_priv.h"
 
@@ -145,8 +146,8 @@ static int asy_on_idx(const char *path, int stage, void *ctx)
 
 /* `find "$root" -name '*.c' -type f` fallback: a plain recursive readdir,
  * dotfiles included (find's -name has no FNM_PERIOD), regular files only
- * (a symlinked .c file resolves through stat and is included, same as
- * find's default non-`-P` behavior). */
+ * (POSIX resolves a symlinked .c file through stat as before. Windows
+ * excludes reparse points, including directory junctions). */
 static int asy_walk(const char *dir, struct asy_files *fs)
 {
     DIR *d = opendir(dir);
@@ -163,16 +164,21 @@ static int asy_walk(const char *dir, struct asy_files *fs)
             rc = 2;
             break;
         }
-        struct stat st;
-        if (lstat(path, &st) != 0)
+        enum lint_path_kind kind;
+        if (lint_path_classify(path, &kind) != 0)
             continue;
-        if (S_ISDIR(st.st_mode)) {
+        if (kind == LINT_PATH_DIRECTORY) {
             rc = asy_walk(path, fs);
             continue;
         }
+#if defined(_WIN32)
+        if (kind != LINT_PATH_REGULAR)
+            continue;
+#else
         struct stat rst;
         if (stat(path, &rst) != 0 || !S_ISREG(rst.st_mode))
             continue;
+#endif
         size_t n = strlen(e->d_name);
         if (n < 3 || strcmp(e->d_name + n - 2, ".c") != 0)
             continue;

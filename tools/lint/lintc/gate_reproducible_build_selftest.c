@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_reproducible_build_priv.h"
 
@@ -120,9 +121,9 @@ static void rps_slurp(FILE *f, char *buf, size_t cap)
 static int rps_run_case(const char *root, const char *cmd,
                         const struct rps_case *c)
 {
-    setenv("ZCL_REPRO_DIFFER", c->differ, 1);
-    setenv("ZCL_REPRO_FAIL", c->fail, 1);
-    setenv("ZCL_REPRO_NOOUT", c->noout, 1);
+    lct_env_set("ZCL_REPRO_DIFFER", c->differ, 1);
+    lct_env_set("ZCL_REPRO_FAIL", c->fail, 1);
+    lct_env_set("ZCL_REPRO_NOOUT", c->noout, 1);
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err) {
         if (out)
@@ -160,10 +161,10 @@ static int rps_unresolved_case(void)
     if (rps_fixture_write(root, k_rps_unresolved, cmd, sizeof cmd) ||
         ovf(snprintf(mark, sizeof mark, "%s/ran", root), sizeof mark))
         goto done;
-    setenv("ZCL_REPRO_MARK", mark, 1);
-    setenv("ZCL_REPRO_DIFFER", "0", 1);
-    setenv("ZCL_REPRO_FAIL", "0", 1);
-    setenv("ZCL_REPRO_NOOUT", "0", 1);
+    lct_env_set("ZCL_REPRO_MARK", mark, 1);
+    lct_env_set("ZCL_REPRO_DIFFER", "0", 1);
+    lct_env_set("ZCL_REPRO_FAIL", "0", 1);
+    lct_env_set("ZCL_REPRO_NOOUT", "0", 1);
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     if (!out || !err)
         goto done;
@@ -183,21 +184,21 @@ static int rps_unresolved_case(void)
         bad = 0;
     }
 done:
-    unsetenv("ZCL_REPRO_MARK");
-    unsetenv("ZCL_REPRO_DIFFER");
-    unsetenv("ZCL_REPRO_FAIL");
-    unsetenv("ZCL_REPRO_NOOUT");
+    lct_env_unset("ZCL_REPRO_MARK");
+    lct_env_unset("ZCL_REPRO_DIFFER");
+    lct_env_unset("ZCL_REPRO_FAIL");
+    lct_env_unset("ZCL_REPRO_NOOUT");
     rap_rm_rf(root);
     return bad;
 }
 
 static void rps_env_clear(void)
 {
-    unsetenv("ZCL_REPRO_DIFFER");
-    unsetenv("ZCL_REPRO_FAIL");
-    unsetenv("ZCL_REPRO_NOOUT");
-    unsetenv("BINARY");
-    unsetenv("KEEP");
+    lct_env_unset("ZCL_REPRO_DIFFER");
+    lct_env_unset("ZCL_REPRO_FAIL");
+    lct_env_unset("ZCL_REPRO_NOOUT");
+    lct_env_unset("BINARY");
+    lct_env_unset("KEEP");
 }
 
 /* The release profile the shell gate reported and refused. (a) The expanded
@@ -288,8 +289,8 @@ int check_reproducible_build_selftest(void)
         rap_rm_rf(root);
         return rc;
     }
-    setenv("BINARY", "zfixture", 1);
-    setenv("KEEP", "0", 1);
+    lct_env_set("BINARY", "zfixture", 1);
+    lct_env_set("KEEP", "0", 1);
     int bad = rps_env_case() | rps_profile_case() | rps_unresolved_case();
     for (size_t i = 0; i < sizeof k_rps_cases / sizeof k_rps_cases[0]; i++) {
         if (rps_run_case(root, cmd, &k_rps_cases[i]))
