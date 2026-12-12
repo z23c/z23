@@ -105,12 +105,21 @@ struct trc_sigmemo {
     size_t len;
 };
 
+/* One batch, one bound graph. Keep the ordered paths (including repeats),
+ * never pointers into the file memo, whose slots can move during a probe. */
+struct trc_harness_paths {
+    size_t len;
+    bool complete;
+    char bytes[32 * 1024];
+};
+
 struct testcache {
     struct codeindex *ci;
     char              root[4096];
     char              store_root[4096];
     struct trc_memo   memo;
     struct trc_sigmemo sigmemo;
+    struct trc_harness_paths *batch_harness; /* borrowed during probe_groups */
     struct testcache_stats stats;
     char            (*closure)[256];   /* TRC_MAX_CLOSURE scratch rows */
     /* Include-graph liveness, from the graph itself, measured once at open. */
@@ -1345,12 +1354,36 @@ static void trc_wrap_proof_key(
     sha3_256_finalize(&ctx, out_key);
 }
 
+/* Fold exactly one v6 path (with NUL) and its file hash. Replay still
+ * visits the file memo for every path, including its freshness and stats. */
+static size_t trc_fold_harness_path(struct testcache *tc, struct sha3_256_ctx *sha,
+                                    const char *path, bool *stale)
+{
+    uint8_t hash[32];
+    int64_t mtime = 0;
+    if (!trc_file_hash(tc, path, hash, &mtime)) return 0;
+    if (mtime > tc->dep_newest_ns) *stale = true;
+    size_t len = strlen(path) + 1;
+    sha3_256_write(sha, (const uint8_t *)path, len);
+    sha3_256_write(sha, hash, sizeof(hash));
+    struct trc_harness_paths *paths = tc->batch_harness;
+    if (paths && !paths->complete) {
+        if (len > sizeof(paths->bytes) - paths->len) {
+            tc->batch_harness = NULL; /* keep scanning normally for this batch */
+        } else {
+            memcpy(paths->bytes + paths->len, path, len);
+            paths->len += len;
+        }
+    }
+    return len;
+}
+
 /* The two common translation units can change every group's execution or
  * cache policy without appearing in a group's call graph. Hash their source
  * and compiler-reported transitive prerequisites. No depfile row for either
  * unit means the common harness closure is unknown, even when some other TU
  * supplied enough depfiles to make the graph look live. */
-static bool trc_hash_harness(struct testcache *tc, struct sha3_256_ctx *sha,
+static bool trc_scan_harness(struct testcache *tc, struct sha3_256_ctx *sha,
                              bool *stale, bool *graph_incomplete)
 {
     static const char *const units[] = {
@@ -1359,12 +1392,7 @@ static bool trc_hash_harness(struct testcache *tc, struct sha3_256_ctx *sha,
     };
     char deps[64][256];
     for (size_t u = 0; u < sizeof(units) / sizeof(units[0]); u++) {
-        uint8_t hash[32];
-        int64_t mtime = 0;
-        if (!trc_file_hash(tc, units[u], hash, &mtime)) return false;
-        if (mtime > tc->dep_newest_ns) *stale = true;
-        sha3_256_write(sha, (const uint8_t *)units[u], strlen(units[u]) + 1);
-        sha3_256_write(sha, hash, sizeof(hash));
+        if (!trc_fold_harness_path(tc, sha, units[u], stale)) return false;
         int offset = 0;
         for (;;) {
             int n = codeindex_includes_of_file_page(tc->ci, units[u], offset,
@@ -1375,16 +1403,31 @@ static bool trc_hash_harness(struct testcache *tc, struct sha3_256_ctx *sha,
                 return false;
             }
             if (n == 0) break;
-            for (int i = 0; i < n; i++) {
-                if (!trc_file_hash(tc, deps[i], hash, &mtime)) return false;
-                if (mtime > tc->dep_newest_ns) *stale = true;
-                sha3_256_write(sha, (const uint8_t *)deps[i],
-                               strlen(deps[i]) + 1);
-                sha3_256_write(sha, hash, sizeof(hash));
-            }
+            for (int i = 0; i < n; i++)
+                if (!trc_fold_harness_path(tc, sha, deps[i], stale)) return false;
             offset += n;
         }
     }
+    return true;
+}
+
+static bool trc_hash_harness(struct testcache *tc, struct sha3_256_ctx *sha,
+                             bool *stale, bool *graph_incomplete)
+{
+    struct trc_harness_paths *paths = tc->batch_harness;
+    if (paths && paths->complete) {
+        for (size_t off = 0; off < paths->len; ) {
+            size_t len = trc_fold_harness_path(tc, sha, paths->bytes + off, stale);
+            if (!len) return false;
+            off += len;
+        }
+        return true;
+    }
+    /* A failed scan may have left a prefix. Publish only after both units
+     * and every page have been read and the entire inventory fit. */
+    if (paths) paths->len = 0;
+    if (!trc_scan_harness(tc, sha, stale, graph_incomplete)) return false;
+    if (tc->batch_harness) tc->batch_harness->complete = true;
     return true;
 }
 
@@ -2890,6 +2933,11 @@ bool testcache_probe_groups(struct testcache *tc,
     if (n_groups >= 1024 && !tc->snapshot_mode)
         (void)codeindex_enable_bulk_reads(tc->ci);
 
+    /* Allocation failure and oversized inventories both use the solo scan.
+     * Keep ownership here even if a scan disables recording mid-batch. */
+    struct trc_harness_paths *paths = n_groups > 1
+        ? zcl_calloc(1, sizeof(*paths), "trc_batch_harness") : NULL;
+    tc->batch_harness = paths;
     /* Sequentially, on the shared scratch + memo: each slot runs the exact
      * same internal probe a solo call would, so keys are byte-identical by
      * construction and one slot's truncation/non-resolution never reaches
@@ -2900,6 +2948,8 @@ bool testcache_probe_groups(struct testcache *tc,
         if (contracts) contract = contracts[i];
         trc_probe_slot(tc, group_names[i], contract, &out[i]);
     }
+    tc->batch_harness = NULL;
+    free(paths);
     return true;
 }
 

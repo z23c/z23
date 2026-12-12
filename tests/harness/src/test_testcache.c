@@ -760,6 +760,75 @@ static int tc_batch_parity(void)
     return failures;
 }
 
+/* Count executions, including empty terminal pages, on the fixture's own
+ * index connection. Closure walks on unrelated units do not count. */
+static int tc_harness_trace(unsigned event, void *ctx, void *stmt, void *detail)
+{
+    if (event != SQLITE_TRACE_STMT || !detail || !strstr(detail, "dep_path"))
+        return 0;
+    char *sql = sqlite3_expanded_sql(stmt);
+    if (sql && (strstr(sql, "'tests/harness/src/test_parallel.c'") ||
+                strstr(sql, "'tests/harness/src/testcache.c'")))
+        (*(size_t *)ctx)++;
+    sqlite3_free(sql);
+    return 0;
+}
+
+static bool tc_harness_batch_equal(struct testcache *tc, const char *const *names,
+                                   const struct testcache_probe expected[8])
+{
+    struct testcache_probe out[8];
+    if (!testcache_probe_groups(tc, names, NULL, 8, out)) return false;
+    for (size_t i = 0; i < 8; i++)
+        if (!tc_probe_equal(&out[i], &expected[i])) return false;
+    return true;
+}
+
+static bool tc_harness_batch_queries(struct testcache *tc, const char *const *names,
+                                     const struct testcache_probe expected[8])
+{
+    struct codeindex *ci = testcache_test_codeindex(tc);
+    sqlite3 *db = ci && ci->store ? ci_store_db(ci->store) : NULL;
+    size_t queries = 0;
+    if (!db || sqlite3_trace_v2(db, SQLITE_TRACE_STMT, tc_harness_trace,
+                                &queries) != SQLITE_OK) return false;
+    size_t counts[3];
+    bool ok = true;
+    for (size_t run = 0; run < 3; run++) {
+        queries = 0;
+        if (run == 2) zcl_alloc_fault_fail_next("trc_batch_harness");
+        if (!tc_harness_batch_equal(tc, names, expected)) ok = false;
+        if (run == 2) {
+            if (zcl_alloc_fault_armed_label()) ok = false;
+            zcl_alloc_fault_clear();
+        }
+        counts[run] = queries;
+    }
+    (void)sqlite3_trace_v2(db, 0, NULL, NULL);
+    printf("  testcache: harness page queries for 8 groups: %zu, repeat %zu, "
+           "allocation fallback %zu\n", counts[0], counts[1], counts[2]);
+    return ok && counts[0] > 0 && counts[1] == counts[0] &&
+           counts[2] == 8 * counts[0];
+}
+
+/* The large snapshot pager fixture has only one eligible group. Exercise
+ * replay on the same unrelated edit with eight distinct seeded closures. */
+static bool tc_snapshot_harness_queries(const char *const *names)
+{
+    const char *changed[] = {"core/modules/net/src/tc_other.c"};
+    struct testcache *tc = testcache_open_snapshot(TC_FIX, changed, 1);
+    if (!tc) return false;
+    struct testcache_probe solo[8];
+    bool ok = true;
+    for (size_t i = 0; i < 8; i++) {
+        testcache_probe_group(tc, names[i], &solo[i]);
+        if (!solo[i].cacheable || !solo[i].hit) ok = false;
+    }
+    ok = ok && tc_harness_batch_queries(tc, names, solo);
+    testcache_close(tc);
+    return ok;
+}
+
 /* Acceptance 3: overlapping closures hash each unchanged file once per
  * batch — the existing path→SHA3 memo, now observable via stats. */
 static int tc_batch_stats(void)
@@ -815,8 +884,12 @@ static int tc_batch_stats(void)
         bool served3 = testcache_probe_groups(tc, ptrs, NULL, 8, out);
         TC_CHECK("observability reset changes no verdict",
                  served3 && out[0].hit && out[7].hit);
+        TC_CHECK("one harness scan per batch with exact allocation fallback",
+                 tc_harness_batch_queries(tc, ptrs, out));
         testcache_close(tc);
     }
+    TC_CHECK("snapshot replays one harness scan and matches eight solo hits",
+             tc_snapshot_harness_queries(ptrs));
     return failures;
 }
 
@@ -1207,12 +1280,63 @@ static bool tc_harness_graph_refuses(const char *name)
         testcache_probe_group(tc, name, &p);
         refused = !p.key_valid && !p.cacheable && !p.hit &&
                   p.code == TESTCACHE_R_HARNESS_GRAPH;
+        struct testcache_probe ordinary = p;
         testcache_probe_group_proof(tc, name, ZCL_TEST_PROOF_STRESS, &p);
         refused = refused && !p.key_valid && !p.cacheable && !p.hit &&
                   p.code == TESTCACHE_R_HARNESS_GRAPH;
+        const char *names[] = {name, name};
+        const enum zcl_test_proof_contract contracts[] = {
+            ZCL_TEST_PROOF_NONE, ZCL_TEST_PROOF_STRESS
+        };
+        struct testcache_probe out[2];
+        refused = refused && testcache_probe_groups(tc, names, contracts, 2, out) &&
+                  tc_probe_equal(&out[0], &ordinary) &&
+                  tc_probe_equal(&out[1], &p);
         testcache_close(tc);
     }
     return refused;
+}
+
+/* Two full pages per unit. Both name the same 128 headers, so preserving
+ * multiplicity pushes the ordered inventory past 32 KiB in the second unit. */
+static bool tc_wide_harness_depfile(const char *unit, bool make_headers)
+{
+    char body[20 * 1024], dep[128];
+    int n = snprintf(body, sizeof(body),
+                     "build/obj/%s.o: tests/harness/src/%s.c", unit, unit);
+    if (n < 0 || (size_t)n >= sizeof(body)) return false;
+    size_t used = (size_t)n;
+    for (unsigned i = 0; i < 128; i++) {
+        char path[160];
+        snprintf(path, sizeof(path), "tests/harness/include/test/wide_%0100u.h", i);
+        if (make_headers && !mk_write(TC_FIX2, path, "/* wide */\n")) return false;
+        n = snprintf(body + used, sizeof(body) - used, " %s", path);
+        if (n < 0 || (size_t)n >= sizeof(body) - used) return false;
+        used += (size_t)n;
+    }
+    if (used + 2 > sizeof(body)) return false;
+    memcpy(body + used, "\n", 2);
+    snprintf(dep, sizeof(dep), "build/obj/%s.d", unit);
+    return mk_write(TC_FIX2, dep, body);
+}
+
+static bool tc_wide_harness_parity(const char *name)
+{
+    if (!tc_wide_harness_depfile("test_parallel", true) ||
+        !tc_wide_harness_depfile("testcache", false)) return false;
+    struct testcache *tc = testcache_open(TC_FIX2);
+    if (!tc) return false;
+    struct testcache_probe solo, out[2];
+    const char *names[] = {name, name};
+    testcache_probe_group(tc, name, &solo);
+    testcache_stats_reset(tc);
+    bool ok = solo.cacheable && testcache_probe_groups(tc, names, NULL, 2, out) &&
+              tc_probe_equal(&solo, &out[0]) && tc_probe_equal(&solo, &out[1]);
+    struct testcache_stats stats;
+    testcache_stats(tc, &stats);
+    testcache_close(tc);
+    return ok && stats.file_hash_reads == 0 &&
+           stats.file_hash_memo_hits == 2u * (5u + 2u + 2u * 128u);
 }
 
 /* Acceptance 8: keys and stored PASSes survive a handle restart and a
@@ -1275,6 +1399,8 @@ static int tc_batch_restart_crosstree(void)
     TC_CHECK("missing runner depfile is a named refusal",
              tc_shell("rm -f %s/build/obj/test_parallel.d", TC_FIX2) &&
              tc_harness_graph_refuses(ptrs[0]));
+    TC_CHECK("oversized shared harness retains every page and repeated path",
+             tc_wide_harness_parity(ptrs[0]));
     TC_CHECK("second tree removed", tc_shell("rm -rf %s", TC_FIX2));
     tc_env_restore(&caller_store, "ZCL_TESTCACHE_STORE_ROOT");
     return failures;
