@@ -39,7 +39,7 @@
     },
     {
       "name": "zhkdf/zhkdf",
-      "root": "840693c0ad8b589db10a356e0596f8dce8a1f46eeb556325ae4bdbf8d88f542f",
+      "root": "638d11aad1d6c3502f55c6b6368b585ece4b3c21eceb829a11fb09aa63a3c5f2",
       "semver": "0.1.0"
     },
     {
@@ -74,12 +74,12 @@
     },
     {
       "name": "zscrypt/zscrypt",
-      "root": "b011f518c52850df475fc3edfd60a35b68881f9668faaf82f4e865308eecfe27",
+      "root": "6cfc48e8dfc004beae5668a7d3f5f6d7abc66803c02ca1851f283961daf9867c",
       "semver": "0.1.0"
     },
     {
       "name": "zsha256/zsha256",
-      "root": "83dfdf89a385cef5fbc2be3495f7b8d98ba1cc6323213b0e21cbaaa26ab4cd0b",
+      "root": "d94d1e51beddf9b58bc16b8541ccfbbcee337f09b31c80bea0da0b5b0e23e181",
       "semver": "0.1.0"
     },
     {

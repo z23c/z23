@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include "util/spawn.h"
+#include "zsha256/zsha256.h"
 
 #if defined(_WIN32)
 #define OR_WINDOWS_REFUSAL "no qualified Windows confinement for the ELF compiler and runner controls"
@@ -67,10 +68,7 @@ struct or_case {
 };
 
 struct or_sha {
-    uint32_t h[8];
-    uint8_t blk[64];
-    uint64_t total;
-    size_t fill;
+    zsha256_ctx ctx;
 };
 
 struct or_cmd {

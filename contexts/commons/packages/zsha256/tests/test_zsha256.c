@@ -103,6 +103,31 @@ static void test_sha_vectors(void)
     }
 }
 
+static void test_unaligned_multiblock(void)
+{
+    alignas(16) uint8_t buffer[1022];
+    uint8_t *msg = buffer + 1;
+    const size_t len = sizeof buffer - 1;
+    const char *want = "6dcabd8b8dacca265a6bf4a0e181057c86dac955e0aa7e3303c233befb8c6a48";
+    for (size_t i = 0; i < len; ++i)
+        msg[i] = (uint8_t)(i * 37 + i / 8);
+    expect_sha(msg, len, want);
+
+    /* Complete a buffered block, then hash a batch and leave a partial block. */
+    const size_t splits[] = {1, 63, 64, 65, 127, 128, 129, 959, 960, 961};
+    for (size_t i = 0; i < sizeof splits / sizeof splits[0]; ++i) {
+        zsha256_ctx ctx;
+        uint8_t digest[ZSHA256_DIGEST_LEN];
+        char got[ZSHA256_HEX_LEN];
+        zsha256_init(&ctx);
+        zsha256_update(&ctx, msg, splits[i]);
+        zsha256_update(&ctx, msg + splits[i], len - splits[i]);
+        zsha256_final(&ctx, digest);
+        hex_of(digest, sizeof digest, got);
+        CHECK(strcmp(got, want) == 0);
+    }
+}
+
 static void test_hmac_vectors(void)
 {
     /* RFC 4231 test cases 1, 2, 3. */
@@ -386,6 +411,7 @@ int main(void)
     test_cli_output();
     test_cli_files();
     test_sha_vectors();
+    test_unaligned_multiblock();
     test_hmac_vectors();
     test_incremental();
     test_empty_updates_and_failure_state();
