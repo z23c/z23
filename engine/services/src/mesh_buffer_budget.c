@@ -68,7 +68,8 @@ size_t mesh_buffer_budget_begin_drain(struct mesh_buffer_budget *budget)
 
 static bool lease_empty(const struct mesh_buffer_lease *lease)
 {
-    return !lease->active && !lease->reserved_bytes && !lease->self && !lease->owner;
+    return !lease->active && !lease->reserved_bytes && !lease->self && !lease->owner &&
+           !lease->stream && !lease->link && !lease->next;
 }
 
 static bool class_valid(enum mesh_buffer_class class_id)
@@ -96,17 +97,29 @@ static struct mesh_buffer_budget_peer *class_peers(struct mesh_buffer_budget *bu
     return class_id == MESH_BUFFER_CLASS_BULK ? budget->bulk_peers : budget->interactive_peers;
 }
 
+static bool lease_valid(struct mesh_buffer_budget *budget,
+                        const struct mesh_buffer_lease *lease)
+{
+    return lease->active && lease->self == lease && lease->owner == budget &&
+           lease->generation == budget->generation && class_valid(lease->class_id) &&
+           tier_valid(lease->class_id, lease->tier) &&
+           lease->peer_slot < MESH_BUFFER_BUDGET_PEERS_MAX &&
+           lease->reserved_bytes && lease->reserved_bytes <= stream_limit(lease->tier);
+}
+
 static bool lease_owned(struct mesh_buffer_budget *budget,
                         const struct mesh_buffer_lease *lease)
 {
-    if (!lease->active || lease->self != lease || lease->owner != budget ||
-        lease->generation != budget->generation || !class_valid(lease->class_id) ||
-        !tier_valid(lease->class_id, lease->tier) ||
-        lease->peer_slot >= MESH_BUFFER_BUDGET_PEERS_MAX ||
-        !lease->reserved_bytes || lease->reserved_bytes > stream_limit(lease->tier))
-        return false;
-
+    if (!lease_valid(budget, lease) || !budget->stats.active_leases)
+        return false; // raw-return-ok:ownership predicate, callers reject stale handles
+    const size_t total = lease->class_id == MESH_BUFFER_CLASS_BULK
+        ? budget->stats.bulk_reserved_bytes : budget->stats.interactive_reserved_bytes;
     const struct mesh_buffer_budget_peer *peer = &class_peers(budget, lease->class_id)[lease->peer_slot];
+    if (peer->reserved_bytes > total || peer->unpaired_bytes > peer->reserved_bytes)
+        return false;
+    if (lease->stream && (!lease->link || *lease->link != lease ||
+                          lease->stream->reserved_bytes < lease->reserved_bytes))
+        return false;
     return peer->id == lease->peer_id && peer->reserved_bytes >= lease->reserved_bytes &&
            (lease->tier == MESH_BUFFER_TIER_PAIRED ||
             peer->unpaired_bytes >= lease->reserved_bytes);
@@ -147,36 +160,45 @@ static void increment_counter(uint64_t *counter)
 }
 
 static bool growth_matches(struct mesh_buffer_budget *budget,
+                           const struct mesh_buffer_stream *stream,
                            const struct mesh_buffer_lease *lease, uint64_t peer_id,
                            enum mesh_buffer_class class_id, enum mesh_buffer_tier tier)
 {
-    return lease_owned(budget, lease) && lease->peer_id == peer_id &&
+    return lease->stream == stream && lease_owned(budget, lease) && lease->peer_id == peer_id &&
            lease->class_id == class_id &&
            (tier == lease->tier || (lease->tier == MESH_BUFFER_TIER_UNPAIRED &&
                                    tier == MESH_BUFFER_TIER_PAIRED));
 }
 
-static size_t available_grant(
+static size_t headroom(size_t limit, size_t used)
+{
+    return limit - smaller(limit, used);
+}
+
+static struct mesh_buffer_window available_grant(
     const struct mesh_buffer_budget_stats *stats, const struct mesh_buffer_budget_peer *peer,
-    const struct mesh_buffer_lease *lease, enum mesh_buffer_class class_id,
+    size_t stream_used, enum mesh_buffer_class class_id,
     enum mesh_buffer_tier tier, size_t desired_bytes)
 {
     const bool bulk = class_id == MESH_BUFFER_CLASS_BULK;
-    const size_t class_available = bulk ? stats->bulk_limit_bytes - stats->bulk_reserved_bytes
-        : stats->interactive_limit_bytes - stats->interactive_reserved_bytes;
+    const size_t class_available = bulk ? headroom(stats->bulk_limit_bytes, stats->bulk_reserved_bytes)
+        : headroom(stats->interactive_limit_bytes, stats->interactive_reserved_bytes);
     const size_t peer_limit = bulk ? MESH_BUFFER_BUDGET_PAIRED_PEER_MAX
                                    : MESH_BUFFER_BUDGET_PAIRED_INTERACTIVE_PEER_MAX;
     const size_t unpaired_limit = !bulk ? MESH_BUFFER_BUDGET_UNPAIRED_INTERACTIVE_PEER_MAX
         : tier == MESH_BUFFER_TIER_SWARM ? MESH_BUFFER_BUDGET_SWARM_PEER_MAX
                                         : MESH_BUFFER_BUDGET_UNPAIRED_PEER_MAX;
-    size_t grant = smaller(desired_bytes, class_available);
-    grant = smaller(grant, stream_limit(tier) - lease->reserved_bytes);
-    grant = smaller(grant, peer_limit - peer->reserved_bytes);
-    if (tier != MESH_BUFFER_TIER_PAIRED) {
-        const size_t unpaired_used = smaller(unpaired_limit, peer->unpaired_bytes);
-        grant = smaller(grant, unpaired_limit - unpaired_used);
-    }
-    return grant;
+    size_t peer_available = headroom(peer_limit, peer->reserved_bytes);
+    if (tier != MESH_BUFFER_TIER_PAIRED)
+        peer_available = smaller(peer_available, headroom(unpaired_limit, peer->unpaired_bytes));
+    const size_t stream_available = headroom(stream_limit(tier), stream_used);
+    return (struct mesh_buffer_window){
+        .bulk_available = headroom(stats->bulk_limit_bytes, stats->bulk_reserved_bytes),
+        .peer_available = peer_available,
+        .stream_available = stream_available,
+        .grant = smaller(smaller(desired_bytes, class_available),
+                         smaller(stream_available, peer_available)),
+    };
 }
 
 static void record_grant(
@@ -194,17 +216,15 @@ static void record_grant(
     peer->id = peer_id;
     peer->reserved_bytes += grant;
     stats->active_leases += !lease->active;
-    *lease = (struct mesh_buffer_lease){
-        .peer_id = peer_id,
-        .class_id = class_id,
-        .tier = tier,
-        .reserved_bytes = lease->reserved_bytes + grant,
-        .active = true,
-        .owner = budget,
-        .self = lease,
-        .generation = budget->generation,
-        .peer_slot = slot,
-    };
+    lease->peer_id = peer_id;
+    lease->class_id = class_id;
+    lease->tier = tier;
+    lease->reserved_bytes += grant;
+    lease->active = true;
+    lease->owner = budget;
+    lease->self = lease;
+    lease->generation = budget->generation;
+    lease->peer_slot = slot;
     size_t *reserved = class_reserved(stats, class_id);
     *reserved += grant;
     size_t *high_water = class_id == MESH_BUFFER_CLASS_BULK ? &stats->bulk_high_water_bytes
@@ -228,7 +248,7 @@ static struct zcl_result reserve_locked(
         return INVALID("invalid buffer reservation request");
 
     const bool new_lease = lease_empty(lease);
-    if (!new_lease && !growth_matches(budget, lease, peer_id, class_id, tier))
+    if (!new_lease && !growth_matches(budget, NULL, lease, peer_id, class_id, tier))
         return INVALID("buffer reservation does not match the active lease");
 
     struct mesh_buffer_budget_stats *stats = &budget->stats;
@@ -238,8 +258,8 @@ static struct zcl_result reserve_locked(
         (new_lease && stats->active_leases == SIZE_MAX))
         return CAPACITY("buffer reservation has no available accounting slot");
 
-    const size_t grant = available_grant(stats, &peers[slot], lease, class_id,
-                                         tier, desired_bytes);
+    const size_t grant = available_grant(stats, &peers[slot], lease->reserved_bytes,
+                                         class_id, tier, desired_bytes).grant;
     if (grant < min_bytes)
         return CAPACITY("buffer reservation headroom is below the requested minimum");
 
@@ -268,6 +288,95 @@ struct zcl_result mesh_buffer_budget_reserve(
     return result;
 }
 
+/* Pointer to the incoming link permits constant-time unlink on settlement
+ * and handoff. Only scoped bulk leases participate in the peer list. */
+static void link_window(struct mesh_buffer_budget *budget, struct mesh_buffer_lease *lease)
+{
+    lease->link = &budget->bulk_peers[lease->peer_slot].windows;
+    lease->next = *lease->link;
+    if (lease->next)
+        lease->next->link = &lease->next;
+    *lease->link = lease;
+}
+
+static void clear_lease(struct mesh_buffer_lease *lease)
+{
+    if (lease->stream) {
+        *lease->link = lease->next;
+        if (lease->next)
+            lease->next->link = lease->link;
+    }
+    *lease = (struct mesh_buffer_lease){0};
+}
+
+static bool stream_matches(const struct mesh_buffer_stream *stream,
+                           const struct mesh_buffer_budget *budget,
+                           uint64_t peer_id, uint64_t epoch)
+{
+    return stream->owner == budget && stream->generation == budget->generation &&
+           stream->peer_id == peer_id && stream->epoch == epoch;
+}
+
+static struct zcl_result window_locked(
+    struct mesh_buffer_budget *budget, struct mesh_buffer_stream *stream,
+    struct mesh_buffer_lease *lease, uint64_t peer_id, uint64_t epoch,
+    enum mesh_buffer_tier tier, size_t downstream, bool commit,
+    struct mesh_buffer_window *out)
+{
+    const bool fresh = lease_empty(lease);
+    if (stream->owner && !stream_matches(stream, budget, peer_id, epoch))
+        return INVALID("WINDOW stream belongs to another peer or epoch");
+    if (!fresh && !growth_matches(budget, stream, lease, peer_id, MESH_BUFFER_CLASS_BULK, tier))
+        return INVALID("WINDOW lease does not match stream");
+
+    const size_t slot = fresh ? find_peer(budget->bulk_peers, peer_id) : lease->peer_slot;
+    const struct mesh_buffer_budget_stats *stats = &budget->stats;
+    if (slot == MESH_BUFFER_BUDGET_PEERS_MAX) {
+        out->bulk_available = headroom(stats->bulk_limit_bytes, stats->bulk_reserved_bytes);
+        out->stream_available = headroom(stream_limit(tier), stream->reserved_bytes);
+        return ZCL_OK;
+    }
+    *out = available_grant(stats, &budget->bulk_peers[slot], stream->reserved_bytes,
+                           MESH_BUFFER_CLASS_BULK, tier, downstream);
+    if (budget->draining || (fresh && stats->active_leases == SIZE_MAX))
+        out->grant = 0;
+    if (!commit || !out->grant)
+        return ZCL_OK;
+
+    record_grant(budget, lease, slot, peer_id, MESH_BUFFER_CLASS_BULK, tier,
+                 out->grant, downstream);
+    if (fresh) {
+        lease->stream = stream;
+        link_window(budget, lease);
+    }
+    stream->owner = budget;
+    stream->generation = budget->generation;
+    stream->peer_id = peer_id;
+    stream->epoch = epoch;
+    stream->reserved_bytes += out->grant;
+    return ZCL_OK;
+}
+
+struct zcl_result mesh_buffer_budget_window(
+    struct mesh_buffer_budget *budget, struct mesh_buffer_stream *stream,
+    struct mesh_buffer_lease *lease, uint64_t peer_id, uint64_t epoch,
+    enum mesh_buffer_tier tier, size_t downstream, bool commit,
+    struct mesh_buffer_window *out)
+{
+    if (out)
+        *out = (struct mesh_buffer_window){0};
+    if (!budget_ready(budget) || !stream || !lease || !epoch || !out ||
+        !tier_valid(MESH_BUFFER_CLASS_BULK, tier))
+        return INVALID("invalid WINDOW request");
+    zcl_mutex_lock(&budget->lock);
+    struct zcl_result result = window_locked(budget, stream, lease, peer_id, epoch,
+                                             tier, downstream, commit, out);
+    if (commit && downstream && !out->grant)
+        increment_counter(&budget->stats.refusals);
+    zcl_mutex_unlock(&budget->lock);
+    return result;
+}
+
 static void settle_release(struct mesh_buffer_budget *budget,
                            struct mesh_buffer_lease *lease, size_t bytes)
 {
@@ -275,15 +384,44 @@ static void settle_release(struct mesh_buffer_budget *budget,
     peer->reserved_bytes -= bytes;
     if (lease->tier != MESH_BUFFER_TIER_PAIRED)
         peer->unpaired_bytes -= bytes;
-    if (!peer->reserved_bytes)
-        *peer = (struct mesh_buffer_budget_peer){0};
+    if (lease->stream) {
+        lease->stream->reserved_bytes -= bytes;
+        if (!lease->stream->reserved_bytes)
+            *lease->stream = (struct mesh_buffer_stream){0};
+    }
 
     *class_reserved(&budget->stats, lease->class_id) -= bytes;
     lease->reserved_bytes -= bytes;
     if (!lease->reserved_bytes) {
-        *lease = (struct mesh_buffer_lease){0};
+        clear_lease(lease);
         budget->stats.active_leases--;
     }
+    if (!peer->reserved_bytes)
+        *peer = (struct mesh_buffer_budget_peer){0};
+}
+
+size_t mesh_buffer_budget_reclaim(
+    struct mesh_buffer_budget *budget, uint64_t peer_id, uint64_t epoch,
+    struct mesh_buffer_stream *stream)
+{
+    if (!budget_ready(budget) || !epoch)
+        return 0;
+    zcl_mutex_lock(&budget->lock);
+    const size_t slot = find_peer(budget->bulk_peers, peer_id);
+    struct mesh_buffer_lease *lease = slot == MESH_BUFFER_BUDGET_PEERS_MAX
+        ? NULL : budget->bulk_peers[slot].windows;
+    size_t reclaimed = 0;
+    while (lease) {
+        struct mesh_buffer_lease *next = lease->next;
+        if ((!stream || lease->stream == stream) && lease_owned(budget, lease) &&
+            stream_matches(lease->stream, budget, peer_id, epoch)) {
+            reclaimed += lease->reserved_bytes;
+            settle_release(budget, lease, lease->reserved_bytes);
+        }
+        lease = next;
+    }
+    zcl_mutex_unlock(&budget->lock);
+    return reclaimed;
 }
 
 static struct zcl_result release(struct mesh_buffer_budget *budget,
@@ -323,11 +461,13 @@ static void move_reservation(
         *to = *from;
         to->self = to;
         to->reserved_bytes = 0;
+        if (to->stream)
+            link_window(budget, to);
     }
     to->reserved_bytes += bytes;
     from->reserved_bytes -= bytes;
     if (source_drained)
-        *from = (struct mesh_buffer_lease){0};
+        clear_lease(from);
     if (new_lease && !source_drained)
         budget->stats.active_leases++;
     else if (!new_lease && source_drained)
@@ -344,7 +484,8 @@ static struct zcl_result transfer_locked(
     const bool new_lease = lease_empty(to);
     if (!new_lease &&
         (!lease_owned(budget, to) || from->peer_slot != to->peer_slot ||
-         from->class_id != to->class_id || from->tier != to->tier))
+         from->class_id != to->class_id || from->tier != to->tier ||
+         from->stream != to->stream))
         return INVALID("buffer transfer requires matching peer, class and tier");
 
     const bool source_drained = bytes == from->reserved_bytes;

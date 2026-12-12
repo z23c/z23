@@ -41,6 +41,16 @@ enum mesh_buffer_budget_error {
 
 struct mesh_buffer_budget;
 
+/* One stable, zero-initialized object per receiver stream. Internal fields
+ * cover all stages, including bytes transferred out of the WINDOW lease. */
+struct mesh_buffer_stream {
+    const struct mesh_buffer_budget *owner;
+    uint64_t generation;
+    uint64_t peer_id;
+    uint64_t epoch;
+    size_t reserved_bytes;
+};
+
 struct mesh_buffer_lease {
     uint64_t peer_id;
     enum mesh_buffer_class class_id;
@@ -53,6 +63,9 @@ struct mesh_buffer_lease {
     const struct mesh_buffer_budget *owner;
     uint64_t generation;
     size_t peer_slot;
+    struct mesh_buffer_stream *stream;
+    struct mesh_buffer_lease *next;
+    struct mesh_buffer_lease **link;
 };
 
 struct mesh_buffer_budget_config {
@@ -77,6 +90,7 @@ struct mesh_buffer_budget_peer {
     uint64_t id;
     size_t reserved_bytes;
     size_t unpaired_bytes;
+    struct mesh_buffer_lease *windows;
 };
 
 struct mesh_buffer_budget {
@@ -98,7 +112,8 @@ struct mesh_buffer_budget {
  *
  * NULL config selects defaults. An explicit zero limit disables that class.
  * Destroy accepts zero or already-destroyed storage. It logs outstanding
- * reservations and invalidates their leases. Clear those leases before reuse.
+ * reservations and invalidates their leases. Clear those leases and their
+ * stream objects before reuse.
  */
 struct zcl_result mesh_buffer_budget_init(
     struct mesh_buffer_budget *budget,
@@ -124,6 +139,36 @@ struct zcl_result mesh_buffer_budget_reserve(
     enum mesh_buffer_tier tier, size_t min_bytes, size_t desired_bytes,
     size_t *granted_out);
 
+struct mesh_buffer_window {
+    size_t bulk_available;
+    size_t peer_available;
+    size_t stream_available;
+    size_t grant;
+};
+
+/* Bulk receiver WINDOW increments. Supply a nonzero connection epoch unique
+ * for this peer and the downstream free bytes after outstanding credit.
+ * With commit=false this is a snapshot only. With commit=true the returned
+ * grant is already charged under the same lock. Advertise only committed
+ * bytes. Zero grant is successful backpressure, including during drain.
+ * Keep stream and lease storage stable until settled. Serialize reuse across
+ * budgets and retire stale callbacks before reusing a stream address within
+ * an epoch. Use this entry point
+ * for all growth of a scoped lease. Output storage must be separate. */
+struct zcl_result mesh_buffer_budget_window(
+    struct mesh_buffer_budget *budget, struct mesh_buffer_stream *stream,
+    struct mesh_buffer_lease *lease, uint64_t peer_id, uint64_t epoch,
+    enum mesh_buffer_tier tier, size_t downstream, bool commit,
+    struct mesh_buffer_window *out);
+
+/* After quiescing the affected producers and discarding outstanding data,
+ * abort one stream or pass NULL for every WINDOW stream of this peer epoch.
+ * Returns bytes reclaimed, zero on stale scope or repeated cleanup. Never
+ * touches ordinary reservations or the interactive reserve. */
+size_t mesh_buffer_budget_reclaim(
+    struct mesh_buffer_budget *budget, uint64_t peer_id, uint64_t epoch,
+    struct mesh_buffer_stream *stream);
+
 /* A full release clears the lease. release_all also accepts a cleared lease. */
 struct zcl_result mesh_buffer_budget_release(
     struct mesh_buffer_budget *budget, struct mesh_buffer_lease *lease,
@@ -132,7 +177,8 @@ struct zcl_result mesh_buffer_budget_release_all(
     struct mesh_buffer_budget *budget, struct mesh_buffer_lease *lease);
 
 /* Move a positive increment. A cleared destination inherits peer, class and
- * tier. An active destination must match all three. Full moves clear from. */
+ * tier and WINDOW scope. An active destination must match all four.
+ * Full moves clear from. */
 struct zcl_result mesh_buffer_budget_transfer(
     struct mesh_buffer_budget *budget, struct mesh_buffer_lease *from,
     struct mesh_buffer_lease *to, size_t bytes);

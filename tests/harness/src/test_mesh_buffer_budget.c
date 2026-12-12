@@ -491,10 +491,131 @@ static int test_drain(void)
     return failures;
 }
 
+static int test_window_pressure(void)
+{
+    int failures = 0;
+    struct mesh_buffer_budget budget = {0};
+    struct mesh_buffer_stream streams[17] = {0};
+    struct mesh_buffer_lease leases[17] = {0}, interactive[4] = {0};
+    struct mesh_buffer_window window;
+    struct mesh_buffer_budget_stats stats;
+    size_t granted;
+
+    TEST("WINDOW tracks peer and global pressure without spending interactive bytes") {
+        ASSERT(mesh_buffer_budget_init(&budget, NULL).ok);
+        for (size_t i = 0; i < 16; i++) {
+            ASSERT(mesh_buffer_budget_window(&budget, &streams[i], &leases[i], i / 4, 1,
+                MESH_BUFFER_TIER_PAIRED, SIZE_MAX, true, &window).ok);
+            ASSERT_EQ(window.peer_available, (4 - i % 4) * 4u * MIB);
+            ASSERT_EQ(window.bulk_available, (16 - i) * 4u * MIB);
+            ASSERT_EQ(window.grant, 4u * MIB);
+            if (i == 3) {
+                ASSERT(mesh_buffer_budget_window(&budget, &streams[16], &leases[16], 0, 1,
+                    MESH_BUFFER_TIER_PAIRED, SIZE_MAX, false, &window).ok);
+                ASSERT_EQ(window.peer_available, 0u);
+                ASSERT_EQ(window.bulk_available, 48u * MIB);
+                ASSERT_EQ(window.grant, 0u);
+            }
+        }
+        for (size_t i = 0; i < 4; i++) {
+            ASSERT(mesh_buffer_budget_reserve(&budget, &interactive[i], i,
+                MESH_BUFFER_CLASS_INTERACTIVE, MESH_BUFFER_TIER_PAIRED, MIB, MIB, &granted).ok);
+            ASSERT_EQ(granted, MIB);
+        }
+        ASSERT(mesh_buffer_budget_release_all(&budget, &leases[15]).ok);
+        for (size_t i = 0; i <= 16; i++) {
+            ASSERT(mesh_buffer_budget_window(&budget, &streams[16], &leases[16], 4, 1,
+                MESH_BUFFER_TIER_PAIRED, SIZE_MAX, false, &window).ok);
+            ASSERT_EQ(window.grant, (16 - i) * 256u * KIB);
+            ASSERT_EQ(window.bulk_available, window.grant);
+            if (i == 16)
+                break;
+            ASSERT(mesh_buffer_budget_window(&budget, &streams[15], &leases[15], 3, 1,
+                MESH_BUFFER_TIER_PAIRED, 256u * KIB, true, &window).ok);
+            ASSERT_EQ(window.grant, 256u * KIB);
+        }
+        ASSERT(mesh_buffer_budget_window(&budget, &streams[16], &leases[16], 4, 1,
+            MESH_BUFFER_TIER_PAIRED, SIZE_MAX, true, &window).ok);
+        ASSERT_EQ(window.grant, 0u);
+        ASSERT(!leases[16].active);
+        ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+        ASSERT_EQ(stats.refusals, 1u);
+        ASSERT_EQ(stats.grants_full, 20u);
+        ASSERT_EQ(stats.grants_partial, 16u);
+        ASSERT_EQ(stats.bulk_reserved_bytes, 64u * MIB);
+        ASSERT_EQ(stats.interactive_reserved_bytes, 4u * MIB);
+        for (size_t i = 0; i < 4; i++) {
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, i, 1, NULL), 16u * MIB);
+            ASSERT(mesh_buffer_budget_release_all(&budget, &interactive[i]).ok);
+        }
+        PASS();
+    } _test_next:;
+    mesh_buffer_budget_destroy(&budget);
+    return failures;
+}
+
+static int test_window_reclaim(void)
+{
+    int failures = 0;
+    struct mesh_buffer_budget budget = {0};
+    const struct mesh_buffer_budget_config config = { .bulk_limit_bytes = 6u * MIB };
+    struct mesh_buffer_stream streams[4] = {0};
+    struct mesh_buffer_lease leases[4] = {0}, stage = {0}, moved = {0};
+    struct mesh_buffer_window window;
+    struct mesh_buffer_budget_stats stats;
+    size_t granted;
+
+    TEST("abort and revoke split WINDOW leases across repeated saturated epochs") {
+        ASSERT(mesh_buffer_budget_init(&budget, &config).ok);
+        for (uint64_t epoch = 1; epoch <= STRESS_ROUNDS; epoch++) {
+            for (size_t i = 0; i < 4; i++) {
+                ASSERT(mesh_buffer_budget_window(&budget, &streams[i], &leases[i], 0,
+                    i == 3 ? epoch + 1 : epoch, MESH_BUFFER_TIER_PAIRED,
+                    i == 0 ? 3u * MIB : MIB, true, &window).ok);
+                ASSERT_EQ(window.grant, i == 0 ? 3u * MIB : MIB);
+            }
+            ASSERT(mesh_buffer_budget_transfer(&budget, &leases[0], &stage, MIB).ok);
+            ASSERT(mesh_buffer_budget_transfer(&budget, &stage, &moved, MIB).ok);
+            ASSERT(!mesh_buffer_budget_transfer(&budget, &moved, &leases[1], 1).ok);
+            ASSERT(mesh_buffer_budget_release(&budget, &moved, 1).ok);
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 0, epoch + 1, &streams[0]), 0u);
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 1, epoch, NULL), 0u);
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 0, epoch, &streams[0]), 3u * MIB - 1);
+            ASSERT(!mesh_buffer_budget_release(&budget, &moved, 1).ok);
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 0, epoch, NULL), 2u * MIB);
+            ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 0, epoch, NULL), 0u);
+            ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+            ASSERT_EQ(stats.active_leases, 1u);
+            ASSERT_EQ(stats.bulk_reserved_bytes, MIB);
+            ASSERT(mesh_buffer_budget_release_all(&budget, &leases[3]).ok);
+            ASSERT(mesh_buffer_budget_stats(&budget, &stats).ok);
+            ASSERT_EQ(stats.active_leases, 0u);
+            ASSERT_EQ(stats.bulk_reserved_bytes, 0u);
+        }
+        ASSERT(mesh_buffer_budget_window(&budget, &streams[0], &leases[0], 0, 1,
+            MESH_BUFFER_TIER_PAIRED, SIZE_MAX, true, &window).ok);
+        ASSERT(mesh_buffer_budget_transfer(&budget, &leases[0], &stage, MIB).ok);
+        ASSERT(!mesh_buffer_budget_reserve(&budget, &leases[0], 0, MESH_BUFFER_CLASS_BULK,
+            MESH_BUFFER_TIER_PAIRED, 1, 1, &granted).ok);
+        ASSERT(mesh_buffer_budget_window(&budget, &streams[0], &leases[0], 0, 1,
+            MESH_BUFFER_TIER_PAIRED, SIZE_MAX, true, &window).ok);
+        ASSERT_EQ(window.stream_available, 0u);
+        ASSERT_EQ(window.grant, 0u);
+        ASSERT_EQ(mesh_buffer_budget_begin_drain(&budget), 2u);
+        ASSERT_EQ(mesh_buffer_budget_reclaim(&budget, 0, 1, NULL), 4u * MIB);
+        ASSERT_EQ(mesh_buffer_budget_begin_drain(&budget), 0u);
+        PASS();
+    } _test_next:;
+    mesh_buffer_budget_destroy(&budget);
+    return failures;
+}
+
 int test_mesh_buffer_budget(void)
 {
     int failures = 0;
     failures += test_class_isolation();
+    failures += test_window_pressure();
+    failures += test_window_reclaim();
     failures += test_paired_peer_class_isolation();
     failures += test_swarm_profile();
     failures += test_drain();
