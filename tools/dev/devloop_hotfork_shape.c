@@ -96,8 +96,11 @@ static bool shape_refuse(char *why, size_t why_len, const char *reason,
 #include "codeindex/codeindex.h"
 #include "codeindex/codeindex_build.h"
 #include "codeindex/codeindex_merkle.h"
+#include "../../cognition/modules/codeindex/src/codeindex_priv.h"
+#include "devloop.h"
 #include "platform/os_proc.h"
 #include "util/safe_alloc.h"
+#include "util/thread_registry.h"
 #include "sha3/sha3.h"
 
 #include <dirent.h>
@@ -106,6 +109,7 @@ static bool shape_refuse(char *why, size_t why_len, const char *reason,
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -2227,6 +2231,13 @@ static bool shape_call_unknown(char *why, size_t why_len, const char *subject,
 static _Thread_local size_t closure_hits, closure_misses, closure_walks;
 static _Thread_local char closure_paths[4096];
 static _Thread_local size_t closure_len;
+static _Thread_local bool (*closure_epoch)(const char *, bool);
+
+void zcl_hotfork_test_epoch_hook(bool (*hook)(const char *, bool));
+void zcl_hotfork_test_epoch_hook(bool (*hook)(const char *, bool))
+{
+    closure_epoch = hook;
+}
 
 bool zcl_hotfork_test_closure_equal(const char *paths, size_t len);
 bool zcl_hotfork_test_closure_equal(const char *paths, size_t len)
@@ -2483,14 +2494,6 @@ static bool shape_closure_seed_all(struct shape_closure *c, char *why,
     return true;
 }
 
-/* Reuse the index builder's scanner and active depfile inventory. */
-extern bool ci_deps_stat_root_sha3(const char *root, uint8_t out[32]);
-extern void ci_scan_hash_contents(const char *, size_t, uint8_t[32]);
-extern bool ci_scan_text(const char *, size_t, const char *, bool, const char *,
-                         void (*)(const struct ci_symbol *, void *),
-                         void (*)(const char *, const char *, int, const char *, void *),
-                         void *, char[CI_FILE_PURPOSE_MAX]);
-
 static void shape_graph_symbol(const struct ci_symbol *sym, void *ctx)
 {
     shape_hash_text(ctx, "symbol");
@@ -2546,18 +2549,56 @@ static bool shape_graph_tu(const char *root, const struct ci_merkle_leaf *f,
     return ok;
 }
 
+struct shape_dep_scan {
+    const char *root;
+    uint8_t digest[32];
+    bool ok;
+    atomic_bool done;
+};
+
+static void *shape_scan_deps(void *opaque)
+{
+    struct shape_dep_scan *scan = opaque;
+    scan->ok = ci_deps_stat_root_sha3(scan->root, scan->digest);
+    atomic_store_explicit(&scan->done, true, memory_order_release);
+    return NULL;
+}
+
+/* The active build depfiles and source Merkle inventory are independent.
+ * Join this one read before touching the cache or dispatching a story. */
+static struct ci_merkle *shape_scan_inputs(const char *root,
+                                           uint8_t active[32])
+{
+    struct shape_dep_scan scan = { .root = root };
+    pthread_t worker;
+    bool started = thread_registry_spawn("hotfork-deps", shape_scan_deps,
+                                         &scan, &worker) == 0;
+    if (!started)
+        (void)shape_scan_deps(&scan);
+    struct ci_merkle *tree = ci_merkle_refresh_reconciled(root, NULL);
+    if (started && pthread_join(worker, NULL) != 0) {
+        /* Even on a broken join, retain the borrowed stack until the last
+         * worker access. Never use either result in that case. */
+        while (!atomic_load_explicit(&scan.done, memory_order_acquire))
+            sched_yield();
+        scan.ok = false;
+    }
+    if (!scan.ok) {
+        ci_merkle_free(tree);
+        return NULL;
+    }
+    memcpy(active, scan.digest, sizeof(scan.digest));
+    return tree;
+}
+
 /* Bind the live inventory independently of the published index. Substitute
  * scanner output only for capsule TUs. Even a call between already-named
  * identifiers changes the graph, while a comparison edit can preserve it. */
 static bool shape_graph_inputs(const struct zcl_hotfork_shape *shape,
-                               struct sha3_256_ctx *ctx)
+                               struct sha3_256_ctx *ctx, uint8_t live[32],
+                               uint8_t active[32])
 {
-    uint8_t deps[32];
-    if (!ci_deps_stat_root_sha3(shape->root, deps))
-        return false;
-    sha3_256_write(ctx, deps, sizeof(deps));
-    struct ci_merkle_cost cost = {0};
-    struct ci_merkle *tree = ci_merkle_refresh_reconciled(shape->root, &cost);
+    struct ci_merkle *tree = shape_scan_inputs(shape->root, active);
     if (!tree)
         return false;
     int n = ci_merkle_leaves(tree, NULL, 0);
@@ -2565,9 +2606,14 @@ static bool shape_graph_inputs(const struct zcl_hotfork_shape *shape,
         zcl_calloc((size_t)n, sizeof(*files), "HOT_FORK graph inputs") : NULL;
     bool ok = files && ci_merkle_leaves(tree, files, n) == n;
     ci_merkle_free(tree);
+    /* The Merkle leaves are in the store builder's path order. Fold their
+     * original content hashes before substituting capsule scanner output. */
+    struct sha3_256_ctx exact;
+    ci_source_root_init(&exact);
     size_t scanned = 0, count = shape_tu_count(shape);
     for (int i = 0; ok && i < n; i++) {
         const struct ci_merkle_leaf *f = &files[i];
+        ci_source_root_add(&exact, f->path, f->content_digest.bytes);
         shape_hash_text(ctx, f->path);
         if (!shape_tu_among(shape, f->path, count)) {
             sha3_256_write(ctx, f->content_digest.bytes, 32);
@@ -2580,28 +2626,51 @@ static bool shape_graph_inputs(const struct zcl_hotfork_shape *shape,
         scanned++;
     }
     free(files);
+    sha3_256_finalize(&exact, live);
     return ok && scanned == count;
 }
 
-static bool shape_closure_key(const struct shape_closure *c, uint8_t key[32])
+/* On A -> B -> A the published index can still name B. Probe also for
+ * the exact live source root of A. Both probes require the same active
+ * depfile inventory, published dep root, capsule graph and ordered seeds.
+ * Only a fresh index walk can populate the cache, under its own roots. */
+struct shape_closure_keys {
+    uint8_t published[32], live[32];
+    bool deps_match;
+};
+
+static bool shape_closure_key(const struct shape_closure *c,
+                              struct shape_closure_keys *keys)
 {
-    uint8_t source[32], deps[32];
+    uint8_t source[32], deps[32], live[32], recorded[32], active[32];
+    size_t len = 0;
+    bool found = false;
     if (!c->seeds.len || !codeindex_source_root_sha3(c->ci, source) ||
-        !codeindex_dep_root_sha3(c->ci, deps))
+        !codeindex_dep_root_sha3(c->ci, deps) ||
+        !ci_store_meta_get(c->ci->store, "dep_stat_root_sha3", recorded,
+                           sizeof(recorded), &len, &found) ||
+        !found || len != sizeof(recorded))
         return false;
     struct sha3_256_ctx ctx;
     sha3_256_init(&ctx);
-    if (!shape_graph_inputs(c->shape, &ctx))
+    if (!shape_graph_inputs(c->shape, &ctx, live, active))
         return false;
+    /* A walk of P is stored only under P's immutable source and depfile roots.
+     * Active stats only gate reuse and insertion, so B→A→B→A cannot key A as B. */
+    keys->deps_match = !memcmp(active, recorded, sizeof(recorded));
+    sha3_256_write(&ctx, recorded, sizeof(recorded));
     shape_hash_text(&ctx, c->shape->root);
     shape_hash_text(&ctx, c->shape->adapter_id);
     shape_hash_text(&ctx, c->shape->source_tu);
     shape_hash_text(&ctx, c->shape->sibling_tus);
     shape_hash_text(&ctx, c->shape->adapter_tus);
-    sha3_256_write(&ctx, source, sizeof(source));
     sha3_256_write(&ctx, deps, sizeof(deps));
     sha3_256_write(&ctx, (const uint8_t *)c->seeds.arena, c->seeds.len);
-    sha3_256_finalize(&ctx, key);
+    struct sha3_256_ctx exact = ctx;
+    sha3_256_write(&ctx, source, sizeof(source));
+    sha3_256_finalize(&ctx, keys->published);
+    sha3_256_write(&exact, live, sizeof(live));
+    sha3_256_finalize(&exact, keys->live);
     return true;
 }
 
@@ -2617,12 +2686,14 @@ static pthread_mutex_t g_closure_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Take a private copy so neither graph traversal nor file checks hold the
  * cache lock. A miss or allocation failure takes the ordinary query path. */
-static bool shape_closure_lookup(struct shape_names *tus, const uint8_t key[32])
+static bool shape_closure_lookup(struct shape_names *tus,
+                                 const struct shape_closure_keys *keys)
 {
     pthread_mutex_lock(&g_closure_mu);
     for (size_t i = 0; i < SHAPE_CLOSURE_SLOTS; i++) {
         const struct shape_closure_entry *e = &g_closures[i];
-        if (!e->paths || memcmp(e->key, key, sizeof(e->key)) != 0)
+        if (!e->paths || (memcmp(e->key, keys->published, sizeof(e->key)) &&
+                          memcmp(e->key, keys->live, sizeof(e->key))))
             continue;
         tus->arena = zcl_malloc(e->len, "HOT_FORK closure paths");
         if (tus->arena) {
@@ -2654,11 +2725,40 @@ static void shape_closure_store(const struct shape_names *tus,
     pthread_mutex_unlock(&g_closure_mu);
 }
 
+static bool shape_closure_sample(const struct shape_closure *c,
+                                 struct shape_closure_keys *keys)
+{
+#ifdef ZCL_TESTING
+    if (closure_epoch && !closure_epoch(c->shape->root, false))
+        return false;
+#endif
+    bool keyed = shape_closure_key(c, keys);
+#ifdef ZCL_TESTING
+    if (closure_epoch && !closure_epoch(c->shape->root, true))
+        return false;
+#endif
+    return keyed;
+}
+
+static bool shape_closure_stable(const struct shape_closure *c,
+                                 const struct shape_closure_keys *before)
+{
+    struct shape_closure_keys after;
+    bool stale = true;
+    return !memcmp(before->published, before->live, sizeof(before->live)) &&
+           shape_closure_sample(c, &after) &&
+           codeindex_is_stale(c->ci, &stale) && !stale &&
+           before->deps_match && after.deps_match &&
+           !memcmp(before->published, after.published, sizeof(after.published)) &&
+           !memcmp(before->live, after.live, sizeof(after.live));
+}
+
 static bool shape_closure_resolve(struct shape_closure *c, char *why,
                                   size_t why_len)
 {
-    uint8_t key[32];
-    if (shape_closure_key(c, key) && shape_closure_lookup(&c->tus, key)) {
+    struct shape_closure_keys keys;
+    if (shape_closure_key(c, &keys) && keys.deps_match &&
+        shape_closure_lookup(&c->tus, &keys)) {
 #ifdef ZCL_TESTING
         closure_hits++;
 #endif
@@ -2671,7 +2771,7 @@ static bool shape_closure_resolve(struct shape_closure *c, char *why,
      * and revalidate after collecting the key for this generation. */
     codeindex_close(c->ci);
     c->ci = codeindex_open(c->shape->root);
-    bool keyed = c->ci && shape_closure_key(c, key);
+    bool keyed = c->ci && shape_closure_sample(c, &keys);
     bool stale = true;
     if (!c->ci || !codeindex_is_stale(c->ci, &stale) || stale)
         return shape_call_unknown(why, why_len, c->shape->source_tu,
@@ -2682,8 +2782,8 @@ static bool shape_closure_resolve(struct shape_closure *c, char *why,
          off += strlen(c->seeds.arena + off) + 1)
         if (!shape_closure_seed(c, c->seeds.arena + off, why, why_len))
             return false;
-    if (keyed && c->placed)
-        shape_closure_store(&c->tus, key);
+    if (keyed && c->placed && shape_closure_stable(c, &keys))
+        shape_closure_store(&c->tus, keys.published);
     return c->placed > 0 ||
            shape_call_unknown(why, why_len, c->shape->source_tu,
                               "the code index places no symbol the capsule "
@@ -2799,6 +2899,8 @@ static bool shape_closure_admit_linux(const char *root, const char *source_tu,
     shape.source_tu = source_tu;
     shape.sibling_tus = sibling_tus;
     shape.adapter_id = adapter_id;
+    if (zcl_devloop_process_cancel_requested())
+        return shape_call_unknown(why, why_len, "-", "edit superseded");
     if (!root || !source_tu || !sibling_tus || !adapter_id)
         return shape_call_unknown(why, why_len, "-", "no capsule named");
     if (!shape_read_epoch(&shape) || !shape_adapter_tus(&shape)) {
@@ -2806,7 +2908,9 @@ static bool shape_closure_admit_linux(const char *root, const char *source_tu,
             (void)snprintf(why, why_len, "%s", shape.unbound);
         return false;
     }
-    return shape_closure_check(&shape, why, why_len);
+    return shape_closure_check(&shape, why, why_len) &&
+           (!zcl_devloop_process_cancel_requested() ||
+            shape_call_unknown(why, why_len, source_tu, "edit superseded"));
 }
 
 static void shape_run_free(struct shape_run *run)

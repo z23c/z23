@@ -1106,16 +1106,44 @@ static bool rr_policy_verdict(const struct json_value *doc, bool red,
     return true;
 }
 
-static bool rr_policy_read(const char *root, bool red, struct rr_policy_result *out)
+static bool rr_policy_read(const char *root, bool red, const char *edit,
+                           int64_t expected, struct rr_policy_result *out)
 {
     char wire[16384];
     size_t len = 0;
+    int64_t sequence = 0;
     struct json_value doc = {0};
     bool ok = zcl_devloop_cycle_state_read(root, wire, sizeof(wire), &len,
-                  NULL, NULL, 0) == ZCL_DEVLOOP_STATE_FOUND &&
+                  &sequence, NULL, 0) == ZCL_DEVLOOP_STATE_FOUND &&
+              sequence == expected &&
               json_read(&doc, wire, len) && rr_policy_verdict(&doc, red, out);
+    const char *bound = json_get_str(json_get(&doc, "edit_epoch"));
+    ok = ok && bound && !strcmp(bound, edit) &&
+         !json_get_bool(json_get(&doc, "runtime_published")) &&
+         !json_get_bool(json_get(&doc, "proof_complete"));
     json_free(&doc);
     return ok;
+}
+
+/* Supersede an otherwise reusable candidate between the two saves. Neither
+ * cancellation nor a malformed replacement may advance the event stream. */
+static bool rr_policy_supersede(const char *root)
+{
+    const char *paths[] = {RR_POLICY ".c"};
+    char edit[65];
+    snprintf(edit, sizeof(edit), "%064x", 2);
+    if (!zcl_devloop_event_edit_epoch_set(edit) ||
+        zcl_devloop_event_edit_epoch_set("invalid") ||
+        strcmp(zcl_devloop_event_edit_epoch(), edit))
+        return false;
+    zcl_devloop_process_cancel_request();
+    int event = zcl_devloop_hotfork_batch_event(
+        root, paths, 1, ZCL_DEVLOOP_PUBLISH_VERIFY_ONLY);
+    zcl_devloop_process_cancel_clear();
+    int64_t latest, durable;
+    return event == ZCL_DEVLOOP_RESTART_EVENT_CANCELLED &&
+           zcl_devloop_cycle_stream_marks(root, &latest, &durable) &&
+           latest == 2 && durable == latest;
 }
 
 static bool rr_policy_pair(const char *root, bool red)
@@ -1128,7 +1156,9 @@ static bool rr_policy_pair(const char *root, bool red)
     for (unsigned hit = 0; hit < 2; hit++) {
         char epoch[65];
         size_t h, m, w, hits, misses, walks;
-        snprintf(epoch, sizeof(epoch), "%064x", 1 + hit);
+        if (hit && !rr_policy_supersede(root))
+            return false;
+        snprintf(epoch, sizeof(epoch), "%064x", 1 + 2 * hit);
         if (!zcl_devloop_event_edit_epoch_set(epoch))
             return false;
         zcl_hotfork_test_closure_stats(&h, &m, &w);
@@ -1140,7 +1170,7 @@ static bool rr_policy_pair(const char *root, bool red)
             (hit ? walks == w : walks > w) &&
             event == (red ? ZCL_DEVLOOP_RESTART_EVENT_FINAL :
                             ZCL_DEVLOOP_RESTART_EVENT_PROOF_PENDING) &&
-            rr_policy_read(root, red, &saves[hit]);
+            rr_policy_read(root, red, epoch, 2 + 2 * hit, &saves[hit]);
         if (!ok) {
             fprintf(stderr, "policy red=%d hit=%u event=%d hits=%zu misses=%zu walks=%zu\n",
                     red, hit, event, hits - h, misses - m, walks - w);
@@ -1279,6 +1309,78 @@ static bool rr_graph_depth(const char *root)
            strstr(why, "CALL_CLOSURE_TRUNCATED rr_owner");
 }
 
+/* Each edit selects a different seed set. After priming both generations
+ * the deterministic performance assertion is zero cold walks, independent
+ * of host load. Report nearest-rank timings for the same 20 alternations. */
+static bool rr_alternate_closures(const char *root, const char *owner)
+{
+    const char *other = "int rr_owner(void) { return rr_known(); }\n";
+    char why[512];
+    int64_t samples[20];
+    if (!rr_closure_write(root, "tools/dev/owner.c", other) ||
+        !rr_closure_check(root, "probe0", false, true, why))
+        return false;
+    for (size_t i = 0; i < 20; ++i) {
+        if (!rr_closure_write(root, "tools/dev/owner.c", i % 2 ? other : owner))
+            return false;
+        int64_t start = platform_time_monotonic_us();
+        if (!rr_closure_check(root, "probe0", true, true, why))
+            return false;
+        samples[i] = platform_time_monotonic_us() - start;
+    }
+    qsort(samples, 20, sizeof(samples[0]), rr_cmp_i64);
+    printf("[alternating closure us p50=%lld p95=%lld] ",
+           (long long)samples[9], (long long)samples[18]);
+    return rr_closure_write(root, "tools/dev/owner.c", owner) &&
+           rr_closure_check(root, "probe0", true, true, why);
+}
+
+void zcl_hotfork_test_epoch_hook(bool (*hook)(const char *, bool));
+static _Thread_local unsigned rr_epoch_switches;
+#define RR_EMPTY_EPOCH "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+static bool rr_switch_epoch(const char *root, bool published)
+{
+    if (!rr_closure_write(root, "build/dev-obj/.current-epoch",
+                          published ? RR_EPOCH : RR_EMPTY_EPOCH))
+        return false;
+    rr_epoch_switches++;
+    return true;
+}
+
+static bool rr_switch_once(const char *root, bool published)
+{
+    return rr_epoch_switches == 2 || rr_switch_epoch(root, published);
+}
+
+/* Sample B once, then on a second walk sample B both times. Restore A
+ * before each freshness check. Neither walk may populate A or B. */
+static bool rr_closure_epoch_race(const char *root)
+{
+    char path[512], why[512];
+    if (snprintf(path, sizeof(path), "%s/build/dev-obj/epochs/" RR_EMPTY_EPOCH,
+                 root) >= (int)sizeof(path))
+        return false;
+    if (mkdir(path, 0700) != 0)
+        return false;
+    rr_epoch_switches = 0;
+    zcl_hotfork_test_epoch_hook(rr_switch_once);
+    bool once = rr_closure_check(root, "probe8", false, true, why);
+    zcl_hotfork_test_epoch_hook(NULL);
+    if (!once || rr_epoch_switches != 2)
+        return false;
+    rr_epoch_switches = 0;
+    zcl_hotfork_test_epoch_hook(rr_switch_epoch);
+    bool walked = rr_closure_check(root, "probe8", false, true, why);
+    zcl_hotfork_test_epoch_hook(NULL);
+    return walked && rr_epoch_switches == 4 &&
+           rr_closure_check(root, "probe8", false, true, why) &&
+           rr_switch_epoch(root, false) &&
+           rr_closure_check(root, "probe8", false, true, why) &&
+           rr_closure_check(root, "probe8", true, true, why) &&
+           rr_switch_epoch(root, true) && rr_closure_index(root);
+}
+
 static int t_closure_reuse(void)
 {
     int failures = 0;
@@ -1318,11 +1420,16 @@ static int t_closure_reuse(void)
         ASSERT(rr_closure_check(root, "probe8", false, true, why));
         ASSERT(rr_closure_check(root, "probe1", true, true, why));
         ASSERT(rr_closure_check(root, "probe0", false, true, why));
+        ASSERT(rr_alternate_closures(root, owner));
+        ASSERT(!zcl_hotfork_shape_closure_admit(root, "tools/dev/owner.c",
+                                                "", "missing", why, sizeof(why)));
+        ASSERT(zcl_hotfork_shape_refused(why));
 
         ASSERT(rr_closure_write(root, RR_OBJECTS "/tools/dev/owner.d",
                                 "owner.o: tools/dev/owner.c tools/dev/bridge.h\n"));
         ASSERT(rr_closure_check(root, "probe0", false, true, why));
         ASSERT(rr_closure_check(root, "probe0", true, true, why));
+        ASSERT(rr_closure_epoch_race(root));
         /* Both paths tokenize as just "c". Leave the compiler depfile
          * untouched and change only the quoted path in the capsule. */
         ASSERT(rr_closure_write(root, "tools/dev/1.c", "int rr_one(void) { return 1; }\n"));
