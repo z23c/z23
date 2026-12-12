@@ -6,6 +6,7 @@
 #include "base/safe_alloc.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <errno.h>
 #include <stdio.h>
@@ -109,6 +110,11 @@ static bool host_need_pair_valid(size_t i, size_t j)
 
 bool zcl_test_group_host_needs_valid(void)
 {
+    /* The declarations and group names are compiled into this binary.
+     * Threads may repeat the same validation. Never remember a failed
+     * validation or any result of checking the host itself. */
+    static _Atomic bool validated = false;
+    if (atomic_load_explicit(&validated, memory_order_relaxed)) return true;
     for (size_t i = 0; i < ZCL_HOST_NEED_COUNT; i++) {
         if (!host_need_row_valid(i))
             return false;
@@ -116,6 +122,7 @@ bool zcl_test_group_host_needs_valid(void)
             if (!host_need_pair_valid(i, j))
                 return false;
     }
+    atomic_store_explicit(&validated, true, memory_order_relaxed);
     return true;
 }
 
