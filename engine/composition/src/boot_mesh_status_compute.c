@@ -521,7 +521,7 @@ static bool compute_json(const struct mesh_status_compute *c, size_t drivers,
     /* Always emitted (like the plugins block's truncated flag): the shed
      * loop drops rows one at a time and the reader can always tell a
      * complete list from a budget-truncated one. */
-    return json_push_kv_bool(out, "ai_truncated", emit < avail);
+    return json_push_kv_bool(out, "ai_truncated", emit < c->ai_count);
 }
 
 bool mesh_status_capsule_with_compute(

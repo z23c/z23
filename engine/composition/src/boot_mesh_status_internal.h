@@ -32,6 +32,38 @@ struct net_manager;
 struct noise_transport_snapshot;
 struct p2p_node;
 
+/* Local retention bounds storage. The signed expiry bounds usefulness. */
+static inline enum boot_mesh_status_poll_state mesh_status_result_at(
+    const struct mesh_status_receipt_v1 *receipt, int64_t now,
+    struct mesh_status_receipt_v1 *out)
+{
+    if (now <= 0 || (uint64_t)now >= receipt->expires_unix)
+        return MESH_STATUS_POLL_EXPIRED;
+    if (out)
+        *out = *receipt;
+    return receipt->status == MESH_STATUS_RECEIPT_OK
+        ? MESH_STATUS_POLL_OK : MESH_STATUS_POLL_REFUSED;
+}
+
+#define MESH_REFRESH_PAIRING_MAX 64u
+
+struct mesh_refresh_cooldown {
+    bool used;
+    char pairing_id[MESH_PAIRING_ID_HEX + 1];
+    int64_t next_attempt;
+};
+
+#ifdef ZCL_TESTING
+bool mesh_status_test_retain(const struct mesh_status_receipt_v1 *receipt,
+                             bool expired);
+int mesh_refresh_test_select(struct db_mesh_pairing *rows, int count, int64_t now,
+                             const uint8_t request_id[32], int64_t deadline);
+bool mesh_refresh_test_poll(int64_t now, struct mesh_refresh_cooldown *snapshot);
+#endif
+
+void mesh_refresh_prune(struct mesh_refresh_cooldown *entries, size_t capacity,
+                        const struct db_mesh_pairing *rows, int count);
+
 /* Locked snapshot of the wired composition context and its generation.
  * Defined in boot_mesh_status.c. */
 struct boot_svc_ctx *mesh_status_service(uint64_t *generation_out);

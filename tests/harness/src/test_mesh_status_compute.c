@@ -15,6 +15,7 @@
 #include "models/database.h"
 #include "models/mesh_machine_observation.h"
 #include "models/mesh_pairing.h"
+#include "platform/clock.h"
 #include "platform/private_directory.h"
 #include "platform/time_compat.h"
 
@@ -475,9 +476,93 @@ static int msc_case_cli(void)
     } _test_next:;
     return failures;
 }
+static int msc_case_clamped(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: a capped driver list reports truncation") {
+        struct mesh_status_compute c;
+        msc_fill(&c);
+        c.ai_count = MESH_STATUS_COMPUTE_AI_MAX + 1u;
+        char base[128];
+        uint8_t out[MESH_STATUS_CAPSULE_MAX + 1];
+        size_t len;
+        struct json_value doc;
+        ASSERT(msc_capsule(&c, base, sizeof(base), 0, out, &len));
+        ASSERT(json_read(&doc, (const char *)out, len));
+        const struct json_value *block = json_get(&doc, "compute");
+        bool truncated = json_get_bool(json_get(block, "ai_truncated"));
+        size_t count = json_size(json_get(block, "ai_drivers"));
+        json_free(&doc);
+        ASSERT(truncated && count == MESH_STATUS_COMPUTE_AI_MAX);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Fixed workload, no timing threshold. Signing and host probes are outside
+ * the timed loops. Refresh measures publishing and reading one sample. */
+static bool msc_baseline(const struct db_mesh_machine_observation *row)
+{
+    enum { samples = 4096 };
+    struct mesh_status_receipt_v1 receipt;
+    uint8_t wire[MESH_STATUS_RECEIPT_V1_MAX_WIRE_BYTES];
+    size_t len = 0;
+    int64_t start = clock_now_monotonic_ns();
+    for (int i = 0; i < samples; i++)
+        if (mesh_status_receipt_v1_decode(&receipt, row->receipt_wire,
+                row->receipt_len) != MESH_STATUS_PROTO_OK)
+            return false;
+    int64_t decoded = clock_now_monotonic_ns();
+    for (int i = 0; i < samples; i++)
+        if (mesh_status_receipt_v1_encode(&receipt, wire, sizeof(wire),
+                &len) != MESH_STATUS_PROTO_OK)
+            return false;
+    int64_t encoded = clock_now_monotonic_ns();
+    if (len != row->receipt_len || memcmp(wire, row->receipt_wire, len) != 0)
+        return false;
+    struct mesh_status_compute sample, got;
+    msc_fill(&sample);
+    int64_t begin = clock_now_monotonic_ns();
+    for (int i = 0; i < samples; i++) {
+        sample.disk_free_mib = i;
+        mesh_status_compute_cache_set(&sample, platform_time_monotonic_ms());
+        mesh_status_compute_snapshot(&got);
+        if (got.disk_free_mib != i)
+            return false;
+    }
+    int64_t end = clock_now_monotonic_ns();
+    double scale = 1000.0 * samples;
+    printf("mesh_status baseline n=%d bytes=%zu us/snapshot encode=%.3f "
+           "decode=%.3f cache_refresh=%.3f\n", samples, len,
+           (encoded - decoded) / scale, (decoded - start) / scale,
+           (end - begin) / scale);
+    return true;
+}
+
+static int msc_case_baseline(void)
+{
+    int failures = 0;
+    TEST("mesh status compute: fixed receipt and cache baseline") {
+        struct db_mesh_pairing row = {.pairing_id = MSC_ID_A};
+        memset(row.network_genesis, 1, 32);
+        memset(row.peer_master_pubkey, 2, 32);
+        memset(row.peer_noise_pubkey, 3, 32);
+        struct db_mesh_machine_observation observation;
+        char capsule[sizeof(msc_good_compute) + 16];
+        snprintf(capsule, sizeof(capsule), "{\"compute\":%s}", msc_good_compute);
+        ASSERT(msc_observation(&row, capsule, &observation));
+        ASSERT(msc_baseline(&observation));
+        PASS();
+    } _test_next:;
+    mesh_status_compute_cache_reset();
+    return failures;
+}
+
 int test_mesh_status_compute(void)
 {
     int failures = 0;
+    failures += msc_case_clamped();
+    failures += msc_case_baseline();
     failures += msc_case_capsule();
     failures += msc_case_unknown();
     failures += msc_case_non_c23();

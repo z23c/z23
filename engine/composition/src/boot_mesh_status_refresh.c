@@ -3,6 +3,7 @@
 
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_status_compute.h"
+#include "boot_mesh_status_internal.h"
 
 #include "config/boot_internal.h"
 #include "config/db_service.h"
@@ -29,7 +30,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MESH_REFRESH_PAIRING_MAX 64u
 #define MESH_REFRESH_INFLIGHT_MAX 2u
 #define MESH_REFRESH_OK_INTERVAL_S 15
 #define MESH_REFRESH_BACKOFF_S 30
@@ -40,12 +40,6 @@ struct mesh_refresh_slot {
     bool used;
     char pairing_id[MESH_PAIRING_ID_HEX + 1];
     uint8_t request_id[32];
-};
-
-struct mesh_refresh_cooldown {
-    bool used;
-    char pairing_id[MESH_PAIRING_ID_HEX + 1];
-    int64_t next_attempt;
 };
 
 struct mesh_refresh_write {
@@ -223,7 +217,26 @@ static bool refresh_enqueue_receipt(struct db_service *dbsvc,
                                     refresh_write_free);
 }
 
-static struct mesh_refresh_cooldown *refresh_cooldown(const char *pairing_id)
+/* A departed pairing must not occupy a slot for the service lifetime.
+ * Preserve the retry deadlines of every pairing still in this batch. */
+void mesh_refresh_prune(struct mesh_refresh_cooldown *entries, size_t capacity,
+                        const struct db_mesh_pairing *rows, int count)
+{
+    for (size_t i = 0; i < capacity; i++) {
+        if (!entries[i].used)
+            continue;
+        int j = 0;
+        while (j < count && strcmp(entries[i].pairing_id, rows[j].pairing_id) != 0)
+            j++;
+        if (j == count)
+            entries[i] = (struct mesh_refresh_cooldown){0};
+    }
+}
+
+/* Only selection can allocate. A late completion must not recreate a
+ * departed pairing after its cooldown has been pruned. */
+static struct mesh_refresh_cooldown *refresh_cooldown(const char *pairing_id,
+                                                       bool create)
 {
     struct mesh_refresh_cooldown *free_slot = NULL;
     for (size_t i = 0; i < MESH_REFRESH_PAIRING_MAX; i++) {
@@ -233,6 +246,8 @@ static struct mesh_refresh_cooldown *refresh_cooldown(const char *pairing_id)
         if (!entry->used && !free_slot)
             free_slot = entry;
     }
+    if (!create)
+        return NULL;
     if (free_slot) {
         free_slot->used = true;
         memcpy(free_slot->pairing_id, pairing_id, MESH_PAIRING_ID_HEX + 1u);
@@ -301,7 +316,7 @@ static void refresh_poll(struct boot_svc_ctx *svc, int64_t now)
         if (state == MESH_STATUS_POLL_PENDING)
             continue;
         struct mesh_refresh_cooldown *cooldown =
-            refresh_cooldown(slot->pairing_id);
+            refresh_cooldown(slot->pairing_id, false);
         if ((state == MESH_STATUS_POLL_OK ||
              state == MESH_STATUS_POLL_REFUSED) &&
             refresh_enqueue_receipt(boot_db_service(svc), &receipt)) {
@@ -334,12 +349,13 @@ static struct db_mesh_pairing *refresh_select_pairing(
 {
     struct db_mesh_pairing *choice = NULL;
     struct mesh_refresh_cooldown *chosen = NULL;
+    mesh_refresh_prune(g_refresh_cooldowns, MESH_REFRESH_PAIRING_MAX, rows, count);
     for (int i = 0; i < count; i++) {
         if (!mesh_pairing_allows(&rows[i], MESH_PAIRING_CAP_STATUS_READ, now) ||
             refresh_inflight(rows[i].pairing_id))
             continue;
         struct mesh_refresh_cooldown *cooldown =
-            refresh_cooldown(rows[i].pairing_id);
+            refresh_cooldown(rows[i].pairing_id, true);
         if (!cooldown || cooldown->next_attempt > now)
             continue;
         if (!choice || cooldown->next_attempt < chosen->next_attempt) {
@@ -350,6 +366,45 @@ static struct db_mesh_pairing *refresh_select_pairing(
     *cooldown_out = chosen;
     return choice;
 }
+
+#ifdef ZCL_TESTING
+/* Supply the pairing list and send outcome without a live service. */
+int mesh_refresh_test_select(struct db_mesh_pairing *rows, int count, int64_t now,
+                             const uint8_t request_id[32], int64_t deadline)
+{
+    refresh_lock();
+    struct mesh_refresh_cooldown *cooldown = NULL;
+    struct mesh_refresh_slot *slot = refresh_find_free_slot();
+    struct db_mesh_pairing *row = !g_refresh_svc && slot
+        ? refresh_select_pairing(rows, count, now, &cooldown) : NULL;
+    if (row) {
+        cooldown->next_attempt = deadline;
+        if (request_id) {
+            slot->used = true;
+            memcpy(slot->request_id, request_id, 32);
+            memcpy(slot->pairing_id, row->pairing_id, sizeof(slot->pairing_id));
+        }
+    }
+    zcl_mutex_unlock(&g_refresh_lock);
+    return row ? (int)(row - rows) : -1;
+}
+
+bool mesh_refresh_test_poll(int64_t now, struct mesh_refresh_cooldown *snapshot)
+{
+    refresh_lock();
+    if (g_refresh_svc) {
+        zcl_mutex_unlock(&g_refresh_lock);
+        return false;
+    }
+    refresh_poll(NULL, now);
+    memcpy(snapshot, g_refresh_cooldowns, sizeof(g_refresh_cooldowns));
+    bool cleared = !g_refresh_slots[0].used;
+    memset(g_refresh_slots, 0, sizeof(g_refresh_slots));
+    memset(g_refresh_cooldowns, 0, sizeof(g_refresh_cooldowns));
+    zcl_mutex_unlock(&g_refresh_lock);
+    return cleared;
+}
+#endif
 
 static void refresh_begin_one(struct boot_svc_ctx *svc, int64_t now)
 {

@@ -1058,6 +1058,28 @@ static struct mesh_status_pending *mesh_pending_find_locked(
     return NULL;
 }
 
+#ifdef ZCL_TESTING
+bool mesh_status_test_retain(const struct mesh_status_receipt_v1 *receipt,
+                             bool expired)
+{
+    mesh_lock();
+    struct mesh_status_pending *entry = &g_pending[0];
+    if (g_mesh_svc || (entry->used &&
+        memcmp(entry->request.request_id, receipt->request_id, 32) != 0)) {
+        zcl_mutex_unlock(&g_mesh_lock);
+        return false;
+    }
+    memset(entry, 0, sizeof(*entry));
+    entry->used = entry->done = true;
+    entry->generation = g_mesh_generation;
+    memcpy(entry->request.request_id, receipt->request_id, 32);
+    entry->receipt = *receipt;
+    entry->expires_mono = expired ? mesh_now_mono() : UINT64_MAX;
+    zcl_mutex_unlock(&g_mesh_lock);
+    return true;
+}
+#endif
+
 /* ── Cross-TU helpers for the requester lane (internal header) ───────── */
 
 struct boot_svc_ctx *mesh_status_service(uint64_t *generation_out)
@@ -1210,10 +1232,11 @@ bool boot_mesh_status_frame(struct msg_processor *mp, struct p2p_node *node,
 enum boot_mesh_status_poll_state boot_mesh_status_poll(
     const uint8_t request_id[32], struct mesh_status_receipt_v1 *receipt_out)
 {
+    if (receipt_out) memset(receipt_out, 0, sizeof(*receipt_out));
     if (!request_id)
         return MESH_STATUS_POLL_UNKNOWN;
-    uint64_t now_mono = mesh_now_mono();
     mesh_lock();
+    uint64_t now_mono = mesh_now_mono();
     struct mesh_status_pending *entry = mesh_pending_find_locked(request_id);
     enum boot_mesh_status_poll_state state;
     if (!entry || entry->generation != g_mesh_generation) {
@@ -1223,11 +1246,10 @@ enum boot_mesh_status_poll_state boot_mesh_status_poll(
             memset(entry, 0, sizeof(*entry)); /* retention over */
             state = MESH_STATUS_POLL_UNKNOWN;
         } else {
-            if (receipt_out)
-                *receipt_out = entry->receipt;
-            state = entry->receipt.status == MESH_STATUS_RECEIPT_OK
-                        ? MESH_STATUS_POLL_OK
-                        : MESH_STATUS_POLL_REFUSED;
+            state = mesh_status_result_at(&entry->receipt,
+                (int64_t)platform_time_wall_time_t(), receipt_out);
+            if (state == MESH_STATUS_POLL_EXPIRED)
+                memset(entry, 0, sizeof(*entry));
         }
     } else if (now_mono >= entry->expires_mono) {
         memset(entry, 0, sizeof(*entry)); /* cancel on expiry */
