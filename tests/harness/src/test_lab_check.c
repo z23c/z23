@@ -1220,6 +1220,45 @@ static int check_budget_refused(void)
     return failures;
 }
 
+/* Use the registry's current envelope allowance, including timing widths. */
+static size_t check_exact_limit(const struct json_value *data)
+{
+    const struct zcl_command_spec *leaf =
+        zcl_command_registry_find(zcl_command_catalog(), "lab.check", NULL);
+    if (!leaf || !data) return 0;
+    struct zcl_command_budget_fixture budget = { .budget_bytes = (size_t)leaf->budget_bytes };
+    struct zcl_command_reply empty;
+    zcl_command_reply_init(&empty, leaf->output_schema);
+    size_t available = 0, wire = 0;
+    bool ok = zcl_command_registry_test_success_budget(leaf, &empty, &budget, &available,
+                                                       check_raw, sizeof check_raw, &wire);
+    zcl_command_reply_free(&empty);
+    size_t bytes = json_write(data, NULL, 0);
+    if (!ok || !bytes || bytes > available || available > budget.budget_bytes) return 0;
+    return budget.budget_bytes - available + bytes;
+}
+
+/* The last byte of a whole retry must fit. One byte less should carry
+ * only the cases and keep the same receipt. Compare warm requests. */
+static bool check_retry_boundary(const struct json_value *input)
+{
+    struct json_value warm = {0}, exact = {0}, reduced = {0};
+    bool ok = check_call("lab.check", input, &warm) && check_ok(&warm);
+    const struct json_value *data = json_get(&warm, "data");
+    size_t limit = check_exact_limit(data);
+    ok = ok && limit > 1 && check_call_budget("lab.check", input, &exact, limit) &&
+         check_ok(&exact) && check_json_equal(data, json_get(&exact, "data")) &&
+         check_call_budget("lab.check", input, &reduced, limit - 1) && check_ok(&reduced);
+    const struct json_value *small = json_get(&reduced, "data");
+    const struct json_value *next = check_next_entry(json_get(small, "brief"));
+    ok = ok && next && check_carry_is(next, "[\"cases\"]") &&
+         check_json_equal(json_get(data, "body"), json_get(small, "body"));
+    json_free(&warm);
+    json_free(&exact);
+    json_free(&reduced);
+    return ok;
+}
+
 static int check_budget_pin(void)
 {
     int failures = 0;
@@ -1242,6 +1281,7 @@ static int check_budget_pin(void)
             ASSERT(json_get(check_next_entry(json_get(data, "brief")), "carry_over") == NULL);
             ASSERT(json_get(json_get(data, "body"), "stored") == NULL);
             printf("[lab.check pin] %s\n", check_raw);
+            ASSERT(check_retry_boundary(&input));
             json_free(&envelope);
             json_free(&input);
         }

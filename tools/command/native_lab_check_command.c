@@ -522,11 +522,26 @@ static bool check_carried_names(struct json_value *arr, const struct json_value 
             continue;
         json_init(&one);
         json_set_str(&one, check_carried[k]);
-        ok = json_push_back(arr, &one);
+        ok = one.type == JSON_STR && json_push_back(arr, &one);
         json_free(&one);
         *any = true;
     }
     return ok;
+}
+
+/* Append a separately owned local value. A null key appends to an array.
+ * Reserve an empty slot first so failure leaves the local owner intact. */
+static bool check_transfer(struct json_value *dest, const char *key,
+                           struct json_value *value)
+{
+    struct json_value empty;
+    json_init(&empty);
+    bool ok = key ? json_push_kv(dest, key, &empty) : json_push_back(dest, &empty);
+    if (!ok)
+        return false;
+    dest->children[dest->num_children - 1] = *value;
+    json_init(value);
+    return true;
 }
 
 /* The fix-and-retry pointer is the same call: the caller's document under
@@ -552,13 +567,13 @@ static bool check_next(struct json_value *brief, const struct json_value *input,
             ok = json_push_kv(&echo, input->keys[i], &input->children[i]);
     }
     ok = ok && json_push_kv_str(&entry, "command", "lab.check") &&
-         json_push_kv(&entry, "input", &echo);
+         check_transfer(&entry, "input", &echo);
     if (ok && level >= CHECK_CARRY) {
         bool any = false;
         ok = check_carried_names(&carried, input, &any) &&
-             (!any || json_push_kv(&entry, "carry_over", &carried));
+             (!any || check_transfer(&entry, "carry_over", &carried));
     }
-    ok = ok && json_push_back(&next, &entry) && json_push_kv(brief, "next", &next);
+    ok = ok && check_transfer(&next, NULL, &entry) && check_transfer(brief, "next", &next);
     json_free(&next);
     json_free(&entry);
     json_free(&echo);
@@ -584,7 +599,7 @@ static bool check_brief(struct json_value *d, const struct lab_check_first *f,
               json_push_kv(&brief, "at", &at) &&
               json_push_kv_str(&brief, "evidence", f->evidence ? f->evidence : "") &&
               check_next(&brief, input, level) &&
-              json_push_kv(d, "brief", &brief);
+              check_transfer(d, "brief", &brief);
     json_free(&brief);
     json_free(&at);
     return ok;
@@ -654,6 +669,28 @@ static size_t check_allowance(const struct zcl_command_request *request)
                                                  : SIZE_MAX;
 }
 
+/* The whole retry echoes every inline case. Its strings alone can already
+ * exceed the allowance before JSON escaping and the receipt are added. */
+static bool check_inline_over(const struct json_value *input, size_t left)
+{
+    const struct json_value *cases = input ? json_get(input, "cases") : NULL;
+    if (!cases || cases->type != JSON_ARR || left == SIZE_MAX)
+        return false;
+    for (size_t i = 0; i < cases->num_children; i++) {
+        const struct json_value *row = &cases->children[i];
+        for (size_t j = 0; j < row->num_children; j++) {
+            const struct json_value *value = &row->children[j];
+            if (value->type != JSON_STR)
+                continue;
+            size_t len = strlen(json_get_str(value));
+            if (len >= left)
+                return true;
+            left -= len;
+        }
+    }
+    return false;
+}
+
 /* Compose `d` at the first level that fits the allowance: whole, and only
  * when that would not fit, the next step down. A reply that fits is
  * composed exactly as before. Returns the composed size; `ok` is false
@@ -665,7 +702,7 @@ static size_t check_compose(struct json_value *d, const struct json_value *body,
                             const struct zcl_command_request *request, bool *ok)
 {
     size_t allowance = check_allowance(request), need = 0;
-    enum check_level level = CHECK_WHOLE;
+    enum check_level level = check_inline_over(input, allowance) ? CHECK_CARRY : CHECK_WHOLE;
     for (;;) {
         *ok = check_reply(d, body, f, src, case_input, input, test_form, level);
         need = *ok ? json_write(d, NULL, 0) : 0;
