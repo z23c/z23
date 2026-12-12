@@ -18,6 +18,7 @@
  */
 
 #include "test/test_core.h"
+#include "test_group_catalog.h"
 
 #include "command/native_command.h"
 #include "command/native_devagent.h"
@@ -50,8 +51,17 @@
 static char g_wtx_state[1024];
 static char g_wtx_saved_xdg[4096];
 static bool g_wtx_had_xdg;
+static bool g_wtx_isolated;
 static char g_fx_count[1024];
 static char g_fx_task[1024];
+static int g_fx_mode;
+static char g_fx_terminal[32];
+static long long g_fx_rc;
+static bool g_fx_candidate;
+static char g_fx_cand_raw[512];
+static bool g_fx_block_receipt;
+static bool g_wtx_stamp_exec;
+static const char *g_fx_usage_field;
 
 /* The sender authority this rig's rows spend under: one live "send" grant
  * minted lazily per isolation, whose binding and expiry the post helpers
@@ -75,11 +85,23 @@ static void wtx_isolate(const char *tag)
         (void)snprintf(g_wtx_saved_xdg, sizeof(g_wtx_saved_xdg), "%s",
                        getenv("XDG_STATE_HOME"));
     setenv("XDG_STATE_HOME", g_wtx_state, 1);
+    g_wtx_isolated = true;
     g_wtx_grant_ok = false;
+    g_fx_mode = 0;
+    g_fx_terminal[0] = '\0';
+    g_fx_rc = 0;
+    g_fx_candidate = false;
+    g_fx_cand_raw[0] = '\0';
+    g_fx_block_receipt = false;
+    g_fx_usage_field = NULL;
+    g_wtx_stamp_exec = false;
 }
 
 static void wtx_restore(void)
 {
+    if (!g_wtx_isolated)
+        return;
+    g_wtx_isolated = false;
     if (g_wtx_had_xdg)
         setenv("XDG_STATE_HOME", g_wtx_saved_xdg, 1);
     else
@@ -94,6 +116,7 @@ struct wtx_call {
     struct zcl_command_reply reply;
 };
 
+#if !defined(_WIN32)
 /* Remove a directory tree. Test-local, used only to put the state root back
  * into the "never existed" shape a status probe must not repair. */
 static bool wtx_rm_rf(const char *path)
@@ -249,6 +272,7 @@ static bool wtx_state_fingerprint(char *out, size_t cap)
     (void)wtx_fp_walk(g_wtx_state, "", &h, 0);
     return (size_t)snprintf(out, cap, "%016llx", h) < cap;
 }
+#endif
 
 static void wtx_begin(struct wtx_call *c, const char *path,
                       const char *schema)
@@ -379,6 +403,7 @@ static bool wtx_queue_verb(const char *action, const char *extra_key,
     return ok;
 }
 
+#if !defined(_WIN32)
 /* Find {verdict, rc} for name in the status outcomes array. */
 static bool wtx_outcome(const char *name, char *verdict, size_t vcap,
                         long long *rc)
@@ -419,6 +444,7 @@ static bool wtx_outcome(const char *name, char *verdict, size_t vcap,
     wtx_end(&c);
     return found;
 }
+#endif
 
 /* True when a result mail row under ref carries needle in its body. */
 static bool wtx_mail_has(const char *ref, const char *needle)
@@ -514,6 +540,7 @@ static long long wtx_terminal_mail_count(const char *ref)
 }
 #endif
 
+#if !defined(_WIN32)
 /* Copy the body of the result mail row under ref. False when no row
  * under that ref exists at all. */
 static bool wtx_mail_body(const char *ref, char *out, size_t cap)
@@ -571,7 +598,6 @@ static bool wtx_runout_has(const char *name, long long attempt,
     return strstr(text, needle) != NULL;
 }
 
-#if !defined(_WIN32)
 /* True when the run left a receipt.json behind. */
 static bool wtx_receipt_exists(const char *name, long long attempt)
 {
@@ -808,13 +834,6 @@ static bool wtx_forge_owner_start(const char *token)
  * the candidate byte for byte. The guided outcome writes a real
  * candidate file so the gate has something to judge. */
 
-static int g_fx_mode;
-static char g_fx_terminal[32];
-static long long g_fx_rc;
-static bool g_fx_candidate;
-static char g_fx_cand_raw[512];
-static bool g_fx_block_receipt;
-
 /* The executor runs in a forked child, so the run count crosses the
  * fork through an append-only file, never through process memory. */
 static void wtx_count_bump(void)
@@ -833,7 +852,6 @@ static void wtx_count_bump(void)
  * starts, through a file beside the run count (a child cannot hand back
  * process memory). The stamp is the last point the queue event drives:
  * wake, claim, fork. Everything after it is the job's own run. */
-static bool g_wtx_stamp_exec;
 
 static bool wtx_stamp_path(char *out, size_t cap)
 {
@@ -855,6 +873,7 @@ static void wtx_stamp_exec_start(void)
     }
 }
 
+#if !defined(_WIN32)
 static long long wtx_stamp_read(void)
 {
     char path[1100];
@@ -886,6 +905,7 @@ static long long wtx_count_read(void)
     (void)fclose(f);
     return n;
 }
+#endif
 
 /* The task the executor was handed, byte for byte, for the brief cases. */
 static void wtx_task_record(const struct wkr_job *job)
@@ -935,7 +955,6 @@ static void wtx_fixture_wide_cand(const struct wkr_job *job)
 }
 
 /* Raw executor records exercise the worker's production parse and gate. */
-static const char *g_fx_usage_field;
 static void wtx_fixture_usage(const struct wkr_job *job)
 {
     char path[4096 + 64], line[2048];
@@ -978,6 +997,7 @@ static bool wtx_fixture(const struct wkr_job *job, struct wkr_result *res)
         wtx_fixture_wide_cand(job);
     wtx_fixture_receipt_block(job);
     if (g_fx_mode == 1) {
+#if !defined(_WIN32)
         struct rlimit core;
         /* A real crash: die by signal like a segfaulting adapter would.
          * Reset the harness's own fatal-signal watcher first (inherited
@@ -986,6 +1006,7 @@ static bool wtx_fixture(const struct wkr_job *job, struct wkr_result *res)
         core.rlim_cur = 0;
         core.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &core);
+#endif
         (void)signal(SIGABRT, SIG_DFL);
         (void)fflush(NULL);
         abort();
@@ -1055,6 +1076,7 @@ static bool wtx_fixture(const struct wkr_job *job, struct wkr_result *res)
     return true;
 }
 
+#if !defined(_WIN32)
 static bool wtx_fixture_rate_limit(const struct wkr_job *job, struct wkr_result *res)
 {
     if (!wtx_fixture(job, res)) return false;
@@ -1063,6 +1085,7 @@ static bool wtx_fixture_rate_limit(const struct wkr_job *job, struct wkr_result 
     res->rc = 1;
     return true;
 }
+#endif
 
 /* The executor child forks from this image, whose committed data (~900 MiB
  * .bss) already exceeds a 512 MiB RLIMIT_DATA. Give every drive the 512 MiB
@@ -1199,6 +1222,7 @@ static long long wtx_drive_late_post(struct wkr_drive_opts *o,
 }
 #endif
 
+#if !defined(_WIN32)
 /* ── result-mail safety rig ──────────────────────────────────────────────
  * The result row under the ref is the ONLY thing the originating client
  * sees, so malformed executor evidence must never cancel it. Each case
@@ -1353,7 +1377,6 @@ static bool wtx_cancelled_only_on_request(void)
     return o.cancelled && !o.gate;
 }
 
-#if !defined(_WIN32)
 /* Applies the caps to a forked child and reports, through its exit code,
  * which of the three expectations it broke. */
 [[maybe_unused]] static void wtx_rlimit_child(const struct wkr_caps *caps)
@@ -1745,9 +1768,6 @@ static int wtx_confine_cases(void)
 _test_next:;
     return failures;
 }
-
-/* Defined after the suite entry; declared here so the entry can call it. */
-static int wtx_cancel_and_group_cases(void);
 
 /* The action=status cases, in their own function so the suite entry stays
  * under the complexity cap. Returns the failure count. */
@@ -2186,7 +2206,6 @@ _test_next:;
 }
 #endif /* !defined(_WIN32) */
 
-
 static const char *wtx_field(const struct json_value *row, const char *key)
 {
     const struct json_value *v = row ? json_get(row, key) : NULL;
@@ -2239,6 +2258,7 @@ static bool wtx_cursor_token(const char *agent)
     return fclose(f) == 0 && strchr(buf, '|') != NULL;
 }
 
+#if !defined(_WIN32)
 static int wtx_count_page(const struct json_value *rows, const char *ref)
 {
     size_t i, n;
@@ -2309,6 +2329,7 @@ static int wtx_deferred_total(const char *ref)
         memcpy(token, next, strlen(next) + 1);
     }
 }
+#endif
 
 static bool wtx_post_directive(const char *ref, const char *body)
 {
@@ -2327,6 +2348,7 @@ static bool wtx_post_directive(const char *ref, const char *body)
     return ok;
 }
 
+#if !defined(_WIN32)
 static bool wtx_post_n_directives(int n)
 {
     int i;
@@ -2348,6 +2370,7 @@ static void wtx_inbox_drive_opts(struct wkr_drive_opts *o, const char *session,
     o->idle_start_s = idle_start;
     o->idle_limit_s = 60;
 }
+#endif
 
 static int g_wtx_late_posts;
 static int g_wtx_job_posts;
@@ -2997,40 +3020,10 @@ _test_next:;
 }
 #endif
 
-int test_devagent_worker(void);
-int test_devagent_worker(void)
+#if !defined(_WIN32)
+static int wtx_lifecycle_case(void)
 {
-    int failures = wtx_option_encoding();
-    failures += wtx_inbox_job_case();
-    failures += wtx_inbox_checkpoint_case();
-    failures += wtx_inbox_idle_case();
-    failures += wtx_presence_case();
-#if !defined(_WIN32)
-    failures += wtx_inbox_wake_case();
-    failures += wtx_inbox_wide_case();
-    failures += wtx_inbox_backlog_case();
-    failures += wtx_inbox_during_case();
-    failures += wtx_inbox_during_short_case();
-    failures += wtx_inbox_empty_wait_case();
-#endif
-
-#if !defined(_WIN32)
-    failures += wtx_status_cases();
-    failures += wtx_cleanup_cases();
-
-    if (zcl_devagent_worker_memory_ceiling_refusal() != NULL) {
-        failures += wtx_refusal_case();
-        failures += wtx_confine_cases();
-        printf("test_devagent_worker: SKIP: the drive-through lifecycle cases "
-               "need a host that can hold the RLIMIT_DATA heap ceiling\n");
-        goto _test_next;
-    }
-
-    failures += wtx_usage_cases();
-    failures += wtx_result_mail_recovery();
-    failures += wtx_missing_result_receipt();
-    failures += wtx_tampered_pending_body();
-
+    int failures = 0;
     TEST("lifecycle: drive reaps the completed job before exit")
     {
         struct wkr_drive_opts o;
@@ -3088,13 +3081,25 @@ int test_devagent_worker(void)
         ASSERT(joined);
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_receipt_identity_case(void)
+{
+    int failures = 0;
     TEST("receipt identity follows distinct queue jobs and retry attempts")
     {
         ASSERT(wtx_receipt_retry());
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_no_resubmit_case(void)
+{
+    int failures = 0;
     TEST("completed work is never resubmitted")
     {
         struct wkr_drive_opts o;
@@ -3127,7 +3132,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_adopt_orphan_case(void)
+{
+    int failures = 0;
     TEST("restart after claim adopts the un-submitted orphan once")
     {
         struct wkr_drive_opts o;
@@ -3154,7 +3165,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_submitted_restart_case(void)
+{
+    int failures = 0;
     TEST("restart after submit crash-records and never resubmits")
     {
         struct wkr_drive_opts o;
@@ -3185,7 +3202,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_queued_cancel_case(void)
+{
+    int failures = 0;
     TEST("queued cancel prevents claim")
     {
         struct wkr_drive_opts o;
@@ -3204,7 +3227,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_queue_wake_case(void)
+{
+    int failures = 0;
     TEST("idle worker wakes on a queued row, not on its backoff")
     {
         struct wkr_drive_opts o;
@@ -3242,7 +3271,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_claim_floor_case(void)
+{
+    int failures = 0;
     TEST("a wake right after a failed claim waits out the one-second floor")
     {
         struct wkr_drive_opts o;
@@ -3274,7 +3309,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_queue_backoff_case(void)
+{
+    int failures = 0;
     TEST("without a queue watch the backoff still bounds the idle wait")
     {
         struct wkr_drive_opts o;
@@ -3304,7 +3345,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_executor_crash_case(void)
+{
+    int failures = 0;
     TEST("executor crash stays incomplete")
     {
         struct wkr_drive_opts o;
@@ -3325,7 +3372,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_model_completed_case(void)
+{
+    int failures = 0;
     TEST("model completed is never upgraded to pass")
     {
         struct wkr_drive_opts o;
@@ -3348,7 +3401,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_wall_cap_case(void)
+{
+    int failures = 0;
     TEST("wall cap kills a hung executor, incomplete")
     {
         struct wkr_drive_opts o;
@@ -3368,7 +3427,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_no_executor_case(void)
+{
+    int failures = 0;
     TEST("no executor wired means no run, row untouched")
     {
         struct wkr_drive_opts o;
@@ -3416,6 +3481,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
+
+static int wtx_absolute_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives an absolute-path candidate")
     {
         char body[4096];
@@ -3428,7 +3500,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_climbing_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a climbing candidate")
     {
         char body[4096];
@@ -3438,7 +3516,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_home_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a home-prefixed candidate")
     {
         char body[4096];
@@ -3448,7 +3532,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_drive_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a drive-prefixed candidate")
     {
         char body[4096];
@@ -3458,7 +3548,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_newline_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a newline candidate, no forged line")
     {
         char body[4096];
@@ -3471,7 +3567,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_carriage_return_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a carriage-return candidate")
     {
         char body[4096];
@@ -3490,7 +3592,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_crlf_candidate_case(void)
+{
+    int failures = 0;
     TEST("result mail survives a CRLF candidate")
     {
         char body[4096];
@@ -3506,7 +3614,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_oversized_candidate_case(void)
+{
+    int failures = 0;
     TEST("an oversized candidate cannot cancel the row")
     {
         char body[4096], huge[256];
@@ -3529,7 +3643,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_exact_result_mail_case(void)
+{
+    int failures = 0;
     TEST("a well-formed row keeps the byte-exact format")
     {
         struct wkr_drive_opts o;
@@ -3565,7 +3685,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_refused_result_mail_case(void)
+{
+    int failures = 0;
     TEST("a refused result post is recorded, never silent")
     {
         char body[4096];
@@ -3582,7 +3708,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_brief_fits_case(void)
+{
+    int failures = 0;
     TEST("a brief that fits reaches the executor whole")
     {
         struct wkr_drive_opts o;
@@ -3601,7 +3733,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_brief_too_large_case(void)
+{
+    int failures = 0;
     TEST("a brief that does not fit refuses by name, never runs truncated")
     {
         struct wkr_drive_opts o;
@@ -3630,7 +3768,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_brief_over_read_cap_case(void)
+{
+    int failures = 0;
     TEST("a brief over the read cap refuses by name too")
     {
         struct wkr_drive_opts o;
@@ -3649,7 +3793,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_wide_candidate_case(void)
+{
+    int failures = 0;
     TEST("a wide control-byte candidate still gets its receipt")
     {
         struct wkr_drive_opts o;
@@ -3675,7 +3825,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_unwritable_receipt_case(void)
+{
+    int failures = 0;
     TEST("an unwritable receipt records unknown and sends no pass mail")
     {
         struct wkr_drive_opts o;
@@ -3703,7 +3859,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_reap_dead_claimant_case(void)
+{
+    int failures = 0;
     TEST("reap requeues an artifact-free row whose claimant died")
     {
         wtx_isolate("reapdead");
@@ -3718,7 +3880,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_reap_live_claimant_case(void)
+{
+    int failures = 0;
     TEST("reap never touches an artifact-free row whose claimant lives")
     {
         char path[4096];
@@ -3736,7 +3904,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_reap_reused_pid_case(void)
+{
+    int failures = 0;
     TEST("reap treats a reused claimant pid as dead")
     {
         char path[4096];
@@ -3754,7 +3928,13 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
+_test_next:;
+    return failures;
+}
 
+static int wtx_reap_with_artifact_case(void)
+{
+    int failures = 0;
     TEST("reap leaves a dead claimant's row alone once an artifact exists")
     {
         struct wkr_drive_opts o;
@@ -3786,16 +3966,10 @@ int test_devagent_worker(void)
         wtx_restore();
         PASS();
     }
-
-    failures += wtx_cancel_and_group_cases();
-    failures += wtx_confine_cases();
-#endif /* !defined(_WIN32) */
-
 _test_next:;
-    wtx_restore();
-    wtx_report(failures);
     return failures;
 }
+#endif /* !defined(_WIN32) */
 
 #if !defined(_WIN32)
 /* The cancel and external-group cases, in their own function so the suite
@@ -3918,3 +4092,215 @@ _test_next:;
     return failures;
 }
 #endif /* !defined(_WIN32) */
+
+/* The presence case waits 65 seconds. Keep the remaining measured load on
+ * shards 02 through 04 so they all finish while that case is waiting. */
+/* Keep the directly invoked umbrella in the original suite order. The
+ * platform's heap-ceiling refusal takes the same alternate path as before. */
+enum wtx_case_mode { WTX_ALWAYS, WTX_REFUSAL, WTX_LIFECYCLE };
+
+struct wtx_shard_row {
+    unsigned owner;
+    const char *name;
+    int (*run)(void);
+    enum wtx_case_mode mode;
+};
+
+static const struct wtx_shard_row wtx_shard_rows[] = {
+    {1u, "wtx_option_encoding", wtx_option_encoding, WTX_ALWAYS},
+    {2u, "wtx_inbox_job_case", wtx_inbox_job_case, WTX_ALWAYS},
+    {3u, "wtx_inbox_checkpoint_case", wtx_inbox_checkpoint_case, WTX_ALWAYS},
+    {4u, "wtx_inbox_idle_case", wtx_inbox_idle_case, WTX_ALWAYS},
+    {1u, "wtx_presence_case", wtx_presence_case, WTX_ALWAYS},
+#if !defined(_WIN32)
+    {4u, "wtx_inbox_wake_case", wtx_inbox_wake_case, WTX_ALWAYS},
+    {2u, "wtx_inbox_wide_case", wtx_inbox_wide_case, WTX_ALWAYS},
+    {4u, "wtx_inbox_backlog_case", wtx_inbox_backlog_case, WTX_ALWAYS},
+    {3u, "wtx_inbox_during_case", wtx_inbox_during_case, WTX_ALWAYS},
+    {3u, "wtx_inbox_during_short_case", wtx_inbox_during_short_case, WTX_ALWAYS},
+    {2u, "wtx_inbox_empty_wait_case", wtx_inbox_empty_wait_case, WTX_ALWAYS},
+    {2u, "wtx_status_cases", wtx_status_cases, WTX_ALWAYS},
+    {2u, "wtx_cleanup_cases", wtx_cleanup_cases, WTX_ALWAYS},
+    {2u, "wtx_refusal_case", wtx_refusal_case, WTX_REFUSAL},
+    {4u, "wtx_usage_cases", wtx_usage_cases, WTX_LIFECYCLE},
+    {2u, "wtx_result_mail_recovery", wtx_result_mail_recovery, WTX_LIFECYCLE},
+    {3u, "wtx_missing_result_receipt", wtx_missing_result_receipt, WTX_LIFECYCLE},
+    {3u, "wtx_tampered_pending_body", wtx_tampered_pending_body, WTX_LIFECYCLE},
+    {2u, "wtx_lifecycle_case", wtx_lifecycle_case, WTX_LIFECYCLE},
+    {2u, "wtx_receipt_identity_case", wtx_receipt_identity_case, WTX_LIFECYCLE},
+    {3u, "wtx_no_resubmit_case", wtx_no_resubmit_case, WTX_LIFECYCLE},
+    {4u, "wtx_adopt_orphan_case", wtx_adopt_orphan_case, WTX_LIFECYCLE},
+    {2u, "wtx_submitted_restart_case", wtx_submitted_restart_case, WTX_LIFECYCLE},
+    {3u, "wtx_queued_cancel_case", wtx_queued_cancel_case, WTX_LIFECYCLE},
+    {2u, "wtx_queue_wake_case", wtx_queue_wake_case, WTX_LIFECYCLE},
+    {2u, "wtx_claim_floor_case", wtx_claim_floor_case, WTX_LIFECYCLE},
+    {2u, "wtx_queue_backoff_case", wtx_queue_backoff_case, WTX_LIFECYCLE},
+    {4u, "wtx_executor_crash_case", wtx_executor_crash_case, WTX_LIFECYCLE},
+    {3u, "wtx_model_completed_case", wtx_model_completed_case, WTX_LIFECYCLE},
+    {4u, "wtx_wall_cap_case", wtx_wall_cap_case, WTX_LIFECYCLE},
+    {3u, "wtx_no_executor_case", wtx_no_executor_case, WTX_LIFECYCLE},
+    {4u, "wtx_absolute_candidate_case", wtx_absolute_candidate_case, WTX_LIFECYCLE},
+    {3u, "wtx_climbing_candidate_case", wtx_climbing_candidate_case, WTX_LIFECYCLE},
+    {3u, "wtx_home_candidate_case", wtx_home_candidate_case, WTX_LIFECYCLE},
+    {4u, "wtx_drive_candidate_case", wtx_drive_candidate_case, WTX_LIFECYCLE},
+    {3u, "wtx_newline_candidate_case", wtx_newline_candidate_case, WTX_LIFECYCLE},
+    {4u, "wtx_carriage_return_candidate_case", wtx_carriage_return_candidate_case, WTX_LIFECYCLE},
+    {4u, "wtx_crlf_candidate_case", wtx_crlf_candidate_case, WTX_LIFECYCLE},
+    {2u, "wtx_oversized_candidate_case", wtx_oversized_candidate_case, WTX_LIFECYCLE},
+    {2u, "wtx_exact_result_mail_case", wtx_exact_result_mail_case, WTX_LIFECYCLE},
+    {3u, "wtx_refused_result_mail_case", wtx_refused_result_mail_case, WTX_LIFECYCLE},
+    {2u, "wtx_brief_fits_case", wtx_brief_fits_case, WTX_LIFECYCLE},
+    {2u, "wtx_brief_too_large_case", wtx_brief_too_large_case, WTX_LIFECYCLE},
+    {3u, "wtx_brief_over_read_cap_case", wtx_brief_over_read_cap_case, WTX_LIFECYCLE},
+    {3u, "wtx_wide_candidate_case", wtx_wide_candidate_case, WTX_LIFECYCLE},
+    {2u, "wtx_unwritable_receipt_case", wtx_unwritable_receipt_case, WTX_LIFECYCLE},
+    {2u, "wtx_reap_dead_claimant_case", wtx_reap_dead_claimant_case, WTX_LIFECYCLE},
+    {2u, "wtx_reap_live_claimant_case", wtx_reap_live_claimant_case, WTX_LIFECYCLE},
+    {2u, "wtx_reap_reused_pid_case", wtx_reap_reused_pid_case, WTX_LIFECYCLE},
+    {4u, "wtx_reap_with_artifact_case", wtx_reap_with_artifact_case, WTX_LIFECYCLE},
+    {3u, "wtx_cancel_and_group_cases", wtx_cancel_and_group_cases, WTX_LIFECYCLE},
+    {2u, "wtx_confine_cases", wtx_confine_cases, WTX_ALWAYS},
+#endif
+};
+
+static const char *const wtx_original_order[] = {
+    "wtx_option_encoding",
+    "wtx_inbox_job_case",
+    "wtx_inbox_checkpoint_case",
+    "wtx_inbox_idle_case",
+    "wtx_presence_case",
+#if !defined(_WIN32)
+    "wtx_inbox_wake_case",
+    "wtx_inbox_wide_case",
+    "wtx_inbox_backlog_case",
+    "wtx_inbox_during_case",
+    "wtx_inbox_during_short_case",
+    "wtx_inbox_empty_wait_case",
+    "wtx_status_cases",
+    "wtx_cleanup_cases",
+    "wtx_refusal_case",
+    "wtx_usage_cases",
+    "wtx_result_mail_recovery",
+    "wtx_missing_result_receipt",
+    "wtx_tampered_pending_body",
+    "wtx_lifecycle_case",
+    "wtx_receipt_identity_case",
+    "wtx_no_resubmit_case",
+    "wtx_adopt_orphan_case",
+    "wtx_submitted_restart_case",
+    "wtx_queued_cancel_case",
+    "wtx_queue_wake_case",
+    "wtx_claim_floor_case",
+    "wtx_queue_backoff_case",
+    "wtx_executor_crash_case",
+    "wtx_model_completed_case",
+    "wtx_wall_cap_case",
+    "wtx_no_executor_case",
+    "wtx_absolute_candidate_case",
+    "wtx_climbing_candidate_case",
+    "wtx_home_candidate_case",
+    "wtx_drive_candidate_case",
+    "wtx_newline_candidate_case",
+    "wtx_carriage_return_candidate_case",
+    "wtx_crlf_candidate_case",
+    "wtx_oversized_candidate_case",
+    "wtx_exact_result_mail_case",
+    "wtx_refused_result_mail_case",
+    "wtx_brief_fits_case",
+    "wtx_brief_too_large_case",
+    "wtx_brief_over_read_cap_case",
+    "wtx_wide_candidate_case",
+    "wtx_unwritable_receipt_case",
+    "wtx_reap_dead_claimant_case",
+    "wtx_reap_live_claimant_case",
+    "wtx_reap_reused_pid_case",
+    "wtx_reap_with_artifact_case",
+    "wtx_cancel_and_group_cases",
+    "wtx_confine_cases",
+#endif
+};
+
+#if defined(_WIN32)
+enum { WTX_ORIGINAL_COUNT = 5, WTX_SHARD_COUNT = 4 };
+#else
+enum { WTX_ORIGINAL_COUNT = 52, WTX_SHARD_COUNT = 4 };
+#endif
+
+static bool wtx_registry_valid(void)
+{
+    const char *umbrella = "test_devagent_worker";
+    if (!zcl_test_group_is_umbrella(umbrella) ||
+        zcl_test_group_umbrella_shard_count(umbrella) != WTX_SHARD_COUNT)
+        return false;
+    for (unsigned i = 1; i <= WTX_SHARD_COUNT; i++) {
+        char id[ZCL_TEST_GROUP_FULL_MAX];
+        (void)snprintf(id, sizeof(id), "test_devagent_worker_shard_%02u", i);
+        if (!zcl_test_group_is_umbrella_shard(umbrella, id))
+            return false;
+    }
+    return true;
+}
+
+static bool wtx_partition_valid(void)
+{
+    unsigned counts[WTX_SHARD_COUNT + 1] = {0};
+    if (sizeof(wtx_shard_rows) / sizeof(wtx_shard_rows[0]) != WTX_ORIGINAL_COUNT ||
+        sizeof(wtx_original_order) / sizeof(wtx_original_order[0]) != WTX_ORIGINAL_COUNT)
+        return false;
+    for (size_t i = 0; i < WTX_ORIGINAL_COUNT; i++) {
+        const struct wtx_shard_row *row = &wtx_shard_rows[i];
+        if (row->owner < 1 || row->owner > WTX_SHARD_COUNT ||
+            !row->run || !row->name ||
+            strcmp(row->name, wtx_original_order[i]) != 0)
+            return false;
+        for (size_t j = 0; j < i; j++)
+            if (row->run == wtx_shard_rows[j].run)
+                return false;
+        counts[row->owner]++;
+    }
+    for (unsigned i = 1; i <= WTX_SHARD_COUNT; i++)
+        if (!counts[i])
+            return false;
+    return wtx_registry_valid();
+}
+
+static int wtx_run_shard(unsigned shard)
+{
+    if (!wtx_partition_valid()) {
+        fprintf(stderr, "devagent worker test shard partition is invalid\n");
+        return 1;
+    }
+    int failures = 0;
+    bool refused = false;
+    for (size_t i = 0; i < WTX_ORIGINAL_COUNT; i++) {
+        const struct wtx_shard_row *row = &wtx_shard_rows[i];
+#if !defined(_WIN32)
+        if (row->mode == WTX_REFUSAL)
+            refused = zcl_devagent_worker_memory_ceiling_refusal() != NULL;
+#endif
+        if (shard != 0 && row->owner != shard)
+            continue;
+        if ((row->mode == WTX_REFUSAL && !refused) ||
+            (row->mode == WTX_LIFECYCLE && refused))
+            continue;
+        failures += row->run();
+        wtx_restore();
+    }
+    if (refused)
+        printf("test_devagent_worker: SKIP: the drive-through lifecycle cases "
+               "need a host that can hold the RLIMIT_DATA heap ceiling\n");
+    wtx_report(failures);
+    return failures;
+}
+
+int test_devagent_worker(void);
+int test_devagent_worker_shard_01(void);
+int test_devagent_worker_shard_02(void);
+int test_devagent_worker_shard_03(void);
+int test_devagent_worker_shard_04(void);
+
+int test_devagent_worker(void) { return wtx_run_shard(0); }
+int test_devagent_worker_shard_01(void) { return wtx_run_shard(1); }
+int test_devagent_worker_shard_02(void) { return wtx_run_shard(2); }
+int test_devagent_worker_shard_03(void) { return wtx_run_shard(3); }
+int test_devagent_worker_shard_04(void) { return wtx_run_shard(4); }
