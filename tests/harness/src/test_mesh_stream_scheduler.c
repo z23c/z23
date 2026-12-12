@@ -773,7 +773,12 @@ static const uint8_t g_drr_test_payload[MESH_STREAM_PAYLOAD_MAX];
 struct stream_drr_probe {
     uint32_t frame;
     uint32_t allowance;
+    uint32_t quantum;
+    unsigned calls;
+    unsigned short_by_one;
     uint64_t bytes;
+    bool attempt;
+    bool throttled;
     bool single_frame;
     bool failed;
 };
@@ -784,10 +789,15 @@ static enum mesh_stream_send_state stream_drr_test_send(
     (void)ctx;
     struct stream_drr_probe *probe = st->service_state;
     probe->allowance = allowance;
-    if (allowance < probe->frame)
+    probe->calls++;
+    if (probe->throttled)
+        return MESH_STREAM_SEND_BLOCKED;
+    if (allowance + 1u == probe->frame)
+        probe->short_by_one++;
+    if (allowance < probe->frame && !probe->attempt)
         return MESH_STREAM_SEND_READY;
     if (!mesh_stream_send(st, g_drr_test_payload, probe->frame)) {
-        probe->failed = true;
+        probe->failed |= allowance >= probe->frame;
         return MESH_STREAM_SEND_BLOCKED;
     }
     probe->bytes += probe->frame;
@@ -798,6 +808,9 @@ static bool stream_drr_mark(struct mesh_stream *st, void *ctx)
 {
     (void)ctx;
     mesh_stream_mark_send_ready(st);
+    struct stream_drr_probe *probe = st->service_state;
+    if (probe->quantum)
+        st->quantum_bytes = probe->quantum;
     return true;
 }
 
@@ -848,6 +861,36 @@ static bool stream_drr_balanced(uint64_t small, uint64_t large)
            100u * total * total >= 198u * (small * small + large * large);
 }
 
+static int stream_drr_test_short(const struct stream_test_link *first,
+                                 const struct stream_test_link *second)
+{
+    int failures = 0;
+    struct stream_drr_probe a = {.frame = 1500, .quantum = 1499,
+                                 .attempt = true, .single_frame = true};
+    struct stream_drr_probe b = {.frame = 512, .single_frame = true};
+    TEST("mesh stream DRR: one byte short yields to B then retries A without WINDOW") {
+        ASSERT(stream_drr_inject(first, STREAM_TEST_BULK, 0, &a));
+        ASSERT(stream_drr_inject(second, STREAM_TEST_BULK, 2, &b));
+        ASSERT(mesh_stream_dispatch_send());
+        ASSERT_EQ(a.short_by_one, 1u);
+        ASSERT_EQ(a.bytes + b.bytes, UINT64_C(0));
+        ASSERT(mesh_stream_dispatch_send());
+        ASSERT_EQ(b.bytes, UINT64_C(512));
+        ASSERT_EQ(a.calls, 1u);
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(a.bytes, UINT64_C(1500));
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(a.calls, 2u);
+        ASSERT_EQ(b.calls, 1u);
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_loop_discard(first->node, first->queue, first->peer_transport);
+    mesh_loop_discard(second->node, second->queue, second->peer_transport);
+    return failures;
+}
+
 static int stream_drr_test_sessions(struct stream_multi *m, struct net_manager *nm,
                                     struct msg_processor *mp)
 {
@@ -864,6 +907,7 @@ static int stream_drr_test_sessions(struct stream_multi *m, struct net_manager *
         mesh_stream_test_reset();
         stream_multi_order(nm, m, nodes, 2);
         ASSERT(mesh_stream_service_register(&bulk));
+        failures += stream_drr_test_short(&first, &second);
         ASSERT(stream_drr_inject(&first, bulk.name, 0, &small));
         ASSERT(stream_drr_inject(&second, bulk.name, 2, &large));
         for (unsigned n = 0; n < 4096; n++) {
@@ -947,6 +991,116 @@ _test_next:
     return failures;
 }
 
+static bool stream_drr_exhaust(struct mesh_stream *st, void *ctx)
+{
+    (void)ctx;
+    st->send_credit = 0;
+    return true;
+}
+
+static bool stream_drr_window(const struct stream_test_link *link, uint32_t credit)
+{
+    uint8_t window[32];
+    size_t len = stream_test_window_frame(0, credit, window, sizeof(window));
+    return len && mesh_stream_frame(link->mp, link->node, window, len, NULL);
+}
+
+static int stream_drr_test_credit(const struct stream_test_link *link)
+{
+    int failures = 0;
+    struct stream_drr_probe p = {.frame = 1500, .quantum = 512,
+                                 .attempt = true, .single_frame = true};
+    TEST("mesh stream DRR: zero and partial credit park until sufficient WINDOW") {
+        ASSERT(stream_drr_inject(link, STREAM_TEST_BULK, 0, &p));
+        mesh_stream_visit(STREAM_TEST_BULK, stream_drr_exhaust, NULL);
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(p.calls, 0u);
+        ASSERT(stream_drr_window(link, 1499));
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(p.calls, 1u);
+        ASSERT_EQ(p.bytes, UINT64_C(0));
+        ASSERT(stream_drr_window(link, 1));
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(p.calls, 2u);
+        ASSERT_EQ(p.bytes, UINT64_C(1500));
+        ASSERT(!mesh_stream_dispatch_send());
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
+static int stream_drr_test_large(const struct stream_test_link *link)
+{
+    int failures = 0;
+    struct stream_drr_probe p = {.frame = 1500, .quantum = 512};
+    TEST("mesh stream DRR: idle jumbo charges three rounds and respects policy and allocation") {
+        ASSERT(stream_drr_inject(link, STREAM_TEST_BULK, 0, &p));
+        ASSERT(mesh_stream_dispatch_send());
+        ASSERT_EQ(p.bytes, UINT64_C(1500));
+        p.frame = 36;
+        ASSERT(mesh_stream_dispatch_send());
+        ASSERT_EQ(p.allowance, 36u);
+        ASSERT_EQ(p.bytes, UINT64_C(1536));
+        p.frame = 1500;
+        p.throttled = true;
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(p.calls, 3u);
+        p.throttled = false;
+        mesh_stream_test_reset();
+        ASSERT(stream_drr_inject(link, STREAM_TEST_BULK, 2, &p));
+        zcl_alloc_fault_fail_next("stream_data");
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT(p.failed);
+        ASSERT(!mesh_stream_dispatch_send());
+        ASSERT_EQ(p.calls, 4u);
+        ASSERT_EQ(p.bytes, UINT64_C(1536));
+        PASS();
+    }
+_test_next:
+    zcl_alloc_fault_clear();
+    mesh_stream_test_reset();
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
+static int stream_drr_test_boundary(const struct stream_test_link *link)
+{
+    int failures = 0;
+    struct stream_drr_probe interactive = {.frame = 673, .attempt = true};
+    struct stream_drr_probe bulk = {.frame = (uint32_t)MESH_STREAM_PAYLOAD_MAX};
+    TEST("mesh stream DRR: one-byte interactive shortfalls preserve Jain fairness") {
+        ASSERT(stream_drr_inject(link, STREAM_TEST_BULK, 2, &bulk));
+        ASSERT(stream_drr_inject(link, STREAM_TEST_INTERACTIVE, 0, &interactive));
+        unsigned gap = 0, longest = 0;
+        for (unsigned i = 0; i < 4096 && bulk.bytes < 32u * MESH_STREAM_PAYLOAD_MAX; i++) {
+            uint64_t id;
+            ASSERT(stream_drr_turn(link, &id));
+            gap = id == 0 ? 0 : gap + 1u;
+            if (gap > longest)
+                longest = gap;
+        }
+        ASSERT(!interactive.failed && !bulk.failed);
+        ASSERT_EQ(bulk.bytes, 32u * MESH_STREAM_PAYLOAD_MAX);
+        ASSERT(interactive.short_by_one >= 32u);
+        ASSERT(longest <= 4u);
+        ASSERT(stream_drr_balanced(interactive.bytes, bulk.bytes));
+        printf(" DRR interactive=%llu bulk=%llu max_gap=%u short=%u ",
+               (unsigned long long)interactive.bytes, (unsigned long long)bulk.bytes,
+               longest, interactive.short_by_one);
+        PASS();
+    }
+_test_next:
+    mesh_stream_test_reset();
+    mesh_loop_discard(link->node, link->queue, link->peer_transport);
+    return failures;
+}
+
 int stream_drr_test(const struct stream_test_link *link)
 {
     int failures = 0;
@@ -962,6 +1116,9 @@ int stream_drr_test(const struct stream_test_link *link)
         failures += stream_drr_test_fair(link, false);
         failures += stream_drr_test_fair(link, true);
         failures += stream_drr_test_idle(link);
+        failures += stream_drr_test_credit(link);
+        failures += stream_drr_test_large(link);
+        failures += stream_drr_test_boundary(link);
         if (failures)
             goto _test_next;
         PASS();

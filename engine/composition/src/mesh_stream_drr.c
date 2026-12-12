@@ -30,10 +30,15 @@ static struct mesh_stream_drr *g_ready_head;
 static struct mesh_stream_drr *g_ready_tail;
 static const struct mesh_stream *g_producer;
 static uint32_t g_producer_remaining;
+static uint32_t g_refused_frame;
+static struct mesh_stream *g_credit_wait;
 
 bool mesh_stream_drr_send_allowed(const struct mesh_stream *st, size_t payload_len)
 {
-    return g_producer != st || payload_len <= g_producer_remaining;
+    if (g_producer != st)
+        return true;
+    g_refused_frame = payload_len > g_producer_remaining ? (uint32_t)payload_len : 0;
+    return !g_refused_frame;
 }
 
 static unsigned stream_class(const struct mesh_stream *st)
@@ -82,8 +87,19 @@ void mesh_stream_drr_sent(struct mesh_stream *st,
                           const struct mesh_stream_service *service, uint32_t payload_len)
 {
     if (st == g_producer) {
-        g_producer_remaining -= payload_len;
-        st->deficit_bytes -= payload_len;
+        if (payload_len > st->deficit_bytes) {
+            /* A lone producer can skip empty rounds. Charge whole quanta
+             * through the first round that fits, retaining only its tail. */
+            uint32_t extra = payload_len - st->deficit_bytes;
+            st->deficit_bytes = (st->quantum_bytes - extra % st->quantum_bytes)
+                                % st->quantum_bytes;
+            g_producer_remaining = 0;
+        } else {
+            st->deficit_bytes -= payload_len;
+            g_producer_remaining -= payload_len;
+            if (g_producer_remaining > st->deficit_bytes)
+                g_producer_remaining = st->deficit_bytes;
+        }
         st->send_schedule->session_deficit_bytes -= payload_len;
     }
     if (service->priority == MESH_STREAM_PRIO_INTERACTIVE) {
@@ -157,11 +173,40 @@ static void session_drop_if_empty(struct mesh_stream_drr *session)
     }
 }
 
+/* WINDOW clears the one-shot wake under the lane lock. Only revisit
+ * credit waiters on dispatch, never request turns just to poll them. */
+static void credit_unlink(struct mesh_stream *st)
+{
+    struct mesh_stream **it = &g_credit_wait;
+    while (*it && *it != st)
+        it = &(*it)->send_ready_next;
+    if (*it) {
+        *it = st->send_ready_next;
+        st->send_ready_next = NULL;
+    }
+}
+
+static void resume_credit_waiters(void)
+{
+    struct mesh_stream **it = &g_credit_wait;
+    while (*it) {
+        struct mesh_stream *st = *it;
+        if (st->credit_wake_min || !st->send_credit) {
+            it = &st->send_ready_next;
+            continue;
+        }
+        *it = st->send_ready_next;
+        st->send_ready_next = NULL;
+        producer_append(st);
+    }
+}
+
 void mesh_stream_drr_ready(struct mesh_stream *st,
                            const struct mesh_stream_service *service)
 {
     if (st->send_ready_queued || !service->on_send_ready)
         return;
+    credit_unlink(st);
     if (stream_attach(st, service))
         producer_append(st);
 }
@@ -176,7 +221,8 @@ void mesh_stream_drr_detach(struct mesh_stream *st)
     if (st->send_ready_queued) {
         producer_remove(st);
         session_drop_if_empty(session);
-    }
+    } else
+        credit_unlink(st);
     if (--session->users == 0)
         *session = (struct mesh_stream_drr){0};
     st->send_schedule = NULL;
@@ -194,14 +240,17 @@ static struct mesh_stream *next_producer(struct mesh_stream_drr *session)
 
 static uint32_t producer_allowance(struct mesh_stream *st, bool interactive)
 {
+    struct mesh_stream_drr *session = st->send_schedule;
     if (!st->send_turn_active) {
         st->deficit_bytes += st->quantum_bytes;
-        if (st->deficit_bytes > 2u * st->quantum_bytes)
-            st->deficit_bytes = 2u * st->quantum_bytes;
+        if (st->deficit_bytes > SESSION_QUANTUM + st->quantum_bytes)
+            st->deficit_bytes = SESSION_QUANTUM + st->quantum_bytes;
         st->send_turn_active = true;
     }
     uint32_t allowance = st->deficit_bytes;
-    struct mesh_stream_drr *session = st->send_schedule;
+    if (allowance >= st->quantum_bytes && st->quantum_bytes && allowance < SESSION_QUANTUM &&
+        !session->next_ready && !st->send_ready_next && !session->ready[!interactive].head)
+        allowance = SESSION_QUANTUM;
     if (interactive && session->ready[MESH_STREAM_PRIO_BULK].head) {
         uint32_t burst_left = session->interactive_burst_left;
         if (allowance > burst_left)
@@ -230,6 +279,40 @@ static void finish_producer(struct mesh_stream *st, enum mesh_stream_send_state 
     }
 }
 
+static uint32_t credit_needed(const struct mesh_stream *st, uint32_t allowance,
+                              enum mesh_stream_send_state state)
+{
+    if (state == MESH_STREAM_SEND_IDLE)
+        return 0;
+    if (g_refused_frame > st->send_credit)
+        return g_refused_frame;
+    if (!st->send_credit)
+        return st->credit_wake_min ? st->credit_wake_min : 1u;
+    /* READY without an attempted send means the next frame didn't fit. */
+    if (state == MESH_STREAM_SEND_READY && allowance == g_producer_remaining &&
+        allowance == st->send_credit && allowance < SESSION_QUANTUM)
+        return allowance + 1u;
+    return 0;
+}
+
+static enum mesh_stream_send_state call_producer(struct mesh_stream *st, uint32_t allowance)
+{
+    g_producer = st;
+    g_refused_frame = 0;
+    g_producer_remaining = allowance;
+    enum mesh_stream_send_state state = allowance
+        ? st->send_service->on_send_ready(st, allowance, st->send_service->ctx)
+        : MESH_STREAM_SEND_BLOCKED;
+    g_producer = NULL;
+    if (state == MESH_STREAM_SEND_BLOCKED && g_refused_frame)
+        return MESH_STREAM_SEND_READY;
+    /* No legal frame needs another quantum at the payload ceiling. */
+    if (state == MESH_STREAM_SEND_READY && allowance >= SESSION_QUANTUM &&
+        g_producer_remaining == allowance)
+        return MESH_STREAM_SEND_BLOCKED;
+    return state;
+}
+
 static bool run_producer(struct mesh_stream_drr *session, struct mesh_stream *st)
 {
     bool interactive = stream_class(st) == MESH_STREAM_PRIO_INTERACTIVE;
@@ -237,15 +320,18 @@ static bool run_producer(struct mesh_stream_drr *session, struct mesh_stream *st
     bool session_limited = allowance > session->session_deficit_bytes;
     if (session_limited)
         allowance = session->session_deficit_bytes;
-    g_producer = st;
-    g_producer_remaining = allowance;
-    enum mesh_stream_send_state state = allowance
-        ? st->send_service->on_send_ready(st, allowance, st->send_service->ctx)
-        : MESH_STREAM_SEND_BLOCKED;
-    g_producer = NULL;
+    enum mesh_stream_send_state state = call_producer(st, allowance);
     if (st->send_schedule != session)
         return true; /* the callback closed or released the stream */
     bool sent = g_producer_remaining < allowance;
+    uint32_t needed = credit_needed(st, allowance, state);
+    if (needed) {
+        mesh_stream_arm_credit_wake(st, needed);
+        finish_producer(st, MESH_STREAM_SEND_BLOCKED, sent);
+        st->send_ready_next = g_credit_wait;
+        g_credit_wait = st;
+        return true;
+    }
     if (session_limited && !sent && state == MESH_STREAM_SEND_READY)
         return false; /* give this producer the next session quantum plus its remainder */
     if (interactive && !sent && state == MESH_STREAM_SEND_READY)
@@ -256,8 +342,11 @@ static bool run_producer(struct mesh_stream_drr *session, struct mesh_stream *st
 
 bool mesh_stream_drr_turn(void)
 {
+    if (g_producer)
+        return false;
+    resume_credit_waiters();
     struct mesh_stream_drr *session = g_ready_head;
-    if (!session || g_producer)
+    if (!session)
         return false;
     if (!session->session_turn_active) {
         if (session->session_deficit_bytes < SESSION_QUANTUM)
