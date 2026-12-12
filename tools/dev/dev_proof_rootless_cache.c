@@ -24,6 +24,7 @@ static bool result(char *why, size_t cap, const char *failure)
 #if !defined(_WIN32)
 #include "base/cleanse.h"
 #include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "platform/fd_path.h"
 #include "platform/private_file.h"
@@ -1095,27 +1096,68 @@ static void warm_plan(struct zcl_dev_rootless_warm_proof *cache, const char *ori
     }
     (void)fclose(file);
 }
+static bool warm_rsp_append(char ***paths, size_t *count, size_t *capacity,
+    const char *rel)
+{
+    if (*count == *capacity) {
+        if (*capacity > SIZE_MAX / sizeof(**paths) / 2) return false;
+        size_t next = *capacity ? *capacity * 2 : 64;
+        char **grown = zcl_realloc(*paths, next * sizeof(*grown), "warm rsp paths");
+        if (!grown) return false;
+        *paths = grown;
+        *capacity = next;
+    }
+    char *copy = zcl_strdup(rel, "warm rsp path");
+    if (!copy) return false;
+    (*paths)[(*count)++] = copy;
+    return true;
+}
+
+static const char *warm_rsp_read(FILE *file, const char *relative, char ***paths,
+    size_t *count)
+{
+    char word[4097];
+    int length;
+    size_t prefix = strlen(relative), capacity = 0;
+    /* Consume separators outside the byte count for each token. */
+    int leading = fscanf(file, " ");
+    while (leading != EOF && fscanf(file, "%4096s%n ", word, &length) == 1) {
+        /* Never treat a truncated or embedded-NUL token as an object path. */
+        if ((size_t)length == sizeof(word) - 1 || memchr(word, 0, (size_t)length))
+            return "warm_object_list_invalid_token";
+        if (strncmp(word, relative, prefix) || word[prefix] != '/') continue;
+        if (!warm_rsp_append(paths, count, &capacity, word + prefix + 1))
+            return "warm_object_list_allocation_failed";
+    }
+    return ferror(file) ? "warm_object_list_read_failed" : NULL;
+}
+
 static bool warm_seed_rsp(const char *original, const char *relative,
     const struct zcl_dev_rootless_warm_epoch *epoch, struct zcl_dev_warm_tree_stats *stats,
     char *why, size_t cap)
 {
-    char path[PATH_MAX], word[4096];
+    char path[PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/%s/link-inputs.rsp", original, relative);
-    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return result(why, cap, "warm_object_list_path_invalid");
     FILE *file = fopen(path, "r");
     if (!file) return result(why, cap, "warm_object_list_unavailable");
-    size_t prefix = strlen(relative);
+    char **paths = NULL;
+    size_t count = 0;
+    const char *failure = warm_rsp_read(file, relative, &paths, &count);
+    if (fclose(file) != 0 && !failure) failure = "warm_object_list_close_failed";
     bool ok = true;
-    while (ok && fscanf(file, "%4095s", word) == 1) {
-        if (strncmp(word, relative, prefix) || word[prefix] != '/') continue;
-        const char *rel = word + prefix + 1;
-        struct zcl_dev_warm_tree_stats one = {0};
-        ok = zcl_dev_rootless_warm_seed(epoch, &rel, 1, &one, why, cap);
-        stats->restored += one.restored;
-        stats->missed += one.missed;
+    if (failure) ok = result(why, cap, failure);
+    else if (count) {
+        struct zcl_dev_warm_tree_stats batch = {0};
+        ok = zcl_dev_rootless_warm_seed(epoch, (const char *const *)paths, count,
+                                        &batch, why, cap);
+        stats->restored += batch.restored;
+        stats->missed += batch.missed;
     }
-    bool read_ok = !ferror(file);
-    return fclose(file) == 0 && read_ok && ok;
+    for (size_t i = 0; i < count; ++i) free(paths[i]);
+    free(paths);
+    return ok;
 }
 static bool warm_epoch_apply(const char *original, const char *generation,
     const struct dev_source_record *source, const struct zcl_dev_rootless_warm_proof *cache,

@@ -12,6 +12,7 @@
 #include "dev_proof_rootless_confinement.h"
 #include "dev_proof_signer.h"
 #include "dev_proof_warm_tu_index.h"
+#include "devloop.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
 #include "vcs/vcs_object.h"
@@ -1301,6 +1302,105 @@ static bool files_match(const char *a, const char *b)
     return n && n == read_fixture(b, right, sizeof(right)) && memcmp(left, right, n) == 0;
 }
 
+#define RSP_ID "3333333333333333333333333333333333333333333333333333333333333333"
+#define RSP_EPOCH "build/dev-obj/epochs/" RSP_ID
+
+static bool rsp_donor_object(const char *root, const char *stem, const char *bytes)
+{
+    char path[PATH_MAX], dep[256];
+    snprintf(path, sizeof(path), "%s/" RSP_EPOCH "/%s.o", root, stem);
+    if (!write_fixture(path, bytes, strlen(bytes))) return false;
+    snprintf(path, sizeof(path), "%s/" RSP_EPOCH "/%s.d", root, stem);
+    snprintf(dep, sizeof(dep), RSP_EPOCH "/%s.o: %s.c\n", stem, stem);
+    return write_fixture(path, dep, strlen(dep));
+}
+
+static bool rsp_fixture(const char *root, const struct dev_source_record *source)
+{
+    static const char *const dirs[] = {
+        "", "/build", "/build/dev-proof", "/build/dev-obj", "/build/dev-obj/epochs",
+        "/" RSP_EPOCH, "/store",
+    };
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(*dirs); ++i) {
+        snprintf(path, sizeof(path), "%s%s", root, dirs[i]);
+        if (mkdir(path, 0700) != 0) return false;
+    }
+    if (setenv("ZCL_DEV_PROOF_WARM_STORE", path, 1) != 0) return false;
+    static const char plan[] = "BASE_GENERATION=" RSP_ID "\nDEV_OBJ_DIR=" RSP_EPOCH "\n";
+    snprintf(path, sizeof(path), "%s/" ZCL_DEV_PROOF_PLAN_REL, root);
+    struct zcl_dev_proof_build_identity_v1 build;
+    if (!write_fixture(path, plan, sizeof(plan) - 1) ||
+        !zcl_dev_proof_build_identity_v1_capture(root, &build, NULL, 0)) return false;
+    if (!rsp_donor_object(root, "a", "first") || !rsp_donor_object(root, "b", "obj") ||
+        !rsp_donor_object(root, "foreign", "foreign")) return false;
+    snprintf(path, sizeof(path), "%s/" RSP_EPOCH, root);
+    const struct zcl_dev_rootless_warm_epoch epoch = {
+        {path, RSP_EPOCH}, RSP_ID, source->source_id, source->cas_root_sha3, &build,
+    };
+    struct zcl_dev_warm_tree_stats stats;
+    return zcl_dev_rootless_warm_harvest(&epoch, true, &stats, NULL, 0) &&
+        stats.harvested == 3;
+}
+
+static bool rsp_bundle(const char *root, const char *dest,
+    const struct dev_source_record *source, const char *rsp, const char *expected)
+{
+    char path[PATH_MAX], phases[PATH_MAX], note[256];
+    snprintf(path, sizeof(path), "%s/" RSP_EPOCH "/link-inputs.rsp", root);
+    if (!write_fixture(path, rsp, strlen(rsp)) || mkdir(dest, 0700) != 0) return false;
+    snprintf(phases, sizeof(phases), "%s/phases", dest);
+    struct zcl_dev_rootless_warm_proof cache = {0};
+    zcl_dev_rootless_warm_bundle(&cache, root, dest, source, phases, false);
+    size_t len = read_fixture(phases, note, sizeof(note));
+    if (len == strlen(expected) && memcmp(note, expected, len) == 0) return true;
+    fprintf(stderr, "warm response phase expected %sactual: %.*s\n", expected, (int)len, note);
+    return false;
+}
+
+static bool rsp_object(const char *root, const char *dest, const char *name, bool restored)
+{
+    char from[PATH_MAX], to[PATH_MAX];
+    snprintf(from, sizeof(from), "%s/" RSP_EPOCH "/%s", root, name);
+    snprintf(to, sizeof(to), "%s/" RSP_EPOCH "/%s", dest, name);
+    return restored ? files_match(from, to) : access(to, F_OK) != 0;
+}
+
+static int test_warm_rsp(const char *root)
+{
+    char donor[PATH_MAX], mixed[PATH_MAX], empty[PATH_MAX], foreign[PATH_MAX], bad[PATH_MAX];
+    snprintf(donor, sizeof(donor), "%s/rsp-donor", root);
+    snprintf(mixed, sizeof(mixed), "%s/rsp-mixed", root);
+    snprintf(empty, sizeof(empty), "%s/rsp-empty", root);
+    snprintf(foreign, sizeof(foreign), "%s/rsp-foreign", root);
+    snprintf(bad, sizeof(bad), "%s/rsp-bad", root);
+    const struct dev_source_record source = {.source_id = RSP_ID, .cas_root_sha3 = RSP_ID};
+    const char *const unrelated = RSP_EPOCH "-other/foreign.o\n";
+    unsigned failures = 0;
+    TEST("proof warm response files restore verified objects, count misses, and refuse tampering") {
+        ASSERT(rsp_fixture(donor, &source));
+        ASSERT(rsp_bundle(donor, mixed, &source,
+            " \t" RSP_EPOCH "/a.o " RSP_EPOCH "/miss1.o\n"
+            RSP_EPOCH "-other/foreign.o\t" RSP_EPOCH "/b.o\n" RSP_EPOCH "/miss2.o",
+            "rootless_warm_seed=restored=2 missed=2\n"));
+        ASSERT(rsp_object(donor, mixed, "a.o", true));
+        ASSERT(rsp_object(donor, mixed, "b.o", true));
+        ASSERT(rsp_object(donor, mixed, "foreign.o", false));
+        ASSERT(rsp_bundle(donor, empty, &source, "", "rootless_warm_seed=restored=0 missed=0\n"));
+        ASSERT(rsp_bundle(donor, foreign, &source, unrelated,
+            "rootless_warm_seed=restored=0 missed=0\n"));
+        ASSERT(warm_corrupt(donor));
+        ASSERT(rsp_bundle(donor, bad, &source, RSP_EPOCH "/a.o " RSP_EPOCH "/b.o " RSP_EPOCH "/foreign.o\n",
+            "rootless_warm_seed=tamper_refused=warm_tree_restore_refused\n"));
+        ASSERT(rsp_object(donor, bad, "a.o", true));
+        ASSERT(rsp_object(donor, bad, "b.o", false));
+        ASSERT(rsp_object(donor, bad, "foreign.o", false));
+        PASS();
+    }
+_test_next:
+    return (int)failures;
+}
+
 static bool seed(const char *store, const uint8_t build_id[32], const struct generation *g,
     const struct zcl_action_root_request *action, size_t hits, size_t misses, size_t refused)
 {
@@ -2098,6 +2198,7 @@ int test_dev_proof_rootless_cache(void)
     failures += test_warm_tu_relocation(root, "recording", true, false);
     failures += test_indexed_duplicate_seal(root);
     failures += test_warm_make(root);
+    failures += test_warm_rsp(root);
     failures += test_warm_tu_zcc();
     failures += test_ledger_reader(root);
     failures += test_warm_proof_environment();
