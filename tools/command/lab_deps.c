@@ -3,9 +3,9 @@
  * root active for it in the local package store through the zcode lifecycle,
  * which also re-hashes the install tree against its build receipt; the
  * package's own dependencies resolve the same way. lab_build.c compiles
- * against the resolved trees and the receipt names every root, so a program
- * that includes an installed header links exactly the bytes that were
- * verified. Nothing here builds, activates or executes a package. */
+ * against the resolved trees. The lab receipt binds every package root and
+ * installed build receipt. Nothing here builds, activates or executes a
+ * package. */
 #include "command/lab.h"
 #include "command/lab_priv.h"
 
@@ -123,6 +123,15 @@ struct lab_dep_walk {
     struct zcl_command_reply *reply;
 };
 
+/* On inspection, receipt_reused means the package's own lock matches. */
+static bool lab_dep_receipt(const char *datadir,
+                            const struct package_lifecycle_step *step,
+                            struct vcs_package_build_receipt *receipt)
+{
+    return step->has_receipt && step->receipt_reused &&
+           package_lifecycle_receipt_read(datadir, step->receipt_id, receipt).ok;
+}
+
 /* Resolve one root: its own dependencies land first (providers before
  * dependents), then the root. A root already in the set is skipped, so a
  * diamond links once; the depth bound refuses a cycle, which no lock
@@ -161,12 +170,10 @@ static bool lab_dep_visit(struct lab_dep_walk *w, const uint8_t root[32],
         return false;
     }
     struct vcs_package_build_receipt receipt;
-    vcs_package_build_receipt_init(&receipt);
-    if (step.has_receipt &&
-        !package_lifecycle_receipt_read(w->datadir, step.receipt_id, &receipt).ok) {
+    if (!lab_dep_receipt(w->datadir, &step, &receipt)) {
         snprintf(message, sizeof(message),
-                 "the build receipt of installed package %.100s does not "
-                 "verify", label);
+                 "installed package %.100s has no verified build receipt "
+                 "for its current dependency lock", label);
         lab_dep_refuse(w->reply, "LAB_DEP_INVALID", message, label);
         return false;
     }
@@ -193,6 +200,7 @@ static bool lab_dep_visit(struct lab_dep_walk *w, const uint8_t root[32],
     struct lab_dep *item = &w->d->items[w->d->n];
     snprintf(item->name, sizeof(item->name), "%s", step.name);
     memcpy(item->root, root, 32);
+    memcpy(item->receipt_id, step.receipt_id, 32);
     zcl_hex_encode(root, 32, item->root_hex);
     snprintf(item->install_dir, sizeof(item->install_dir), "%s",
              programs.install_dir);
@@ -280,6 +288,7 @@ void lab_deps_hash(struct lab_hasher *h, const struct lab_deps *deps)
         lab_hasher_field(h, "dep_name", deps->items[i].name,
                          strlen(deps->items[i].name));
         lab_hasher_field(h, "dep_root", deps->items[i].root, 32);
+        lab_hasher_field(h, "dep_receipt_id", deps->items[i].receipt_id, 32);
     }
 }
 
@@ -293,10 +302,13 @@ bool lab_json_deps(struct json_value *out, const struct lab_deps *deps)
     bool ok = true;
     for (size_t i = 0; ok && i < deps->n; i++) {
         struct json_value row;
+        char receipt_hex[65];
+        zcl_hex_encode(deps->items[i].receipt_id, 32, receipt_hex);
         json_init(&row);
         json_set_object(&row);
         ok = json_push_kv_str(&row, "name", deps->items[i].name) &&
              json_push_kv_str(&row, "root", deps->items[i].root_hex) &&
+             json_push_kv_str(&row, "receipt_id", receipt_hex) &&
              json_push_back(&rows, &row);
         json_free(&row);
     }

@@ -139,12 +139,12 @@ enum lab_err lab_source_load(const char *path, struct lab_source *src);
 enum lab_err lab_source_inline(const char *text, struct lab_source *src);
 void lab_source_free(struct lab_source *src);
 
-/* One resolved dependency: the release name, the package root installed for
- * it, the absolute install tree, and the two parts of it the compile reads:
- * the include directory and every static archive under lib/. */
+/* One resolved dependency. The root identifies the package source and the
+ * receipt identifies the verified build supplying its headers and archives. */
 struct lab_dep {
     char name[LAB_DEP_NAME_MAX + 1];
     uint8_t root[32];
+    uint8_t receipt_id[32];
     char root_hex[65];
     char install_dir[LAB_DEP_DIR_MAX + 1];
     char include[LAB_DEP_DIR_MAX + 10];

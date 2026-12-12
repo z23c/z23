@@ -160,7 +160,7 @@ may use: an array of at most 8 `publisher/package` names, for example
 
 ```
 $ z23 lab run --input='{"source":"#include <labcount/labcount.h>\nint main(void){ struct labcount c; labcount_init(&c); return labcount_next(&c) == 1 ? 0 : 1; }\n","deps":["fixture/labcount"]}'
-"deps":[{"name":"fixture/labcount","root":"3f0c...9ab1"}],
+"deps":[{"name":"fixture/labcount","root":"3f0c...9ab1","receipt_id":"8cb2...6bfc"}],
 ```
 
 Each name resolves to the root active for it under the datadir, and the
@@ -169,21 +169,25 @@ Before anything compiles, the zcode lifecycle verifies every install tree
 against its build receipt. The compile then adds each tree's `include/`
 directory ahead of the source, links every archive its receipt declares under
 `lib/` in one linker group ahead of `-lm`, and the compile child may read
-each install tree and nothing else of the store. The receipt's `deps` array
-names every resolved root as `{name, root}`, the root binds them, and every
-tree is verified again on each call, so a cached receipt is never served for
-a tree that changed since. Every refusal below compiles nothing:
+each install tree and nothing else of the store. The lab receipt lists each
+direct and transitive dependency as `{name, root, receipt_id}`. The package
+root identifies its source. The receipt ID identifies the installed build,
+including its compiler, flags and output hashes. The lab verifies each
+install and its current dependency lock before looking up a cached result.
+Every refusal below compiles nothing.
 
 | Reply | Cause |
 |---|---|
 | `LAB_BAD_INPUT` | not an array of at most 8 `publisher/package` names, or names that resolve to more than 16 roots |
 | `LAB_DEP_MISSING` | a name, or a package one of them needs, has no active install under the datadir; `error.next_action` quotes the `zcode package add plan` and `zcode package add commit` commands for it |
-| `LAB_DEP_INVALID` | an install tree fails verification against its build receipt, or its install record cannot be read |
+| `LAB_DEP_INVALID` | an install record is unreadable, its build receipt fails verification, or its dependency lock is stale |
 
 `lab promote` takes no `deps`.
 
 <!-- claim: symbol-present lab_deps_resolve tools/command/lab_deps.c # name resolution, verification and the typed refusals -->
 <!-- claim: symbol-present lab_dep_outputs tools/command/lab_deps.c # include directory and archives from the verified receipt -->
+<!-- claim: symbol-present lab_json_deps tools/command/lab_deps.c # build receipt ID of each installed dependency -->
+<!-- claim: symbol-present receipt_reused tools/command/lab_deps.c # require a current package lock before replay -->
 
 ## Confinement
 
@@ -233,8 +237,9 @@ directly.
 
 The root binds the effective compiler-visible source basename to a SHA3-512
 of length-prefixed inputs: source bytes, `sanitize`, `timeout_ms`, `mem_mb`,
-the name and root of every resolved `deps` package (nothing when there are
-none, so a request without deps keeps its root), and for `run` also
+the name, package root and build receipt ID of every resolved `deps` package
+(nothing when there are none, so a request without deps keeps its root),
+and for `run` also
 `compile_only`, `stdin` and `args`, or for `test` the
 canonical cases. Moving a source without changing that effective basename keeps
 the same root. The same root with the same compiler identity
@@ -243,11 +248,14 @@ with `cache.hit:true`, without compiling or running. The cache keys the inputs,
 not the program's behavior: a program that reads the clock or a random source is
 replayed, not re-run. Pass `fresh:true` to compile and run again.
 
-New run and test roots use the basename-bound identity. Earlier receipts remain
-showable, and are reused only when their recorded source path has the same
-effective basename and compiler identity. Test roots retain the `test.diff.v2`
+Changing a build receipt ID changes the lab root even when the package source
+is unchanged. Earlier receipts remain available through `lab show`. A receipt
+that lacks the build IDs of its dependencies cannot satisfy a new request
+with those dependencies. Legacy receipts without dependencies still require
+the same effective basename and compiler identity. Test roots retain the `test.diff.v2`
 canonical input kind for byte-aware diagnostics and case stderr.
 
+<!-- claim: symbol-present dep_receipt_id tools/command/lab_deps.c # each dependency's exact build participates in the lab root -->
 <!-- claim: symbol-present test.diff.v2 tools/command/native_lab_test_command.c # test-only receipt version -->
 
 Receipt replay and compiled-artifact reuse are separate. Changing stdin,

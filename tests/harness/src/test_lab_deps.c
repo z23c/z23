@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton.
  * Purpose: The `deps` input of lab.run and lab.test. Package names resolve
  * to the active installed roots through the real zcode lifecycle, the
- * compile uses each install tree, the receipt names every resolved root,
- * the root binds them, and the typed refusals (LAB_DEP_MISSING,
+ * compile uses each install tree, the lab root binds each package root
+ * and build receipt ID, and the typed refusals (LAB_DEP_MISSING,
  * LAB_DEP_INVALID, LAB_BAD_INPUT) never compile. The fixture library is
  * installed into an isolated datadir by test/test_package_fixture.h through
  * the confined build worker. A host that cannot confine a child is asserted
@@ -11,12 +11,14 @@
 #include "test/test_core.h"
 #include "test/test_package_fixture.h"
 
+#include "base/hex.h"
 #include "command/lab.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "util/file_tree_ops.h"
+#include "vcs/package_deps.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -168,14 +170,35 @@ static bool ld_failed_with(const struct zcl_command_reply *r, const char *code)
            strcmp(r->error.code, code) == 0;
 }
 
-/* The receipt's deps member holds exactly the one named root. */
+static bool ld_inspect(const struct tpf_installed *fx,
+                       struct package_lifecycle_step *step)
+{
+    uint8_t root[32];
+    bool installed = false;
+    return zcl_hex_decode_lower(fx->root_hex, root, sizeof(root)) &&
+           package_lifecycle_installed_inspect(g_ld_datadir, root, step,
+                                                &installed).ok &&
+           installed && step->has_receipt;
+}
+
+static bool ld_dep_row(const struct json_value *row, const struct tpf_installed *fx)
+{
+    struct package_lifecycle_step step;
+    if (!ld_inspect(fx, &step) || !step.receipt_reused)
+        return false;
+    char id[65];
+    tpf_hex(step.receipt_id, 32, id);
+    return ld_streq(json_get(row, "name"), fx->name) &&
+           ld_streq(json_get(row, "root"), fx->root_hex) &&
+           ld_streq(json_get(row, "receipt_id"), id);
+}
+
 static bool ld_receipt_names(const struct json_value *data,
                              const struct tpf_installed *fx)
 {
     const struct json_value *deps = json_get(data, "deps");
     return deps && deps->type == JSON_ARR && deps->num_children == 1 &&
-           ld_streq(json_get(&deps->children[0], "name"), fx->name) &&
-           ld_streq(json_get(&deps->children[0], "root"), fx->root_hex);
+           ld_dep_row(&deps->children[0], fx);
 }
 
 static bool ld_root_is(const struct json_value *data, const char *root)
@@ -360,6 +383,14 @@ static int test_lab_deps_root_binds(const struct tpf_installed *fx)
         json_free(&plain);
         zcl_command_reply_free(&q);
         ASSERT(plain_ok);
+        ASSERT(ld_input(&plain, LD_PLAIN_SOURCE, true, "[]", NULL));
+        ld_call(zcl_native_handle_lab_run, &plain, "zcl.lab_run.v1", &q);
+        bool empty_hit = q.status == ZCL_COMMAND_STATUS_PASSED &&
+                         ld_flag(&q.data, "cache", "hit") &&
+                         ld_root_is(&q.data, plain_root) && !json_get(&q.data, "deps");
+        json_free(&plain);
+        zcl_command_reply_free(&q);
+        ASSERT(empty_hit);
         ASSERT(ld_input(&input, LD_PLAIN_SOURCE, true, LD_DEPS, NULL));
         ld_call(zcl_native_handle_lab_run, &input, "zcl.lab_run.v1", &r);
         /* An unused dependency still compiles and links. */
@@ -420,6 +451,122 @@ static int test_lab_deps_test(const struct tpf_installed *fx)
         json_free(&input);
         zcl_command_reply_free(&r);
         ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#define LD_PAIR_NAME "fixture/labpair"
+#define LD_PAIR_DEPS "[\"" LD_PAIR_NAME "\"]"
+#define LD_PAIR_MAIN "#include <labpair.h>\nint main(void){ return labpair() != 2; }\n"
+
+/* Install a real consumer of labcount. Only this consumer is named in deps. */
+static bool ld_install_pair(const struct tpf_installed *count,
+                            struct tpf_installed *pair)
+{
+    char deps[256];
+    int n = snprintf(deps, sizeof(deps),
+        "{\"schema\":1,\"dependencies\":[{\"root\":\"%s\","
+        "\"name\":\"" TPF_COUNT_NAME "\",\"semver\":\"1.0.0\"}]}", count->root_hex);
+    const struct tpf_file files[] = {
+        { "LICENSE", TPF_LICENSE },
+        { "include/labpair.h", "#pragma once\nint labpair(void);\n" },
+        { "src/labpair.c",
+          "#include <labpair.h>\n#include <labcount/labcount.h>\n"
+          "int labpair(void){ struct labcount c; labcount_init(&c);\n"
+          "  labcount_next(&c); return (int)labcount_next(&c); }\n" },
+        { "tests/test_labpair.c", LD_PAIR_MAIN },
+        { VCS_PACKAGE_DEPS_META_PATH, deps },
+    };
+    return n > 0 && (size_t)n < sizeof(deps) &&
+           tpf_install(g_ld_datadir, LD_PAIR_NAME, "1.0.0", 1700000010,
+                       files, 5, "include/labpair.h", "src/labpair.c",
+                       "tests/test_labpair.c", "include", pair);
+}
+
+/* File the synthetic receipt in both fixture locations, as the lifecycle
+ * requires. The package root and every declared output stay unchanged. */
+static bool ld_file_receipt(const struct tpf_installed *fx,
+                            const struct vcs_package_build_receipt *receipt)
+{
+    uint8_t id[32], *wire = NULL;
+    size_t len = 0;
+    if (vcs_package_build_id(receipt, id) != VCS_PACKAGE_BUILD_OK ||
+        vcs_package_build_serialize(receipt, &wire, &len) != VCS_PACKAGE_BUILD_OK)
+        return false;
+    char hex[65], path[TPF_INSTALL_DIR_MAX + 128];
+    tpf_hex(id, 32, hex);
+    int n = snprintf(path, sizeof(path), "%s/zcode/receipts/%s", g_ld_datadir, hex);
+    bool ok = n > 0 && (size_t)n < sizeof(path) && tpf_write_file(path, wire, len, 0600);
+    n = snprintf(path, sizeof(path), "%s/build-report", fx->install_dir);
+    ok = ok && n > 0 && (size_t)n < sizeof(path) && tpf_write_file(path, wire, len, 0600);
+    free(wire);
+    return ok;
+}
+
+static bool ld_pair_compile(const struct tpf_installed *count,
+                            const struct tpf_installed *pair, bool hit,
+                            char root[LAB_ROOT_HEX + 1])
+{
+    struct json_value input;
+    struct zcl_command_reply r;
+    if (!ld_input(&input, LD_PAIR_MAIN, true, LD_PAIR_DEPS, NULL))
+        return false;
+    size_t before = lab_compile_count();
+    ld_call(zcl_native_handle_lab_run, &input, "zcl.lab_run.v1", &r);
+    const struct json_value *deps = json_get(&r.data, "deps");
+    const char *got = json_get_str(json_get(&r.data, "root"));
+    bool ok = r.status == ZCL_COMMAND_STATUS_PASSED &&
+              ld_flag(&r.data, "compile", "ok") &&
+              ld_flag(&r.data, "cache", "hit") == hit &&
+              (hit ? lab_compile_count() == before : lab_compile_count() > before) &&
+              got && strlen(got) == LAB_ROOT_HEX &&
+              deps && deps->type == JSON_ARR && deps->num_children == 2 &&
+              ld_dep_row(&deps->children[0], count) &&
+              ld_dep_row(&deps->children[1], pair);
+    if (ok)
+        memcpy(root, got, LAB_ROOT_HEX + 1);
+    json_free(&input);
+    zcl_command_reply_free(&r);
+    return ok;
+}
+
+static int test_lab_deps_build_identity(const struct tpf_installed *count)
+{
+    int failures = 0;
+    TEST("lab deps: a changed transitive build receipt misses, repeats hit, and a stale lock refuses before replay") {
+        struct tpf_installed pair;
+        struct package_lifecycle_step step;
+        struct vcs_package_build_receipt original;
+        char first[LAB_ROOT_HEX + 1], next[LAB_ROOT_HEX + 1], repeat[LAB_ROOT_HEX + 1];
+        ASSERT(ld_install_pair(count, &pair));
+        ASSERT(ld_inspect(count, &step) && step.receipt_reused);
+        ASSERT(package_lifecycle_receipt_read(g_ld_datadir, step.receipt_id, &original).ok);
+        ASSERT(ld_pair_compile(count, &pair, false, first));
+        struct vcs_package_build_receipt other = original;
+        snprintf(other.compiler_version, sizeof(other.compiler_version), "fixture-alternate");
+        ASSERT(ld_file_receipt(count, &other));
+        ASSERT(ld_pair_compile(count, &pair, false, next));
+        ASSERT(strcmp(first, next) != 0);
+        ASSERT(ld_pair_compile(count, &pair, true, repeat));
+        ASSERT_STR_EQ(next, repeat);
+
+        other.lock_root[0] ^= 1u;
+        ASSERT(ld_file_receipt(count, &other));
+        ASSERT(ld_inspect(count, &step) && !step.receipt_reused);
+        struct json_value input;
+        struct zcl_command_reply r;
+        ASSERT(ld_input(&input, LD_PAIR_MAIN, true, LD_PAIR_DEPS, NULL));
+        size_t before = lab_compile_count();
+        ld_call(zcl_native_handle_lab_run, &input, "zcl.lab_run.v1", &r);
+        bool refused = ld_failed_with(&r, "LAB_DEP_INVALID");
+        json_free(&input);
+        zcl_command_reply_free(&r);
+        ASSERT(ld_file_receipt(count, &original));
+        ASSERT(refused);
+        ASSERT_EQ(lab_compile_count(), before);
+        ASSERT(ld_pair_compile(count, &pair, true, repeat));
+        ASSERT_STR_EQ(first, repeat);
         PASS();
     } _test_next:;
     return failures;
@@ -496,6 +643,7 @@ int test_lab_deps(void)
             failures += test_lab_deps_root_binds(&fx);
             failures += test_lab_deps_run_confined(&fx);
             failures += test_lab_deps_test(&fx);
+            failures += test_lab_deps_build_identity(&fx);
             failures += test_lab_deps_invalid(&fx);
         }
     }

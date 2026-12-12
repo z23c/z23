@@ -58,10 +58,10 @@ const struct json_value *lab_in_deps(const struct zcl_command_request *rq);
 bool lab_deps_resolve(const char *datadir, const struct json_value *deps,
                       struct lab_deps **out, struct zcl_command_reply *reply);
 void lab_deps_free(struct lab_deps *deps);
-/* Bind the resolved name and root of every dependency to the root; nothing
- * is hashed when there are none, so a request without deps keeps its root. */
+/* Bind each resolved name, package root and installed build receipt ID.
+ * Requests without deps keep their root. */
 void lab_deps_hash(struct lab_hasher *h, const struct lab_deps *deps);
-/* The receipt's deps array of {name, root}; absent when there are none. */
+/* The receipt's deps array of {name, root, receipt_id}, absent when empty. */
 bool lab_json_deps(struct json_value *out, const struct lab_deps *deps);
 
 /* Test the already loaded source snapshot. Caller owns ctx and closes it;
