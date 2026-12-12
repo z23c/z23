@@ -58,6 +58,18 @@ static bool hf_safe_path(const char *p)
     return true;
 }
 
+/* Opening a retrieval view verifies every scan shard and the sealed
+ * projection, including after repair. Recheck the source after that walk
+ * and capture both roots before issuing the first query. */
+static bool hf_open(struct hf_state *s, const char *root)
+{
+    bool source = false;
+    s->ci = codeindex_open_retrieval_view(root);
+    return s->ci && codeindex_source_view_is_current(s->ci, &source) && source &&
+        codeindex_source_root_sha3(s->ci, s->source_root) &&
+        codeindex_retrieval_projection_root_sha3(s->ci, s->projection_root);
+}
+
 static bool hf_current(struct codeindex *ci)
 {
     bool source = false, projection = false;
@@ -265,13 +277,12 @@ static bool hf_output(struct hf_state *s, struct json_value *result, size_t budg
         json_write(result, NULL, 0) < budget;
 }
 
-static bool hf_observe(struct hf_state *s, const struct json_value *input,
+static bool hf_observe(struct hf_state *s, const struct zcl_command_request *request,
                        struct json_value *result, size_t budget)
 {
     uint8_t source_after[32], projection_after[32];
-    if (!hf_current(s->ci) ||
-        !codeindex_source_root_sha3(s->ci, s->source_root) ||
-        !codeindex_retrieval_projection_root_sha3(s->ci, s->projection_root)) return false;
+    const struct json_value *input = request->input;
+    if (!hf_open(s, zcl_native_source_root(request))) return false;
     if (!hf_symbols(s, input) || !hf_paths(s, input) || !hf_census(s) ||
         !hf_paths_output(s) ||
         !hf_output(s, result, budget) || !hf_current(s->ci)) return false;
@@ -302,11 +313,9 @@ void zcl_native_handle_code_hotswap_facts(const struct zcl_command_request *requ
     s->text = zcl_calloc(HF_TEXT, 1, "hotswap facts text");
     bool shape = zcl_ere_compile(&s->shape, ZCL_HOTSWAP_SHAPE_ALLOWED);
     bool deny = zcl_ere_compile(&s->deny, ZCL_HOTSWAP_SHAPE_FORBIDDEN);
-    s->ci = codeindex_open_retrieval_view(zcl_native_source_root(request));
     size_t budget = request->success_data_budget_provided ? request->success_data_budget : HF_OUTPUT;
     if (budget > HF_OUTPUT) budget = HF_OUTPUT;
-    bool ok = s->text && shape && deny && s->ci &&
-        hf_observe(s, request->input, &result, budget);
+    bool ok = s->text && shape && deny && hf_observe(s, request, &result, budget);
     if (ok) {
         json_free(&reply->data);
         ok = json_copy_checked(&reply->data, &result);

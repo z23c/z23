@@ -7,6 +7,7 @@
 #include "codeindex/codeindex.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
+#include <sqlite3.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <stdio.h>
@@ -196,6 +197,74 @@ static bool hft_run(const char *root, unsigned mode, bool success)
     json_free(&wire); json_free(&input); return ok;
 }
 
+/* The file census separates the two verification walks on a warm reader.
+ * pages_state is the last table hashed into the logical projection. */
+struct hft_probe {
+    unsigned before, after;
+    bool census, deny, denied;
+};
+static _Thread_local struct hft_probe *hft_active;
+
+static int hft_trace(unsigned event, void *ctx, void *stmt, void *detail)
+{
+    (void)stmt;
+    struct hft_probe *p = ctx;
+    const char *sql = detail;
+    if (event != SQLITE_TRACE_STMT || !sql) return 0;
+    if (strstr(sql, "FROM files") && strstr(sql, "LIMIT")) p->census = true;
+    if (strstr(sql, "FROM pages_state")) {
+        if (p->census) p->after++;
+        else p->before++;
+    }
+    return 0;
+}
+
+static int hft_authorize(void *ctx, int action, const char *table,
+                         const char *column, const char *db, const char *trigger)
+{
+    (void)column; (void)db; (void)trigger;
+    struct hft_probe *p = ctx;
+    if (p->deny && p->census && action == SQLITE_READ && table && !strcmp(table, "scan_shards")) {
+        p->denied = true;
+        return SQLITE_DENY;
+    }
+    return SQLITE_OK;
+}
+
+static int hft_extension(sqlite3 *db, char **error, const sqlite3_api_routines *api)
+{
+    (void)error; (void)api;
+    if (!hft_active) return SQLITE_OK;
+    int rc = sqlite3_trace_v2(db, SQLITE_TRACE_STMT, hft_trace, hft_active);
+    return rc == SQLITE_OK ? sqlite3_set_authorizer(db, hft_authorize, hft_active) : rc;
+}
+
+static bool hft_unavailable(const struct json_value *wire)
+{
+    const struct json_value *data = json_get(wire, "data");
+    const char *code = json_get_str(json_get(json_get(wire, "error"), "code"));
+    return !json_get_bool(json_get(wire, "ok")) && !strcmp(code, "HOTSWAP_FACTS_UNAVAILABLE") &&
+        !json_get(data, "symbols") && !json_get(data, "paths") && !json_get(data, "text");
+}
+
+static bool hft_verify_walks(const char *root, bool deny)
+{
+    struct json_value input = {0}, wire = {0};
+    struct hft_probe p = {.deny = deny};
+    void (*extension)(void) = (void (*)(void))hft_extension;
+    bool armed = hft_input(&input, 0) && sqlite3_auto_extension(extension) == SQLITE_OK;
+    hft_active = &p;
+    bool called = armed && hft_call(root, &input, &wire, 0);
+    hft_active = NULL;
+    bool removed = armed && sqlite3_cancel_auto_extension(extension) != 0;
+    bool ok = called && removed && p.census && p.before == 1 && p.denied == deny &&
+        (deny ? p.after == 0 && hft_unavailable(&wire) : p.after == 1 && hft_success(&wire));
+    if (!ok) fprintf(stderr, "hotswap facts deny=%d denied=%d census=%d walks=%u/%u\n",
+                     deny, p.denied, p.census, p.before, p.after);
+    json_free(&wire); json_free(&input);
+    return ok;
+}
+
 int test_code_hotswap_facts(void)
 {
     int failures = 0;
@@ -208,6 +277,8 @@ int test_code_hotswap_facts(void)
         ASSERT(hft_invalid_fresh());
         ASSERT(ready);
         ASSERT(hft_run(root, 0, true));
+        ASSERT(hft_verify_walks(root, false));
+        ASSERT(hft_verify_walks(root, true));
         ASSERT(hft_run(root, 1, false));
         ASSERT(hft_run(root, 2, false));
         ASSERT(hft_run(root, 4, false));
