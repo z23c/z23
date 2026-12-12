@@ -48,6 +48,8 @@
 #include "mcp/mcp_policy.h"
 #include "plugin/plugin_dist.h"
 #include "plugin/plugin_pack.h"
+#include "services/package_lifecycle.h"
+#include "services/package_resident.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_recipe.h"
@@ -2252,6 +2254,170 @@ static bool afd_form_seed(const char *datadir, const char *src,
     return ok;
 }
 
+/* app/main.c is first in the signed recipe. Its output bin/tinyprog sorts
+ * after bin/probe in the installed receipt. Build and preview must agree. */
+static bool afd_primary_build(const char *datadir, struct afd_leaf *b)
+{
+    afd_open_leaf(b);
+    uint8_t id[32];
+    if (!json_push_kv_str(&b->in, "copy", "tinyprog-1") ||
+        !json_push_kv_str(&b->in, "datadir", datadir) || !afd_exec("app.build", b) ||
+        !afd_passed(b) || !zcl_hex_decode_lower(afd_get(b, "plan_id"), id, 32) ||
+        !afd_pinned(afd_get(b, "recipe_program"), "recipe_program", "bin/tinyprog"))
+        return false;
+    char plan[65];
+    zcl_hex_encode(id, 32, plan);
+    zcl_command_reply_free(&b->out);
+    zcl_command_reply_init(&b->out, "zcl.test.app_front_door.v1");
+    return json_push_kv_str(&b->in, "plan_id", plan) && json_push_kv_bool(&b->in, "confirm", true) &&
+        afd_exec("app.build", b) && afd_passed(b) && afd_flag(b, "executed", false) &&
+        afd_pinned(afd_get(b, "plan_id"), "plan_id", plan);
+}
+
+static bool afd_primary_offer(const struct afd_leaf *l, const struct afd_leaf *b, const char *image)
+{
+    return afd_pinned(afd_get(l, "recipe_program"), "recipe_program", "bin/tinyprog") &&
+        afd_pinned(afd_get(l, "preview_program"), "preview_program", "bin/tinyprog") &&
+        afd_pinned(afd_get(l, "preview_receipt"), "preview_receipt", afd_get(b, "receipt_id")) &&
+        afd_pinned(afd_get(l, "preview_root"), "preview_root", afd_get(b, "package_root")) &&
+        afd_pinned(afd_get(l, "artifact_sha3"), "artifact_sha3", image) &&
+        afd_pinned(afd_get(l, "image_sha3"), "image_sha3", image);
+}
+
+static bool afd_primary_installed(const char *datadir, const struct afd_leaf *b,
+                                  struct package_resident_artifact *probe)
+{
+    uint8_t root[32], receipt[32];
+    struct package_lifecycle_programs bins;
+    struct package_resident_artifact app;
+    return zcl_hex_decode_lower(afd_get(b, "package_root"), root, 32) &&
+        zcl_hex_decode_lower(afd_get(b, "receipt_id"), receipt, 32) &&
+        package_lifecycle_installed_programs(datadir, root, &bins).ok && bins.count == 2 &&
+        afd_pinned(bins.output[0], "first installed program", "bin/probe") &&
+        afd_pinned(bins.output[1], "second installed program", "bin/tinyprog") &&
+        package_resident_artifact_read(datadir, root, receipt, "bin/probe", probe).ok &&
+        package_resident_artifact_read(datadir, root, receipt, "bin/tinyprog", &app).ok &&
+        strcmp(app.accepted.image_sha3_hex, probe->accepted.image_sha3_hex) &&
+        afd_primary_offer(b, b, app.accepted.image_sha3_hex);
+}
+
+static bool afd_primary_no_spawn(const struct afd_leaf *l)
+{
+    const struct json_value *pid = json_get(&l->out.data, "pid");
+    const char *start = json_get_str(json_get(&l->out.data, "start_token"));
+    const char *proof = json_get_str(json_get(&l->out.data, "mapped_proof"));
+    const char *next = json_get_str(json_get(&l->out.data, "next"));
+    return afd_pinned(afd_get(l, "status"), "status", "preview") &&
+        pid && pid->type == JSON_INT && json_get_int(pid) == 0 &&
+        afd_flag(l, "settled_alive", false) && start && !*start && proof && !*proof &&
+        next && strstr(next, "bin/tinyprog");
+}
+
+static bool afd_primary_confirm(const char *datadir, const struct afd_leaf *b,
+                                const char *image, bool accept, const char *refusal)
+{
+    struct afd_leaf l; afd_open_leaf(&l);
+    bool ok = json_push_kv_str(&l.in, "copy", "tinyprog-1") &&
+        json_push_kv_str(&l.in, "datadir", datadir) &&
+        json_push_kv_str(&l.in, "plan_id", afd_get(b, "plan_id")) &&
+        json_push_kv_str(&l.in, "image_sha3", image) && json_push_kv_bool(&l.in, "confirm", true) &&
+        (!accept || json_push_kv_bool(&l.in, "accept_execution", true)) && afd_exec("app.run.copy", &l);
+    if (refusal)
+        ok = ok && afd_refused(&l, refusal) && !l.out.error.mutated;
+    else
+        ok = ok && afd_passed(&l) && afd_primary_no_spawn(&l) && afd_primary_offer(&l, b, image);
+    afd_close_leaf(&l);
+    return ok;
+}
+
+static bool afd_primary_refused(const char *datadir)
+{
+    struct afd_leaf l;
+    bool ok = afd_open_plan(datadir, "tinyprog-1", &l) &&
+        afd_refused(&l, "RECIPE_OPEN_REFUSED") && !l.out.error.mutated;
+    afd_close_leaf(&l);
+    return ok;
+}
+
+/* A valid recipe naming another installed program under the original root. */
+static bool afd_primary_misfile(const char *datadir, const char *hex)
+{
+    struct vcs_package_recipe r; vcs_package_recipe_init(&r);
+    vcs_package_recipe_set_test_limits(&r, 0, 60, UINT64_C(64) * 1024 * 1024);
+    char rel[96];
+    snprintf(rel, sizeof(rel), "zcode/recipes/%s", hex);
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    bool ok = vcs_package_recipe_add_source(&r, "src/main.c", NULL) &&
+        vcs_package_recipe_add_program(&r, "app/probe.c", NULL) &&
+        vcs_package_recipe_serialize(&r, &wire, &len) == VCS_PACKAGE_RECIPE_OK &&
+        aftp_put(datadir, rel, wire, len);
+    free(wire);
+    vcs_package_recipe_free(&r);
+    return ok;
+}
+
+static bool afd_primary_recipe_checks(const char *datadir, const struct afd_leaf *b)
+{
+    char path[AFD_PATH], saved[AFD_PATH];
+    uint8_t root[32];
+    const char *hex = afd_get(b, "recipe_root");
+    if (!zcl_hex_decode_lower(hex, root, 32)) return false;
+    int n = snprintf(path, sizeof(path), "%s/zcode/recipes/%s", datadir, hex);
+    int m = snprintf(saved, sizeof(saved), "%s/pair.recipe", datadir);
+    if (n <= 0 || (size_t)n >= sizeof(path) || m <= 0 || (size_t)m >= sizeof(saved) ||
+        rename(path, saved) != 0) return false;
+    bool ok = afd_primary_refused(datadir) && afd_primary_misfile(datadir, hex) &&
+        afd_primary_refused(datadir);
+    return rename(saved, path) == 0 && ok;
+}
+
+static bool afd_primary_preview(const char *datadir, const struct afd_leaf *b, const char *other)
+{
+    const char *image = afd_get(b, "image_sha3");
+    struct afd_leaf l;
+    bool ok = afd_open_plan(datadir, "tinyprog-1", &l) && afd_passed(&l) &&
+        afd_flag(&l, "executed", false) &&
+        afd_pinned(afd_get(&l, "plan_id"), "plan_id", afd_get(b, "plan_id")) &&
+        afd_pinned(afd_get(&l, "recipe_program"), "recipe_program", "bin/tinyprog") &&
+        afd_pinned(afd_get(&l, "image_sha3"), "image_sha3", image);
+    afd_close_leaf(&l);
+    return ok && afd_primary_confirm(datadir, b, image, false, "EXECUTION_NOT_ACCEPTED") &&
+        afd_primary_confirm(datadir, b, other, true, "IMAGE_HASH_MISMATCH") &&
+        afd_primary_confirm(datadir, b, image, true, NULL);
+}
+
+static int afd_primary_program(const struct afd_world *w)
+{
+    int failures = 0;
+    TEST("app.build and app.run.copy preview the first signed program despite receipt order") {
+        static const char meta[] =
+            "{\"schema\":1,\"name\":\"stub/tinyprog\",\"semver\":\"0.1.0\",\"language\":\"c23\","
+            "\"license\":\"Apache-2.0\",\"include_dir\":\"include\",\"source_dir\":\"src\","
+            "\"dependencies\":[],\"programs\":[\"app/main.c\",\"app/probe.c\"]}\n";
+        char src[AFD_PATH], home[AFD_PATH], data[AFD_PATH], key[AFD_PATH], release[65];
+        snprintf(home, sizeof(home), "%s/pair-home", w->root);
+        snprintf(data, sizeof(data), "%s/pair-data", w->root);
+        snprintf(key, sizeof(key), "%s/pair.key", w->root);
+        ASSERT(afd_form_source(w, "pair", false, true, src, sizeof(src)));
+        ASSERT(afd_put(src, "zcode-package.json", meta));
+        ASSERT(afd_put(src, "app/probe.c", "int main(void) { return 7; }\n"));
+        ASSERT(mkdir(home, 0700) == 0 && mkdir(data, 0700) == 0);
+        ASSERT(afd_form_seed(data, src, key, release));
+        struct asf_door run;
+        asf_door_run(home, w->saved_cwd, data, "copy", "tinyprog", ZCL_CLI_CONFIRM_YES, &run);
+        ASSERT_EQ(run.rc, 0);
+        struct afd_leaf b;
+        struct package_resident_artifact probe;
+        bool ok = afd_primary_build(data, &b) && afd_primary_installed(data, &b, &probe) &&
+            afd_primary_recipe_checks(data, &b) && afd_primary_preview(data, &b, probe.accepted.image_sha3_hex);
+        afd_close_leaf(&b);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* Fork the seeded release into a copy under copies/: the plan, then the
  * same input with that plan_id and confirm. */
 static bool afd_form_fork(const char *release_hex, const char *datadir,
@@ -2779,6 +2945,7 @@ int test_app_front_door(void)
         failures += afd_b_refusals(&w);
         failures += afd_b_review_plans(&w);
         failures += afd_b_receives(&w);
+        failures += afd_primary_program(&w);
         failures += afd_recipe_open(&w);
         failures += afd_recipe_ready(&w);
     }

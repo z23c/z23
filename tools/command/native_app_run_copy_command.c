@@ -40,9 +40,7 @@
 #include "json/json.h"
 #include "platform/resident_launch.h"
 #include "platform/file_metadata.h"
-#include "services/package_lifecycle.h"
 #include "services/package_resident.h"
-#include "sha3/sha3.h"
 #include "util/path_util.h"
 
 #include <stdio.h>
@@ -172,64 +170,16 @@ static bool zrc_recipe_form(const struct zrc *z)
         !(lstat(path, &st) == 0 && S_ISREG(st.st_mode));
 }
 
-/* The same recipe plan app.build's recipe form binds for this copy, so the
- * open confirm accepts exactly the identity the build installed. */
-static void zrc_recipe_plan_id(struct zrc *z)
-{
-    static const char domain[] = "zcl.app_build.recipe_plan.v1";
-    struct sha3_256_ctx sha;
-    sha3_256_init(&sha);
-    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
-    sha3_256_write(&sha, z->copy.fork_version, 32);
-    sha3_256_write(&sha, z->copy.selected_version, 32);
-    sha3_256_write(&sha, z->package_root, 32);
-    sha3_256_write(&sha, z->installed.recipe_root, 32);
-    sha3_256_write(&sha, z->dependency_root, 32);
-    sha3_256_finalize(&sha, z->plan_id);
-}
-
-/* The kept install of this exact package: the filed, revalidated receipt,
- * one bin/ program, and the artifact verified against that receipt. Any
- * weaker state refuses; a copy that was never lifecycle-installed reports
- * 0 and falls through to the make-form record path's own refusal.
- * Returns 1 when the recipe identity is ready, 0 for the make path. */
 static int zrc_recipe_kept(struct zrc *z)
 {
-    struct package_lifecycle_step step;
-    struct package_lifecycle_programs programs;
-    bool installed = false;
-    struct zcl_result r = package_lifecycle_installed_inspect(z->datadir,
-        z->package_root, &step, &installed);
-    if (!r.ok) {
-        zrc_fail(z, "RECIPE_OPEN_REFUSED", "the kept install could not be "
-                 "inspected", r.message);
-        return -1;
-    }
-    if (!installed) return 0;
-    if (!step.has_receipt) {
-        zrc_fail(z, "RECIPE_OPEN_REFUSED", "the kept install has no build "
-                 "receipt", z->copy_dir);
-        return -1;
-    }
-    r = package_lifecycle_installed_programs(z->datadir, z->package_root,
-                                             &programs);
-    if (!r.ok || programs.count == 0 ||
-        strncmp(programs.output[0], "bin/", 4) != 0) {
-        zrc_fail(z, "RECIPE_OPEN_REFUSED", "the kept install names no bin/ "
-                 "program", r.ok ? z->copy_dir : r.message);
-        return -1;
-    }
-    r = package_resident_artifact_read(z->datadir, z->package_root,
-        step.receipt_id, programs.output[0], &z->installed);
-    if (!r.ok) {
-        zrc_fail(z, "RECIPE_OPEN_REFUSED", "the installed program did not "
-                 "verify against its receipt", r.message);
-        return -1;
-    }
+    int kept = app_copy_installed_program(z->datadir, z->package_root,
+                                           &z->installed, z->reply);
+    if (kept <= 0) return kept;
     memcpy(z->image_hex, z->installed.accepted.image_sha3_hex,
            sizeof(z->image_hex));
     z->recipe = true;
-    zrc_recipe_plan_id(z);
+    app_copy_recipe_plan_id(&z->copy, z->package_root, z->installed.recipe_root,
+                            z->dependency_root, z->installed.output, z->plan_id);
     return 1;
 }
 #endif
@@ -320,7 +270,6 @@ static bool zrc_invoke_next(struct zrc *z, char *out, size_t cap)
     json_free(&invoke_args);
     return ok;
 }
-
 
 /* The recipe form's open: success is the preview offer, never a live
  * process. Nothing is spawned, so no exit can be observed here. The

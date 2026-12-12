@@ -7,6 +7,7 @@
 #endif
 
 #include "command/app_copy_build.h"
+#include "command/native_command.h"
 #include "command/app_image.h"
 #include "command/native_app_compose.h"
 
@@ -15,6 +16,9 @@
 #include "platform/directory_compat.h"
 #include "platform/path_compat.h"
 #include "platform/temp_directory.h"
+#include "services/package_lifecycle.h"
+#include "services/package_resident.h"
+#include "sha3/sha3.h"
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
 #include "util/write_all.h"
@@ -115,9 +119,10 @@ bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
 {
     char resolved[VCS_PACKAGE_PATH_MAX];
     uint8_t root[32];
+    if (!release_name) return false;
     const char *slash = strchr(release_name, '/');
     const char *short_name = slash ? slash + 1 : release_name;
-    if (!recipe || !release_name || !short_name[0] ||
+    if (!recipe || !short_name[0] ||
         recipe->programs.count == 0 ||
         !vcs_package_recipe_program_output(recipe->programs.items[0],
                                            short_name, resolved,
@@ -130,6 +135,81 @@ bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
         memcpy(root_out, root, 32);
     return true;
 }
+
+/* The release or the verified receipt names the recipe. Receipt outputs
+ * are sorted by destination, which can put another program ahead of main. */
+bool app_copy_recipe_program(const char *datadir, const char *name,
+    const uint8_t recipe_root[32], char program[VCS_PACKAGE_PATH_MAX])
+{
+    char dir[APP_COPY_BUILD_PATH], path[APP_COPY_BUILD_PATH], hex[65];
+    zcl_hex_encode(recipe_root, 32, hex);
+    if (!zcl_path_join(dir, sizeof(dir), datadir, "zcode/recipes") ||
+        !zcl_path_join(path, sizeof(path), dir, hex))
+        return false;
+    size_t len = 0;
+    uint8_t *wire = zcl_native_source_bundle_read(path, &len);
+    struct vcs_package_recipe recipe;
+    vcs_package_recipe_init(&recipe);
+    uint8_t actual[32];
+    bool ok = wire && vcs_package_recipe_parse(wire, len, &recipe) == VCS_PACKAGE_RECIPE_OK &&
+        app_copy_build_recipe_form(&recipe, name, program, actual) &&
+        !memcmp(actual, recipe_root, 32);
+    free(wire);
+    vcs_package_recipe_free(&recipe);
+    return ok;
+}
+
+void app_copy_recipe_plan_id(const struct zcl_package_copy *copy,
+    const uint8_t package_root[32], const uint8_t recipe_root[32],
+    const uint8_t dependency_root[32], const char *program, uint8_t out[32])
+{
+    static const char domain[] = "zcl.app_build.recipe_plan.v2";
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
+    sha3_256_write(&sha, copy->fork_version, 32);
+    sha3_256_write(&sha, copy->selected_version, 32);
+    sha3_256_write(&sha, package_root, 32);
+    sha3_256_write(&sha, recipe_root, 32);
+    sha3_256_write(&sha, dependency_root, 32);
+    sha3_256_write(&sha, (const uint8_t *)program, strlen(program) + 1);
+    sha3_256_finalize(&sha, out);
+}
+
+#if !defined(_WIN32)
+int app_copy_installed_program(const char *datadir, const uint8_t root[32],
+    struct package_resident_artifact *out, struct zcl_command_reply *reply)
+{
+    struct package_lifecycle_step step;
+    bool installed = false;
+    struct zcl_result r = package_lifecycle_installed_inspect(datadir, root, &step, &installed);
+    if (!r.ok) {
+        zcl_package_copy_fail(reply, "RECIPE_OPEN_REFUSED", false,
+            "the kept install could not be inspected", r.message);
+        return -1;
+    }
+    if (!installed) return 0;
+
+    struct vcs_package_build_receipt *receipt =
+        zcl_reply_alloc(reply, sizeof(*receipt), "app.copy.receipt");
+    char program[VCS_PACKAGE_PATH_MAX];
+    if (!receipt || !step.has_receipt ||
+        !package_lifecycle_receipt_read(datadir, step.receipt_id, receipt).ok ||
+        memcmp(root, receipt->package_root, 32) ||
+        !app_copy_recipe_program(datadir, step.name, receipt->recipe_root, program)) {
+        zcl_package_copy_fail(reply, "RECIPE_OPEN_REFUSED", false,
+            "the installed receipt and recipe do not identify a primary program", step.name);
+        return -1;
+    }
+    r = package_resident_artifact_read(datadir, root, step.receipt_id, program, out);
+    if (!r.ok || memcmp(receipt->recipe_root, out->recipe_root, 32)) {
+        zcl_package_copy_fail(reply, "RECIPE_OPEN_REFUSED", false,
+            "the installed program did not verify against its receipt", r.ok ? program : r.message);
+        return -1;
+    }
+    return 1;
+}
+#endif
 
 /* The build mode of a tree vcs_package_prepare already accepted, read from
  * its own manifest and recipe exactly as zpb_build_mode reads the bundle

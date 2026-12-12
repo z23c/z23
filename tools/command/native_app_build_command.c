@@ -287,39 +287,6 @@ static bool zab_dependencies_match(struct zab *z)
     return true;
 }
 
-/* The release's zcode recipe, read from this datadir's store and parsed.
- * The recipe root the persisted release commits names the exact wire, so
- * what a receive stored is what this build follows. Reports the package's
- * short name (the part of the release name after the publisher's slash),
- * which names the installed program output. */
-static bool zab_release_recipe(struct zab *z, struct vcs_package_recipe *recipe,
-                               char *short_name, size_t cap)
-{
-    struct vcs_package_release release;
-    uint8_t release_id[32];
-    if (zcl_package_copy_find_release(z->datadir, z->copy.parent_release,
-                                      &release, release_id) !=
-        ZCL_PACKAGE_COPY_FOUND)
-        return false;
-    memcpy(z->recipe_parent_root, release.package_root, 32);
-    const char *slash = strchr(release.name, '/');
-    const char *leaf = slash ? slash + 1 : release.name;
-    if (!leaf[0] || strlen(leaf) >= cap)
-        return false;
-    memcpy(short_name, leaf, strlen(leaf) + 1);
-    char dir[ZAB_PATH], path[ZAB_PATH], hex[65];
-    zcl_hex_encode(release.recipe_root, 32, hex);
-    if (!zcl_path_join(dir, sizeof(dir), z->datadir, "zcode/recipes") ||
-        !zcl_path_join(path, sizeof(path), dir, hex))
-        return false;
-    size_t len = 0;
-    uint8_t *wire = zcl_native_source_bundle_read(path, &len);
-    bool ok = wire && vcs_package_recipe_parse(wire, len, recipe) ==
-                          VCS_PACKAGE_RECIPE_OK;
-    free(wire);
-    return ok;
-}
-
 /* Which build form the saved copy carries. A root Makefile keeps the make
  * fragment path byte-identical; without one, a release recipe that declares
  * at least one program routes the build through the vcs package lifecycle
@@ -327,23 +294,17 @@ static bool zab_release_recipe(struct zab *z, struct vcs_package_recipe *recipe,
  * form refuses, naming both. */
 static bool zab_build_form(struct zab *z)
 {
-    char short_name[128];
     if (app_copy_build_has_root_makefile(zab_source(z))) {
         z->recipe_build = false;
         return true;
     }
-    struct vcs_package_recipe recipe;
-    vcs_package_recipe_init(&recipe);
-    bool routed = zab_release_recipe(z, &recipe, short_name,
-                                     sizeof(short_name)) &&
-        recipe.programs.count > 0 &&
-        vcs_package_recipe_program_output(recipe.programs.items[0],
-                                          short_name, z->program,
-                                          sizeof(z->program)) &&
-        vcs_package_recipe_root(&recipe, z->recipe_root) ==
-            VCS_PACKAGE_RECIPE_OK;
-    vcs_package_recipe_free(&recipe);
-    if (routed) {
+    struct vcs_package_release release;
+    uint8_t id[32];
+    if (zcl_package_copy_find_release(z->datadir, z->copy.parent_release,
+                                      &release, id) == ZCL_PACKAGE_COPY_FOUND &&
+        app_copy_recipe_program(z->datadir, release.name, release.recipe_root, z->program)) {
+        memcpy(z->recipe_parent_root, release.package_root, 32);
+        memcpy(z->recipe_root, release.recipe_root, 32);
         z->recipe_build = true;
         return true;
     }
@@ -406,22 +367,6 @@ static bool zab_cache(struct zab *z)
 }
 
 /* ── the recipe build form (no Makefile; release recipe with programs) ── */
-
-/* The recipe plan binds the copy's saved identity to the release recipe the
- * build will follow; confirm re-derives it exactly like the make plan. */
-static void zab_recipe_plan_id(struct zab *z)
-{
-    static const char domain[] = "zcl.app_build.recipe_plan.v1";
-    struct sha3_256_ctx sha;
-    sha3_256_init(&sha);
-    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
-    sha3_256_write(&sha, z->copy.fork_version, 32);
-    sha3_256_write(&sha, z->copy.selected_version, 32);
-    sha3_256_write(&sha, z->package_root, 32);
-    sha3_256_write(&sha, z->recipe_root, 32);
-    sha3_256_write(&sha, z->dependency_root, 32);
-    sha3_256_finalize(&sha, z->plan_id);
-}
 
 /* The caller may pin the clock for deterministic tests; host clock otherwise.
  * The same value stamps the lifecycle plan and its expiry. */
@@ -677,7 +622,8 @@ static bool zab_derive(struct zab *z)
         return false;
     if (z->recipe_build) {
         if (!zab_recipe_release_ready(z)) return false;
-        zab_recipe_plan_id(z);
+        app_copy_recipe_plan_id(&z->copy, z->package_root, z->recipe_root,
+                                z->dependency_root, z->program, z->plan_id);
         return true;
     }
     z->confine = app_build_make_confinable();

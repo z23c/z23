@@ -507,53 +507,6 @@ static bool zsh_adopted(struct zsh *z, const struct zcl_package_copy *copy,
     return false;
 }
 
-/* The kept install of this exact package, as app open inspects it: the
- * filed and revalidated receipt, one bin/ program, and that program
- * verified against the receipt. 1 when it opens, 0 when nothing is
- * installed for this root, -1 with the refusal in why. */
-static int zsh_recipe_kept(struct zsh *z, const uint8_t package_root[32],
-                           struct zcl_command_reply *why)
-{
-    struct package_lifecycle_step step;
-    struct package_lifecycle_programs programs;
-    struct package_resident_artifact installed;
-    bool here = false;
-    struct zcl_result r = package_lifecycle_installed_inspect(z->datadir,
-        package_root, &step, &here);
-    if (!r.ok) {
-        zcl_package_copy_fail(why, "RECIPE_OPEN_REFUSED", false,
-                              "the kept install could not be inspected",
-                              r.message);
-        return -1;
-    }
-    if (!here)
-        return 0;
-    if (!step.has_receipt) {
-        zcl_package_copy_fail(why, "RECIPE_OPEN_REFUSED", false,
-                              "the kept install has no build receipt", z->dir);
-        return -1;
-    }
-    r = package_lifecycle_installed_programs(z->datadir, package_root,
-                                             &programs);
-    if (!r.ok || programs.count == 0 ||
-        strncmp(programs.output[0], "bin/", 4) != 0) {
-        zcl_package_copy_fail(why, "RECIPE_OPEN_REFUSED", false,
-                              "the kept install names no bin/ program",
-                              r.ok ? z->dir : r.message);
-        return -1;
-    }
-    r = package_resident_artifact_read(z->datadir, package_root,
-                                       step.receipt_id, programs.output[0],
-                                       &installed);
-    if (!r.ok) {
-        zcl_package_copy_fail(why, "RECIPE_OPEN_REFUSED", false,
-                              "the installed program did not verify against "
-                              "its receipt", r.message);
-        return -1;
-    }
-    return 1;
-}
-
 /* What app open says of a saved tree with no kept install: this version
  * was never built. The fork is the saved copy's own. The store path names
  * why when even that is refused. */
@@ -580,6 +533,7 @@ static void zsh_recipe_ready(struct zsh *z)
 {
     struct zcl_command_reply why;
     struct zcl_package_copy copy;
+    struct package_resident_artifact artifact;
     uint8_t package_root[32], dependency_root[32];
     int kept = -1;
     zcl_command_reply_init(&why, "zcl.app_share.inner.v1");
@@ -588,7 +542,7 @@ static void zsh_recipe_ready(struct zsh *z)
         if (zsh_adopted(z, &copy, &why) &&
             app_copy_build_roots(z->datadir, z->dir, &copy, package_root,
                                  dependency_root, &why))
-            kept = zsh_recipe_kept(z, package_root, &why);
+            kept = app_copy_installed_program(z->datadir, package_root, &artifact, &why);
         if (kept == 0)
             zsh_recipe_unbuilt(z, copy.fork_version, &why);
         zcl_package_copy_close(&copy);

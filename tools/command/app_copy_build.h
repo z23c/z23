@@ -67,6 +67,22 @@ bool app_copy_build_recipe_form(const struct vcs_package_recipe *recipe,
                                 char program_out[VCS_PACKAGE_PATH_MAX],
                                 uint8_t root_out[32]);
 
+/* Resolve the first recipe program and check the recipe commitment. */
+bool app_copy_recipe_program(const char *datadir, const char *name,
+    const uint8_t recipe_root[32], char program[VCS_PACKAGE_PATH_MAX]);
+
+/* Build and preview confirm the same saved source, recipe and program. */
+void app_copy_recipe_plan_id(const struct zcl_package_copy *copy,
+    const uint8_t package_root[32], const uint8_t recipe_root[32],
+    const uint8_t dependency_root[32], const char *program, uint8_t out[32]);
+
+#if !defined(_WIN32)
+struct package_resident_artifact;
+/* 1 for the verified primary program, 0 when absent, -1 on refusal. */
+int app_copy_installed_program(const char *datadir, const uint8_t root[32],
+    struct package_resident_artifact *out, struct zcl_command_reply *reply);
+#endif
+
 /* The copy's build mode ("makefile", "recipe" or "none"), classified from
  * the tree the share actually signs, never the live working directory: a
  * clean copy is materialized from its saved selected tree (the same
