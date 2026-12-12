@@ -1664,6 +1664,7 @@ struct rcv_ctx {
     bool dry; /* status: decide and count, write and post nothing */
     struct rcv_beat_stats *st;
     struct rcv_intake intake;
+    struct zcl_boardmail_retry export_retry;
     /* Any undecided row or failed answer/marker keeps the page cursor. */
     bool deferred;
     bool answer_ok;       /* current row posted an answer */
@@ -2787,6 +2788,7 @@ static void rcv_beat(struct rcv_ctx *c)
 {
     char since[RCV_POS_MAX];
     struct zcl_boardmail_ctx board = rcv_board_ctx(c);
+    board.retry = &c->export_retry;
     c->st->beats++;
     c->deferred = false;
     if (c->dry && !zcl_path_is_dir(c->p.maildir))

@@ -124,6 +124,7 @@
 #include "platform/state_root.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
+#include "sha3/sha3.h"
 #include "util/log_macros.h"
 
 #include <ctype.h>
@@ -727,11 +728,48 @@ static enum bm_rpc bm_call(const struct json_value *in, struct json_value *out)
 enum bm_post { BM_POST_DONE, BM_POST_SKIP, BM_POST_RETRY };
 
 struct bm_export_budget {
+    struct zcl_boardmail_retry *retry;
     unsigned posts;
     unsigned expired_presence;
     char receiver_role[33];
     long long latest_beat;
 };
+
+/* Only a repeated refusal of identical bytes at the held offset can
+ * suppress a post. Replacement mail gets an immediate first attempt. */
+static bool bm_retry_waiting(struct zcl_boardmail_retry *retry,
+                             const char *line, long long offset)
+{
+    if (!retry || !retry->delay_ms)
+        return false;
+    unsigned char digest[32];
+    zcl_sha3_256((const unsigned char *)line, strlen(line), digest);
+    if (retry->offset != offset || memcmp(digest, retry->digest, sizeof(digest))) {
+        retry->delay_ms = 0;
+        return false;
+    }
+    return platform_time_monotonic_ms() < retry->next_ms;
+}
+
+static void bm_retry_after_post(struct zcl_boardmail_retry *retry,
+                                const char *line, long long offset,
+                                enum bm_post verdict, enum bm_rpc rc, const char *code)
+{
+    if (!retry)
+        return;
+    if (verdict != BM_POST_RETRY || rc != BM_RPC_REFUSED || strcmp(code, "BOARD_REFUSED")) {
+        retry->delay_ms = 0;
+        return;
+    }
+    if (!retry->delay_ms) {
+        retry->offset = offset;
+        zcl_sha3_256((const unsigned char *)line, strlen(line), retry->digest);
+        retry->delay_ms = 1000;
+    } else if (retry->delay_ms < 16000) {
+        retry->delay_ms *= 2;
+    }
+    retry->next_ms = platform_time_monotonic_ms() + retry->delay_ms;
+}
 
 /* The receiver records its beat only after appending the row. On recovery
  * reserve board capacity for mail by carrying just its newest heartbeat.
@@ -825,6 +863,8 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                  "note; not carried", r->ref, r->seq, BM_TEXT_MAX);
         return BM_POST_SKIP;
     }
+    if (bm_retry_waiting(budget->retry, line, export_offset))
+        return BM_POST_RETRY;
     json_init(&in);
     json_init(&out);
     json_set_object(&in);
@@ -850,6 +890,8 @@ static enum bm_post bm_post_row(const char *line, const struct bm_row *r,
                     (presence || bm_refusal_final(bm_str(&out, "code")))
                   ? BM_POST_SKIP
                   : BM_POST_RETRY;
+    bm_retry_after_post(budget->retry, line, export_offset, verdict, rc,
+                        bm_str(&out, "code"));
     if (verdict != BM_POST_DONE)
         bm_log_post_retry(r, rc, verdict, bm_str(&out, "code"),
                           bm_str(&out, "message"), export_offset);
@@ -1335,7 +1377,7 @@ static void bm_export_walk(const struct zcl_boardmail_ctx *c,
 {
     char *line = zcl_malloc(BM_LINE_CAP, "boardmail.line");
     FILE *f = line ? bm_outbox_open(c->maildir, &s->export_offset) : NULL;
-    struct bm_export_budget budget = {0};
+    struct bm_export_budget budget = {.retry = c->retry};
     long long start = s->export_offset;
     unsigned rows = 0;
     while (f && rows++ < BM_EXPORT_SCAN_ROWS && budget.posts < BM_EXPORT_POSTS &&

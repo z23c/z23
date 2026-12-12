@@ -134,6 +134,8 @@ static struct {
     int64_t last_wait_ms, total_wait_ms;
     int64_t local_at[2], changed[2], exported[2];
     int64_t arrival_at, arrived, arrival_beat;
+    int64_t refused_until;
+    unsigned retry_calls;
     char row[2][512];
     bool write_failed;
     unsigned replies;
@@ -383,6 +385,15 @@ static void bmx_op_post_clock(const char *text)
         g_bmx_clock.exported[1] = g_bmx_clock.now_ms;
 }
 
+static bool bmx_window_refuses(const char *text)
+{
+    if (!g_bmx_clock.enabled || !g_bmx_clock.refused_until ||
+        !strstr(text, "\"ref\":\"warm-one\""))
+        return false;
+    g_bmx_clock.retry_calls++;
+    return g_bmx_clock.now_ms < g_bmx_clock.refused_until;
+}
+
 static void bmx_op_post(const struct json_value *in, struct json_value *out,
                         long long now)
 {
@@ -395,6 +406,10 @@ static void bmx_op_post(const struct json_value *in, struct json_value *out,
     p.ttl = json_get_int(json_get(in, "ttl"));
     if (!text || strlen(text) > FLEET_BOARD_TEXT_MAX) {
         bmx_refuse(out, "TEXT_TOO_LONG");
+        return;
+    }
+    if (bmx_window_refuses(text)) {
+        bmx_refuse(out, "BOARD_REFUSED");
         return;
     }
     if (g_bmx_node[g_bmx_active].refuse_post_count > 0) {
@@ -1626,6 +1641,52 @@ static int bmx_t_virtual_local(bool second)
     }
 _test_next:;
     zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_virtual_stop();
+    bmx_teardown();
+    return failures;
+}
+
+static int bmx_t_refusal_pacing(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    TEST("boardmail: repeated refusal paces export while intake stays live") {
+        char row[512];
+        ASSERT(bmx_slice_setup(&opts, &st, "refusal-pacing"));
+        ASSERT(bmx_sent("job-during-refusal"));
+        bmx_use(BMX_B);
+        g_bmx_active = BMX_B;
+        bmx_virtual_row(row, sizeof(row), "warm-one");
+        ASSERT(bmx_write(BMX_B, "mail/outbox.jsonl", row, "ab"));
+        opts.wait_ms = 1000;
+        opts.max_beats = 55;
+        bmx_virtual_start();
+        int64_t start = g_bmx_clock.now_ms;
+        g_bmx_clock.refused_until = start + 45000;
+        g_bmx_clock.arrival_at = start + 10500;
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        bmx_virtual_stop();
+        int64_t elapsed = g_bmx_clock.exported[0] - start;
+        printf("    recovered_ms=%lld beats=%lld deferred=%lld attempts=%u\n",
+               (long long)elapsed, beats, (long long)st.board_deferred,
+               g_bmx_clock.retry_calls);
+        ASSERT_EQ(beats, 55);
+        ASSERT_EQ(st.admitted, 1);
+        ASSERT(g_bmx_clock.arrived && g_bmx_clock.arrival_beat);
+        ASSERT(g_bmx_clock.arrival_beat >= g_bmx_clock.arrived);
+        ASSERT(g_bmx_clock.arrival_beat - g_bmx_clock.arrived <= 20);
+        ASSERT_EQ(g_bmx_clock.retry_calls, 7u);
+        ASSERT(elapsed >= 47000 && elapsed <= 48000);
+        ASSERT(st.board_deferred >= 47);
+        unsigned matches = 0;
+        for (size_t i = 0; i < g_bmx_node[BMX_B].n; ++i)
+            if (strstr(g_bmx_node[BMX_B].p[i].text, "warm-one"))
+                matches++;
+        ASSERT_EQ(matches, 1u);
+        PASS();
+    }
+_test_next:;
     bmx_virtual_stop();
     bmx_teardown();
     return failures;
@@ -3838,6 +3899,7 @@ int test_devagent_boardmail(void)
     failures += bmx_t_virtual_local(false);
     failures += bmx_t_virtual_local(true);
     failures += bmx_t_virtual_arrival();
+    failures += bmx_t_refusal_pacing();
     failures += bmx_t_receive_board_arrival();
     failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();

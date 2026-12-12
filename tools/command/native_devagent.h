@@ -647,10 +647,19 @@ struct rcv_beat_stats {
  * The receiver's carriage between enrolled boxes over the signed FLEET
  * board, through this box's own node RPC. Both steps are no-ops on a box
  * with no enrolled peer, and in a dry (status) beat. */
+/* Volatile pacing for one refused row. The durable cursor alone selects
+ * what to send, including immediately after a receiver restart. */
+struct zcl_boardmail_retry {
+    long long offset, next_ms;
+    unsigned delay_ms;
+    unsigned char digest[32];
+};
+
 struct zcl_boardmail_ctx {
     const char *receiver; /* this box's receiver name == its roster name */
     const char *recvdir;  /* <state>/receive: the carriage cursors */
     const char *maildir;  /* <state>/mail: outbox in, inbox.<box> out */
+    struct zcl_boardmail_retry *retry;
     bool dry;
 };
 
