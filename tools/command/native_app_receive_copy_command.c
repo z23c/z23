@@ -11,9 +11,9 @@
  * from a second opening of the file, so a receiving client can say what
  * building it needs before anything is kept and the classification always
  * names the exact file the plan_id and release_id were bound to. Confirm
- * receives
- * trusting exactly the publisher and package root the verify read from the
- * file (never a value the caller typed), then builds (app.build) and opens
+ * receives the verified publisher and package root. A sealed share also
+ * requires explicit confirmation of the exact SLH-DSA signer. It then
+ * builds (app.build) and opens
  * (app.run.copy) that build's exact image. Tasks packages instead use their
  * native zcode.use recipe and file a task preview offer without executing it.
  * A requested rebuild quorum is verified before any open. A file that does
@@ -52,6 +52,7 @@ struct zrv {
     struct zcl_command_reply *reply;
     const char *datadir;
     const char *file;
+    const char *pq_signer; /* Borrowed from verify until the call returns. */
     struct zcl_command_reply verify;
     bool verify_live;
     char name[ZCL_PACKAGE_ADOPT_NAME_MAX + 1u];
@@ -112,6 +113,19 @@ static bool zrv_receive_input(struct zrv *z, struct json_value *in)
 }
 
 
+/* NULL means malformed evidence. The empty string means a verified
+ * unsealed file. Only the bundle verifier supplies the signer identity. */
+static const char *zrv_seal(const struct zcl_command_reply *reply)
+{
+    const struct json_value *sealed = json_get(&reply->data, "pq_verified");
+    if (!sealed || sealed->type != JSON_BOOL) return NULL;
+    if (!json_get_bool(sealed))
+        return json_get(&reply->data, "pq_signer_fingerprint") ? NULL : "";
+    const char *pin = zcl_app_inner_str(reply, "pq_signer_fingerprint");
+    uint8_t decoded[32];
+    return pin && zcl_hex_decode_lower(pin, decoded, sizeof(decoded)) ? pin : NULL;
+}
+
 static bool zrv_same_identity(const struct zcl_command_reply *verified,
                               const struct zcl_command_reply *planned)
 {
@@ -121,7 +135,8 @@ static bool zrv_same_identity(const struct zcl_command_reply *verified,
         const char *b = zcl_app_inner_str(planned, keys[i]);
         if (!a || !b || !*a || !*b || strcmp(a, b)) return false;
     }
-    return true;
+    const char *a = zrv_seal(verified), *b = zrv_seal(planned);
+    return a && b && !strcmp(a, b);
 }
 
 static bool zrv_accept_plan(struct zrv *z, const struct zcl_command_reply *inner)
@@ -136,6 +151,7 @@ static bool zrv_accept_plan(struct zrv *z, const struct zcl_command_reply *inner
                               "File identity changed; review the signed file again before confirming.", ZRV_COMMAND);
         return false;
     }
+    z->pq_signer = zcl_app_inner_str(&z->verify, "pq_signer_fingerprint");
     (void)snprintf(z->receive_plan, sizeof(z->receive_plan), "%s", plan);
     return true;
 }
@@ -317,7 +333,26 @@ static bool zrv_build(struct zrv *z, struct zcl_command_reply *out)
     return ok;
 }
 
-/* Receive trusting exactly what the verify read from the file. */
+/* Never turn a verified fingerprint into an owner grant. Check the
+ * caller's pin before even creating the copies directory. */
+static bool zrv_signer_confirmed(struct zrv *z)
+{
+    const char *pin = zcl_package_copy_str(z->input, "trust_pq_signer");
+    if (z->pq_signer ? pin && !strcmp(pin, z->pq_signer)
+                     : !json_get(z->input, "trust_pq_signer")) return true;
+    zcl_package_copy_fail(z->reply, "TRUST_MISMATCH", false,
+        "Review the share again. A sealed share requires its exact trust_pq_signer.",
+        ZRV_COMMAND);
+    return false;
+}
+
+static bool zrv_confirm_seal(const struct zrv *z, struct json_value *in)
+{
+    return !z->pq_signer ||
+        (json_push_kv_bool(in, "require_pq", true) &&
+         json_push_kv_str(in, "trust_pq_signer", zcl_package_copy_str(z->input, "trust_pq_signer")));
+}
+
 static bool zrv_keep(struct zrv *z, struct zcl_command_reply *out)
 {
     struct json_value in;
@@ -326,6 +361,7 @@ static bool zrv_keep(struct zrv *z, struct zcl_command_reply *out)
     bool built = who && root && zrv_receive_input(z, &in) &&
                  json_push_kv_str(&in, "trust_publisher", who) &&
                  json_push_kv_str(&in, "trust_root", root) &&
+                 zrv_confirm_seal(z, &in) &&
                  json_push_kv_str(&in, "plan_id", z->receive_plan) &&
                  json_push_kv_bool(&in, "confirm", true);
     if (!who || !root)
@@ -333,11 +369,18 @@ static bool zrv_keep(struct zrv *z, struct zcl_command_reply *out)
     return zcl_app_inner_call_built("zcode.package.bundle.receive", &in, built, out);
 }
 
+static bool zrv_describe_seal(struct zrv *z)
+{
+    return !z->pq_signer ||
+        (json_push_kv_bool(&z->reply->data, "pq_verified", true) &&
+         json_push_kv_str(&z->reply->data, "pq_signer_fingerprint", z->pq_signer));
+}
+
 static bool zrv_describe_kept(struct zrv *z)
 {
     return json_push_kv_str(&z->reply->data, "copy", z->name) &&
         json_push_kv_str(&z->reply->data, "destination", z->dest) &&
-        json_push_kv_bool(&z->reply->data, "received", true);
+        json_push_kv_bool(&z->reply->data, "received", true) && zrv_describe_seal(z);
 }
 
 static void zrv_open_binding(struct zrv *z, const struct zcl_command_reply *build,
@@ -732,6 +775,7 @@ static void zrv_commit(struct zrv *z)
     if (!zcl_package_copy_plan_matches(z->input, z->plan_id, z->reply,
                                        ZRV_COMMAND))
         return;
+    if (!zrv_signer_confirmed(z)) return;
     /* The copy is made beneath an existing <datadir>/copies. */
     if (!zcl_path_join(copies, sizeof(copies), z->datadir, "copies") ||
         !zcl_mkdir_p(copies, 0700).ok) {
@@ -742,6 +786,12 @@ static void zrv_commit(struct zrv *z)
     }
     if (!zrv_keep(z, &inner)) {
         zcl_app_inner_fail(z->reply, &inner, false); zcl_command_reply_free(&inner); return;
+    }
+    if (!zrv_same_identity(&z->verify, &inner)) {
+        zcl_command_reply_free(&inner);
+        zcl_package_copy_fail(z->reply, "RELEASE_IDENTITY_MISMATCH", true,
+            "The copy was kept but its verified identity could not be confirmed. Inspect it before building.", z->dest);
+        return;
     }
     bool described = zrv_describe_kept(z) && zrv_observe(z, "receive_observation",
             "zcode.package.bundle.receive", &inner, zrv_receive_fields,
@@ -776,12 +826,17 @@ static void zrv_plan_reply(struct zrv *z)
     char next[4 * APP_COPY_BUILD_PATH + 160], plan_hex[65];
     zcl_hex_encode(z->plan_id, sizeof(z->plan_id), plan_hex);
     zrv_describe(z, "plan");
+    if (!zrv_describe_seal(z)) {
+        zcl_package_copy_fail(z->reply, "ALLOC", false, "cannot describe the verified signer", ZRV_COMMAND);
+        return;
+    }
     zrv_portability(z);
     zcl_package_copy_push_root(&z->reply->data, "plan_id", z->plan_id);
     (void)json_push_kv_bool(&z->reply->data, "executed", false);
+    if (z->min_rebuilders) (void)json_push_kv_int(&z->reply->data, "min_rebuilders", z->min_rebuilders);
+    if (z->pq_signer) return; /* No unqualified --yes continuation for a sealed share. */
     bool hinted;
     if (z->min_rebuilders) {
-        (void)json_push_kv_int(&z->reply->data, "min_rebuilders", z->min_rebuilders);
         hinted = zcl_app_hint(next, sizeof(next), z->datadir,
             "open %s --plan-id=%s --yes --min_rebuilders=%lld",
             z->file, plan_hex, (long long)z->min_rebuilders);

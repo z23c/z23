@@ -68,6 +68,7 @@ int test_app_get(void)
 }
 #else
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
@@ -82,6 +83,7 @@ int test_app_get(void)
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_prepare.h"
@@ -7912,9 +7914,168 @@ static int tag_tcp_quorum_single_fetch(struct tag_world *w)
     return failures;
 }
 
+/* The exact published release can travel unsealed or under different
+ * SLH-DSA keys. Keep the publisher, package and source identical. */
+struct tag_sealed {
+    char file[TAG_PATH], datadir[TAG_PATH], home[TAG_PATH], signer[65], plan[65];
+};
+
+static bool tag_seal_share(const struct tag_world *w, const struct tag_stub *original,
+                           const char *file, uint8_t variant, char signer[65])
+{
+    struct vcs_package_share share;
+    const char *why = NULL;
+    uint8_t seed[72] = {variant}, pk[appb_key_size], sk[appb_secret_size], fingerprint[32];
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.app_get.v1");
+    bool ok = vcs_package_share_load(&share, original->bytes, original->len, &why) &&
+        zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S, seed, sizeof(seed),
+            pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK &&
+        zcl_package_bundle_write_pq(file, w->j.a_copy, share.tree, &share.wires, sk, &reply);
+    memory_cleanse(sk, sizeof(sk));
+    if (ok) {
+        appb_publisher_fingerprint(pk, fingerprint);
+        zcl_hex_encode(fingerprint, sizeof(fingerprint), signer);
+    }
+    zcl_command_reply_free(&reply);
+    vcs_package_share_cleanup(&share);
+    return ok;
+}
+
+static bool tag_sealed_plan(struct tag_sealed *s)
+{
+    struct asf_leaf l; asf_open(&l);
+    bool ok = json_push_kv_str(&l.in, "datadir", s->datadir) &&
+        json_push_kv_str(&l.in, "file", s->file) && asf_pass("app.receive-copy", &l) &&
+        asf_flag(&l, "pq_verified") && !strcmp(asf_get(&l, "pq_signer_fingerprint"), s->signer) &&
+        !json_get(&l.out.data, "next") && strlen(asf_get(&l, "plan_id")) == 64;
+    if (ok) memcpy(s->plan, asf_get(&l, "plan_id"), 65);
+    asf_close(&l); return ok;
+}
+
+static bool tag_sealed_reject(const struct tag_sealed *s, const char *pin, const char *code)
+{
+    struct asf_leaf l; asf_open(&l);
+    bool ok = json_push_kv_str(&l.in, "datadir", s->datadir) &&
+        json_push_kv_str(&l.in, "file", s->file) &&
+        json_push_kv_str(&l.in, "plan_id", s->plan) && json_push_kv_bool(&l.in, "confirm", true) &&
+        (!pin || json_push_kv_str(&l.in, "trust_pq_signer", pin)) &&
+        asf_exec("app.receive-copy", &l) && asf_refusal(&l, code) && !l.out.error.mutated &&
+        tag_directory_empty(s->datadir);
+    asf_close(&l); return ok;
+}
+
+static bool tag_sealed_board(const struct tag_world *w, const struct tag_sealed *s)
+{
+    if (!zcl_read_whole_file(s->file, ZCL_APP_OFFER_SIZE_MAX,
+                             &g_tag.bytes, &g_tag.len, "test.app_get.sealed")) return false;
+    struct zcl_app_offer offer = w->offer;
+    tag_sha(g_tag.bytes, g_tag.len, g_tag.sha);
+    memcpy(offer.sha256, g_tag.sha, sizeof(g_tag.sha));
+    offer.size = (int64_t)g_tag.len;
+    return zcl_app_offer_format(&offer, g_tag.text, sizeof(g_tag.text)) &&
+        tag_board_variant(w, NULL, NULL, false);
+}
+
+static bool tag_sealed_swaps(const struct tag_world *w, const struct tag_stub *original,
+                             const struct tag_sealed *s)
+{
+    char kept[TAG_PATH], other[65];
+    int n = snprintf(kept, sizeof(kept), "%s/reviewed.z23share", w->root);
+    return n > 0 && (size_t)n < sizeof(kept) && rename(s->file, kept) == 0 &&
+        tag_seal_share(w, original, s->file, 2, other) && strcmp(s->signer, other) &&
+        tag_sealed_reject(s, s->signer, "PLAN_MISMATCH") && unlink(s->file) == 0 &&
+        zcl_native_source_bundle_write_exclusive(s->file, original->bytes, original->len) ==
+            PLATFORM_DIRECTORY_OK && tag_sealed_reject(s, s->signer, "PLAN_MISMATCH") &&
+        rename(kept, s->file) == 0;
+}
+
+static bool tag_sealed_open(const struct tag_world *w, const struct tag_sealed *s)
+{
+    static struct asf_door run;
+    char dst[TAG_PATH];
+    int n = snprintf(dst, sizeof(dst), "%s/local-profile", w->root);
+    if (n <= 0 || (size_t)n >= sizeof(dst) || mkdir(dst, 0700)) return false;
+    asf_door_run(s->home, s->home, dst, "open", s->file, ZCL_CLI_CONFIRM_PLAN_ONLY, &run);
+    if (run.rc || run.asked || !strstr(run.text, s->signer) || !tag_directory_empty(dst)) return false;
+    asf_door_run(s->home, s->home, dst, "open", s->file, ZCL_CLI_CONFIRM_ASK, &run);
+    long child = asf_door_pid(run.text);
+    bool opened = child > 1 && asf_alive_then_stop(child);
+    return opened && !run.rc && run.asked && strstr(run.question, s->signer);
+}
+
+static bool tag_sealed_get_unpinned(const struct tag_world *w, const struct tag_sealed *s)
+{
+    struct asf_leaf leaf; asf_open(&leaf);
+    char token[33], plan[65], offer[65];
+    bool ok = json_push_kv_str(&leaf.in, "datadir", s->datadir) &&
+        json_push_kv_str(&leaf.in, "name", w->name) && asf_pass("app.get", &leaf) &&
+        tag_get_plan_ids(&leaf, token, plan, offer) && asf_flag(&leaf, "pq_verified") &&
+        !strcmp(asf_get(&leaf, "pq_signer_fingerprint"), s->signer);
+    if (ok) {
+        long child = tag_tcp_confirm(&leaf, token, plan, offer, 0);
+        if (child > 1) (void)asf_alive_then_stop(child);
+        ok = !child && asf_refusal(&leaf, "TRUST_MISMATCH") && !leaf.out.error.mutated &&
+             tag_directory_empty(s->datadir) && !g_tag.enables;
+    }
+    asf_close(&leaf); return ok;
+}
+
+static bool tag_sealed_get(const struct tag_world *w, const struct tag_sealed *s)
+{
+    static struct asf_door run;
+    int fetches = g_tag.fetches;
+    asf_door_run(s->home, s->home, s->datadir, "get", w->name, ZCL_CLI_CONFIRM_ASK, &run);
+    long child = asf_door_pid(run.text);
+    bool opened = child > 1 && asf_alive_then_stop(child);
+    return !run.rc && opened && run.asked && strstr(run.question, s->signer) &&
+        g_tag.fetches == fetches + 1 && !tag_glob(s->datadir, ".app-get-*");
+}
+
+static int tag_sealed_routes(const struct tag_world *w)
+{
+    static struct tag_stub original;
+    static struct asf_door run;
+    struct tag_sealed s = {0};
+    struct tag_xdg x = {0};
+    int failures = 0;
+    char cwd[PATH_MAX], home[PATH_MAX];
+    const char *prior = getenv("HOME");
+    if (!getcwd(cwd, sizeof(cwd)) || !prior || strlen(prior) >= sizeof(home))
+        return 1;
+    memcpy(home, prior, strlen(prior) + 1u);
+    original = g_tag;
+    memset(&g_tag, 0, sizeof(g_tag));
+    TEST("sealed share needs signer approval before receive and opens once from a verified Get") {
+        (void)snprintf(s.file, sizeof(s.file), "%s/sealed.z23share", w->root);
+        (void)snprintf(s.datadir, sizeof(s.datadir), "%s/sealed-profile", w->root);
+        (void)snprintf(s.home, sizeof(s.home), "%s/sealed-home", w->root);
+        ASSERT(mkdir(s.home, 0700) == 0 && tag_xdg_enter(&x, s.home));
+        ASSERT(mkdir(s.datadir, 0700) == 0);
+        ASSERT(tag_seal_share(w, &original, s.file, 1, s.signer));
+        asf_door_run(s.home, s.home, s.datadir, "open", s.file, ZCL_CLI_CONFIRM_YES, &run);
+        ASSERT(run.rc != 0 && !run.asked && strstr(run.text, s.signer));
+        ASSERT(tag_directory_empty(s.datadir));
+        ASSERT(tag_sealed_plan(&s));
+        ASSERT(tag_sealed_reject(&s, NULL, "TRUST_MISMATCH"));
+        ASSERT(tag_sealed_reject(&s, w->offer.root, "TRUST_MISMATCH"));
+        ASSERT(tag_sealed_swaps(w, &original, &s));
+        ASSERT(tag_sealed_open(w, &s));
+        ASSERT(tag_sealed_board(w, &s));
+        ASSERT(tag_sealed_get_unpinned(w, &s));
+        ASSERT(tag_sealed_get(w, &s));
+        PASS();
+    } _test_next:;
+    free(g_tag.bytes); json_free(&g_tag.board);
+    g_tag = original;
+    tag_xdg_leave(&x);
+    if (chdir(cwd) != 0 || setenv("HOME", home, 1) != 0) ++failures;
+    return failures;
+}
+
 static int tag_world_cases(struct tag_world *w)
 {
-    int failures = 0;
+    int failures = tag_sealed_routes(w);
     failures += tag_stored_offer_catalog(w);
     failures += tag_catalog(w);
     failures += tag_dropped(w);

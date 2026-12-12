@@ -503,7 +503,8 @@ static bool ag_plan_route(struct ag_one *s)
 static bool ag_plan_reply(struct ag_one *s)
 {
     bool ok = true;
-    const char *keys[] = {"name", "semver", "publisher", "publisher_fingerprint", "package_root", "copy", "destination"};
+    const char *keys[] = {"name", "semver", "publisher", "publisher_fingerprint",
+        "package_root", "copy", "destination", "pq_verified", "pq_signer_fingerprint"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         ok = ag_copy_data(&s->reply->data, &s->inner.data, keys[i]) && ok;
     ok = ok && json_push_kv_str(&s->reply->data, "sha256", s->row->offer.sha256) &&
@@ -766,7 +767,8 @@ static bool ag_commit_result(struct ag_one *s, struct zcl_command_reply *inner)
     if (!ag_commit_valid(s, inner)) return false;
     const char *image = zcl_app_inner_str(inner, "image_sha3");
     bool ok = true;
-    const char *keys[] = {"copy", "destination", "pid", "image_sha3", "executed", "open_attempted"};
+    const char *keys[] = {"copy", "destination", "pid", "image_sha3", "executed",
+        "open_attempted", "pq_verified", "pq_signer_fingerprint"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         ok = ag_copy_data(&s->reply->data, &inner->data, keys[i]) && ok;
     ok = ok && ag_result_observations(s, &inner->data);
@@ -814,6 +816,7 @@ static bool ag_commit(struct ag_one *s, struct ag_private_stage *private)
     struct json_value in;
     const char *kv[] = {"file", s->path, "datadir", s->datadir};
     bool built = zcl_app_input(&in, kv, 4) && ag_min_input(s->input, &in) &&
+                 ag_copy_data(&in, s->input, "trust_pq_signer") &&
                  json_push_kv_str(&in, "plan_id", s->receive_plan) &&
                  json_push_kv_bool(&in, "confirm", true);
     struct zcl_command_reply inner;
@@ -1181,7 +1184,7 @@ struct ag_request {
 static bool ag_no_name_fields(const struct ag_request *r)
 {
     const char *keys[] = {"root", "publisher", "offer_id", "token", "plan_id", "confirm",
-                          "min_rebuilders"};
+                          "min_rebuilders", "trust_pq_signer"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
         if (json_get(r->input, keys[i])) return true;
     return false;

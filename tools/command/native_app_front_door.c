@@ -329,7 +329,7 @@ static void fd_print_build(struct fd_run *r)
 static void fd_print_plan(struct fd_run *r)
 {
     static const char *const keys[] = {
-        "name", "semver", "publisher", "publisher_fingerprint", "release_id",
+        "name", "semver", "publisher", "publisher_fingerprint", "pq_signer_fingerprint", "release_id",
         "package_root", "publishes_as", "copy_name", "copy", "destination",
         "changes", "cache_hit", "image_sha3", "output", "saves_first",
         "makes_key", "seed", "room", "offer_schema", "source",
@@ -349,15 +349,19 @@ static void fd_print_plan(struct fd_run *r)
     }
 }
 
-static void fd_question(const struct fd_run *r, char *q, size_t cap)
+static void fd_question(const struct fd_run *r, const char *signer, char *q, size_t cap)
 {
     const char *name = fd_str(r, "name") ? fd_str(r, "name") : r->target;
     const char *who = fd_str(r, "publisher") ? fd_str(r, "publisher") : "?";
     const char *v = r->door->verb;
     if (strcmp(r->verb->verb, "receive") == 0 ||
-        strcmp(r->verb->verb, "get") == 0)
-        (void)snprintf(q, cap, "Keep, build and run %s %s from publisher %s "
-                       "(full %s), package root %s, as %s%s?", name,
+        strcmp(r->verb->verb, "get") == 0) {
+        char action[160] = "Keep";
+        if (signer)
+            (void)snprintf(action, sizeof(action),
+                           "Trust SLH-DSA signer %s for this share only and keep", signer);
+        (void)snprintf(q, cap, "%s, build and run %s %s from publisher %s "
+                       "(full %s), package root %s, as %s%s?", action, name,
                        fd_str(r, "semver") ? fd_str(r, "semver") : "", who,
                        fd_str(r, "publisher_fingerprint")
                            ? fd_str(r, "publisher_fingerprint") : "?",
@@ -365,7 +369,7 @@ static void fd_question(const struct fd_run *r, char *q, size_t cap)
                                                  : "?",
                        fd_str(r, "copy") ? fd_str(r, "copy") : "a copy",
                        strcmp(r->verb->verb, "get") == 0 ? "; a fresh build will be reported publicly; pin the carrier and renew public offers while this node runs; stopping hosting leaves the pin and existing offers until expiry" : "");
-    else if (strcmp(r->verb->verb, "copy") == 0)
+    } else if (strcmp(r->verb->verb, "copy") == 0)
         (void)snprintf(q, cap, "Make your own copy of %s as %s?", r->target,
                        fd_str(r, "copy_name") ? fd_str(r, "copy_name")
                                               : "a new copy");
@@ -402,10 +406,11 @@ static bool fd_confirm_binding(struct fd_run *r)
 }
 
 /* The confirm input: the plan's own plan_id, and for an open its image. */
-static bool fd_confirm_input(struct fd_run *r)
+static bool fd_confirm_input(struct fd_run *r, const char *signer)
 {
     const char *plan = fd_str(r, "plan_id"), *image = fd_str(r, "image_sha3");
     if (!plan || strlen(plan) != 64 || (r->verb->opens && !image)) return false;
+    if (signer && !json_push_kv_str(&r->in, "trust_pq_signer", signer)) return false;
     return json_push_kv_str(&r->in, "plan_id", plan) &&
            json_push_kv_bool(&r->in, "confirm", true) && fd_confirm_binding(r) &&
            (!r->verb->opens || (json_push_kv_bool(&r->in, "accept_execution", true) &&
@@ -569,18 +574,31 @@ static void fd_print_qr(struct fd_run *r)
     }
 }
 
+static const char *fd_review_signer(const struct fd_run *r)
+{
+    if (strcmp(r->verb->verb, "get") && strcmp(r->verb->verb, "receive")) return NULL;
+    return fd_str(r, "pq_signer_fingerprint");
+}
+
 /* Plan printed; now plan-only, a no, or the confirm. */
 static int fd_decide(struct fd_run *r)
 {
     char q[1024];
     const char *changed = "nothing changed";
+    const char *signer = fd_review_signer(r);
+    if (signer && r->door->confirm.mode != ZCL_CLI_CONFIRM_ASK) {
+        (void)fprintf(r->out, "Nothing received. Check the SLH-DSA signer with the sender. "
+            "Approve it in a terminal without --yes or confirm %s with trust_pq_signer.\n",
+            r->verb->path);
+        return r->door->confirm.mode == ZCL_CLI_CONFIRM_PLAN_ONLY ? 0 : (int)ZCL_COMMAND_EXIT_INVALID;
+    }
     if (r->door->confirm.mode == ZCL_CLI_CONFIRM_PLAN_ONLY) return fd_plan_only(r);
-    fd_question(r, q, sizeof(q));
+    fd_question(r, signer, q, sizeof(q));
     if (!zcl_cli_confirm_ask(&r->door->confirm, q)) {
         (void)fprintf(r->out, "%s\n", changed);
         return 1;
     }
-    if (!fd_confirm_input(r)) {
+    if (!fd_confirm_input(r, signer)) {
         (void)fprintf(r->out, "z23 app %s: the plan returned no plan_id\n",
                       r->door->verb);
         return (int)ZCL_COMMAND_EXIT_INTERNAL;

@@ -717,10 +717,11 @@ ZCL_COMMAND_READY_COMMAND(
 ZCL_COMMAND_READY_COMMAND(
     "app.get", "app", "", "Get",
     "List public offers or verify and receive an exact app identity; uri accepts a canonical scanned offer and keeps the same verification and consent plan. "
-    "min_rebuilders requires that many independent matching receipts before execution.",
+    "min_rebuilders requires that many independent matching receipts before execution. "
+    "For a sealed share, confirm the reviewed pq_signer_fingerprint as trust_pq_signer.",
     16384,
     "app,get,catalog,receive,board", "zcl.app_get.input.v1",
-    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm,min_rebuilders", "",
+    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm,min_rebuilders,trust_pq_signer", "",
     "z23 app get alice/game", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
@@ -751,13 +752,14 @@ ZCL_COMMAND_READY_COMMAND(
     "version, parent and short publisher fingerprint and a plan_id; it "
     "writes nothing. With that plan_id and confirm:true, receives it as "
     "<datadir>/copies/<name>-<n> trusting exactly the verified file's "
-    "publisher and root, builds it with app.build and opens that image "
+    "publisher and root. A sealed share also requires the reviewed "
+    "pq_signer_fingerprint as trust_pq_signer. Builds it with app.build and opens that image "
     "with app.run.copy. min_rebuilders checks independent receipts before "
     "execution. A file that does not verify keeps nothing.",
     16384,
     "app,receive,open,friend,file,z23share,trust,fingerprint",
     "zcl.app_receive_copy.input.v1", "zcl.app_receive_copy.v1",
-    "file,datadir,day,plan_id,confirm,min_rebuilders", "file",
+    "file,datadir,day,plan_id,confirm,min_rebuilders,trust_pq_signer", "file",
     "z23 app open skycombat-1.z23share",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

@@ -2998,6 +2998,8 @@ static int rz_plan_identity_case(void)
             zcl_command_reply_init(&a, "test.verify");
             zcl_command_reply_init(&b, "test.plan");
             zcl_command_reply_init(&result, "test.result");
+            ASSERT(json_push_kv_bool(&a.data, "pq_verified", false));
+            ASSERT(json_push_kv_bool(&b.data, "pq_verified", false));
             ASSERT(json_push_kv_str(&b.data, "plan_id", "plan"));
             for (unsigned i = 0; i < 3; ++i) {
                 if (scenario != 1 + i) ASSERT(json_push_kv_str(&a.data, keys[i], "same"));
