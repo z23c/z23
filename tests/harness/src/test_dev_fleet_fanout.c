@@ -721,16 +721,6 @@ _test_next:;
     return failures;
 }
 
-void zcl_fleet_fanout_set_test_task_hook(
-    void (*hook)(struct fleet_fanout_task *, size_t));
-
-static void ff_require_more_ram_for_second_task(struct fleet_fanout_task *tasks,
-                                                size_t count)
-{
-    if (count == 2)
-        tasks[1].min_ram_mb = 65536;
-}
-
 static void ff_run_live(struct ff_test_call *c, const char *body)
 {
     ff_rpc_body = body;
@@ -932,16 +922,15 @@ static int case_partial_live_plan(void)
     TEST("dev.fleet.fanout handler: partially assigned live plan refuses before dispatch") {
         struct ff_test_call c;
         ASSERT(ff_test_begin(
-            &c, "{\"kind\":\"build\",\"tasks\":\"build,lint\",\"dry_run\":false,"
+            &c, "{\"kind\":\"build\",\"tasks\":[{\"name\":\"build\"},"
+                "{\"name\":\"lint\",\"min_ram_mb\":65536}],\"dry_run\":false,"
                 "\"arch\":\"fixture-arch\",\"cwd\":\"/work/tree\",\"peer_binary\":\"/opt/z23-dev\","
                 "\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"));
         ff_rpc_body = "{\"machines\":[" FF_ONLINE_COMPUTE_ROW(FF_PAIRING_ONE) "]}";
         ff_mock_calls = 0;
         node_rpc_client_set_test_hook(ff_mock_rpc);
         zcl_fleet_job_set_test_transport(ff_mock_transport);
-        zcl_fleet_fanout_set_test_task_hook(ff_require_more_ram_for_second_task);
         zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
-        zcl_fleet_fanout_set_test_task_hook(NULL);
         zcl_fleet_job_set_test_transport(NULL);
         node_rpc_client_set_test_hook(NULL);
         ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
@@ -1119,6 +1108,41 @@ _test_next:;
     return failures;
 }
 
+static int case_task_memory(void)
+{
+    int failures = 0;
+    TEST("fanout JSON: individual tasks can raise the batch RAM floor") {
+        struct ff_test_call c;
+        ASSERT(ff_test_begin(&c,
+            "{\"kind\":\"build\",\"dry_run\":true,\"min_ram_mb\":1024,"
+            "\"tasks\":[{\"name\":\"lint\"},{\"name\":\"compile\",\"min_ram_mb\":24576}],"
+            "\"machines_json\":["
+            "{\"id\":\"small\",\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true,\"ram_free_mb\":1024},"
+            "{\"id\":\"large\",\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true,\"ram_free_mb\":24576},"
+            "{\"id\":\"below\",\"cpu_cores\":32,\"spare_pct\":90,\"c23_ready\":true,\"ram_free_mb\":1023}]}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(ff_reply_assignment(&c.reply, "compile"),
+                                            "machine")), "large");
+        ASSERT_STR_EQ(json_get_str(json_get(ff_reply_assignment(&c.reply, "lint"),
+                                            "machine")), "small");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "below"), "insufficient_ram");
+        ff_test_end(&c);
+        ASSERT(ff_test_begin(&c,
+            "{\"kind\":\"build\",\"min_ram_mb\":1024,\"tasks\":["
+            "{\"name\":\"lint\",\"min_ram_mb\":1023}],\"dry_run\":true}"));
+        zcl_native_handle_dev_fleet_fanout(&c.request, &c.reply);
+        ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_TASKS");
+        ASSERT(strstr(c.reply.error.message, "min_ram_mb") != NULL);
+        ff_test_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int case_invalid_json_requirements(void)
 {
     int failures = 0;
@@ -1132,6 +1156,11 @@ static int case_invalid_json_requirements(void)
             {"min_disk_free_mb", "\"123\""},
             {"min_disk_free_mb", "-1"},
             {"min_disk_free_mb", "1.5"},
+            {"min_ram_mb", "-1"},
+            {"min_ram_mb", "1048577"},
+            {"min_ram_mb", "1.5"},
+            {"min_ram_mb", "null"},
+            {"min_ram_mb", "\"1024\""},
         };
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
             struct ff_test_call c;
@@ -1370,6 +1399,7 @@ int test_dev_fleet_fanout(void)
     failures += case_json_placement_requirements();
     failures += case_json_readiness_and_defaults();
     failures += case_json_compute_requires_c23_ready();
+    failures += case_task_memory();
     failures += case_invalid_json_requirements();
     failures += case_unknown_live_remote_facts();
     failures += case_local_placement_facts();

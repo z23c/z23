@@ -3485,8 +3485,9 @@ ZCL_COMMAND_DEV_COMMAND(
     "cleanly to local execution when offline or when remote adds no speedup. "
     "Supply tasks as comma-separated names or JSON objects with name and optional "
     "required_os, required_toolchain_fp, and min_disk_free_mb overrides. "
+    "Set min_ram_mb in MiB for the batch or raise it on individual tasks. "
     "dry_run=true returns the full zcl.fleet_fanout.v1 plan with zero side "
-    "effects; dry_run=false dispatches slices via dev.fleet.job and fails "
+    "effects. dry_run=false dispatches slices via dev.fleet.job and fails "
     "closed with the exact failing slice, machine, and exit code if any fails.",
     16384, "fleet,fanout,lpt,test,build,ai,distribute",
     "zcl.dev_fleet_fanout.input.v1", "zcl.fleet_fanout.v1",

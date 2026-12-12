@@ -21,18 +21,7 @@ struct ff_req_args {
     bool dry_run;
 };
 
-#ifdef ZCL_TESTING
-/* The CLI applies common constraints to all tasks. Tests can exercise the
- * command's handling of heterogeneous task requirements before planning. */
-typedef void (*ff_test_task_hook)(struct fleet_fanout_task *tasks, size_t count);
-static ff_test_task_hook ff_test_configure_tasks;
-
-void zcl_fleet_fanout_set_test_task_hook(ff_test_task_hook hook);
-void zcl_fleet_fanout_set_test_task_hook(ff_test_task_hook hook)
-{
-    ff_test_configure_tasks = hook;
-}
-#endif
+enum { FF_MAX_RAM_MIB = 1048576 };
 
 static void ff_fail(struct zcl_command_reply *reply, const char *code,
                     const char *why)
@@ -127,7 +116,7 @@ static bool ff_parse_args(const struct json_value *in, struct ff_req_args *a,
     }
     if (!ff_parse_kind(kind, a, reply)) return false;
     if (spare < 0 || spare > (int64_t)FLEET_FANOUT_MAX_MIN_SPARE_PCT ||
-        ram < 0 || ram > 1048576) {
+        ram < 0 || ram > FF_MAX_RAM_MIB) {
         ff_fail(reply, "INVALID_INPUT",
                 "min_spare_pct (0..90) or min_ram_mb out of range");
         return false;
@@ -193,7 +182,7 @@ static bool ff_task_keys_valid(const struct json_value *row)
             strcmp(key, "required_toolchain_fp") && strcmp(key, "min_disk_free_mb") &&
             strcmp(key, "read_mask") && strcmp(key, "write_mask") &&
             strcmp(key, "read_paths") && strcmp(key, "write_paths") &&
-            strcmp(key, "critical_path_ms"))
+            strcmp(key, "critical_path_ms") && strcmp(key, "min_ram_mb"))
             return false;
         if (json_get(row, key) != &row->children[i])
             return false;
@@ -257,6 +246,13 @@ static const char *ff_parse_task_fields(struct zcl_command_reply *reply,
         if (v->type != JSON_INT || json_get_int(v) < 0)
             return "task masks and critical_path_ms must be nonnegative integers";
         *fields[i] = (uint64_t)json_get_int(v);
+    }
+    const struct json_value *ram = json_get(row, "min_ram_mb");
+    if (ram) {
+        if (ram->type != JSON_INT || json_get_int(ram) < (int64_t)task->min_ram_mb ||
+            json_get_int(ram) > FF_MAX_RAM_MIB)
+            return "task min_ram_mb must be an integer from the batch minimum to 1048576";
+        task->min_ram_mb = (uint64_t)json_get_int(ram);
     }
     const char *why = ff_task_requirements(row, task);
     if (!why) why = ff_parse_paths(reply, json_get(row, "read_paths"), &task->read_paths);
@@ -589,10 +585,6 @@ void zcl_native_handle_dev_fleet_fanout(
         ff_fail(reply, "INVALID_TASKS", why);
         return;
     }
-#ifdef ZCL_TESTING
-    if (ff_test_configure_tasks)
-        ff_test_configure_tasks(tasks, task_count);
-#endif
     if (fleet_fanout_tasks_conflict(tasks, task_count)) {
         ff_fail(reply, "TASK_CONFLICT", "duplicate task name or overlapping writer in fanout batch");
         return;
