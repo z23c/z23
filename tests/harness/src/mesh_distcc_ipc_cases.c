@@ -394,6 +394,25 @@ static int ipc_test_e2e_parity(struct distcc_ipc_env *e,
         free(rem_b); free(loc_b);
         PASS();
     }
+    TEST("mesh_distcc ipc: fresh zcc caches reuse an origin's warm probe") {
+        ASSERT(ipc_write_file_all(
+            p->src, "int z23_ipc_probe(int a) { return a * 23; }\n"));
+        /* Either loopback endpoint can be selected first. Three remote
+         * requests for one TU must reuse at least one origin's warm entry. */
+        bool probe_hit = false;
+        for (int i = 0; i < 3 && !probe_hit; i++) {
+            struct mesh_distcc_worker_stats before, after;
+            mesh_distcc_worker_get_stats(&before);
+            snprintf(cache, sizeof(cache), "%s/zcc_probe%d", p->dir, i);
+            ASSERT(ipc_run_zcc_checked(e, p, cache, true));
+            mesh_distcc_worker_get_stats(&after);
+            if (after.cache_hits > before.cache_hits &&
+                after.cache_misses == before.cache_misses)
+                probe_hit = true;
+        }
+        ASSERT(probe_hit);
+        PASS();
+    }
 _test_next:
     return failures;
 }
@@ -450,21 +469,22 @@ static int ipc_test_probe_refusal(struct distcc_ipc_env *e)
         /* The exchange fixture is thread-local. Exercise the same client
          * entry point as the IPC reservation on this thread. */
         mesh_distcc_test_set_exchange(ipc_refuse_probe, &trace);
-        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+        const struct mesh_distcc_client_request request = { .req = &req };
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, request, 250u,
                                                 MESH_DISTCC_CACHE_ONLY, &result));
         ASSERT(result.transport_ok && result.status == VCS_DIST_STATUS_MALFORMED);
         mesh_distcc_remote_result_free(&result);
         ASSERT_EQ(trace.calls, 1u);
         ASSERT_EQ(trace.probes, 1u);
         trace.status = VCS_DIST_STATUS_TOOLCHAIN_MISMATCH;
-        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, request, 250u,
                                                 MESH_DISTCC_CACHE_ONLY, &result));
         ASSERT(result.transport_ok && result.status == VCS_DIST_STATUS_TOOLCHAIN_MISMATCH);
         mesh_distcc_remote_result_free(&result);
         ASSERT_EQ(trace.calls, 2u);
         ASSERT_EQ(trace.probes, 2u);
         ASSERT(mesh_distcc_peer_is_quarantined(peer, req.toolchain_fp));
-        ASSERT(!mesh_distcc_compile_remote_impl(peer, &req, 250u,
+        ASSERT(!mesh_distcc_compile_remote_impl(peer, request, 250u,
                                                 MESH_DISTCC_CACHE_ONLY, &result));
         ASSERT_EQ(trace.calls, 2u);
         PASS();

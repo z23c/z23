@@ -15,6 +15,7 @@ enum {
     VCS_DIST_WIRE_MAGIC_LEN = 8u,
     VCS_DIST_WIRE_VERSION = 1u,
     VCS_DIST_WIRE_MESH_VERSION = 2u,
+    VCS_DIST_WIRE_REQ_FP_OFFSET = 20u,
     VCS_DIST_WIRE_REQ_HDR_LEN = 116u,
     VCS_DIST_WIRE_MESH_HDR_LEN = 124u,
     VCS_DIST_WIRE_RESP_HDR_LEN = 200u,
@@ -110,6 +111,13 @@ bool vcs_dist_wire_req_encode(const struct vcs_dist_wire_req *req,
                               uint8_t *out, size_t out_cap, size_t *out_len);
 bool vcs_dist_wire_req_decode(const uint8_t *buf, size_t len,
                               struct vcs_dist_wire_req *out);
+
+/* Verify a complete v1 frame and also prepare a v2 cache probe header.
+ * Append out->flags_bytes to that header. An empty TU has no probe and
+ * leaves the header zeroed. The decoded payloads borrow the input frame. */
+bool vcs_dist_wire_req_decode_probe(
+    const uint8_t *buf, size_t len, struct vcs_dist_wire_req *out,
+    uint8_t probe_header[VCS_DIST_WIRE_MESH_HDR_LEN]);
 
 /* Mesh-only v2 requests keep the v1 magic and digest offsets. At offset 16
  * v2 carries wire payload length. Offsets 116 and 120 carry mode and

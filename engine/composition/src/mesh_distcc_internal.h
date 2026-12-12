@@ -146,8 +146,17 @@ enum mesh_distcc_attempt {
     MESH_DISTCC_RESERVED,
     MESH_DISTCC_CACHE_ONLY,
 };
+/* Only the socket decoder owns a verified probe. Both pointers borrow the
+ * same immutable request for the duration of synchronous IPC dispatch. */
+struct mesh_distcc_ipc_probe;
+struct mesh_distcc_client_request {
+    const struct vcs_dist_wire_req *req;
+    const struct mesh_distcc_ipc_probe *ipc_probe;
+};
+bool mesh_distcc_ipc_copy_probe(const struct mesh_distcc_client_request *request,
+                                uint8_t *wire, size_t cap, size_t *len);
 bool mesh_distcc_compile_remote_impl(
-    const uint8_t peer_pk[32], const struct vcs_dist_wire_req *req,
+    const uint8_t peer_pk[32], struct mesh_distcc_client_request request,
     uint32_t timeout_ms, enum mesh_distcc_attempt attempt,
     struct mesh_distcc_remote_result *out);
 
@@ -169,7 +178,7 @@ void mesh_distcc_ipc_record_local_obs(size_t preproc_bytes,
 uint32_t mesh_distcc_ipc_total_budget_ms(void);
 uint32_t mesh_distcc_ipc_peer_timeout_ms(void);
 bool mesh_distcc_daemon_ipc_dispatch_until(
-    const struct vcs_dist_wire_req *req,
+    struct mesh_distcc_client_request request,
     int64_t deadline_ms,
     uint8_t **resp_wire_out,
     size_t *resp_wire_len_out,

@@ -1061,14 +1061,15 @@ void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,
 #endif
 
 static bool distcc_ipc_try_peer(const uint8_t peer_pk[32],
-                                const struct vcs_dist_wire_req *req,
+                                struct mesh_distcc_client_request request,
                                 uint32_t attempt_timeout_ms, enum mesh_distcc_attempt attempt,
                                 uint8_t **resp_wire_out,
                                 size_t *resp_wire_len_out)
 {
     int64_t t0 = platform_time_monotonic_ms();
     struct mesh_distcc_remote_result res;
-    bool ok = mesh_distcc_compile_remote_impl(peer_pk, req, attempt_timeout_ms,
+    const struct vcs_dist_wire_req *req = request.req;
+    bool ok = mesh_distcc_compile_remote_impl(peer_pk, request, attempt_timeout_ms,
                                                attempt, &res);
     int64_t dt = platform_time_monotonic_ms() - t0;
     uint64_t elapsed_ms = dt > 0 ? (uint64_t)dt : 1u;
@@ -1206,7 +1207,7 @@ static uint32_t distcc_ipc_reserve_next(uint8_t peers[][32], size_t *count_io,
 }
 
 bool mesh_distcc_daemon_ipc_dispatch_until(
-    const struct vcs_dist_wire_req *req,
+    struct mesh_distcc_client_request request,
     int64_t deadline_ms,
     uint8_t **resp_wire_out,
     size_t *resp_wire_len_out,
@@ -1214,6 +1215,7 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
 {
     struct boot_svc_ctx *svc =
         ctx ? (struct boot_svc_ctx *)ctx : mesh_distcc_service_ctx();
+    const struct vcs_dist_wire_req *req = request.req;
     if (!distcc_ipc_dispatch_valid(req, resp_wire_out, resp_wire_len_out, svc))
         return false;
 
@@ -1255,7 +1257,7 @@ bool mesh_distcc_daemon_ipc_dispatch_until(
             continue;
         }
         schedule.tried_any = true;
-        if (distcc_ipc_try_peer(peers[step], req, attempt_ms, schedule.attempt,
+        if (distcc_ipc_try_peer(peers[step], request, attempt_ms, schedule.attempt,
                                 resp_wire_out, resp_wire_len_out))
             return true;
         step++;
@@ -1273,8 +1275,9 @@ bool mesh_distcc_daemon_ipc_handler(const struct vcs_dist_wire_req *req,
 {
     int64_t deadline_ms = platform_time_monotonic_ms() +
                           (int64_t)mesh_distcc_ipc_total_budget_ms();
+    const struct mesh_distcc_client_request request = { .req = req };
     return mesh_distcc_daemon_ipc_dispatch_until(
-        req, deadline_ms, resp_wire_out, resp_wire_len_out, ctx);
+        request, deadline_ms, resp_wire_out, resp_wire_len_out, ctx);
 }
 
 #if !defined(_WIN32)

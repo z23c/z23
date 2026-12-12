@@ -338,14 +338,17 @@ static bool mdc_fixture_exchange(const uint8_t peer[32],
 }
 #endif
 
-static uint8_t *mdc_encode_request(const struct vcs_dist_wire_req *req,
+static uint8_t *mdc_encode_request(const struct mesh_distcc_client_request *request,
                                    enum vcs_dist_wire_req_mode mode, size_t wire_cap,
                                    size_t *wire_len,
                                    struct mesh_distcc_remote_result *out)
 {
     uint8_t *wire = zcl_malloc(wire_cap, "mesh_distcc_req_wire");
-    if (!wire ||
-        !vcs_dist_wire_mesh_req_encode(req, mode, wire, wire_cap, wire_len)) {
+    /* All uploads and every ordinary caller verify the payload independently. */
+    bool encoded = wire && (mode == VCS_DIST_REQ_CACHE_PROBE && request->ipc_probe
+        ? mesh_distcc_ipc_copy_probe(request, wire, wire_cap, wire_len)
+        : vcs_dist_wire_mesh_req_encode(request->req, mode, wire, wire_cap, wire_len));
+    if (!encoded) {
         free(wire);
         snprintf(out->error, sizeof(out->error), "encode_failed");
         return NULL;
@@ -354,7 +357,7 @@ static uint8_t *mdc_encode_request(const struct vcs_dist_wire_req *req,
 }
 
 static bool mdc_exchange(const uint8_t peer_noise_static[32],
-                          const struct vcs_dist_wire_req *req,
+                          const struct mesh_distcc_client_request *request,
                           enum vcs_dist_wire_req_mode mode, size_t wire_cap,
                           int64_t deadline_ms,
                           struct mesh_distcc_session **pending,
@@ -369,7 +372,8 @@ static bool mdc_exchange(const uint8_t peer_noise_static[32],
         return false;
     }
     size_t wire_len = 0;
-    uint8_t *wire = mdc_encode_request(req, mode, wire_cap, &wire_len, out);
+    const struct vcs_dist_wire_req *req = request->req;
+    uint8_t *wire = mdc_encode_request(request, mode, wire_cap, &wire_len, out);
     if (!wire)
         return false;
     if (platform_time_monotonic_ms() >= deadline_ms) {
@@ -416,39 +420,40 @@ static bool mdc_exchange(const uint8_t peer_noise_static[32],
 /* Only normal exchanges can change the compile backoff. A busy response
  * to the initial probe indicates worker saturation, not a free cache path. */
 static bool mdc_compile_exchange(const uint8_t peer[32],
-                                 const struct vcs_dist_wire_req *req,
+                                 const struct mesh_distcc_client_request *request,
                                  enum vcs_dist_wire_req_mode mode, size_t cap,
                                  int64_t deadline, struct mesh_distcc_session **pending,
                                  struct mesh_distcc_remote_result *out)
 {
-    bool ok = mdc_exchange(peer, req, mode, cap, deadline, pending, out);
+    bool ok = mdc_exchange(peer, request, mode, cap, deadline, pending, out);
     if (out->transport_ok && out->status == VCS_DIST_STATUS_HOST_BUSY) {
         static const char busy[] = "host_admit_busy";
         bool slot_busy = mode == VCS_DIST_REQ_ZLIB &&
             out->stderr_len == sizeof(busy) - 1u &&
             memcmp(out->stderr_bytes, busy, sizeof(busy) - 1u) == 0;
-        mesh_distcc_peer_record_busy_result(peer, true, slot_busy ? req : NULL);
+        mesh_distcc_peer_record_busy_result(peer, true, slot_busy ? request->req : NULL);
     } else if (ok && out->exit_code == 0 && out->obj_len > 0)
         mesh_distcc_peer_record_busy_result(peer, false, NULL);
     return ok;
 }
 
 static bool mdc_request(const uint8_t peer_noise_static[32],
-                        const struct vcs_dist_wire_req *req, size_t wire_cap,
+                        const struct mesh_distcc_client_request *request, size_t wire_cap,
                         int64_t deadline_ms, bool cache_only,
                         struct mesh_distcc_remote_result *out)
 {
+    const struct vcs_dist_wire_req *req = request->req;
     enum vcs_dist_wire_req_mode mode = VCS_DIST_REQ_RAW;
     struct mesh_distcc_session *pending = NULL;
     size_t probe_cap = VCS_DIST_WIRE_MESH_HDR_LEN + (size_t)req->flags_len;
     bool ok;
     if (cache_only) {
         /* Never continue a miss or downgrade a legacy MALFORMED to RAW. */
-        ok = mdc_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
+        ok = mdc_exchange(peer_noise_static, request, VCS_DIST_REQ_CACHE_PROBE,
                           probe_cap, deadline_ms, &pending, out);
     } else {
         if (req->preproc_len) {
-            if (mdc_compile_exchange(peer_noise_static, req, VCS_DIST_REQ_CACHE_PROBE,
+            if (mdc_compile_exchange(peer_noise_static, request, VCS_DIST_REQ_CACHE_PROBE,
                                      probe_cap, deadline_ms, &pending, out))
                 return true;
             if (!out->transport_ok)
@@ -460,7 +465,7 @@ static bool mdc_request(const uint8_t peer_noise_static[32],
                 return false;
             mesh_distcc_remote_result_free(out);
         }
-        ok = mdc_compile_exchange(peer_noise_static, req, mode, wire_cap,
+        ok = mdc_compile_exchange(peer_noise_static, request, mode, wire_cap,
                                   deadline_ms, &pending, out);
     }
     if (pending) {
@@ -471,13 +476,15 @@ static bool mdc_request(const uint8_t peer_noise_static[32],
 }
 
 bool mesh_distcc_compile_remote_impl(
-    const uint8_t peer_noise_static[32], const struct vcs_dist_wire_req *req,
+    const uint8_t peer_noise_static[32],
+    struct mesh_distcc_client_request request,
     uint32_t timeout_ms, enum mesh_distcc_attempt attempt,
     struct mesh_distcc_remote_result *out)
 {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
+    const struct vcs_dist_wire_req *req = request.req;
     if (!peer_noise_static || !req) {
         snprintf(out->error, sizeof(out->error), "invalid_args");
         return false;
@@ -503,7 +510,7 @@ bool mesh_distcc_compile_remote_impl(
 
     int64_t deadline_ms = platform_time_monotonic_ms() +
                           (int64_t)(timeout_ms ? timeout_ms : 30000u);
-    return mdc_request(peer_noise_static, req, wire_cap, deadline_ms,
+    return mdc_request(peer_noise_static, &request, wire_cap, deadline_ms,
                        attempt == MESH_DISTCC_CACHE_ONLY, out);
 }
 
@@ -512,6 +519,7 @@ bool mesh_distcc_compile_remote(const uint8_t peer_noise_static[32],
                                 uint32_t timeout_ms,
                                 struct mesh_distcc_remote_result *out)
 {
-    return mesh_distcc_compile_remote_impl(peer_noise_static, req, timeout_ms,
+    const struct mesh_distcc_client_request request = { .req = req };
+    return mesh_distcc_compile_remote_impl(peer_noise_static, request, timeout_ms,
                                            MESH_DISTCC_DIRECT, out);
 }

@@ -149,7 +149,7 @@ static void dw_write_req_header(const struct vcs_dist_wire_req *req,
     zcl_write_u32_le(out + 8, version);
     zcl_write_u32_le(out + 12, req->flags_len);
     zcl_write_u32_le(out + 16, payload_len);
-    memcpy(out + 20, req->toolchain_fp, 32);
+    memcpy(out + VCS_DIST_WIRE_REQ_FP_OFFSET, req->toolchain_fp, 32);
     memcpy(out + 52, flags_sha3, 32);
     memcpy(out + 84, preproc_sha3, 32);
 }
@@ -202,11 +202,37 @@ bool vcs_dist_wire_req_decode(const uint8_t *buf, size_t len,
     out->version = VCS_DIST_WIRE_VERSION;
     out->flags_len = flags_len;
     out->preproc_len = preproc_len;
-    memcpy(out->toolchain_fp, buf + 20, 32);
+    memcpy(out->toolchain_fp, buf + VCS_DIST_WIRE_REQ_FP_OFFSET, 32);
     memcpy(out->flags_sha3, buf + 52, 32);
     memcpy(out->preproc_sha3, buf + 84, 32);
     out->flags_bytes = flags_len ? flags_p : NULL;
     out->preproc_bytes = preproc_len ? preproc_p : NULL;
+    return true;
+}
+
+static void dw_write_mesh_header(const struct vcs_dist_wire_req *req,
+                                 enum vcs_dist_wire_req_mode mode,
+                                 uint32_t payload_len,
+                                 const uint8_t flags_sha3[32],
+                                 const uint8_t preproc_sha3[32], uint8_t *out)
+{
+    dw_write_req_header(req, VCS_DIST_WIRE_MESH_VERSION, payload_len,
+                        flags_sha3, preproc_sha3, out);
+    zcl_write_u32_le(out + 116, mode);
+    zcl_write_u32_le(out + 120, req->preproc_len);
+}
+
+bool vcs_dist_wire_req_decode_probe(
+    const uint8_t *buf, size_t len, struct vcs_dist_wire_req *out,
+    uint8_t probe_header[VCS_DIST_WIRE_MESH_HDR_LEN])
+{
+    if (!probe_header || !vcs_dist_wire_req_decode(buf, len, out))
+        return false;
+    if (out->preproc_len)
+        dw_write_mesh_header(out, VCS_DIST_REQ_CACHE_PROBE, 0,
+                             out->flags_sha3, out->preproc_sha3, probe_header);
+    else
+        memset(probe_header, 0, VCS_DIST_WIRE_MESH_HDR_LEN);
     return true;
 }
 
@@ -250,10 +276,8 @@ bool vcs_dist_wire_mesh_req_encode(const struct vcs_dist_wire_req *req,
                            req->preproc_sha3, preproc_sha3))
         return false;
 
-    dw_write_req_header(req, VCS_DIST_WIRE_MESH_VERSION, (uint32_t)payload_len,
-                        flags_sha3, preproc_sha3, out);
-    zcl_write_u32_le(out + 116, mode);
-    zcl_write_u32_le(out + 120, req->preproc_len);
+    dw_write_mesh_header(req, mode, (uint32_t)payload_len,
+                         flags_sha3, preproc_sha3, out);
     if (req->flags_len)
         memcpy(out + VCS_DIST_WIRE_MESH_HDR_LEN, req->flags_bytes, req->flags_len);
     *out_len = prefix + (size_t)payload_len;
@@ -321,7 +345,7 @@ static bool dw_decode_mesh_v2(const uint8_t *buf,
     out->req.version = VCS_DIST_WIRE_MESH_VERSION;
     out->req.flags_len = flags_len;
     out->req.preproc_len = preproc_len;
-    memcpy(out->req.toolchain_fp, buf + 20, 32);
+    memcpy(out->req.toolchain_fp, buf + VCS_DIST_WIRE_REQ_FP_OFFSET, 32);
     memcpy(out->req.flags_sha3, buf + 52, 32);
     memcpy(out->req.preproc_sha3, buf + 84, 32);
     out->req.flags_bytes = flags_len ? flags : NULL;

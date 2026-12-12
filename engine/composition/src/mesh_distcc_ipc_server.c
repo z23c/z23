@@ -40,6 +40,28 @@ bool mesh_distcc_ipc_is_stopping(void)
     return atomic_load_explicit(&g_ipc_stopping, memory_order_acquire);
 }
 
+struct mesh_distcc_ipc_probe {
+    struct vcs_dist_wire_req req;
+    uint8_t header[VCS_DIST_WIRE_MESH_HDR_LEN];
+};
+
+bool mesh_distcc_ipc_copy_probe(const struct mesh_distcc_client_request *request,
+                                uint8_t *wire, size_t cap, size_t *len)
+{
+    if (!request || !wire || !len)
+        return false;
+    const struct mesh_distcc_ipc_probe *probe = request->ipc_probe;
+    if (!probe || request->req != &probe->req || !probe->req.preproc_len ||
+        cap < sizeof(probe->header) + probe->req.flags_len)
+        return false;
+    memcpy(wire, probe->header, sizeof(probe->header));
+    if (probe->req.flags_len)
+        memcpy(wire + sizeof(probe->header), probe->req.flags_bytes,
+               probe->req.flags_len);
+    *len = sizeof(probe->header) + probe->req.flags_len;
+    return true;
+}
+
 #if !defined(_WIN32)
 struct mdc_ipc_job {
     int fd;
@@ -172,18 +194,25 @@ static bool mdc_ipc_set_nonblock(int fd)
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static bool mdc_ipc_dispatch_req(struct vcs_dist_wire_req *req,
+static bool mdc_ipc_dispatch_req(struct mesh_distcc_ipc_probe *probe,
                                  int64_t deadline_ms,
                                  uint8_t **resp_out, size_t *rlen_out)
 {
-    if (mdc_fp_is_zero(req->toolchain_fp))
+    struct vcs_dist_wire_req *req = &probe->req;
+    if (mdc_fp_is_zero(req->toolchain_fp)) {
         (void)mesh_distcc_local_toolchain_fp(req->toolchain_fp);
+        memcpy(probe->header + VCS_DIST_WIRE_REQ_FP_OFFSET,
+               req->toolchain_fp, sizeof(req->toolchain_fp));
+    }
     if (g_ipc_handler)
         return g_ipc_handler(req, resp_out, rlen_out, g_ipc_handler_ctx);
     void *ctx = g_ipc_handler_ctx ? g_ipc_handler_ctx
                                   : mesh_distcc_service_ctx();
+    const struct mesh_distcc_client_request request = {
+        .req = req, .ipc_probe = probe,
+    };
     return mesh_distcc_daemon_ipc_dispatch_until(
-        req, deadline_ms, resp_out, rlen_out, ctx);
+        request, deadline_ms, resp_out, rlen_out, ctx);
 }
 
 static void mdc_ipc_handle_local_obs(int fd, int64_t deadline_ms)
@@ -240,13 +269,13 @@ static void mdc_ipc_handle_conn(int fd, int64_t deadline_ms)
         free(full);
         return;
     }
-    struct vcs_dist_wire_req req;
+    struct mesh_distcc_ipc_probe probe;
     uint8_t *resp = NULL;
     size_t rlen = 0;
-    if (!vcs_dist_wire_req_decode(full, total, &req)) {
+    if (!vcs_dist_wire_req_decode_probe(full, total, &probe.req, probe.header)) {
         (void)mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
                                              NULL, 0, &resp, &rlen);
-    } else if (!mdc_ipc_dispatch_req(&req, deadline_ms, &resp, &rlen)) {
+    } else if (!mdc_ipc_dispatch_req(&probe, deadline_ms, &resp, &rlen)) {
         (void)mesh_distcc_encode_status_resp(
             VCS_DIST_STATUS_HOST_BUSY, -1, 0, NULL, 0, &resp, &rlen);
     }

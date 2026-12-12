@@ -332,7 +332,60 @@ static bool h_verify_parity(const struct h_unit *u, bool expect_remote)
     return ok;
 }
 
-static int h_send_raw_req(const char *sock_path)
+static bool h_count_exchange(const uint8_t *wire, size_t len,
+                             uint8_t **resp, size_t *resp_len, void *ctx)
+{
+    (void)wire;
+    (void)len;
+    (void)resp;
+    (void)resp_len;
+    (*(size_t *)ctx)++;
+    return false;
+}
+
+static int h_run_probe_codec(void)
+{
+    int failures = 0;
+    size_t exchanges = 0;
+    struct mesh_distcc_remote_result result = {0};
+    TEST("mesh_distcc ipc: verified probe matches canonical bytes and raw clients reject stale digests") {
+        static const uint8_t flags[] = "-std=c23\n-O2\n";
+        static const uint8_t tu[] = "int probe_test(void) { return 23; }\n";
+        struct vcs_dist_wire_req req = {
+            .flags_bytes = flags, .flags_len = sizeof(flags) - 1u,
+            .preproc_bytes = tu, .preproc_len = sizeof(tu) - 1u,
+            .toolchain_fp = {0x23, 0x42},
+        }, decoded;
+        uint8_t raw[512], canonical[512], probe[512];
+        size_t len = 0, probe_len = 0;
+        ASSERT(vcs_dist_wire_req_encode(&req, raw, sizeof(raw), &len));
+        ASSERT(vcs_dist_wire_req_decode_probe(raw, len, &decoded, probe));
+        memcpy(probe + VCS_DIST_WIRE_MESH_HDR_LEN, decoded.flags_bytes, decoded.flags_len);
+        ASSERT(vcs_dist_wire_mesh_req_encode(&req, VCS_DIST_REQ_CACHE_PROBE,
+                                             canonical, sizeof(canonical), &probe_len));
+        ASSERT_EQ(probe_len, VCS_DIST_WIRE_MESH_HDR_LEN + req.flags_len);
+        ASSERT(memcmp(probe, canonical, probe_len) == 0);
+
+        /* A public caller can mutate borrowed data after successful decode. */
+        const uint8_t peer[32] = {0x23, 0x51};
+        mesh_distcc_test_set_exchange(h_count_exchange, &exchanges);
+        raw[len - 1u] ^= 1u;
+        ASSERT(!mesh_distcc_compile_remote(peer, &decoded, 5000u, &result));
+        ASSERT(strcmp(result.error, "encode_failed") == 0);
+        ASSERT_EQ(exchanges, 0u);
+        ASSERT(!vcs_dist_wire_req_decode_probe(raw, len, &decoded, probe));
+        raw[len - 1u] ^= 1u;
+        raw[VCS_DIST_WIRE_REQ_HDR_LEN] ^= 1u;
+        ASSERT(!vcs_dist_wire_req_decode_probe(raw, len, &decoded, probe));
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_set_exchange(NULL, NULL);
+    mesh_distcc_remote_result_free(&result);
+    return failures;
+}
+
+static int h_send_raw_req(const char *sock_path, bool corrupt_tu)
 {
     static const char k_flags[] = "-std=c23\n-O2\n";
     static const char k_tu[] = "int z23_stop_test(void) { return 42; }\n";
@@ -347,6 +400,8 @@ static int h_send_raw_req(const char *sock_path)
     if (!mesh_distcc_local_toolchain_fp(req.toolchain_fp) ||
         !vcs_dist_wire_req_encode(&req, wire, sizeof(wire), &wlen))
         return -1;
+    if (corrupt_tu)
+        wire[wlen - 1u] ^= 1u;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
@@ -402,7 +457,7 @@ static void h_release_ipc_handlers(struct h_ipc_gate *gate)
     zcl_mutex_unlock(&gate->mu);
 }
 
-static bool h_ipc_reply_ok(int fd)
+static bool h_ipc_reply_status(int fd, enum vcs_dist_wire_status status)
 {
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
     uint8_t wire[VCS_DIST_WIRE_RESP_HDR_LEN];
@@ -410,7 +465,7 @@ static bool h_ipc_reply_ok(int fd)
     return poll(&pfd, 1, 5000) == 1 &&
            recv(fd, wire, sizeof(wire), MSG_WAITALL) == (ssize_t)sizeof(wire) &&
            vcs_dist_wire_resp_decode(wire, sizeof(wire), &resp) &&
-           resp.status == VCS_DIST_STATUS_OK;
+           resp.status == (uint32_t)status;
 }
 
 static int h_run_ipc_concurrency(const char *sock)
@@ -424,14 +479,14 @@ static int h_run_ipc_concurrency(const char *sock)
     TEST("mesh_distcc ipc: 32 concurrent handlers and a queued 33rd request") {
         ASSERT(mesh_distcc_ipc_start(sock, h_gated_handler, &gate));
         while (opened < 33u) {
-            int fd = h_send_raw_req(sock);
+            int fd = h_send_raw_req(sock, false);
             ASSERT(fd >= 0);
             clients[opened++] = fd;
         }
         ASSERT(h_wait_ipc_handlers(&gate, 32u));
         h_release_ipc_handlers(&gate);
         for (size_t i = 0; i < opened; i++)
-            ASSERT(h_ipc_reply_ok(clients[i]));
+            ASSERT(h_ipc_reply_status(clients[i], VCS_DIST_STATUS_OK));
         PASS();
     }
 _test_next:
@@ -469,6 +524,18 @@ static int h_run_failover_cases(struct h_env *e, const char *dir, const char *so
     int failures = 0;
     struct h_unit u0, u1, u2;
     h_unit_init(&u0, dir, "asym"); h_unit_init(&u1, dir, "conc1"); h_unit_init(&u2, dir, "conc2");
+    TEST("mesh_distcc ipc: a corrupt TU never reaches peer selection") {
+        mesh_distcc_status_t before, after;
+        mesh_distcc_ipc_get_stats(&before);
+        int fd = h_send_raw_req(sock, true);
+        ASSERT(fd >= 0);
+        bool malformed = h_ipc_reply_status(fd, VCS_DIST_STATUS_MALFORMED);
+        (void)close(fd);
+        ASSERT(malformed);
+        mesh_distcc_ipc_get_stats(&after);
+        ASSERT_EQ(after.dispatched, before.dispatched);
+        PASS();
+    }
     TEST("mesh_distcc ipc: asymmetric STATUS_READ client compiles remotely bit-for-bit") {
         ASSERT(h_write_all(u0.src, "int z23_asym(int x) { return x * 3 + 1; }\n"));
         pid_t p = h_spawn_zcc(sock, &u0);
@@ -524,7 +591,7 @@ static int h_run_stop_cases(struct h_env *e, const char *dir, const char *sock)
         mesh_distcc_quarantine_reset();
         mesh_distcc_test_set_ipc_timeouts(10000u, 8000u);
         size_t before = e->silent[0].open_hits + e->silent[1].open_hits;
-        int cfd = h_send_raw_req(sock);
+        int cfd = h_send_raw_req(sock, false);
         ASSERT(cfd >= 0);
         int64_t dl = platform_time_monotonic_ms() + 3000;
         while ((e->silent[0].open_hits + e->silent[1].open_hits) == before &&
@@ -558,6 +625,7 @@ int mesh_distcc_test_ipc_hardening_cases(void)
         h_env_close(&env);
         return failures + 1;
     }
+    failures += h_run_probe_codec();
     failures += h_run_outbound_stream_limit(&env);
     failures += h_run_failover_cases(&env, dir, sock) +
                 h_run_stop_cases(&env, dir, sock);
