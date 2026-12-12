@@ -30,6 +30,7 @@
 #include "base/log_macros.h"
 #include "base/result.h"
 #include "base/safe_alloc.h"
+#include "platform/private_directory.h"
 #include "util/spawn.h"
 #include "vcs/package_reproduce.h"
 
@@ -37,6 +38,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /* The standard-profile rebuild gets the same cpu bound the package factory
  * gives its second-receipt run. */
@@ -71,26 +78,84 @@ static struct zcl_result pkgl_reproduce_refused(
 }
 
 static struct zcl_result pkgl_reproduce_paths_init(
-    const struct pkgl_ctx *ctx, const uint8_t root[32],
-    const uint8_t recipe_root[32], struct pkgl_reproduce_paths *p)
+    const struct pkgl_ctx *ctx, const uint8_t recipe_root[32],
+    struct pkgl_reproduce_paths *p)
 {
-    char hex[65];
-    zcl_hex_encode(root, 32, hex);
-    char rel[128];
+    p->work[0] = '\0';
     ZCL_CHECK(pkgl_worker_path(p->worker, sizeof(p->worker)));
-    (void)snprintf(rel, sizeof(rel), "buildwork/repro-%s", hex);
-    ZCL_CHECK(pkgl_join(ctx, rel, p->work, sizeof(p->work)));
+    char rhex[65], rel[128];
+    zcl_hex_encode(recipe_root, 32, rhex);
+    (void)snprintf(rel, sizeof(rel), "recipes/%s", rhex);
+    return pkgl_join(ctx, rel, p->recipe, sizeof(p->recipe));
+}
+
+#if !defined(_WIN32)
+static _Atomic uint64_t g_pkgl_repro_seq = 0;
+
+static bool pkgl_reproduce_make_run_dir(
+    int parent_fd, const char *parent, char *work, size_t work_cap)
+{
+    unsigned long pid = (unsigned long)getpid();
+    for (unsigned attempt = 0; attempt < 32u; attempt++) {
+        uint64_t seq = atomic_fetch_add(&g_pkgl_repro_seq, 1u);
+        char leaf[64];
+        (void)snprintf(leaf, sizeof(leaf), "repro-%lu-%llu",
+                       pid, (unsigned long long)seq);
+        if (mkdirat(parent_fd, leaf, 0700) == 0) {
+            int n = snprintf(work, work_cap, "%s/%s", parent, leaf);
+            uintptr_t child = 0;
+            if (n > 0 && (size_t)n < work_cap &&
+                platform_private_directory_open_validated(work, &child)) {
+                platform_private_directory_close(child);
+                return true;
+            }
+            (void)unlinkat(parent_fd, leaf, AT_REMOVEDIR);
+            return false;
+        }
+        if (errno != EEXIST)
+            return false;
+    }
+    return false;
+}
+#endif
+
+/* Only a successful exclusive create populates work. Concurrent rebuilds
+ * of the same root never share a source, emit directory or cleanup path. */
+static struct zcl_result pkgl_reproduce_stage_begin(
+    const struct pkgl_ctx *ctx, void *owner, const char **destination)
+{
+#if defined(_WIN32)
+    (void)ctx;
+    (void)owner;
+    (void)destination;
+    return ZCL_ERR(-1, "package materialization is disabled on Windows until "
+                       "the sandbox and immutable staging lane qualify");
+#else
+    struct pkgl_reproduce_paths *p = owner;
+    char parent[PKGL_PATH_MAX];
+    p->work[0] = '\0';
+    ZCL_CHECK(pkgl_join(ctx, "buildwork", parent, sizeof(parent)));
+    if (!platform_private_directory_create(parent) && errno != EEXIST)
+        return ZCL_ERR(-1, "cannot create buildwork: %s", strerror(errno));
+    uintptr_t handle;
+    if (!platform_private_directory_open_validated(parent, &handle))
+        return ZCL_ERR(-1, "buildwork must be a private directory without links");
+    bool made = pkgl_reproduce_make_run_dir((int)handle, parent,
+                                            p->work, sizeof(p->work));
+    platform_private_directory_close(handle);
+    if (!made) {
+        p->work[0] = '\0';
+        return ZCL_ERR(-1, "cannot create a private reproduction directory under buildwork");
+    }
     int n = snprintf(p->src, sizeof(p->src), "%s/src", p->work);
     if (n <= 0 || (size_t)n >= sizeof(p->src))
         return ZCL_ERR(-1, "The rebuild source folder path is too long; use a shorter data folder path and try again.");
     n = snprintf(p->emit, sizeof(p->emit), "%s/emit", p->work);
     if (n <= 0 || (size_t)n >= sizeof(p->emit))
         return ZCL_ERR(-1, "The rebuild output folder path is too long; use a shorter data folder path and try again.");
-    char rhex[65];
-    zcl_hex_encode(recipe_root, 32, rhex);
-    (void)snprintf(rel, sizeof(rel), "recipes/%s", rhex);
-    ZCL_CHECK(pkgl_join(ctx, rel, p->recipe, sizeof(p->recipe)));
+    *destination = p->src;
     return ZCL_OK;
+#endif
 }
 
 /* A fast_cache that is NULL or only whitespace IS the cold rebuild: the
@@ -395,7 +460,7 @@ static struct zcl_result pkgl_reproduce_locate_installed(
 static struct zcl_result pkgl_reproduce_verify_inputs(
     const struct pkgl_ctx *ctx, const uint8_t root[32],
     const struct vcs_package_release *release, const char *installed,
-    struct vcs_package_build_receipt *reference,
+    struct vcs_package_build_receipt *reference, struct pkgl_reproduce_paths *p,
     struct package_lifecycle_reproduce_report *out)
 {
     struct zcl_result r =
@@ -404,35 +469,36 @@ static struct zcl_result pkgl_reproduce_verify_inputs(
     if (!r.ok)
         return pkgl_reproduce_refused(out, "installed-receipt-invalid", r);
 
-    /* Every input the rebuild compiles is re-verified against its
-     * commitment before it reaches the worker: the release envelope, the
-     * manifest root, the recipe root, and every CAS chunk. */
+    /* Path lookup is read-only. Preserve input refusal precedence even
+     * when the worker is absent, in which case there is nothing to stage. */
+    struct zcl_result paths =
+        pkgl_reproduce_paths_init(ctx, release->recipe_root, p);
     char rule[64];
     rule[0] = '\0';
-    r = pkgl_verify_package(ctx, root, rule, sizeof(rule));
-    if (!r.ok)
+    r = pkgl_verify_and_stage_package(ctx, root,
+        paths.ok ? pkgl_reproduce_stage_begin : NULL, p, rule, sizeof(rule));
+    if (!r.ok) {
+        if (p->work[0])
+            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->work), "failed private staging removed");
         return pkgl_reproduce_refused(
             out, rule[0] ? rule : "package-verify-failed", r);
+    }
+    if (!paths.ok)
+        return pkgl_reproduce_refused(out, "worker-missing", paths);
     return ZCL_OK;
 }
 
-/* Materialize the committed source from the CAS and run the confined
- * standard-profile rebuild over it, refusing with the worker's own
- * result. */
+/* Only a fully verified, completely staged tree reaches the worker. */
 static struct zcl_result pkgl_reproduce_confined_rebuild(
-    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    const struct pkgl_ctx *ctx,
     const struct vcs_package_release *release, const char *fast_cache,
     struct pkgl_reproduce_paths *p,
     const struct vcs_package_build_receipt *reference,
     struct package_lifecycle_reproduce_report *out)
 {
-    ZCL_IGNORE_RESULT(pkgl_rm_rf(p->work), "stale reproduce work is replaced");
     bool full_isolation_unavailable = false;
-    struct zcl_result r = pkgl_materialize_package(ctx, root, p->src);
-    if (r.ok)
-        r = pkgl_run_reproduce_worker(ctx, p, release->name, reference,
-                                      fast_cache, out,
-                                      &full_isolation_unavailable);
+    struct zcl_result r = pkgl_run_reproduce_worker(
+        ctx, p, release->name, reference, fast_cache, out, &full_isolation_unavailable);
     if (!r.ok) {
         ZCL_IGNORE_RESULT(pkgl_rm_rf(p->work),
                           "failed reproduce work removed");
@@ -546,16 +612,13 @@ static struct zcl_result pkgl_reproduce_run(
         return r;
 
     struct vcs_package_build_receipt reference;
+    struct pkgl_reproduce_paths p;
     r = pkgl_reproduce_verify_inputs(ctx, root, release, installed,
-                                     &reference, out);
+                                     &reference, &p, out);
     if (!r.ok)
         return r;
 
-    struct pkgl_reproduce_paths p;
-    r = pkgl_reproduce_paths_init(ctx, root, release->recipe_root, &p);
-    if (!r.ok)
-        return pkgl_reproduce_refused(out, "worker-missing", r);
-    r = pkgl_reproduce_confined_rebuild(ctx, root, release, fast_cache, &p,
+    r = pkgl_reproduce_confined_rebuild(ctx, release, fast_cache, &p,
                                         &reference, out);
     if (!r.ok)
         return r;

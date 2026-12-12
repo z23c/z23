@@ -113,6 +113,14 @@ struct zcl_result pkgl_materialize_package(const struct pkgl_ctx *ctx,
 struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
                                       const uint8_t root[32],
                                       char *rule_out, size_t rule_cap);
+
+/* An optional caller-owned destination is opened only after the release,
+ * manifest and recipe verify. Its owner cleans up on success or failure. */
+typedef struct zcl_result (*pkgl_stage_begin_fn)(
+    const struct pkgl_ctx *ctx, void *owner, const char **destination);
+struct zcl_result pkgl_verify_and_stage_package(
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    pkgl_stage_begin_fn begin, void *owner, char *rule_out, size_t rule_cap);
 struct zcl_result pkgl_verify_pq_release(const struct pkgl_ctx *ctx,
     const uint8_t root[32], char *rule, size_t rule_cap);
 struct zcl_result pkgl_verify_pq_reproduction(const struct pkgl_ctx *ctx,

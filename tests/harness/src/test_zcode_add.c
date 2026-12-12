@@ -2041,7 +2041,7 @@ static int za_declared_reader_midcopy(const char *base, const uint8_t root[32],
     return failures;
 }
 
-static bool za_remove_chunk(const char *zcode, const char *content)
+static void za_chunk_path(const char *zcode, const char *content, char path[4500])
 {
     uint8_t hash[32];
     struct sha3_256_ctx c;
@@ -2050,22 +2050,20 @@ static bool za_remove_chunk(const char *zcode, const char *content)
     sha3_256_finalize(&c, hash);
     char hex[65];
     za_hex(hash, 32, hex);
+    snprintf(path, 4500, "%s/cas/sha3/%.2s/%s", zcode, hex, hex);
+}
+
+static bool za_remove_chunk(const char *zcode, const char *content)
+{
     char path[4500];
-    snprintf(path, sizeof(path), "%s/cas/sha3/%.2s/%s", zcode, hex, hex);
+    za_chunk_path(zcode, content, path);
     return unlink(path) == 0;
 }
 
 static bool za_tamper_chunk(const char *zcode, const char *content)
 {
-    uint8_t hash[32];
-    struct sha3_256_ctx c;
-    sha3_256_init(&c);
-    sha3_256_write(&c, (const uint8_t *)content, strlen(content));
-    sha3_256_finalize(&c, hash);
-    char hex[65];
-    za_hex(hash, 32, hex);
     char path[4500];
-    snprintf(path, sizeof(path), "%s/cas/sha3/%.2s/%s", zcode, hex, hex);
+    za_chunk_path(zcode, content, path);
     size_t len = strlen(content);
     char *evil = malloc(len + 1u);
     if (!evil)
@@ -3674,6 +3672,52 @@ static int za_installed_projections(const char *base, const uint8_t root[32],
     return failures;
 }
 
+static bool za_repro_sentinel_intact(const char *sentinel)
+{
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    bool intact = pkgl_read_file(sentinel, 4u, &bytes, &len).ok &&
+                  len == 4u && memcmp(bytes, "busy", 4u) == 0;
+    free(bytes);
+    return intact;
+}
+
+/* The test is the final manifest member. Damage it after populating the
+ * cache, while another run owns the former root-derived work directory. */
+static int za_e2e_late_chunk(const struct za_e2e_fix *fx, const char *fast_dir,
+                             char sentinel[4500])
+{
+    int failures = 0;
+    char work[4300], other[4400];
+    snprintf(work, sizeof(work), "%s/buildwork", fx->zcode);
+    snprintf(other, sizeof(other), "%s/repro-%s", work, fx->root_hex);
+    snprintf(sentinel, 4500, "%s/keep", other);
+    ZA_CHECK("another reproduction owns the old directory",
+             za_mkdir_p(other) && za_write_file(sentinel, "busy", 4u, 0600));
+    size_t before = za_dir_entries(work);
+    bool damaged = za_tamper_chunk(fx->zcode, ZA_RING_TEST);
+    ZA_CHECK("final test chunk damaged at unchanged length", damaged);
+    if (!damaged) return failures;
+
+    struct package_lifecycle_reproduce_report bad;
+    struct zcl_result r = package_lifecycle_reproduce(
+        fx->base, "alice/ringbuffer", fast_dir, &bad);
+    /* The worker exit adapter sets fast_cache_used even on a failed spawn. */
+    ZA_CHECK("late corruption stops before the worker, cache or receipt filing",
+             !r.ok && strcmp(bad.rule, "chunk-hash-mismatch") == 0 &&
+             strstr(bad.detail, "test/test_ring.c#0") &&
+             !bad.fast_cache_used && !bad.fast_cache_hits && !bad.fast_cache_misses &&
+             !bad.fast_cache_reused_bytes && !bad.matched && !bad.filed &&
+             memcmp(bad.receipt_id, (uint8_t[32]){0}, 32) == 0);
+    ZA_CHECK("failed reproduction removes only its own staging directory",
+             before > 0 && za_dir_entries(work) == before && za_repro_sentinel_intact(sentinel));
+    char chunk[4500];
+    za_chunk_path(fx->zcode, ZA_RING_TEST, chunk);
+    ZA_CHECK("restore the exact final chunk before the verified repeat",
+             za_write_file(chunk, ZA_RING_TEST, sizeof(ZA_RING_TEST) - 1u, 0600));
+    return failures;
+}
+
 static int za_e2e_receipt_and_reproduce(struct za_e2e_fix *fx)
 {
     int failures = 0;
@@ -3751,11 +3795,14 @@ static int za_e2e_fastcache_runs(struct za_e2e_fix *fx)
                  strcmp(fc_repro.fast_cache_admission,
                         "local_candidate") == 0);
 
-    /* The second run against the SAME populated cache is all hits — the
-     * zero-compiler-spawn rebuild this seam exists for. */
+    char sentinel[4500];
+    failures += za_e2e_late_chunk(fx, fast_dir, sentinel);
+    /* The restored package still reuses every eligible object. */
     struct package_lifecycle_reproduce_report fc2_repro;
     struct zcl_result fc2r = package_lifecycle_reproduce(
         base, "alice/ringbuffer", fast_dir, &fc2_repro);
+    ZA_CHECK("successful reproduction preserves the other run's bytes",
+             za_repro_sentinel_intact(sentinel));
     ZA_CHECK("a re-run against the populated cache is all hits",
              fc2r.ok && fc2_repro.matched && fc2_repro.filed &&
                  fc2_repro.fast_cache_hits > 0 &&

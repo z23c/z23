@@ -383,56 +383,24 @@ struct zcl_result pkgl_load_declared_deps(const struct pkgl_ctx *ctx,
 /* ── survey + verify ────────────────────────────────────────────────── */
 
 #if !defined(_WIN32)
-/* Verify each committed chunk before writing it to the open file. */
-static struct zcl_result pkgl_write_chunks(const struct pkgl_ctx *ctx,
-                                           const struct vcs_package_file *f,
-                                           const char *dest, int fd, uint64_t *wrote)
+static struct zcl_result pkgl_write_chunk(const char *dest, int fd,
+                                          const uint8_t *chunk, size_t len)
 {
-    struct zcl_result res = ZCL_OK;
-    for (uint32_t c = 0; res.ok && c < f->chunk_count; c++) {
-        char hex[65];
-        zcl_hex_encode(f->chunk_hashes + (size_t)c * 32u, 32, hex);
-        char rel[96];
-        (void)snprintf(rel, sizeof(rel), "cas/sha3/%.2s/%s", hex, hex);
-        char path[PKGL_PATH_MAX];
-        res = pkgl_join(ctx, rel, path, sizeof(path));
-        uint8_t *chunk = NULL;
-        size_t chunk_len = 0;
-        if (res.ok)
-            res = pkgl_read_file(path, VCS_PACKAGE_CHUNK_BYTES, &chunk,
-                                 &chunk_len);
-        if (res.ok &&
-            !vcs_package_verify_chunk(f, c, chunk, chunk_len))
-            res = ZCL_ERR(-1, "chunk %s#%u does not match its committed "
-                              "hash", f->path, c);
-        size_t off = 0;
-        while (res.ok && off < chunk_len) {
-            ssize_t w = write(fd, chunk + off, chunk_len - off);
-            if (w < 0) {
-                if (errno == EINTR)
-                    continue;
-                res = ZCL_ERR(-1, "write %s: %s", dest, strerror(errno));
-                break;
-            }
-            off += (size_t)w;
-        }
-        *wrote += off;
-        free(chunk);
+    for (size_t off = 0; off < len;) {
+        ssize_t w = write(fd, chunk + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0)
+            return ZCL_ERR(-1, "write %s: %s", dest, w ? strerror(errno) : "short write");
+        off += (size_t)w;
     }
-    return res;
+    return ZCL_OK;
 }
-#endif
 
-#if !defined(_WIN32)
-/* The caller owns the manifest; this phase owns one output descriptor. */
-static struct zcl_result pkgl_materialize_file(const struct pkgl_ctx *ctx,
-                                               const struct vcs_package_file *f,
-                                               const char *destination)
+static struct zcl_result pkgl_materialize_open(const struct vcs_package_file *f,
+    const char *destination, char dest[PKGL_PATH_MAX], int *fd)
 {
-    struct zcl_result res = ZCL_OK;
-    char dest[PKGL_PATH_MAX];
-    int n = snprintf(dest, sizeof(dest), "%s/%s", destination, f->path);
-    if (n <= 0 || (size_t)n >= sizeof(dest)) {
+    int n = snprintf(dest, PKGL_PATH_MAX, "%s/%s", destination, f->path);
+    if (n <= 0 || (size_t)n >= PKGL_PATH_MAX) {
         return ZCL_ERR(-1, "materialized path too long: %s", f->path);
     }
     char parent[PKGL_PATH_MAX];
@@ -440,26 +408,29 @@ static struct zcl_result pkgl_materialize_file(const struct pkgl_ctx *ctx,
     char *slash = strrchr(parent, '/');
     if (slash) {
         *slash = '\0';
-        res = pkgl_mkdir_p(parent);
+        struct zcl_result made = pkgl_mkdir_p(parent);
+        if (!made.ok) return made;
     }
-    int fd = -1;
-    if (res.ok) {
-        fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
-        if (fd < 0)
-            res = ZCL_ERR(-1, "open %s: %s", dest, strerror(errno));
-    }
-    uint64_t wrote = 0;
-    if (res.ok)
-        res = pkgl_write_chunks(ctx, f, dest, fd, &wrote);
-    if (fd >= 0 && close(fd) != 0 && res.ok)
-        res = ZCL_ERR(-1, "close %s: %s", dest, strerror(errno));
-    if (res.ok && wrote != f->size)
-        res = ZCL_ERR(-1, "%s materialized to %llu of %llu committed "
-                          "bytes", f->path, (unsigned long long)wrote,
-                      (unsigned long long)f->size);
-    return res;
+    *fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
+    if (*fd < 0) return ZCL_ERR(-1, "open %s: %s", dest, strerror(errno));
+    return ZCL_OK;
+}
+
+static void pkgl_materialize_close(const struct vcs_package_file *f, const char *dest,
+    int fd, uint64_t wrote, bool verified, struct zcl_result *staged)
+{
+    if (close(fd) != 0 && staged->ok)
+        *staged = ZCL_ERR(-1, "close %s: %s", dest, strerror(errno));
+    if (verified && staged->ok && wrote != f->size)
+        *staged = ZCL_ERR(-1, "%s materialized to %llu of %llu committed "
+                              "bytes", f->path, (unsigned long long)wrote,
+                          (unsigned long long)f->size);
 }
 #endif
+
+static struct zcl_result pkgl_verify_chunks(
+    const struct pkgl_ctx *ctx, const struct vcs_package_manifest *manifest,
+    const char *hex, char *rule_out, size_t rule_cap, const char *destination);
 
 /* Reassemble one package's full source tree from the CAS. Every chunk is
  * re-verified against the hash committed at its exact manifest coordinate
@@ -487,10 +458,7 @@ struct zcl_result pkgl_materialize_package(const struct pkgl_ctx *ctx,
         return ZCL_ERR(-1, "the stored manifest does not re-hash to the "
                            "requested package root");
     }
-    struct zcl_result res = pkgl_mkdir_p(destination);
-    for (size_t i = 0; res.ok && i < manifest.count; i++) {
-        res = pkgl_materialize_file(ctx, &manifest.files[i], destination);
-    }
+    struct zcl_result res = pkgl_verify_chunks(ctx, &manifest, NULL, NULL, 0, destination);
     vcs_package_manifest_free(&manifest);
     return res;
 #endif
@@ -624,10 +592,10 @@ static struct zcl_result pkgl_verify_recipe(
     return ZCL_OK;
 }
 
-/* One chunk, read from its CAS path and re-hashed at its exact coordinates. */
-static struct zcl_result pkgl_verify_one_chunk(
+/* The caller owns the buffer. Only a successful check permits its use. */
+static struct zcl_result pkgl_read_verified_chunk(
     const struct pkgl_ctx *ctx, const struct vcs_package_file *f, uint32_t c,
-    const char *hex, char *rule_out, size_t rule_cap)
+    const char *hex, char *rule_out, size_t rule_cap, uint8_t **bytes, size_t *len)
 {
     char chex[65];
     zcl_hex_encode(f->chunk_hashes + (size_t)c * 32u, 32, chex);
@@ -637,20 +605,19 @@ static struct zcl_result pkgl_verify_one_chunk(
     struct zcl_result jr = pkgl_join(ctx, rel, path, sizeof(path));
     if (!jr.ok)
         return jr;
-    uint8_t *bytes = NULL;
-    size_t bytes_len = 0;
     struct zcl_result br = pkgl_read_file(
-        path, VCS_PACKAGE_CHUNK_BYTES, &bytes, &bytes_len);
+        path, VCS_PACKAGE_CHUNK_BYTES, bytes, len);
     if (!br.ok) {
         if (rule_out)
             (void)snprintf(rule_out, rule_cap, "chunk-missing");
         return br;
     }
-    bool good = vcs_package_verify_chunk(f, c, bytes, bytes_len);
-    free(bytes);
-    if (!good) {
+    if (!vcs_package_verify_chunk(f, c, *bytes, *len)) {
         if (rule_out)
             (void)snprintf(rule_out, rule_cap, "chunk-hash-mismatch");
+        if (!hex)
+            return ZCL_ERR(-1, "chunk %s#%u does not match its committed "
+                               "hash", f->path, c);
         /* Format while f->path is still owned by manifest; the
          * zcl_result copies the message into its fixed buffer. */
         struct zcl_result result = ZCL_ERR(
@@ -662,41 +629,81 @@ static struct zcl_result pkgl_verify_one_chunk(
     return ZCL_OK;
 }
 
-/* Every chunk of one file, in file order. */
+/* A failed output must not mask a later input refusal. Stop writing but
+ * finish the integrity checks, as the separate verification pass did.
+ * Only standalone materialization (no root hex) stops on the first I/O error. */
 static struct zcl_result pkgl_verify_file_chunks(
     const struct pkgl_ctx *ctx, const struct vcs_package_file *f,
-    const char *hex, char *rule_out, size_t rule_cap)
+    const char *hex, char *rule_out, size_t rule_cap, const char *destination,
+    struct zcl_result *staged)
 {
-    for (uint32_t c = 0; c < f->chunk_count; c++) {
-        struct zcl_result cr =
-            pkgl_verify_one_chunk(ctx, f, c, hex, rule_out, rule_cap);
-        if (!cr.ok)
-            return cr;
+    struct zcl_result checked = ZCL_OK;
+#if !defined(_WIN32)
+    int fd = -1;
+    char dest[PKGL_PATH_MAX];
+    uint64_t wrote = 0;
+    if (destination && staged->ok)
+        *staged = pkgl_materialize_open(f, destination, dest, &fd);
+#else
+    (void)destination;
+#endif
+    for (uint32_t c = 0; checked.ok && c < f->chunk_count; c++) {
+        if (!hex && !staged->ok) break;
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        checked = pkgl_read_verified_chunk(ctx, f, c, hex, rule_out, rule_cap,
+                                            &bytes, &len);
+#if !defined(_WIN32)
+        if (checked.ok && fd >= 0 && staged->ok) {
+            *staged = pkgl_write_chunk(dest, fd, bytes, len);
+            if (staged->ok) wrote += len;
+        }
+#endif
+        free(bytes);
     }
-    return ZCL_OK;
+#if !defined(_WIN32)
+    if (fd >= 0)
+        pkgl_materialize_close(f, dest, fd, wrote, checked.ok, staged);
+#endif
+    return checked;
 }
 
 /* Every chunk, re-hashed from the CAS bytes at its exact coordinates.
  * This is the gate a tampered store object cannot pass. */
 static struct zcl_result pkgl_verify_chunks(
     const struct pkgl_ctx *ctx, const struct vcs_package_manifest *manifest,
-    const char *hex, char *rule_out, size_t rule_cap)
+    const char *hex, char *rule_out, size_t rule_cap, const char *destination)
 {
+    struct zcl_result staged = destination ? pkgl_mkdir_p(destination) : ZCL_OK;
     for (size_t i = 0; i < manifest->count; i++) {
+        if (!hex && !staged.ok) break;
         struct zcl_result fr = pkgl_verify_file_chunks(
-            ctx, &manifest->files[i], hex, rule_out, rule_cap);
+            ctx, &manifest->files[i], hex, rule_out, rule_cap, destination, &staged);
         if (!fr.ok)
             return fr;
     }
-    return ZCL_OK;
+    if (!staged.ok && rule_out)
+        (void)snprintf(rule_out, rule_cap, "build-failed");
+    return staged;
+}
+
+static struct zcl_result pkgl_stage_destination(const struct pkgl_ctx *ctx,
+    pkgl_stage_begin_fn begin, void *owner, const char **destination)
+{
+    *destination = NULL;
+    if (!begin) return ZCL_OK;
+    struct zcl_result opened = begin(ctx, owner, destination);
+    if (opened.ok && (!*destination || !**destination))
+        return ZCL_ERR(-1, "reproduction has no private source directory");
+    return opened;
 }
 
 // long-function-ok:one-verified-gate — the VERIFIED transition is one
 // decision (envelope, manifest root, recipe binding, every chunk re-hashed);
 // splitting it would let a caller reach a build having run only part of it.
-struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
-                                      const uint8_t root[32], char *rule_out,
-                                      size_t rule_cap)
+struct zcl_result pkgl_verify_and_stage_package(
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    pkgl_stage_begin_fn begin, void *owner, char *rule_out, size_t rule_cap)
 {
     if (!ctx || !root)
         return ZCL_ERR(-1, "null argument verifying a package");
@@ -725,10 +732,23 @@ struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
         return rc;
     }
 
-    struct zcl_result ch =
-        pkgl_verify_chunks(ctx, &manifest, hex, rule_out, rule_cap);
+    const char *destination;
+    struct zcl_result opened =
+        pkgl_stage_destination(ctx, begin, owner, &destination);
+    struct zcl_result ch = pkgl_verify_chunks(
+        ctx, &manifest, hex, rule_out, rule_cap, opened.ok ? destination : NULL);
     vcs_package_manifest_free(&manifest);
-    return ch;
+    if (!ch.ok) return ch;
+    if (!opened.ok && rule_out)
+        (void)snprintf(rule_out, rule_cap, "build-failed");
+    return opened;
+}
+
+struct zcl_result pkgl_verify_package(const struct pkgl_ctx *ctx,
+                                      const uint8_t root[32], char *rule_out,
+                                      size_t rule_cap)
+{
+    return pkgl_verify_and_stage_package(ctx, root, NULL, NULL, rule_out, rule_cap);
 }
 
 /* ── filesystem primitives ──────────────────────────────────────────── */
