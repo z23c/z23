@@ -2,22 +2,35 @@
 #ifndef ZCL_TEST_FIXTURE_ENVIRONMENT_H
 #define ZCL_TEST_FIXTURE_ENVIRONMENT_H
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "platform/environment_compat.h"
 
 struct fixture_env {
     const char *name;
     char *value;
 };
 
+static inline void fixture_env_discard(struct fixture_env *env)
+{
+    free(env->value);
+    *env = (struct fixture_env){0};
+}
+
 static inline bool fixture_env_save(struct fixture_env *env, const char *name)
 {
-    const char *value = getenv(name);
-    env->value = value ? strdup(value) : NULL;
-    if (value && !env->value)
+    size_t size;
+    if (platform_environment_read(name, NULL, 0, &size) != 0)
         return false;
-    env->name = name;
+    struct fixture_env saved = {.name = name};
+    if (size) {
+        bool present;
+        saved.value = malloc(size);
+        if (!saved.value ||
+            platform_environment_get(name, saved.value, size, &present) != 0 || !present) {
+            fixture_env_discard(&saved);
+            return false;
+        }
+    }
+    *env = saved;
     return true;
 }
 
@@ -25,26 +38,35 @@ static inline bool fixture_env_restore(struct fixture_env *env)
 {
     if (!env->name)
         return true;
-    int rc = env->value ? setenv(env->name, env->value, 1) : unsetenv(env->name);
-    free(env->value);
-    *env = (struct fixture_env){0};
+    int rc = env->value ? platform_environment_set(env->name, env->value, 1)
+                        : platform_environment_unset(env->name);
+    fixture_env_discard(env);
     return rc == 0;
 }
 
 static inline bool fixture_path_prepend(const char *dir)
 {
-    const char *old = getenv("PATH");
-    if (!old)
-        return setenv("PATH", dir, 1) == 0;
-    int length = snprintf(NULL, 0, "%s:%s", dir, old);
-    if (length < 0)
+#if defined(_WIN32)
+    const char separator = ';';
+#else
+    const char separator = ':';
+#endif
+    size_t size;
+    if (!dir || platform_environment_read("PATH", NULL, 0, &size) != 0)
         return false;
-    size_t capacity = (size_t)length + 1;
-    char *path = malloc(capacity);
+    if (!size)
+        return platform_environment_set("PATH", dir, 1) == 0;
+    size_t prefix = strlen(dir) + 1;
+    if (prefix > SIZE_MAX - size)
+        return false;
+    char *path = malloc(prefix + size);
     if (!path)
         return false;
-    bool ok = snprintf(path, capacity, "%s:%s", dir, old) == length &&
-              setenv("PATH", path, 1) == 0;
+    memcpy(path, dir, prefix - 1);
+    path[prefix - 1] = separator;
+    bool present;
+    bool ok = platform_environment_get("PATH", path + prefix, size, &present) == 0 &&
+              present && platform_environment_set("PATH", path, 1) == 0;
     free(path);
     return ok;
 }

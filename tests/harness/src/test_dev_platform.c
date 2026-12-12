@@ -33,6 +33,7 @@
 #include "keys/key.h"
 #include "platform/directory_compat.h"
 #include "platform/environment_compat.h"
+#include "test/fixture_environment.h"
 #include "platform/time_compat.h"
 #include "platform/file_watch_compat.h"
 #include "platform/os_proc.h"
@@ -74,11 +75,7 @@
 
 static int dp_environment_unset(const char *name)
 {
-#if defined(_WIN32)
-    return platform_environment_set(name, "", 1);
-#else
-    return unsetenv(name);
-#endif
+    return platform_environment_unset(name);
 }
 
 static int route_handler(const struct zcl_app_request_v1 *request,
@@ -15380,9 +15377,190 @@ static int test_epoch_preflight_final_verify(void)
 
 #endif
 
+static bool dp_environment_matches(const char *name, const char *expected)
+{
+    char value[64];
+    bool present;
+    return platform_environment_get(name, value, sizeof(value), &present) == 0 &&
+           present == (expected != NULL) && platform_environment_is_set(name) == present &&
+           strcmp(value, expected ? expected : "") == 0;
+}
+
+static const char *dp_win32_value;
+static unsigned dp_process_attempts;
+
+static int dp_crt_write(const char *name, const char *value)
+{
+    (void)name;
+    dp_win32_value = *value ? value : NULL;
+    return 0;
+}
+
+static int dp_process_failure(const char *name, const char *value)
+{
+    (void)name;
+    (void)value;
+    ++dp_process_attempts;
+    return EIO;
+}
+
+static bool dp_fail_restore;
+
+static int dp_fail_nonempty_update(const char *name, const char *value)
+{
+    (void)name;
+    ++dp_process_attempts;
+    if (dp_process_attempts == 1)
+        return value && dp_win32_value && !strcmp(value, "new") &&
+               !strcmp(dp_win32_value, value) ? EACCES : EINVAL;
+    if (dp_win32_value || !value || *value)
+        return EINVAL;
+    if (dp_fail_restore)
+        return EACCES;
+    dp_win32_value = value;
+    return 0;
+}
+
+static int dp_environment_values(void)
+{
+    int failures = 0;
+    const char *name = "ZCL_TEST_DEV_PLATFORM_ENV";
+    struct fixture_env original = {0}, empty = {0}, missing = {0};
+    TEST("dev platform: failed Windows empty set and unset preserve present-empty") {
+        dp_win32_value = "";
+        dp_process_attempts = 0;
+        const char *values[] = {"", NULL};
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT(platform_environment_update_views(name, values[i], NULL, true,
+                                                     dp_crt_write, dp_process_failure) == EIO);
+            ASSERT(dp_process_attempts == i + 1);
+            ASSERT(dp_win32_value && !*dp_win32_value);
+        }
+    }
+    TEST("dev platform: failed nonempty Windows update restores present-empty") {
+        dp_win32_value = "";
+        dp_process_attempts = 0;
+        dp_fail_restore = false;
+        ASSERT(platform_environment_update_views(name, "new", NULL, true,
+                   dp_crt_write, dp_fail_nonempty_update) == EACCES);
+        ASSERT(dp_process_attempts == 2);
+        ASSERT(dp_win32_value && !*dp_win32_value);
+        dp_process_attempts = 0;
+        dp_fail_restore = true;
+        ASSERT(platform_environment_update_views(name, "new", NULL, true,
+                   dp_crt_write, dp_fail_nonempty_update) == EIO);
+        ASSERT(dp_process_attempts == 2);
+        ASSERT(dp_win32_value == NULL);
+    }
+    TEST("dev platform: environment distinguishes absent, empty and nonempty") {
+        ASSERT(fixture_env_save(&original, name));
+        ASSERT(platform_environment_unset(name) == 0);
+        ASSERT(dp_environment_matches(name, NULL));
+        ASSERT(fixture_env_save(&missing, name));
+        ASSERT(platform_environment_set(name, "first", 0) == 0);
+        ASSERT(platform_environment_set(name, "second", 0) == 0);
+        ASSERT(dp_environment_matches(name, "first"));
+        ASSERT(getenv(name) && strcmp(getenv(name), "first") == 0);
+        size_t size = 0;
+        char exact[sizeof("first")];
+        ASSERT(platform_environment_read(name, NULL, 0, &size) == 0);
+        ASSERT(size == sizeof(exact));
+        ASSERT(platform_environment_read(name, exact, sizeof(exact), &size) == 0);
+        ASSERT(size == sizeof(exact) && memcmp(exact, "first", sizeof(exact)) == 0);
+        char buf[1];
+        bool present;
+        errno = 0;
+        ASSERT(platform_environment_get(name, buf, sizeof(buf), &present) == -1);
+        ASSERT(errno == ERANGE);
+        ASSERT(platform_environment_set(name, "", 1) == 0);
+        ASSERT(platform_environment_set(name, "second", 0) == 0);
+        ASSERT(dp_environment_matches(name, ""));
+        ASSERT(platform_environment_get(name, buf, sizeof(buf), &present) == 0);
+        ASSERT(present && buf[0] == '\0');
+        ASSERT(fixture_env_save(&empty, name));
+        ASSERT(platform_environment_unset(name) == 0);
+        ASSERT(dp_environment_matches(name, NULL));
+        ASSERT(fixture_env_restore(&empty));
+        ASSERT(dp_environment_matches(name, ""));
+        ASSERT(platform_environment_set(name, "second", 1) == 0);
+        ASSERT(dp_environment_matches(name, "second"));
+        ASSERT(fixture_env_restore(&missing));
+        ASSERT(dp_environment_matches(name, NULL));
+        ASSERT(getenv(name) == NULL);
+        ASSERT(platform_environment_unset(name) == 0);
+        PASS();
+    } _test_next:;
+    fixture_env_discard(&missing);
+    fixture_env_discard(&empty);
+    if (!fixture_env_restore(&original))
+        failures++;
+    return failures;
+}
+
+static int dp_environment_invalid(void)
+{
+    int failures = 0;
+    TEST("dev platform: invalid environment arguments report EINVAL") {
+        const char *invalid[] = {NULL, "", "A=B"};
+        char buf[8];
+        bool present;
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            errno = 0;
+            ASSERT(platform_environment_set(invalid[i], "x", 1) == -1);
+            ASSERT(errno == EINVAL);
+            errno = 0;
+            ASSERT(platform_environment_unset(invalid[i]) == -1);
+            ASSERT(errno == EINVAL);
+            errno = 0;
+            ASSERT(!platform_environment_is_set(invalid[i]));
+            ASSERT(errno == EINVAL);
+            errno = 0;
+            ASSERT(platform_environment_get(invalid[i], buf, sizeof(buf), &present) == -1);
+            ASSERT(errno == EINVAL);
+        }
+        errno = 0;
+        ASSERT(platform_environment_set("ZCL_TEST_DEV_PLATFORM_ENV", NULL, 1) == -1);
+        ASSERT(errno == EINVAL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dp_environment_path(void)
+{
+    int failures = 0;
+    struct fixture_env original = {0};
+    TEST("dev platform: fixture PATH uses the host separator") {
+        ASSERT(fixture_env_save(&original, "PATH"));
+        ASSERT(platform_environment_unset("PATH") == 0);
+        ASSERT(fixture_path_prepend("last"));
+        ASSERT(dp_environment_matches("PATH", "last"));
+        ASSERT(fixture_path_prepend("first"));
+#if defined(_WIN32)
+        ASSERT(dp_environment_matches("PATH", "first;last"));
+#else
+        ASSERT(dp_environment_matches("PATH", "first:last"));
+#endif
+        ASSERT(platform_environment_set("PATH", "", 1) == 0);
+        ASSERT(fixture_path_prepend("only"));
+#if defined(_WIN32)
+        ASSERT(dp_environment_matches("PATH", "only;"));
+#else
+        ASSERT(dp_environment_matches("PATH", "only:"));
+#endif
+        PASS();
+    } _test_next:;
+    if (!fixture_env_restore(&original))
+        failures++;
+    return failures;
+}
+
 int test_dev_platform(void)
 {
     int failures = test_dev_platform_platform_arm();
+    failures += dp_environment_values();
+    failures += dp_environment_invalid();
+    failures += dp_environment_path();
 #if !defined(_WIN32)
     failures += test_process_output_eof();
     failures += test_epoch_owner_is_nearest_make();
