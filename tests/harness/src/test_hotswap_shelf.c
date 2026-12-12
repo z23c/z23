@@ -916,6 +916,82 @@ static int t_rollback_races_forward_swaps(void)
     return failures;
 }
 
+/* Model the last release racing a fresh retention before escape returns. */
+static bool reclaim_then_retain(void *ctx)
+{
+    (void)ctx;
+    hotswap_retire_blocker_note_reclaimed();
+    hotswap_retire_blocker_raise();
+    return true;
+}
+
+static int t_escape_preserves_new_retention(void)
+{
+    int failures = 0;
+    TEST("a completed retry cannot clear a newer retention") {
+        reset_fixture();
+        hotswap_retire_blocker_set_reclaimer(reclaim_then_retain, NULL);
+        hotswap_retire_blocker_raise();
+        blocker_escape_fn escape = blocker_lookup_escape(HOTSWAP_RETIRE_ESCAPE_ACTION);
+        ASSERT(escape != NULL);
+        struct blocker_snapshot snap;
+        ASSERT(blocker_find_by_id(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID, &snap));
+        escape(&snap);
+        ASSERT_EQ(hotswap_retire_blocker_retained(), 1UL);
+        ASSERT(blocker_exists(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID));
+        hotswap_retire_blocker_note_reclaimed();
+        ASSERT(!blocker_exists(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID));
+        PASS();
+    } _test_next:;
+    release_fixture();
+    return failures;
+}
+
+static int t_repeated_reference_hold(void)
+{
+    int failures = 0;
+    TEST("retry preserves a live leaf and releases its owner exactly once") {
+        reset_fixture();
+        const char *both[] = { LEAF_PROBE, LEAF_SECOND };
+        struct hotswap_activate_report r = {0};
+        const char *sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        size_t baseline = open_fd_count();
+        for (int i = 0; i < 20; i++) {
+            reset_fixture();
+            for (int j = 0; j < 3; j++) {
+                give_image_an_fd(j);
+                ASSERT(g_img[j].fd >= 0);
+            }
+            ASSERT(drive_image(0, SHELF_TU, both, 2, sha, "/nonexistent", &r));
+            uint32_t gen = r.generation;
+            ASSERT(!hotswap_module_publish(NULL, true, NULL, &r));
+            ASSERT_EQ(r.generation, 0u);
+            ASSERT(r.rolled_back);
+            ASSERT_EQ(zcl_command_registry_active_generation(), gen);
+            ASSERT(drive_image(1, SHELF_TU, both, 1, sha, "/nonexistent", &r));
+            ASSERT(!r.rolled_back);
+            ASSERT_EQ(r.error[0], 0);
+            ASSERT(!hotswap_reclaim_retained_now());
+            ASSERT(!atomic_load(&g_img[0].unmapped));
+            ASSERT_EQ(hotswap_retire_blocker_retained(), 1UL);
+            ASSERT(blocker_exists(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID));
+            ASSERT(drive_image(2, SHELF_TU, both, 2, sha, "/nonexistent", &r));
+            ASSERT(hotswap_reclaim_retained_now());
+            ASSERT(hotswap_reclaim_retained_now());
+            ASSERT(atomic_load(&g_img[0].unmapped));
+            ASSERT_EQ(atomic_load(&g_unmap_calls), (uint64_t)2);
+            ASSERT_EQ(hotswap_retire_blocker_retained(), 0UL);
+            ASSERT(!blocker_exists(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID));
+            release_fixture();
+            ASSERT_EQ(open_fd_count(), baseline);
+        }
+        PASS();
+    } _test_next:;
+    (void)close_prepared_fds();
+    release_fixture();
+    return failures;
+}
+
 int test_hotswap_shelf(void)
 {
     int failures = 0;
@@ -927,5 +1003,7 @@ int test_hotswap_shelf(void)
     failures += t_retirement_race_never_unmaps_the_live_image();
     failures += t_shrinking_leaf_set_keeps_the_old_image_mapped();
     failures += t_rollback_races_forward_swaps();
+    failures += t_escape_preserves_new_retention();
+    failures += t_repeated_reference_hold();
     return failures;
 }

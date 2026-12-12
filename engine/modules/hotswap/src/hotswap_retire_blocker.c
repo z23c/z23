@@ -10,6 +10,7 @@
 #include "util/blocker.h"
 #include "util/log_macros.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -23,8 +24,12 @@ static const char *const RETIRE_REASON =
     "within the bounded window";
 
 static _Atomic unsigned long g_retained;
-static _Atomic(hotswap_reclaim_fn) g_reclaim_fn;
-static void *_Atomic g_reclaim_ctx;
+/* Serialize count transitions with registry set/clear. The callback runs
+ * unlocked since it can report individual releases and new retentions. */
+static pthread_mutex_t g_retire_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long g_raise_epoch;
+static hotswap_reclaim_fn g_reclaim_fn;
+static void *g_reclaim_ctx;
 
 unsigned long hotswap_retire_blocker_retained(void)
 {
@@ -33,8 +38,10 @@ unsigned long hotswap_retire_blocker_retained(void)
 
 void hotswap_retire_blocker_set_reclaimer(hotswap_reclaim_fn fn, void *ctx)
 {
-    atomic_store(&g_reclaim_ctx, ctx);
-    atomic_store(&g_reclaim_fn, fn);
+    pthread_mutex_lock(&g_retire_lock);
+    g_reclaim_ctx = ctx;
+    g_reclaim_fn = fn;
+    pthread_mutex_unlock(&g_retire_lock);
 }
 
 /* Escape: one bounded reclaim retry. A reclaimer that reports "everything
@@ -44,7 +51,11 @@ void hotswap_retire_blocker_set_reclaimer(hotswap_reclaim_fn fn, void *ctx)
 static void hotswap_reclaim_retry_escape(const struct blocker_snapshot *snap)
 {
     (void)snap;
-    hotswap_reclaim_fn fn = atomic_load(&g_reclaim_fn);
+    pthread_mutex_lock(&g_retire_lock);
+    hotswap_reclaim_fn fn = g_reclaim_fn;
+    void *ctx = g_reclaim_ctx;
+    unsigned long epoch = g_raise_epoch;
+    pthread_mutex_unlock(&g_retire_lock);
     if (!fn) {
         LOG_WARN("hotswap.retire",
                  "escape %s: no reclaim path installed; the old module remains "
@@ -52,10 +63,15 @@ static void hotswap_reclaim_retry_escape(const struct blocker_snapshot *snap)
                  HOTSWAP_RETIRE_ESCAPE_ACTION);
         return;
     }
-    void *ctx = atomic_load(&g_reclaim_ctx);
     if (fn(ctx)) {
+        pthread_mutex_lock(&g_retire_lock);
+        if (epoch != g_raise_epoch) {
+            pthread_mutex_unlock(&g_retire_lock);
+            return; /* A newer retention owns the blocker now. */
+        }
         atomic_store(&g_retained, 0UL);
         blocker_clear(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID);
+        pthread_mutex_unlock(&g_retire_lock);
         LOG_INFO("hotswap.retire",
                  "escape %s: every retained mapping reclaimed; old modules "
                  "have been released",
@@ -88,7 +104,6 @@ void hotswap_retire_blocker_raise(void)
      * there is no boot-order coupling to forget and no window where a live
      * blocker names an action the sweep cannot resolve. Idempotent. */
     hotswap_retire_blocker_register_escape();
-    atomic_fetch_add(&g_retained, 1UL);
 
     struct blocker_record r;
     if (!blocker_init(&r, HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID,
@@ -98,25 +113,23 @@ void hotswap_retire_blocker_raise(void)
     snprintf(r.escape_action, sizeof(r.escape_action), "%s",
              HOTSWAP_RETIRE_ESCAPE_ACTION);
     r.retry_budget = -1;  /* the reclaim retry is never auto-expired */
+    pthread_mutex_lock(&g_retire_lock);
+    g_raise_epoch++;
+    atomic_fetch_add(&g_retained, 1UL);
     (void)blocker_set(&r);
+    pthread_mutex_unlock(&g_retire_lock);
 }
 
 void hotswap_retire_blocker_note_reclaimed(void)
 {
-    unsigned long prev = atomic_load(&g_retained);
-    while (prev > 0 &&
-           !atomic_compare_exchange_weak(&g_retained, &prev, prev - 1)) {
-        /* retry with the reloaded prev */
-    }
-    if (prev == 0)
-        return;              /* nothing was retained; nothing to clear */
-    if (prev - 1 == 0)
+    pthread_mutex_lock(&g_retire_lock);
+    if (atomic_load(&g_retained) && atomic_fetch_sub(&g_retained, 1UL) == 1)
         blocker_clear(HOTSWAP_RETIRE_UNDRAINED_BLOCKER_ID);
+    pthread_mutex_unlock(&g_retire_lock);
 }
 
 void hotswap_retire_blocker_reset_for_testing(void)
 {
     atomic_store(&g_retained, 0UL);
-    atomic_store(&g_reclaim_fn, NULL);
-    atomic_store(&g_reclaim_ctx, NULL);
+    hotswap_retire_blocker_set_reclaimer(NULL, NULL);
 }

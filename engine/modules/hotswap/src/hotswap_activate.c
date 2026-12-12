@@ -802,6 +802,12 @@ bool hotswap_module_publish(const struct zcl_hotswap_module *module,
     report->ok = false;
     report->activated = false;
     report->probed = false;
+    /* A caller can reuse the report. Preserve the loader's artifact hashes. */
+    report->rolled_back = false;
+    report->generation = 0;
+    report->leaf_count = 0;
+    report->source_tu[0] = report->probe_leaf[0] = '\0';
+    report->handler_name[0] = report->leaves[0] = report->error[0] = '\0';
     report->verify_only = !request_activate;
     if (module && module->abi_version == ZCL_HOTSWAP_MODULE_ABI_V3 &&
         module->source_tu)
@@ -1126,7 +1132,6 @@ static bool hotswap_reclaim_pending(void *unused)
         kept++;
     }
     g_pending_count = kept;
-    bool all_clear = (kept == 0);
     pthread_mutex_unlock(&g_act_lock);
 
     /* Outside the lock: the release callback is the caller's code, and an
@@ -1137,11 +1142,14 @@ static bool hotswap_reclaim_pending(void *unused)
             release[i].unmap(release[i].handle);
         close_fd_if_open(release[i].fd);
         atomic_fetch_add_explicit(&g_dlclose_count, 1, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&g_retained_mapped_count, 1,
-                                  memory_order_relaxed);
+        /* A concurrent retry may report all clear as soon as the mapped
+         * count hits zero. Finish the blocker update before that point. */
         hotswap_retire_blocker_note_reclaimed();
+        atomic_fetch_sub_explicit(&g_retained_mapped_count, 1,
+                                  memory_order_release);
     }
-    return all_clear;
+    /* Includes in-flight releases and retentions beyond the table cap. */
+    return atomic_load(&g_retained_mapped_count) == 0;
 }
 
 bool hotswap_reclaim_retained_now(void)
@@ -1178,9 +1186,6 @@ static void retire_candidate(struct hotswap_retire_candidate *cand)
     pthread_mutex_lock(&g_act_lock);
     bool referenced = image_referenced_locked(&cand->leaves, cand->generation);
     bool release = drained && !referenced;
-    bool queued = !release && g_pending_count < HOTSWAP_PENDING_RETIRE_MAX;
-    if (queued)
-        g_pending[g_pending_count++] = *cand;
     pthread_mutex_unlock(&g_act_lock);
 
     if (release) {
@@ -1203,6 +1208,13 @@ static void retire_candidate(struct hotswap_retire_candidate *cand)
     /* Raise unconditionally, queued or not: an untracked retention is a
      * WORSE fault than a tracked one, so it must not be the quiet case. */
     hotswap_retire_blocker_raise();
+    /* Publish only after both counts and the blocker exist. Otherwise a
+     * concurrent retry can finish the release before we account for it. */
+    pthread_mutex_lock(&g_act_lock);
+    bool queued = g_pending_count < HOTSWAP_PENDING_RETIRE_MAX;
+    if (queued)
+        g_pending[g_pending_count++] = *cand;
+    pthread_mutex_unlock(&g_act_lock);
     LOG_WARN("hotswap.activate",
              "keeping superseded module image gen=%u mapped (safe leak): "
              "drain=%s live-reference=%s — blocker %s raised, reclaim retry %s",

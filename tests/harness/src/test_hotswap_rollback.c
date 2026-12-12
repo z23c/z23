@@ -60,6 +60,7 @@ int test_hotswap_rollback(void)
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/os_proc.h"
+#include "platform/time_compat.h"
 #include "util/blocker.h"
 
 #include <limits.h>
@@ -76,6 +77,7 @@ int test_hotswap_rollback(void)
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <link.h>
 
 /* The status controller row of config/hotswap_swappable.def. Its declared
  * probe leaf in engine/composition/hotswap_eligible.def is core.status, and both leaves
@@ -969,6 +971,110 @@ static int t_undeclared_import_refused_before_map(void)
     return failures;
 }
 
+static int rb_count_mapping(struct dl_phdr_info *info, size_t size, void *ctx)
+{
+    (void)info;
+    (void)size;
+    (*(size_t *)ctx)++;
+    return 0;
+}
+
+static size_t rb_mapping_count(void)
+{
+    size_t count = 0;
+    dl_iterate_phdr(rb_count_mapping, &count);
+    return count;
+}
+
+static bool rb_live_pair(const struct hotswap_activate_report *live,
+                         const struct hotswap_activate_report *prior,
+                         const char *marker)
+{
+    struct hotswap_shelf_entry e;
+    char out[8192];
+    return live->activated && live->generation > prior->generation &&
+           zcl_command_registry_active_generation() == live->generation &&
+           hotswap_shelf_list(&e, 1) == 1 && e.generation == prior->generation &&
+           strcmp(e.artifact_sha256, prior->artifact_sha256) == 0 &&
+           rb_exec(RB_LEAF, out, sizeof(out)) == ZCL_COMMAND_EXIT_OK &&
+           strstr(out, marker) != NULL;
+}
+
+static int rb_warm_cycles(void)
+{
+    int failures = 0;
+    TEST("failed publication preserves A/B and twenty warm cycles stay bounded") {
+        ASSERT(g_fixture_ready);
+        rb_reset();
+        struct hotswap_publish_hooks hooks;
+        rb_hooks(&hooks);
+        struct hotswap_activate_report a, b, rejected;
+        ASSERT(hotswap_activate(g_so_a, g_datadir, true, &hooks, &a));
+        ASSERT(hotswap_activate(g_so_b, g_datadir, true, &hooks, &b));
+        ASSERT(rb_live_pair(&b, &a, RB_MARK_B));
+        size_t fds = rb_open_fd_count(), maps = rb_mapping_count();
+        ASSERT(fds > 0);
+        ASSERT(maps > 0);
+        struct hotswap_publish_hooks bad = hooks;
+        bad.probe = NULL;
+        ASSERT(!hotswap_activate(g_so_a, g_datadir, true, &bad, &rejected));
+        ASSERT_STR_EQ(rejected.stage, "probe");
+        ASSERT_EQ(rejected.generation, 0u);
+        ASSERT(rb_live_pair(&b, &a, RB_MARK_B));
+        ASSERT_EQ(rb_mapping_count(), maps);
+        ASSERT_EQ(rb_open_fd_count(), fds);
+        bad = hooks;
+        bad.commit = NULL;
+        ASSERT(!hotswap_rollback(RB_TU, &bad, &rejected));
+        ASSERT_STR_EQ(rejected.stage, "commit");
+        ASSERT(rejected.probed);
+        ASSERT_EQ(rejected.generation, 0u);
+        ASSERT(rb_live_pair(&b, &a, RB_MARK_B));
+        ASSERT_EQ(rb_mapping_count(), maps);
+        ASSERT_EQ(rb_open_fd_count(), fds);
+        int64_t forward = 0, rollback = 0;
+        for (int i = 0; i < 20; i++) {
+            int64_t start = platform_time_monotonic_us();
+            ASSERT(hotswap_activate(g_so_a, g_datadir, true, &hooks, &a));
+            forward += platform_time_monotonic_us() - start;
+            ASSERT(rb_live_pair(&a, &b, RB_MARK_A));
+            ASSERT_EQ(rb_mapping_count(), maps);
+            ASSERT_EQ(rb_open_fd_count(), fds);
+            start = platform_time_monotonic_us();
+            ASSERT(hotswap_rollback(RB_TU, &hooks, &b));
+            rollback += platform_time_monotonic_us() - start;
+            ASSERT(rb_live_pair(&b, &a, RB_MARK_B));
+            ASSERT_EQ(rb_mapping_count(), maps);
+            ASSERT_EQ(rb_open_fd_count(), fds);
+            ASSERT_EQ(hotswap_retire_blocker_retained(), 0UL);
+        }
+        ASSERT_EQ(rb_shelf_rollback_count(), (int64_t)20);
+        printf("warm A/B 20 cycles: forward %.2f rollback %.2f mean %.2f us/swap\n",
+               forward / 20.0, rollback / 20.0, (forward + rollback) / 40.0);
+        PASS();
+    } _test_next:;
+    rb_release();
+    return failures;
+}
+
+/* Fixture reset closes descriptors but intentionally leaves the live module
+ * mapped. Keep its /proc/self/fd alias out of subsequent loader tests. */
+static int t_warm_cycles(void)
+{
+    if (fflush(stdout) != 0) return 1;
+    pid_t child = fork();
+    if (child == 0) {
+        int failures = rb_warm_cycles();
+        _exit(fflush(stdout) == 0 && failures == 0 ? 0 : 1);
+    }
+    int status = 0;
+    if (child > 0 && rb_wait_trace(child, &status) &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        return 0;
+    printf("warm A/B child failed (pid=%ld status=%d)\n", (long)child, status);
+    return 1;
+}
+
 int test_hotswap_rollback(void)
 {
     printf("\n=== hot-swap rollback: a real image put back live ===\n");
@@ -981,6 +1087,7 @@ int test_hotswap_rollback(void)
                "run `make test_parallel`)\n", RB_SO_A, RB_SO_B);
     }
 
+    failures += t_warm_cycles();
     failures += t_images_activate();
     failures += t_rollback_toggles_dispatch();
     failures += t_refused_rollback_changes_nothing();
