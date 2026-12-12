@@ -28,6 +28,34 @@ checksum-pinned v0.8.0 source and cached as
 Host load, cache state, network and admission affect the result. On managed
 hosts run heavy jobs through the installed `devbuild --wait` policy.
 
+## Budget disk space for a native Linux build
+
+<!-- claim: symbol-present --peak-gib tools/command/native_ops_host_build.c # peak estimate -->
+<!-- claim: symbol-present ba_finish_epochs tools/command/build_run.c # job completion -->
+<!-- claim: symbol-present host_gc_epochs tools/command/host_gc_epochs.c # protected checkout collection -->
+
+Run `z23-dev ops host build --plan --peak-gib 12` to inspect the policy.
+Pass the same estimate before `-- COMMAND` to require 12 GiB above the
+configured reserve on the home filesystem before queuing and after waiting.
+The estimate defaults to zero. Concurrent jobs can consume the same headroom.
+Keep using the installed admission wrapper on managed hosts.
+
+After a successful top-level native job launched at a compatible checkout
+root, Z23 collects old build generations across profiles. It keeps the
+current generation and two recent idle generations per profile by default.
+Set `DEVBUILD_EPOCH_KEEP` from 1 to 32 to choose the total, or 0 to disable
+this pass. A failed command or `DEVBUILD_KEEP_SCRATCH=1` skips collection.
+Active leases, uncertain state and tracked output stay protected.
+This pass leaves other checkouts and project data alone.
+
+Inspect `devbuild.jobs.jsonl` in the development state directory.
+The fields `disk_free_before_bytes` and `disk_free_after_bytes` measure
+available bytes around the admitted job and cleanup. A value of -1 means
+unavailable. Concurrent writes affect the difference. Check `epoch_gc` and
+`epochs_removed` for the result and number of newly retired generations.
+Recovery of previously staged removals is excluded from that count.
+Cleanup problems leave the command exit status intact.
+
 ## The compile cache is in the repository
 
 The in-tree `tools/zcc.c` compiler cache is bootstrapped by

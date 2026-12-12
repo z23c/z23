@@ -57,6 +57,8 @@ struct ba_config {
     unsigned lanes;                  /* concurrent jobs, 1..4 */
     unsigned reserve_gib;            /* free-space reserve; 0 disables */
     uint64_t need_mem_kib;           /* MemAvailable floor; 0 disables */
+    unsigned peak_gib;               /* expected extra disk use during the job */
+    unsigned epoch_keep;             /* 0 disables post-success collection */
     unsigned poll_ms;                /* wait between admission attempts */
     unsigned zcc_max_mb;
     bool wait;                       /* queue instead of refusing when busy */
@@ -105,6 +107,12 @@ void ba_slot_release(struct ba_slot *slot);
  * the command's exit status (128 + signal when killed), or the deferred
  * status above when the job was not admitted. */
 int ba_run(const struct ba_config *cfg, const char *const *argv, int argc);
+
+#ifdef __linux__
+/* Settle only the calling checkout's generated epochs after a successful job. */
+const char *ba_finish_epochs(const struct ba_config *cfg, const char *checkout,
+                             int rc, int64_t *removed);
+#endif
 
 /* Running and queued jobs as JSON: legacy lock holders plus installed broker
  * records. Broker rows disclose reservations and liveness, never cmd/cwd.

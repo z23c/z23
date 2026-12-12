@@ -26,6 +26,7 @@
 #include "test/test_core.h"
 
 #include "command/host_gc_sweep.h"
+#include "command/build_admit.h"
 #include "command/native_command.h"
 #include "json/json.h"
 #include "util/spawn.h"
@@ -1932,6 +1933,38 @@ static bool hgt_epoch_applied(const char *repo)
         !hgt_epoch_exists(repo, '4', true) && hgt_epoch_exists(repo, '2', false) &&
         hgt_epoch_exists(repo, '3', false) && hgt_epoch_exists(repo, '5', false);
 }
+static bool hgt_build_retired(const char *repo)
+{
+    return !hgt_epoch_exists(repo, '1', false) && !hgt_epoch_exists(repo, '4', true) &&
+        hgt_epoch_exists(repo, '2', false) && hgt_epoch_exists(repo, '3', false) &&
+        hgt_epoch_exists(repo, '5', true);
+}
+
+static bool hgt_build_cleanup(const char *tmp)
+{
+    char repo[1024];
+    (void)snprintf(repo, sizeof(repo), "%s/build-cleanup", tmp);
+    struct ba_config cfg = { .epoch_keep = 1 };
+    int64_t removed = -1;
+    if (!hgt_epoch_setup(repo) ||
+        strcmp(ba_finish_epochs(&cfg, repo, 3, &removed), "skipped") ||
+        removed != 0 || !hgt_epoch_exists(repo, '1', false))
+        return false;
+    cfg.keep_scratch = true;
+    if (strcmp(ba_finish_epochs(&cfg, repo, 0, &removed), "disabled") ||
+        removed != 0 || !hgt_epoch_exists(repo, '4', true))
+        return false;
+    cfg.keep_scratch = false;
+    cfg.epoch_keep = 3;
+    if (strcmp(ba_finish_epochs(&cfg, repo, 0, &removed), "ok") ||
+        removed != 0 || !hgt_epoch_exists(repo, '1', false))
+        return false;
+    cfg.epoch_keep = 1;
+    return !strcmp(ba_finish_epochs(&cfg, repo, 0, &removed), "ok") && removed == 2 &&
+        hgt_build_retired(repo) &&
+        !strcmp(ba_finish_epochs(&cfg, repo, 0, &removed), "ok") && removed == 0;
+}
+
 static int hgt_epoch_tests(const char *tmp)
 {
     int failures = 0; char repo[1024];
@@ -1945,6 +1978,7 @@ static int hgt_epoch_tests(const char *tmp)
     if (ok) ok = hgt_epoch_recovery(repo);
     if (ok) ok = hgt_epoch_candidate_retry(repo);
     if (ok) ok = hgt_epoch_tracked(repo);
+    if (ok) ok = hgt_build_cleanup(tmp);
     TEST("epoch GC dry run and paired apply preserve active and uncertain epochs") { ASSERT(ok); PASS(); } _test_next:;
     return failures;
 }

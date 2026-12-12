@@ -92,9 +92,13 @@ static void ohb_defaults(struct ba_config *cfg)
     cfg->poll_ms = 1000;
     cfg->zcc_max_mb = ohb_env_uint("ZCC_MAX_MB", 1, OHB_MAX_ZCC_MB,
                                    OHB_MAX_ZCC_MB);
+    const char *keep = getenv("DEVBUILD_EPOCH_KEEP");
+    cfg->epoch_keep = keep ? ohb_env_uint("DEVBUILD_EPOCH_KEEP", 0, 32, 0) : 3;
     cfg->wait = true;
     cfg->keep_scratch = getenv("DEVBUILD_KEEP_SCRATCH") &&
                         strcmp(getenv("DEVBUILD_KEEP_SCRATCH"), "1") == 0;
+    if (cfg->keep_scratch)
+        cfg->epoch_keep = 0;
     cfg->tmpdir_set = getenv("TMPDIR") && getenv("TMPDIR")[0];
     cfg->priority = getenv("DEVBUILD_PRIORITY") &&
                     strcmp(getenv("DEVBUILD_PRIORITY"), "land") == 0;
@@ -162,6 +166,7 @@ struct ohb_args {
     const char *state_dir;
     const char *scratch_root;
     long reserve_gib; /* -1: keep the default */
+    unsigned peak_gib;
     bool no_wait;
     size_t first;     /* index of the command's first word */
 };
@@ -184,6 +189,14 @@ static const char *ohb_value(const char *const *w, size_t i, size_t count,
     return NULL;
 }
 
+static long ohb_gib(const char *value)
+{
+    if (!*value || strspn(value, "0123456789") != strlen(value))
+        return -1;
+    unsigned long n = strtoul(value, NULL, 10);
+    return n <= (1UL << 20) ? (long)n : -1;
+}
+
 static bool ohb_parse(const char *const *w, size_t count, size_t from,
                       struct ohb_args *a)
 {
@@ -203,10 +216,14 @@ static bool ohb_parse(const char *const *w, size_t count, size_t from,
         } else if (strcmp(w[i], "--plan") == 0) {
             a->plan = true;
         } else if ((v = ohb_value(w, i, count, "--reserve-gib", &skip))) {
-            char *end = NULL;
-            a->reserve_gib = strtol(v, &end, 10);
-            if (*end || a->reserve_gib < 0)
+            a->reserve_gib = ohb_gib(v);
+            if (a->reserve_gib < 0)
                 return false;
+        } else if ((v = ohb_value(w, i, count, "--peak-gib", &skip))) {
+            long peak = ohb_gib(v);
+            if (peak < 0)
+                return false;
+            a->peak_gib = (unsigned)peak;
         } else if ((v = ohb_value(w, i, count, "--state-dir", &skip))) {
             a->state_dir = v;
         } else if ((v = ohb_value(w, i, count, "--scratch-root", &skip))) {
@@ -229,6 +246,7 @@ static void ohb_apply(struct ba_config *cfg, const struct ohb_args *a)
                        a->scratch_root);
     if (a->reserve_gib >= 0)
         cfg->reserve_gib = (unsigned)a->reserve_gib;
+    cfg->peak_gib = a->peak_gib;
     cfg->wait = !a->no_wait;
 }
 
@@ -246,7 +264,7 @@ static int ohb_run(const char *const *w, size_t count, size_t consumed)
     argc = (int)(count - a.first);
     if (!a.plan && argc <= 0) {
         (void)fprintf(stderr, "Usage: z23 ops host build [--no-wait] "
-                      "[--plan] [--reserve-gib N] -- COMMAND [ARGS...]\n");
+                      "[--plan] [--reserve-gib N] [--peak-gib N] -- COMMAND [ARGS...]\n");
         return BA_EXIT_USAGE;
     }
     if (!a.plan && ohb_in_scope())
@@ -255,8 +273,8 @@ static int ohb_run(const char *const *w, size_t count, size_t consumed)
         return BA_EXIT_DEFERRED;
     if (a.plan) {
         (void)printf("project=z23 cpus=%s cpu_quota=%u%% memory_max=24G "
-                     "reserve=%uGiB\n", cfg.cpu_list, cfg.cpu_workers * 100u,
-                     cfg.reserve_gib);
+                     "reserve=%uGiB peak=%uGiB epoch_keep=%u\n", cfg.cpu_list, cfg.cpu_workers * 100u,
+                     cfg.reserve_gib, cfg.peak_gib, cfg.epoch_keep);
         return 0;
     }
     cfg.priority = cfg.priority || ohb_is_landing(w + a.first, argc);

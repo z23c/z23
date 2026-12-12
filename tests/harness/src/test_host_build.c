@@ -236,6 +236,10 @@ static int hbt_scope_tests(const struct ba_config *cfg, const char *tmp)
         ASSERT(hbt_slurp(path, jobs, sizeof(jobs)));
         ASSERT(strstr(jobs, "\"project\":\"z23\"") != NULL);
         ASSERT(strstr(jobs, "\"rc\":0,") != NULL);
+        ASSERT(strstr(jobs, "\"disk_free_before_bytes\":") != NULL);
+        ASSERT(strstr(jobs, "\"disk_free_after_bytes\":") != NULL);
+        ASSERT(strstr(jobs, "\"epoch_gc\":\"disabled\"") != NULL);
+        ASSERT(strstr(jobs, "\"epochs_removed\":0,") != NULL);
         PASS();
     }
 
@@ -281,6 +285,14 @@ static int hbt_reserve_tests(const struct ba_config *cfg, const char *tmp)
         const char *cmd[4] = { "/usr/bin/touch", marker, NULL, NULL };
         (void)snprintf(marker, sizeof(marker), "%s/ran", tmp);
         low.reserve_gib = 1u << 30;
+        ASSERT_EQ(hbt_run(&low, cmd), BA_EXIT_DEFERRED);
+        ASSERT(access(marker, F_OK) != 0);
+        const char *bad[] = { "--peak-gib", "1048577", "--plan" };
+        int rc = 0;
+        ASSERT(zcl_native_ops_host_build_try_run(bad, 3, 0, &rc));
+        ASSERT_EQ(rc, BA_EXIT_USAGE);
+        low.reserve_gib = 0;
+        low.peak_gib = 1u << 20;
         ASSERT_EQ(hbt_run(&low, cmd), BA_EXIT_DEFERRED);
         ASSERT(access(marker, F_OK) != 0);
         PASS();

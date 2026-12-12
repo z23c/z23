@@ -10,6 +10,8 @@
 #ifndef _WIN32
 
 #include "base/safe_alloc.h"
+#include "command/host_gc_sweep.h"
+#include "json/json.h"
 #include "platform/clock.h"
 #include "platform/host_admit.h"
 #include "util/file_tree_ops.h"
@@ -111,23 +113,35 @@ static bool ba_other_pid(const char *name)
            pid != (long)getpid();
 }
 
-static int ba_disk_admit(const struct ba_config *cfg)
+/* Filesystem observations include concurrent writers. Unknown is never zero. */
+static int64_t ba_free_bytes(const char *path)
 {
     struct statvfs sv;
-    if (cfg->reserve_gib == 0)
+    if (statvfs(path, &sv) != 0)
+        return -1;
+    if (!sv.f_frsize || sv.f_bavail > (uint64_t)INT64_MAX / sv.f_frsize) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    return (int64_t)((uint64_t)sv.f_bavail * sv.f_frsize);
+}
+
+static int ba_disk_admit(const struct ba_config *cfg)
+{
+    uint64_t need = (uint64_t)cfg->reserve_gib + cfg->peak_gib;
+    if (!need)
         return 0;
-    if (statvfs(cfg->disk_path, &sv) != 0) {
+    int64_t avail = ba_free_bytes(cfg->disk_path);
+    if (avail < 0) {
         (void)fprintf(stderr, "devbuild: cannot measure %s: %s; deferred\n",
                       cfg->disk_path, strerror(errno));
         return BA_EXIT_DEFERRED;
     }
-    unsigned long long avail =
-        (unsigned long long)sv.f_bavail * (unsigned long long)sv.f_frsize;
-    if (avail < ((unsigned long long)cfg->reserve_gib << 30)) {
+    if (((uint64_t)avail >> 30) < need) {
         (void)fprintf(stderr,
-                      "devbuild: %s has fewer than %u GiB available; "
+                      "devbuild: %s needs %u GiB reserve plus %u GiB peak; "
                       "deferred to preserve disk headroom\n",
-                      cfg->disk_path, cfg->reserve_gib);
+                      cfg->disk_path, cfg->reserve_gib, cfg->peak_gib);
         return BA_EXIT_DEFERRED;
     }
     return 0;
@@ -507,8 +521,40 @@ static void ba_command_text(char *dst, size_t cap, const char *const *argv,
     ba_clean_text(dst, cap, joined);
 }
 
+#ifdef __linux__
+const char *ba_finish_epochs(const struct ba_config *cfg, const char *checkout,
+                             int rc, int64_t *removed)
+{
+    *removed = 0;
+    if (rc != 0 || ba_stop_signal())
+        return "skipped";
+    if (!cfg->epoch_keep || cfg->keep_scratch)
+        return "disabled";
+    if (cfg->epoch_keep > 32 || !checkout || !checkout[0])
+        return "refused";
+    struct json_value out;
+    json_init(&out);
+    json_set_object(&out);
+    bool ok = host_gc_epochs(checkout, (int)cfg->epoch_keep, true, &out);
+    const struct json_value *rows = json_get(&out, "epochs");
+    const char *status = "unavailable";
+    if (ok && rows && rows->type == JSON_ARR) {
+        *removed = (int64_t)json_size(rows);
+        status = json_get_int(json_get(&out, "partial_possible")) ? "partial" :
+                 json_get_int(json_get(&out, "profiles_refused")) ? "incomplete" : "ok";
+    }
+    if (strcmp(status, "ok") != 0 || *removed)
+        (void)fprintf(stderr, "devbuild: epoch cleanup %s, %lld retired\n",
+                      status, (long long)*removed);
+    json_free(&out);
+    return status;
+}
+#endif
+
 struct ba_times {
     time_t queued, started;
+    int64_t before, after, removed;
+    const char *gc;
 };
 
 /* One JSON line per job, appended in the wrapper's field order. Best effort;
@@ -531,11 +577,15 @@ static void ba_account(const struct ba_config *cfg, const char *const *argv,
                  "{\"project\":\"z23\",\"pid\":%d,\"cwd\":\"%s\",\"queued\":%lld,"
                  "\"started\":%lld,\"ended\":%lld,\"wait_s\":%lld,\"run_s\":%lld,"
                  "\"rc\":%d,\"lane\":%d,\"mem_peak_mib\":0,\"cpu_s\":%ld,"
-                 "\"tree\":\"\",\"cmd\":\"%s\"}\n",
+                 "\"disk_free_before_bytes\":%lld,\"disk_free_after_bytes\":%lld,"
+                 "\"reserve_gib\":%u,\"peak_gib\":%u,\"epoch_gc\":\"%s\","
+                 "\"epochs_removed\":%lld,\"tree\":\"\",\"cmd\":\"%s\"}\n",
                  (int)getpid(), clean_cwd, (long long)t->queued,
                  (long long)t->started, (long long)ended,
                  (long long)(t->started - t->queued),
-                 (long long)(ended - t->started), rc, lane, cpu_s, cmd);
+                 (long long)(ended - t->started), rc, lane, cpu_s,
+                 (long long)t->before, (long long)t->after, cfg->reserve_gib,
+                 cfg->peak_gib, t->gc, (long long)t->removed, cmd);
     if (n <= 0 || (size_t)n >= sizeof(line) ||
         snprintf(path, sizeof(path), "%s/devbuild.jobs.jsonl",
                  cfg->state_dir) >= (int)sizeof(path))
@@ -618,7 +668,15 @@ int ba_run(const struct ba_config *cfg, const char *const *argv, int argc)
         platform_host_admit_scope_enter(&ha, PLATFORM_HOST_ADMIT_LOCAL_BUILD,
                                         BA_MAX_LANES);
         t.started = (time_t)(clock_now_wall_ms() / 1000);
+        t.before = ba_free_bytes(cfg->disk_path);
         rc = ba_run_admitted(cfg, argv, argc, command_umask, &slot, &usage);
+#ifdef __linux__
+        char checkout[BA_PATH_MAX];
+        t.gc = ba_finish_epochs(cfg, getcwd(checkout, sizeof(checkout)), rc, &t.removed);
+#else
+        t.gc = "unsupported";
+#endif
+        t.after = ba_free_bytes(cfg->disk_path);
         ba_account(cfg, argv, argc, &t, rc, slot.lane, &usage);
         platform_host_admit_scope_leave(&ha);
         ba_slot_release(&slot);
