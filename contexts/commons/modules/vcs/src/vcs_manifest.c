@@ -113,9 +113,20 @@ static int entry_cmp(const void *a, const void *b)
     return strcmp(ea->path, eb->path);
 }
 
+/* Parsed manifests are already canonical. Equal paths still go through
+ * qsort so its handling of ties is unchanged for caller-built manifests. */
+static bool manifest_strictly_ordered(const struct vcs_manifest *m)
+{
+    for (size_t i = 1; i < m->count; i++) {
+        if (entry_cmp(&m->entries[i - 1], &m->entries[i]) >= 0)
+            return false;
+    }
+    return true;
+}
+
 void vcs_manifest_sort(struct vcs_manifest *m)
 {
-    if (!m || m->count < 2) return;
+    if (!m || manifest_strictly_ordered(m)) return;
     qsort(m->entries, m->count, sizeof(m->entries[0]), entry_cmp);
 }
 
@@ -145,11 +156,10 @@ bool vcs_manifest_tree_hash(const struct vcs_manifest *m, uint8_t out[32])
 {
     if (!m || !out)
         LOG_FAIL("vcs", "null arg to tree_hash");
-    /* Sort a shallow copy of the pointer array so this stays const-correct
-     * for callers; the entries themselves are not mutated. */
+    /* Only an out-of-order manifest needs a private copy for sorting. */
     struct vcs_manifest tmp = *m;
     struct vcs_entry *copy = NULL;
-    if (m->count > 0) {
+    if (!manifest_strictly_ordered(m)) {
         copy = zcl_malloc(m->count * sizeof(*copy), "vcs_tree_hash_copy");
         if (!copy)
             LOG_FAIL("vcs", "Not enough memory to verify the package file list. Close other applications and try again.");
@@ -186,10 +196,9 @@ bool vcs_manifest_serialize(const struct vcs_manifest *m, uint8_t **out,
     *out = NULL;
     *out_len = 0;
 
-    /* Serialize from a sorted copy (const-correct for the caller). */
     struct vcs_entry *copy = NULL;
     const struct vcs_entry *ents = m->entries;
-    if (m->count > 0) {
+    if (!manifest_strictly_ordered(m)) {
         copy = zcl_malloc(m->count * sizeof(*copy), "vcs_serialize_copy");
         if (!copy)
             LOG_FAIL("vcs", "malloc serialize copy");
