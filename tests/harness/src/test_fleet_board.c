@@ -9,6 +9,7 @@
  * ingests and verifies. The socket underneath is not covered. */
 
 #include "test/test_core.h"
+#include "test_group_catalog.h"
 
 #include "config/boot_fleet_board.h"
 #include "config/boot_zcode_swarm.h"
@@ -21801,161 +21802,404 @@ static int test_mesh_db_null_fallback_to_node_db(void)
     return failures;
 }
 
-int test_fleet_board(void)
+static int fb_delayed_authority_cases(void)
 {
     int failures = 0;
-    /* The role gate is held open here; the gate itself is proven in
-     * test_fleet_board_public_no_grant_needed() and fleet_roles. */
-    zcl_fleet_role_checker_install_permissive_for_testing();
-    failures += test_fleet_board_menu_from_ops();
-    failures += test_fleet_board_delivery_role_check();
-    failures += test_fleet_wiki_scope_hint_public();
-    failures += test_fleet_wiki_scope_hint_unknown();
-    failures += test_fleet_wiki_scope_hint_fleet();
-    failures += test_fleet_board_codec();
-    failures += test_fleet_board_wire_arguments();
-    failures += test_fleet_board_wire_record_ids();
-    failures += test_fleet_board_wire_receipt_results();
-    failures += test_fleet_board_bounds();
-    failures += test_fleet_board_frames();
-    failures += test_fleet_board_store();
-    failures += test_mesh_db_isolates_board_writes_from_node_db_wal();
-    failures += test_mesh_db_backfill_from_legacy_node_db_readonly_idempotent();
-    failures += test_mesh_db_null_fallback_to_node_db();
-    failures += test_fleet_board_chain_interrupted();
-    failures += test_fleet_board_agents_kind();
-    failures += test_fleet_board_default_ttl();
-    failures += test_fleet_board_bundle_kind();
-    failures += test_fleet_board_bundle_noncanonical();
-    failures += test_fleet_board_bundle_quota();
-    failures += test_fleet_board_bundle_find();
-    failures += test_fleet_bundle_write_inline();
-    failures += test_fleet_board_kind_ceiling_refuses_unknown();
-    failures += test_fleet_board_transaction_busy();
-    failures += test_fleet_board_busy_append_names_contention();
-    failures += test_fleet_board_permanent_refusal_quarantines();
-    failures += test_fleet_board_full_retry();
-    failures += test_fleet_board_store_boundaries();
-    failures += test_fleet_board_byte_boundary();
-    failures += test_fleet_board_corrupt_reads();
-    failures += test_fleet_board_inventory_pages();
-    failures += test_fleet_board_wiki();
-    failures += test_fleet_board_two_nodes();
-    failures += test_fleet_wiki_review_convergence();
-    failures += test_fleet_wiki_review_post_ingress_convergence();
-    failures += test_fleet_wiki_review_budget();
-    failures += test_fleet_board_waits_for_peer_handshake();
-    failures += test_fleet_board_nat_contrib_catchup();
-    failures += test_fleet_board_public_get_delivery();
-    failures += test_fleet_board_pull_delivery_bounds();
-    failures += test_fleet_board_pull_delivery_locks();
-    failures += test_fleet_board_peer_churn_limits();
-    failures += test_fleet_board_identity_consent();
-    failures += test_fleet_board_rpc_verification();
-    failures += test_fleet_board_rpc_concurrency();
-    failures += test_fleet_board_list_paging();
-    failures += test_fleet_board_list_filters();
-    failures += test_fleet_board_list_cursors();
-    failures += test_fleet_board_list_budget();
-    failures += test_fleet_board_filter_guard();
-    failures += test_fleet_board_read_hint();
-    failures += test_fleet_board_rpc_scope_default();
-    failures += test_fleet_board_rpc_show_projection();
-    failures += test_fleet_board_rpc_show_store_offset();
-    failures += test_fleet_board_rpc_incomplete_list();
-    failures += test_fleet_board_rpc_show_read_failure();
-    failures += test_fleet_board_keyset_pages();
-    failures += test_fleet_board_page_work();
-    failures += test_fleet_board_rpc_room_boundary();
-    failures += test_fleet_board_rpc_list_exact_room();
-    failures += test_fleet_board_rpc_created_at();
-    failures += test_fleet_board_rpc_fleet_page();
-    failures += test_fleet_board_page_wait();
-    failures += test_fleet_board_page_wait_spurious();
-    failures += test_fleet_board_list_selector_types();
-    failures += test_fleet_board_slug_bound();
-    failures += test_fleet_board_peer_lacks_ready_op();
-    failures += test_fleet_board_request_too_large();
-    failures += test_fleet_board_oversize_request();
-    failures += test_fleet_board_post_input_atomic();
-    failures += test_fleet_board_native_busy();
-    failures += test_fleet_board_native_status_filters();
-    failures += test_fleet_board_native_lane_default();
-    failures += test_fleet_board_native_keeps_target();
-    failures += test_fleet_board_native_status_light();
-    failures += test_fleet_board_ingest_wait_bounded();
-    failures += test_fleet_board_durable_wiki();
-    failures += test_fleet_board_local_capacity_does_not_score_peer();
-    failures += test_fleet_board_peer_inventory_cursor();
-    failures += test_fleet_board_scope_codec();
-    failures += test_fleet_board_scope_store();
-    failures += test_fleet_board_s97();
-    failures += test_fleet_board_open_cross_scope_claim();
-    failures += test_fleet_board_open_expired_claim();
-    failures += test_fleet_board_open_live_claim_hides();
-    failures += test_fleet_board_open_cross_room_claim();
-    failures += test_fleet_board_reclaim_expired();
-    failures += test_fleet_board_fleet_carriage();
-    failures += test_fleet_board_partition_convergence();
     for (unsigned change = 0; change < 4; change++)
         failures += test_fleet_board_delayed_authority(change);
+    return failures;
+}
+
+static int fb_state_tag_cases(void)
+{
+    int failures = 0;
     for (unsigned c = 0; c < 6; c++)
         failures += test_fleet_board_state_tag(c);
-    failures += test_push_receipt_accounting();
+    return failures;
+}
+
+static int fb_push_cases(void)
+{
+    int failures = 0;
     for (unsigned c = 0; c < FBP_CASES; c++)
         failures += test_fleet_board_push(c);
-    failures += test_fleet_board_fleet_cursor_resumes();
-    failures += test_fleet_board_fleet_cursor_heals_lost_rows();
-    failures += test_fleet_board_fleet_cursor_table_full();
-    failures += test_fleet_board_fleet_carriage_gap_free();
-    failures += test_fleet_board_midstream_disconnect();
-    failures += test_fleet_board_malformed_answer_status();
-    failures += test_fleet_board_pull_inbox_pressure(false);
-    failures += test_fleet_board_pull_inbox_pressure(true);
-    failures += test_fleet_board_tick_retains_answer();
-    failures += test_fleet_board_fleet_wiki_full_is_final();
-    failures += test_fleet_board_fleet_wiki_carriage();
-    failures += test_fleet_board_fleet_quota();
-    failures += test_fleet_board_roster_membership();
-    failures += test_fleet_board_roster_revoked_box();
-    failures += test_fleet_board_roster_root_standing();
-    failures += test_fleet_board_roster_refused_root_no_notes();
-    failures += test_fleet_board_roster_lifetime();
-    failures += test_fleet_board_roster_revoked_after_lapse();
-    failures += test_fleet_board_roster_bounds();
-    failures += test_fleet_board_roster_row_is_an_old_row();
-    failures += test_fleet_board_roster_p2p_ingress();
-    failures += test_fleet_board_roster_ingress_seal();
-    failures += test_fleet_board_roster_flood_scan();
-    failures += test_fleet_board_roster_flood_ingest();
-    failures += test_fleet_board_roster_flood_bound();
-    failures += test_fleet_board_roster_flood_no_root();
-    failures += test_fleet_board_roster_flood_publish();
-    failures += test_fleet_board_roster_arming();
-    failures += test_fleet_board_roster_gate_flag();
-    failures += test_fleet_board_roster_read_failure();
-    failures += test_fleet_board_roster_cost();
-    failures += test_fleet_board_roster_publish();
-    failures += test_fleet_board_roster_relay();
-    failures += test_fleet_board_roster_dial();
-    failures += test_fleet_board_roster_dial_board();
-    failures += test_fleet_board_roster_dial_flood();
-    failures += test_fleet_board_roster_dial_junk();
-    failures += test_fleet_board_roster_dial_guards();
-    failures += test_fleet_board_roster_dial_own_key();
-    failures += test_fleet_board_roster_carriage_proof();
-    failures += test_fleet_board_roster_carriage();
-    failures += test_fleet_board_roster_push_gap();
-    failures += test_fleet_board_roster_wake();
-    failures += test_fleet_board_wake_least_queued();
-    failures += test_fleet_board_roster_carriage_lane();
-    failures += test_fleet_board_head_row_carriage();
-    failures += test_fleet_board_head_row_bootstrap();
-    failures += test_fleet_board_head_row_publish();
-    failures += test_fleet_status();
-    failures += test_fleet_board_public_no_grant_needed();
-    /* Leave the process as this group found it: the next group in the same
-     * binary must not inherit an open gate. */
+    return failures;
+}
+
+static int fb_pull_inbox_full(void)
+{
+    return test_fleet_board_pull_inbox_pressure(false);
+}
+
+static int fb_pull_inbox_alloc_failure(void)
+{
+    return test_fleet_board_pull_inbox_pressure(true);
+}
+
+struct fb_shard_row {
+    const char *name;
+    int (*run)(void);
+    unsigned owner;
+};
+
+#define FB_ROW(fn, shard) { #fn, fn, shard }
+/* Owners balance measured row times while the table keeps invocation order. */
+static const struct fb_shard_row fb_shard_rows[] = {
+    FB_ROW(test_fleet_board_menu_from_ops, 3),
+    FB_ROW(test_fleet_board_delivery_role_check, 3),
+    FB_ROW(test_fleet_wiki_scope_hint_public, 4),
+    FB_ROW(test_fleet_wiki_scope_hint_unknown, 4),
+    FB_ROW(test_fleet_wiki_scope_hint_fleet, 3),
+    FB_ROW(test_fleet_board_codec, 3),
+    FB_ROW(test_fleet_board_wire_arguments, 3),
+    FB_ROW(test_fleet_board_wire_record_ids, 3),
+    FB_ROW(test_fleet_board_wire_receipt_results, 3),
+    FB_ROW(test_fleet_board_bounds, 3),
+    FB_ROW(test_fleet_board_frames, 3),
+    FB_ROW(test_fleet_board_store, 4),
+    FB_ROW(test_mesh_db_isolates_board_writes_from_node_db_wal, 4),
+    FB_ROW(test_mesh_db_backfill_from_legacy_node_db_readonly_idempotent, 3),
+    FB_ROW(test_mesh_db_null_fallback_to_node_db, 3),
+    FB_ROW(test_fleet_board_chain_interrupted, 3),
+    FB_ROW(test_fleet_board_agents_kind, 4),
+    FB_ROW(test_fleet_board_default_ttl, 3),
+    FB_ROW(test_fleet_board_bundle_kind, 3),
+    FB_ROW(test_fleet_board_bundle_noncanonical, 3),
+    FB_ROW(test_fleet_board_bundle_quota, 4),
+    FB_ROW(test_fleet_board_bundle_find, 3),
+    FB_ROW(test_fleet_bundle_write_inline, 3),
+    FB_ROW(test_fleet_board_kind_ceiling_refuses_unknown, 4),
+    FB_ROW(test_fleet_board_transaction_busy, 3),
+    FB_ROW(test_fleet_board_busy_append_names_contention, 3),
+    FB_ROW(test_fleet_board_permanent_refusal_quarantines, 3),
+    FB_ROW(test_fleet_board_full_retry, 3),
+    FB_ROW(test_fleet_board_store_boundaries, 4),
+    FB_ROW(test_fleet_board_byte_boundary, 3),
+    FB_ROW(test_fleet_board_corrupt_reads, 3),
+    FB_ROW(test_fleet_board_inventory_pages, 3),
+    FB_ROW(test_fleet_board_wiki, 4),
+    FB_ROW(test_fleet_board_two_nodes, 3),
+    FB_ROW(test_fleet_wiki_review_convergence, 4),
+    FB_ROW(test_fleet_wiki_review_post_ingress_convergence, 3),
+    FB_ROW(test_fleet_wiki_review_budget, 4),
+    FB_ROW(test_fleet_board_waits_for_peer_handshake, 3),
+    FB_ROW(test_fleet_board_nat_contrib_catchup, 4),
+    FB_ROW(test_fleet_board_public_get_delivery, 3),
+    FB_ROW(test_fleet_board_pull_delivery_bounds, 3),
+    FB_ROW(test_fleet_board_pull_delivery_locks, 4),
+    FB_ROW(test_fleet_board_peer_churn_limits, 3),
+    FB_ROW(test_fleet_board_identity_consent, 3),
+    FB_ROW(test_fleet_board_rpc_verification, 4),
+    FB_ROW(test_fleet_board_rpc_concurrency, 3),
+    FB_ROW(test_fleet_board_list_paging, 3),
+    FB_ROW(test_fleet_board_list_filters, 3),
+    FB_ROW(test_fleet_board_list_cursors, 3),
+    FB_ROW(test_fleet_board_list_budget, 4),
+    FB_ROW(test_fleet_board_filter_guard, 3),
+    FB_ROW(test_fleet_board_read_hint, 3),
+    FB_ROW(test_fleet_board_rpc_scope_default, 3),
+    FB_ROW(test_fleet_board_rpc_show_projection, 4),
+    FB_ROW(test_fleet_board_rpc_show_store_offset, 4),
+    FB_ROW(test_fleet_board_rpc_incomplete_list, 3),
+    FB_ROW(test_fleet_board_rpc_show_read_failure, 3),
+    FB_ROW(test_fleet_board_keyset_pages, 3),
+    FB_ROW(test_fleet_board_page_work, 4),
+    FB_ROW(test_fleet_board_rpc_room_boundary, 4),
+    FB_ROW(test_fleet_board_rpc_list_exact_room, 3),
+    FB_ROW(test_fleet_board_rpc_created_at, 3),
+    FB_ROW(test_fleet_board_rpc_fleet_page, 4),
+    FB_ROW(test_fleet_board_page_wait, 3),
+    FB_ROW(test_fleet_board_page_wait_spurious, 3),
+    FB_ROW(test_fleet_board_list_selector_types, 3),
+    FB_ROW(test_fleet_board_slug_bound, 3),
+    FB_ROW(test_fleet_board_peer_lacks_ready_op, 3),
+    FB_ROW(test_fleet_board_request_too_large, 3),
+    FB_ROW(test_fleet_board_oversize_request, 4),
+    FB_ROW(test_fleet_board_post_input_atomic, 3),
+    FB_ROW(test_fleet_board_native_busy, 3),
+    FB_ROW(test_fleet_board_native_status_filters, 3),
+    FB_ROW(test_fleet_board_native_lane_default, 3),
+    FB_ROW(test_fleet_board_native_keeps_target, 3),
+    FB_ROW(test_fleet_board_native_status_light, 4),
+    FB_ROW(test_fleet_board_ingest_wait_bounded, 4),
+    FB_ROW(test_fleet_board_durable_wiki, 3),
+    FB_ROW(test_fleet_board_local_capacity_does_not_score_peer, 4),
+    FB_ROW(test_fleet_board_peer_inventory_cursor, 3),
+    FB_ROW(test_fleet_board_scope_codec, 4),
+    FB_ROW(test_fleet_board_scope_store, 3),
+    FB_ROW(test_fleet_board_s97, 1),
+    FB_ROW(test_fleet_board_open_cross_scope_claim, 3),
+    FB_ROW(test_fleet_board_open_expired_claim, 4),
+    FB_ROW(test_fleet_board_open_live_claim_hides, 3),
+    FB_ROW(test_fleet_board_open_cross_room_claim, 3),
+    FB_ROW(test_fleet_board_reclaim_expired, 4),
+    FB_ROW(test_fleet_board_fleet_carriage, 3),
+    FB_ROW(test_fleet_board_partition_convergence, 4),
+    FB_ROW(fb_delayed_authority_cases, 3),
+    FB_ROW(fb_state_tag_cases, 4),
+    FB_ROW(test_push_receipt_accounting, 3),
+    FB_ROW(fb_push_cases, 2),
+    FB_ROW(test_fleet_board_fleet_cursor_resumes, 3),
+    FB_ROW(test_fleet_board_fleet_cursor_heals_lost_rows, 3),
+    FB_ROW(test_fleet_board_fleet_cursor_table_full, 4),
+    FB_ROW(test_fleet_board_fleet_carriage_gap_free, 4),
+    FB_ROW(test_fleet_board_midstream_disconnect, 3),
+    FB_ROW(test_fleet_board_malformed_answer_status, 4),
+    FB_ROW(fb_pull_inbox_full, 4),
+    FB_ROW(fb_pull_inbox_alloc_failure, 3),
+    FB_ROW(test_fleet_board_tick_retains_answer, 4),
+    FB_ROW(test_fleet_board_fleet_wiki_full_is_final, 4),
+    FB_ROW(test_fleet_board_fleet_wiki_carriage, 3),
+    FB_ROW(test_fleet_board_fleet_quota, 4),
+    FB_ROW(test_fleet_board_roster_membership, 4),
+    FB_ROW(test_fleet_board_roster_revoked_box, 4),
+    FB_ROW(test_fleet_board_roster_root_standing, 4),
+    FB_ROW(test_fleet_board_roster_refused_root_no_notes, 4),
+    FB_ROW(test_fleet_board_roster_lifetime, 3),
+    FB_ROW(test_fleet_board_roster_revoked_after_lapse, 3),
+    FB_ROW(test_fleet_board_roster_bounds, 4),
+    FB_ROW(test_fleet_board_roster_row_is_an_old_row, 3),
+    FB_ROW(test_fleet_board_roster_p2p_ingress, 4),
+    FB_ROW(test_fleet_board_roster_ingress_seal, 4),
+    FB_ROW(test_fleet_board_roster_flood_scan, 4),
+    FB_ROW(test_fleet_board_roster_flood_ingest, 4),
+    FB_ROW(test_fleet_board_roster_flood_bound, 4),
+    FB_ROW(test_fleet_board_roster_flood_no_root, 3),
+    FB_ROW(test_fleet_board_roster_flood_publish, 3),
+    FB_ROW(test_fleet_board_roster_arming, 3),
+    FB_ROW(test_fleet_board_roster_gate_flag, 3),
+    FB_ROW(test_fleet_board_roster_read_failure, 4),
+    FB_ROW(test_fleet_board_roster_cost, 3),
+    FB_ROW(test_fleet_board_roster_publish, 3),
+    FB_ROW(test_fleet_board_roster_relay, 4),
+    FB_ROW(test_fleet_board_roster_dial, 4),
+    FB_ROW(test_fleet_board_roster_dial_board, 4),
+    FB_ROW(test_fleet_board_roster_dial_flood, 3),
+    FB_ROW(test_fleet_board_roster_dial_junk, 4),
+    FB_ROW(test_fleet_board_roster_dial_guards, 4),
+    FB_ROW(test_fleet_board_roster_dial_own_key, 4),
+    FB_ROW(test_fleet_board_roster_carriage_proof, 4),
+    FB_ROW(test_fleet_board_roster_carriage, 4),
+    FB_ROW(test_fleet_board_roster_push_gap, 4),
+    FB_ROW(test_fleet_board_roster_wake, 4),
+    FB_ROW(test_fleet_board_wake_least_queued, 4),
+    FB_ROW(test_fleet_board_roster_carriage_lane, 3),
+    FB_ROW(test_fleet_board_head_row_carriage, 3),
+    FB_ROW(test_fleet_board_head_row_bootstrap, 4),
+    FB_ROW(test_fleet_board_head_row_publish, 4),
+    FB_ROW(test_fleet_status, 4),
+    FB_ROW(test_fleet_board_public_no_grant_needed, 3),
+};
+#undef FB_ROW
+
+/* Keep the historical invocation order independently of shard ownership. */
+static const char *const fb_original_order[] = {
+    "test_fleet_board_menu_from_ops",
+    "test_fleet_board_delivery_role_check",
+    "test_fleet_wiki_scope_hint_public",
+    "test_fleet_wiki_scope_hint_unknown",
+    "test_fleet_wiki_scope_hint_fleet",
+    "test_fleet_board_codec",
+    "test_fleet_board_wire_arguments",
+    "test_fleet_board_wire_record_ids",
+    "test_fleet_board_wire_receipt_results",
+    "test_fleet_board_bounds",
+    "test_fleet_board_frames",
+    "test_fleet_board_store",
+    "test_mesh_db_isolates_board_writes_from_node_db_wal",
+    "test_mesh_db_backfill_from_legacy_node_db_readonly_idempotent",
+    "test_mesh_db_null_fallback_to_node_db",
+    "test_fleet_board_chain_interrupted",
+    "test_fleet_board_agents_kind",
+    "test_fleet_board_default_ttl",
+    "test_fleet_board_bundle_kind",
+    "test_fleet_board_bundle_noncanonical",
+    "test_fleet_board_bundle_quota",
+    "test_fleet_board_bundle_find",
+    "test_fleet_bundle_write_inline",
+    "test_fleet_board_kind_ceiling_refuses_unknown",
+    "test_fleet_board_transaction_busy",
+    "test_fleet_board_busy_append_names_contention",
+    "test_fleet_board_permanent_refusal_quarantines",
+    "test_fleet_board_full_retry",
+    "test_fleet_board_store_boundaries",
+    "test_fleet_board_byte_boundary",
+    "test_fleet_board_corrupt_reads",
+    "test_fleet_board_inventory_pages",
+    "test_fleet_board_wiki",
+    "test_fleet_board_two_nodes",
+    "test_fleet_wiki_review_convergence",
+    "test_fleet_wiki_review_post_ingress_convergence",
+    "test_fleet_wiki_review_budget",
+    "test_fleet_board_waits_for_peer_handshake",
+    "test_fleet_board_nat_contrib_catchup",
+    "test_fleet_board_public_get_delivery",
+    "test_fleet_board_pull_delivery_bounds",
+    "test_fleet_board_pull_delivery_locks",
+    "test_fleet_board_peer_churn_limits",
+    "test_fleet_board_identity_consent",
+    "test_fleet_board_rpc_verification",
+    "test_fleet_board_rpc_concurrency",
+    "test_fleet_board_list_paging",
+    "test_fleet_board_list_filters",
+    "test_fleet_board_list_cursors",
+    "test_fleet_board_list_budget",
+    "test_fleet_board_filter_guard",
+    "test_fleet_board_read_hint",
+    "test_fleet_board_rpc_scope_default",
+    "test_fleet_board_rpc_show_projection",
+    "test_fleet_board_rpc_show_store_offset",
+    "test_fleet_board_rpc_incomplete_list",
+    "test_fleet_board_rpc_show_read_failure",
+    "test_fleet_board_keyset_pages",
+    "test_fleet_board_page_work",
+    "test_fleet_board_rpc_room_boundary",
+    "test_fleet_board_rpc_list_exact_room",
+    "test_fleet_board_rpc_created_at",
+    "test_fleet_board_rpc_fleet_page",
+    "test_fleet_board_page_wait",
+    "test_fleet_board_page_wait_spurious",
+    "test_fleet_board_list_selector_types",
+    "test_fleet_board_slug_bound",
+    "test_fleet_board_peer_lacks_ready_op",
+    "test_fleet_board_request_too_large",
+    "test_fleet_board_oversize_request",
+    "test_fleet_board_post_input_atomic",
+    "test_fleet_board_native_busy",
+    "test_fleet_board_native_status_filters",
+    "test_fleet_board_native_lane_default",
+    "test_fleet_board_native_keeps_target",
+    "test_fleet_board_native_status_light",
+    "test_fleet_board_ingest_wait_bounded",
+    "test_fleet_board_durable_wiki",
+    "test_fleet_board_local_capacity_does_not_score_peer",
+    "test_fleet_board_peer_inventory_cursor",
+    "test_fleet_board_scope_codec",
+    "test_fleet_board_scope_store",
+    "test_fleet_board_s97",
+    "test_fleet_board_open_cross_scope_claim",
+    "test_fleet_board_open_expired_claim",
+    "test_fleet_board_open_live_claim_hides",
+    "test_fleet_board_open_cross_room_claim",
+    "test_fleet_board_reclaim_expired",
+    "test_fleet_board_fleet_carriage",
+    "test_fleet_board_partition_convergence",
+    "fb_delayed_authority_cases",
+    "fb_state_tag_cases",
+    "test_push_receipt_accounting",
+    "fb_push_cases",
+    "test_fleet_board_fleet_cursor_resumes",
+    "test_fleet_board_fleet_cursor_heals_lost_rows",
+    "test_fleet_board_fleet_cursor_table_full",
+    "test_fleet_board_fleet_carriage_gap_free",
+    "test_fleet_board_midstream_disconnect",
+    "test_fleet_board_malformed_answer_status",
+    "fb_pull_inbox_full",
+    "fb_pull_inbox_alloc_failure",
+    "test_fleet_board_tick_retains_answer",
+    "test_fleet_board_fleet_wiki_full_is_final",
+    "test_fleet_board_fleet_wiki_carriage",
+    "test_fleet_board_fleet_quota",
+    "test_fleet_board_roster_membership",
+    "test_fleet_board_roster_revoked_box",
+    "test_fleet_board_roster_root_standing",
+    "test_fleet_board_roster_refused_root_no_notes",
+    "test_fleet_board_roster_lifetime",
+    "test_fleet_board_roster_revoked_after_lapse",
+    "test_fleet_board_roster_bounds",
+    "test_fleet_board_roster_row_is_an_old_row",
+    "test_fleet_board_roster_p2p_ingress",
+    "test_fleet_board_roster_ingress_seal",
+    "test_fleet_board_roster_flood_scan",
+    "test_fleet_board_roster_flood_ingest",
+    "test_fleet_board_roster_flood_bound",
+    "test_fleet_board_roster_flood_no_root",
+    "test_fleet_board_roster_flood_publish",
+    "test_fleet_board_roster_arming",
+    "test_fleet_board_roster_gate_flag",
+    "test_fleet_board_roster_read_failure",
+    "test_fleet_board_roster_cost",
+    "test_fleet_board_roster_publish",
+    "test_fleet_board_roster_relay",
+    "test_fleet_board_roster_dial",
+    "test_fleet_board_roster_dial_board",
+    "test_fleet_board_roster_dial_flood",
+    "test_fleet_board_roster_dial_junk",
+    "test_fleet_board_roster_dial_guards",
+    "test_fleet_board_roster_dial_own_key",
+    "test_fleet_board_roster_carriage_proof",
+    "test_fleet_board_roster_carriage",
+    "test_fleet_board_roster_push_gap",
+    "test_fleet_board_roster_wake",
+    "test_fleet_board_wake_least_queued",
+    "test_fleet_board_roster_carriage_lane",
+    "test_fleet_board_head_row_carriage",
+    "test_fleet_board_head_row_bootstrap",
+    "test_fleet_board_head_row_publish",
+    "test_fleet_status",
+    "test_fleet_board_public_no_grant_needed",
+};
+
+enum { FB_ORIGINAL_COUNT = 144, FB_SHARD_COUNT = 4 };
+
+static bool fb_registry_valid(void)
+{
+    const char *umbrella = "test_fleet_board";
+    if (!zcl_test_group_is_umbrella(umbrella) ||
+        zcl_test_group_umbrella_shard_count(umbrella) != FB_SHARD_COUNT)
+        return false;
+    for (unsigned i = 1; i <= FB_SHARD_COUNT; i++) {
+        char id[ZCL_TEST_GROUP_FULL_MAX];
+        (void)snprintf(id, sizeof(id), "test_fleet_board_shard_%02u", i);
+        if (!zcl_test_group_is_umbrella_shard(umbrella, id))
+            return false;
+    }
+    return true;
+}
+
+static bool fb_partition_valid(void)
+{
+    unsigned counts[FB_SHARD_COUNT + 1] = {0};
+    if (sizeof(fb_shard_rows) / sizeof(fb_shard_rows[0]) != FB_ORIGINAL_COUNT ||
+        sizeof(fb_original_order) / sizeof(fb_original_order[0]) != FB_ORIGINAL_COUNT)
+        return false;
+    for (size_t i = 0; i < FB_ORIGINAL_COUNT; i++) {
+        const struct fb_shard_row *row = &fb_shard_rows[i];
+        if (row->owner < 1 || row->owner > FB_SHARD_COUNT || !row->run ||
+            strcmp(row->name, fb_original_order[i]) != 0)
+            return false;
+        for (size_t j = 0; j < i; j++)
+            if (row->run == fb_shard_rows[j].run)
+                return false;
+        counts[row->owner]++;
+    }
+    for (unsigned i = 1; i <= FB_SHARD_COUNT; i++)
+        if (!counts[i])
+            return false;
+    return fb_registry_valid();
+}
+
+static int fb_run_shard(unsigned shard)
+{
+    if (!fb_partition_valid()) {
+        fprintf(stderr, "fleet board test shard partition is invalid\n");
+        zcl_fleet_role_checker_install(NULL);
+        return 1;
+    }
+    int failures = 0;
+    /* The role gate itself is proven in the public no-grant test and fleet_roles. */
+    zcl_fleet_role_checker_install_permissive_for_testing();
+    for (size_t i = 0; i < FB_ORIGINAL_COUNT; i++) {
+        const struct fb_shard_row *row = &fb_shard_rows[i];
+        if (shard == 0 || row->owner == shard)
+            failures += row->run();
+    }
     zcl_fleet_role_checker_install(NULL);
     return failures;
 }
+
+int test_fleet_board(void) { return fb_run_shard(0); }
+int test_fleet_board_shard_01(void) { return fb_run_shard(1); }
+int test_fleet_board_shard_02(void) { return fb_run_shard(2); }
+int test_fleet_board_shard_03(void) { return fb_run_shard(3); }
+int test_fleet_board_shard_04(void) { return fb_run_shard(4); }

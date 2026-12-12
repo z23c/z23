@@ -1247,6 +1247,12 @@ static int test_umbrella_groups(void)
     static const char *const bf_extras[] = {"test_build_fabric_attach", NULL};
     failures += umbrella_contract("test_build_fabric", "build_fabric",
                                   bf_extras);
+    static const char *const fleet_board_extras[] = {
+        "test_fleet_board_bridge", "test_fleet_board_carriage",
+        "test_fleet_board_inbox", "test_fleet_board_thread",
+        "test_fleet_board_prefix", "test_fleet_board_replication", NULL};
+    failures += umbrella_contract("test_fleet_board", "fleet_board",
+                                  fleet_board_extras);
     /* Legacy plan tokens also retain their historical substring matches:
      * every registered group whose id contains "dev_land". */
     static const char *const dev_land_extras[] = {

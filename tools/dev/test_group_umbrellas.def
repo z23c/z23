@@ -22,3 +22,4 @@ ZCL_TEST_GROUP_UMBRELLA("test_zcode_package_dev",
                         "test_zcode_package_dev_shard_*")
 
 ZCL_TEST_GROUP_UMBRELLA("test_build_fabric", "test_build_fabric_shard_*")
+ZCL_TEST_GROUP_UMBRELLA("test_fleet_board", "test_fleet_board_shard_*")
