@@ -16,6 +16,7 @@
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #include "kernel/command_registry.h"
+#include "platform/clock.h"
 #include "platform/rng.h"
 #include "util/spawn.h"
 #include "util/file_io.h"
@@ -433,7 +434,9 @@ static int dvx_owner_authority_tests(void)
         long_owner[sizeof long_owner - 1] = '\0';
         (void)snprintf(oversized, sizeof oversized,
             "{\"worktree\":\"//server/share/%s\",\"files\":[\"engine/a.c\"]}\n", long_owner);
-        const char *rows[] = {nested, duplicate, reverse,
+        char truncated[1024];
+        (void)snprintf(truncated, sizeof truncated, "{\"worktree\":\"%s\",\n", repo);
+        const char *rows[] = {nested, duplicate, reverse, truncated,
             "{\"story\":\"missing\",\"files\":[\"engine/a.c\"]}\n",
             "{\"worktree\":null,\"files\":[\"engine/a.c\"]}\n",
             "{\"worktree\":42,\"files\":[\"engine/a.c\"]}\n",
@@ -455,8 +458,13 @@ static int dvx_owner_authority_tests(void)
             dvx_end(&c);
             ASSERT(dvx_ledger_matches(ledger, rows[i]));
             dvx_claim(&c, repo, NULL, NULL, true);
-            ASSERT(dvx_run(&c) && dvx_ok(&c));
-            ASSERT_EQ(dvx_int(&c, "released"), 0);
+            if (rows[i] == nested) {
+                ASSERT(dvx_run(&c) && dvx_ok(&c));
+                ASSERT_EQ(dvx_int(&c, "released"), 0);
+            } else {
+                ASSERT(dvx_run(&c) && !dvx_ok(&c));
+                ASSERT_STR_EQ(c.reply.error.code, "CLAIM_LEDGER_UNREADABLE");
+            }
             dvx_end(&c);
             ASSERT(dvx_ledger_matches(ledger, rows[i]));
         }
@@ -502,6 +510,55 @@ static int dvx_owner_roundtrip_tests(void)
         PASS();
     }
 _test_next:;
+    return failures;
+}
+
+static int dvx_orphan_whitespace_tests(void)
+{
+    int failures = 0;
+#ifndef _WIN32
+    TEST("claim: orphan retirement preserves legacy whitespace and refuses damaged JSON") {
+        char repo[512], target[1024], ledger[1024], rows[2048];
+        test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "orphan-whitespace");
+        ASSERT(dvx_fixture(repo));
+        (void)snprintf(ledger, sizeof(ledger), "%s/.git/z23-agent-claims.jsonl", repo);
+        (void)snprintf(target, sizeof(target), "%s/missing", repo);
+        const char *files[] = {NULL};
+        struct dvx_call c;
+        for (int damaged = 1; damaged >= 0; damaged--) {
+            (void)snprintf(rows, sizeof(rows),
+                           " \t\r\n{\"worktree\":\"%s\",\"files\":[\"a.c\"]}\n\t %s\n",
+                           target, damaged ? "{" : "");
+            ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", rows));
+            dvx_claim(&c, repo, "retire-orphan", files, false);
+            ASSERT(json_push_kv_str(&c.input, "retire_worktree", target));
+            ASSERT(dvx_run(&c));
+            if (damaged) {
+                ASSERT(!dvx_ok(&c));
+                ASSERT_STR_EQ(c.reply.error.code, "CLAIM_ORPHAN_REFUSED");
+                ASSERT(dvx_ledger_matches(ledger, rows));
+            } else {
+                ASSERT(dvx_ok(&c));
+                ASSERT_EQ(dvx_int(&c, "retired"), 1);
+                ASSERT_EQ(dvx_int(&c, "live"), 0);
+                ASSERT(dvx_ledger_matches(ledger, " \t\r\n\t \n"));
+            }
+            dvx_end(&c);
+        }
+        const char *claim_files[] = {"a.c", NULL};
+        dvx_claim(&c, repo, "after-retirement", claim_files, false);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "live"), 1);
+        dvx_end(&c);
+        dvx_claim(&c, repo, NULL, NULL, true);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "released"), 1);
+        dvx_end(&c);
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
+_test_next:;
+#endif
     return failures;
 }
 
@@ -1366,12 +1423,143 @@ static int dvx_guard_submit(void)
     return failures;
 }
 
+static bool dvx_attempt(const char *repo, const char *const files[],
+                        const char *owner, bool release, const char *error)
+{
+    struct dvx_call c;
+    dvx_claim(&c, repo, "lease-probe", files, release);
+    if (owner) (void)json_push_kv_str(&c.input, "exclusive_owner", owner);
+    bool ok = dvx_run(&c) && (error ? !dvx_ok(&c) &&
+              strcmp(c.reply.error.code, error) == 0 : dvx_ok(&c));
+    dvx_end(&c);
+    return ok;
+}
+
+static int dvx_atomic_aliases(void)
+{
+    int failures = 0;
+    TEST("claim: normalized last-file conflict leaves the entire batch free") {
+        char repo[512], ledger[1024];
+        test_make_tmpdir(repo, sizeof repo, "devagent_claim", "atomic-alias");
+        ASSERT(dvx_fixture(repo));
+        (void)snprintf(ledger, sizeof ledger, "%s/.git/z23-agent-claims.jsonl", repo);
+        const char *row = "{\"worktree\":\"" DVX_FOREIGN "\",\"files\":[\"./a/b.c\"]}\n";
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", row));
+        const char *aliases[] = {"a//b.c", "a/b.c", "a/./b.c/", "a/sub/../b.c", NULL};
+        for (size_t i = 0; aliases[i]; i++) {
+            const char *batch[] = {"free.c", "second.c", aliases[i], NULL};
+            ASSERT(dvx_attempt(repo, batch, NULL, false, "CLAIM_OVERLAP"));
+            ASSERT(dvx_ledger_matches(ledger, row));
+        }
+        const char *bad[] = {"free.c", "../secret", NULL};
+        ASSERT(dvx_attempt(repo, bad, NULL, false, "CLAIM_PATH_REFUSED"));
+        ASSERT(dvx_ledger_matches(ledger, row));
+        const char *probe[] = {"a/b.c", NULL};
+        ASSERT(dvx_attempt(repo, probe, NULL, false, "CLAIM_OVERLAP"));
+        int64_t start = clock_now_monotonic_ns();
+        for (int i = 0; i < 32; i++)
+            ASSERT(dvx_attempt(repo, probe, NULL, false, "CLAIM_OVERLAP"));
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        printf("warm claim conflict (32 calls, one row): %.2f us/op\n",
+               (double)elapsed / 32000.0);
+        ASSERT(dvx_ledger_matches(ledger, row));
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dvx_file_generation(void)
+{
+    int failures = 0;
+    TEST("claim: superseded file owner cannot renew or release the replacement") {
+        char repo[512], ledger[1024], row[2048];
+        test_make_tmpdir(repo, sizeof repo, "devagent_claim", "file-generation");
+        ASSERT(dvx_fixture(repo));
+        (void)snprintf(ledger, sizeof ledger, "%s/.git/z23-agent-claims.jsonl", repo);
+        (void)snprintf(row, sizeof row, "{\"worktree\":\"%s\",\"expires_unix\":1,"
+            "\"files\":[\"a/b.c\"],\"exclusive_owner\":\"%s\"}\n", repo, dvx_guard_a);
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", row));
+        const char *files[] = {"a/b.c", NULL};
+        ASSERT(dvx_attempt(repo, files, dvx_guard_b, false, NULL));
+        char *live = NULL;
+        size_t len = 0;
+        ASSERT(zcl_read_whole_file_text(ledger, 8192, &live, &len, "file_generation"));
+        ASSERT(strstr(live, dvx_guard_b) && strstr(live, "a/b.c"));
+        ASSERT(dvx_attempt(repo, files, dvx_guard_a, false, "CLAIM_OWNER_CONFLICT"));
+        ASSERT(dvx_ledger_matches(ledger, live));
+        ASSERT(dvx_attempt(repo, NULL, dvx_guard_a, true, "CLAIM_OWNER_CONFLICT"));
+        ASSERT(dvx_ledger_matches(ledger, live));
+        free(live);
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static bool dvx_bad_frame(const char *repo, const char *ledger,
+                          const char *bytes, size_t n)
+{
+    FILE *f = fopen(ledger, "wb");
+    if (!f) return false;
+    bool wrote = fwrite(bytes, 1, n, f) == n;
+    if (fclose(f) != 0 || !wrote) return false;
+    const char *files[] = {"free.c", NULL};
+    if (!dvx_attempt(repo, files, NULL, false, "CLAIM_LEDGER_UNREADABLE") ||
+        !dvx_attempt(repo, NULL, NULL, true, "CLAIM_LEDGER_UNREADABLE")) return false;
+    char *after = NULL;
+    size_t len = 0;
+    if (!zcl_read_whole_file_text(ledger, 16384, &after, &len, "claim_frame")) return false;
+    bool same = n == len && !memcmp(bytes, after, n);
+    free(after);
+    return same;
+}
+
+static int dvx_ledger_bounds(void)
+{
+    int failures = 0;
+    TEST("claim: damaged frames and a full ledger cannot lose rows") {
+        char repo[512], ledger[1024], large[8193];
+        test_make_tmpdir(repo, sizeof repo, "devagent_claim", "ledger-bounds");
+        ASSERT(dvx_fixture(repo));
+        (void)snprintf(ledger, sizeof ledger, "%s/.git/z23-agent-claims.jsonl", repo);
+        const char torn[] = "{\"worktree\":\"" DVX_FOREIGN "\",\"files\":[\"held.c\"]}";
+        const char nul[] = "\0{\"worktree\":\"" DVX_FOREIGN "\",\"files\":[\"held.c\"]}\n";
+        ASSERT(dvx_bad_frame(repo, ledger, torn, sizeof torn - 1));
+        ASSERT(dvx_bad_frame(repo, ledger, nul, sizeof nul - 1));
+        memset(large, ' ', sizeof large);
+        memcpy(large, torn, sizeof torn - 1);
+        large[sizeof large - 1] = '\n';
+        ASSERT(dvx_bad_frame(repo, ledger, large, sizeof large));
+        const char *corrupt = "{\"worktree\":\"" DVX_FOREIGN "\",\"expires_unix\":1,"
+                              "\"files\":[17]}\n";
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", corrupt));
+        const char *files[] = {"free.c", NULL};
+        ASSERT(dvx_attempt(repo, files, NULL, false, "CLAIM_OVERLAP"));
+        ASSERT(dvx_ledger_matches(ledger, corrupt));
+#ifndef _WIN32
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", ""));
+        ASSERT(dvx_ledger_append_rows(ledger, 0, 4096));
+        ASSERT(dvx_attempt(repo, files, NULL, false, "CLAIM_LEDGER_TOO_LARGE"));
+        ASSERT_EQ(dvx_ledger_foreign_rows(ledger), 4096);
+#endif
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_devagent_claim(void);
 int test_devagent_claim(void)
 {
-    int failures = dvx_guard_lifecycle() + dvx_guard_expiry() + dvx_guard_bad_rows() + dvx_guard_concurrent() + dvx_guard_submit() + dvx_lease_tests() + dvx_expiry_scope_tests() +
+    int failures = dvx_atomic_aliases() + dvx_file_generation() + dvx_ledger_bounds() +
+                   dvx_guard_lifecycle() + dvx_guard_expiry() + dvx_guard_bad_rows() + dvx_guard_concurrent() + dvx_guard_submit() + dvx_lease_tests() + dvx_expiry_scope_tests() +
                    dvx_owner_authority_tests() + dvx_owner_roundtrip_tests() +
-                   dvx_orphan_retirement_tests() + dvx_metadata_tests() +
+                   dvx_orphan_whitespace_tests() + dvx_orphan_retirement_tests() +
+                   dvx_metadata_tests() +
                    dvx_missing_story_evidence_test() + dvx_long_owner_evidence_test() +
                    dvx_unreadable_tests() +
                    dvx_write_failure_tests() + dvx_interleaved_tests() +
