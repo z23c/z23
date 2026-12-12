@@ -60,6 +60,22 @@ static bool cs_changes(const char *a, const char *d, struct cm_cc_snapshot *s)
         cs_write(a, 65, 'z') && cs_digest(a, s) && cs_hit(d, s) &&
         cs_total(s) <= 64;
 }
+static bool cs_custom_caps(const char *a, const char *d)
+{
+    struct cm_cc_snapshot disabled = {.max_bytes = 0, .cap_set = true};
+    struct cm_cc_snapshot expanded = {.max_bytes = 80, .cap_set = true};
+    bool ok = cs_write(a, 65, 'q') && cs_write(d, 10, 'r') &&
+        cs_digest(a, &disabled) && !cs_hit(a, &disabled) && cs_total(&disabled) == 0 &&
+        cs_digest(d, &disabled) && !cs_hit(d, &disabled) && cs_total(&disabled) == 0 &&
+        cs_digest(a, &expanded) && cs_hit(a, &expanded) &&
+        cs_digest(d, &expanded) && cs_hit(d, &expanded) &&
+        cs_total(&expanded) == 75;
+    for (size_t i = 0; i < CM_CC_SNAPSHOT_SLOTS; ++i) {
+        free(disabled.entries[i].bytes);
+        free(expanded.entries[i].bytes);
+    }
+    return ok;
+}
 static int cs_main(void)
 {
     char dir[PATH_MAX - 16], a[PATH_MAX], b[PATH_MAX], c[PATH_MAX], d[PATH_MAX], absent[PATH_MAX];
@@ -69,7 +85,8 @@ static int cs_main(void)
     (void)snprintf(c, sizeof(c), "%s/c", dir); (void)snprintf(d, sizeof(d), "%s/d", dir);
     (void)snprintf(absent, sizeof(absent), "%s/absent", dir);
     struct cm_cc_snapshot s = {0}; uint8_t out[32];
-    bool ok = cs_initial(a, b, c, &s) && cs_changes(a, d, &s) && !cm_cc_digest(absent, &s, out);
+    bool ok = cs_initial(a, b, c, &s) && cs_changes(a, d, &s) &&
+        cs_custom_caps(a, d) && !cm_cc_digest(absent, &s, out);
     for (size_t i = 0; i < CM_CC_SNAPSHOT_SLOTS; ++i) free(s.entries[i].bytes);
     (void)unlink(a); (void)unlink(b); (void)unlink(c); (void)unlink(d); (void)rmdir(dir);
     puts(ok ? "cc snapshot fixture PASS" : "cc snapshot fixture FAIL");

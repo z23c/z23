@@ -729,12 +729,15 @@ cold oracle again. So a disabled TU stays cold for the rest of the session
 only while the session serves no more distinct TUs than `--max-tus`.
 `--no-warm` makes every emit cold.
 
-Within one session, up to two compiler or loader-object byte snapshots share
-a 256 MiB bound. Each request still traces the loader and rereads each cached
-file through EOF; a digest is reused only when every byte matches and the read
-and close succeed. The warm verifier's cold oracle hashes independently.
-Like the ordinary streaming hash, this does not make concurrent in-place
-writes atomic. Standalone cold emits retain no session snapshot.
+Within one session, up to three compiler or loader-object byte snapshots share
+a 256 MiB default bound; `--cc-snapshot-max-mib 0..512` overrides that session
+cap (`0` disables snapshots, while higher values within the bound let persistent
+sessions with memory headroom snapshot larger compiler binaries). Each request
+still traces the loader and rereads each cached file through EOF; a digest is
+reused only when every byte matches and the read and close succeed. The warm
+verifier's cold oracle hashes independently. Like the ordinary streaming hash,
+this does not make concurrent in-place writes atomic. Standalone cold emits
+retain no session snapshot.
 <!-- claim: symbol-present cm_cc_snapshot_try tools/sensors/clang_manifest_cc.c # bounded session byte snapshots -->
 
 **Fault flag.** `ZCL_CLANG_MANIFEST_INJECT_WARM_MISMATCH=1` flips the last

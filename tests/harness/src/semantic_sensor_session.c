@@ -1415,9 +1415,17 @@ static int sss_t_bad_opts(struct sss_ctx *c)
         {"--max-tus", "", NULL},
         {"--max-tus", " 64", NULL},
         {"--max-tus", "0", NULL},
+        {"--max-tus", "257", NULL},
+        {"--max-tus", NULL, NULL},
+        {"--cc-snapshot-max-mib", "64x", NULL},
+        {"--cc-snapshot-max-mib", "", NULL},
+        {"--cc-snapshot-max-mib", " 64", NULL},
+        {"--cc-snapshot-max-mib", "-1", NULL},
+        {"--cc-snapshot-max-mib", "513", NULL},
+        {"--cc-snapshot-max-mib", NULL, NULL},
     };
-    TEST_CASE("semantic_sensor: session refuses --max-tus with anything but "
-              "a number from 1 to 256") {
+    TEST_CASE("semantic_sensor: session refuses invalid --max-tus and "
+              "--cc-snapshot-max-mib values") {
         (void)snprintf(log, sizeof(log), "%s/opts.err", c->dir);
         for (size_t k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
             ASSERT(sss_start_opts(&p, c->sensor, bad[k], false, log));
@@ -1857,6 +1865,30 @@ static int sss_t_cc_snapshot(struct sss_ctx *c)
     return failures;
 }
 
+static int sss_t_cc_snapshot_caps(struct sss_ctx *c)
+{
+    int failures = 0; struct sss_proc p = {0}; bool started = false;
+    char reply[SSS_REPLY_MAX], log[PATH_MAX], cc[PATH_MAX], expected[160];
+    static const char *const mibs[2] = {"0", "320"};
+    static const char *const tags[2] = {"snap-mib-0", "snap-mib-320"};
+    TEST_CASE("semantic_sensor: --cc-snapshot-max-mib 0 and 320 match cold verification") {
+        ASSERT(sss_fresh(c, "cc-snapshot-caps"));
+        ASSERT(sss_write_cc(c->root, "bin/cc", "#!/bin/sh\nexit 0 # caps\n", expected, sizeof(expected)));
+        (void)snprintf(cc, sizeof(cc), "%s/bin/cc", c->root);
+        for (size_t k = 0; k < 2; ++k) {
+            const char *opts[3] = {"--verify-cold", "--cc-snapshot-max-mib", mibs[k]};
+            (void)snprintf(log, sizeof(log), "%s/%s.err", c->dir, tags[k]);
+            ASSERT(sss_start_opts(&p, c->sensor, opts, false, log)); started = true;
+            ASSERT(sss_cc_step(c, &p, tags[k], cc, SSS_TC_A, expected, reply, sizeof(reply)));
+            ASSERT(sss_is(reply, "trust", "verified"));
+            started = false; ASSERT_EQ(sss_finish(&p, reply, sizeof(reply)), 0);
+            ASSERT(strstr(reply, "\"mismatches\":0,") != NULL);
+        }
+    } TEST_END
+    if (started) (void)sss_finish(&p, reply, sizeof(reply));
+    return failures;
+}
+
 /* Case 5: a --cc that resolves only to a compile-cache wrapper (a masquerade
  * link with no real compiler behind it) gives "object-cc unknown", the same
  * as cold. */
@@ -1998,6 +2030,7 @@ int semantic_sensor_session_cases(void)
     failures += sss_t_untrackable(&c);
     failures += sss_t_object_cc(&c);
     failures += sss_t_cc_snapshot(&c);
+    failures += sss_t_cc_snapshot_caps(&c);
     failures += sss_t_object_cc_wrapper(&c);
     failures += sss_t_object_cc_invalid(&c);
     failures += sss_t_bad_opts(&c);

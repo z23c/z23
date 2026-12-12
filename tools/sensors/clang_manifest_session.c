@@ -2,6 +2,7 @@
  * purpose: Bounded warm session of the semantic sensor: one process serves a batch of emits, reparsing each TU, with cold extraction as the oracle.
  *
  *   z23-clang-manifest session [--verify-cold] [--no-warm] [--max-tus N]
+ *                              [--cc-snapshot-max-mib N]
  *
  * stdin carries one request per line: the arguments `emit` takes, separated
  * by TAB (an optional leading "emit" field is ignored). A line ends at LF;
@@ -839,8 +840,8 @@ static void cm_session_line(struct cm_session *ss, char *line)
     free(f);
 }
 
-/* --max-tus: digits only, 1 to 256; no sign, space or trailing byte. */
-static bool cm_parse_tus(const char *s, size_t *out)
+/* Digits-only decimal integer within [lo, hi]; no sign, space or trailing byte. */
+static bool cm_parse_range(const char *s, size_t lo, size_t hi, size_t *out)
 {
     char *end = NULL;
     unsigned long v;
@@ -848,9 +849,20 @@ static bool cm_parse_tus(const char *s, size_t *out)
         return false;
     errno = 0;
     v = strtoul(s, &end, 10);
-    if (errno != 0 || end == NULL || *end != '\0' || v == 0 || v > 256)
+    if (errno != 0 || end == NULL || *end != '\0' || v < lo || v > hi)
         return false;
     *out = (size_t)v;
+    return true;
+}
+
+static bool cm_session_opt_u(const char *flag, int *k, int argc, char **argv,
+                             size_t lo, size_t hi, size_t *out)
+{
+    if (strcmp(argv[*k], flag) != 0)
+        return false;
+    if (*k + 1 >= argc || !cm_parse_range(argv[*k + 1], lo, hi, out))
+        return false;
+    *k += 1;
     return true;
 }
 
@@ -858,13 +870,21 @@ static bool cm_session_opts(struct cm_session *ss, int argc, char **argv)
 {
     ss->max_tus = CM_SESSION_TUS_DEFAULT;
     for (int k = 2; k < argc; k++) {
-        if (strcmp(argv[k], "--verify-cold") == 0)
+        size_t mib = 0;
+        if (strcmp(argv[k], "--verify-cold") == 0) {
             ss->verify_cold = true;
-        else if (strcmp(argv[k], "--no-warm") == 0)
+        } else if (strcmp(argv[k], "--no-warm") == 0) {
             ss->no_warm = true;
-        else if (strcmp(argv[k], "--max-tus") != 0 || k + 1 >= argc ||
-                 !cm_parse_tus(argv[++k], &ss->max_tus))
+        } else if (cm_session_opt_u("--max-tus", &k, argc, argv, 1, 256,
+                                    &ss->max_tus)) {
+            continue;
+        } else if (cm_session_opt_u("--cc-snapshot-max-mib", &k, argc, argv, 0,
+                                    CM_CC_SNAPSHOT_LIMIT_MAX_MIB, &mib)) {
+            ss->cc_snapshot.cap_set = true;
+            ss->cc_snapshot.max_bytes = mib * (1024u * 1024u);
+        } else {
             return false;
+        }
     }
     return true;
 }
@@ -946,7 +966,8 @@ int cm_session_main(int argc, char **argv)
     char *buf;
     if (!cm_session_opts(&ss, argc, argv)) {
         fprintf(stderr, "usage: z23-clang-manifest session [--verify-cold] "
-                        "[--no-warm] [--max-tus 1..256]\n");
+                        "[--no-warm] [--max-tus 1..256] "
+                        "[--cc-snapshot-max-mib 0..512]\n");
         return 2;
     }
     if (getcwd(ss.cwd, sizeof(ss.cwd)) == NULL) {

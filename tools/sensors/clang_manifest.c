@@ -14,6 +14,7 @@
  *                           [--max-records N] [--max-section-bytes N]
  *                           -- ARGV...
  *   z23-clang-manifest session [--verify-cold] [--no-warm] [--max-tus N]
+ *                              [--cc-snapshot-max-mib N]
  *   z23-clang-manifest object-cc --root DIR --cc CC [--toolchain-id HEX]
  *   z23-clang-manifest root FILE
  *   z23-clang-manifest dump FILE
@@ -900,7 +901,7 @@ static int cm_usage(void)
             "           [--toolchain-id HEX] [--facts] [--tree HEX]\n"
             "           [--max-records N] [--max-section-bytes N] -- ARGV...\n"
             "       z23-clang-manifest session [--verify-cold] [--no-warm]\n"
-            "           [--max-tus N]\n"
+            "           [--max-tus N] [--cc-snapshot-max-mib N]\n"
             "           (one TAB-separated emit request per stdin line)\n"
             "       (--cc: the object's compiler, --toolchain-id: the build's\n"
             "        BUILD_COMPILER_ID; both recorded in IDENTITY)\n"

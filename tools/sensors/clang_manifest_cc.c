@@ -120,6 +120,11 @@ static bool cm_cc_sha3(const char *path, struct sha3_256_ctx *ctx)
 #define CM_CC_SNAPSHOT_MAX (256u * 1024u * 1024u)
 #endif
 
+static size_t cm_cc_snapshot_limit(const struct cm_cc_snapshot *s)
+{
+    return s && s->cap_set ? s->max_bytes : (size_t)CM_CC_SNAPSHOT_MAX;
+}
+
 /* Snapshot reuse binds every byte read through EOF, never file metadata. Like
  * the existing streaming hash this is not an atomic view of in-place writes. */
 static int cm_cc_compare(FILE *fp, const struct cm_cc_snapshot_entry *s)
@@ -173,13 +178,14 @@ static struct cm_cc_snapshot_entry *cm_cc_victim(struct cm_cc_snapshot *s,
 static bool cm_cc_make_room(struct cm_cc_snapshot *s, struct cm_cc_snapshot_entry *slot,
                             size_t size, size_t used)
 {
+    size_t limit = cm_cc_snapshot_limit(s);
     size_t evictable = slot->len;
     for (size_t i = 0; i < CM_CC_SNAPSHOT_SLOTS; ++i)
         if (&s->entries[i] != slot && s->entries[i].len < size)
             evictable += s->entries[i].len;
-    if (used - evictable + size > CM_CC_SNAPSHOT_MAX) return false;
+    if (used - evictable + size > limit) return false;
     size_t needed = used - slot->len + size;
-    while (needed > CM_CC_SNAPSHOT_MAX) {
+    while (needed > limit) {
         struct cm_cc_snapshot_entry *other = cm_cc_victim(s, slot, size);
         if (!other) return false;
         needed -= other->len;
@@ -204,10 +210,12 @@ static struct cm_cc_snapshot_entry *cm_cc_choose(struct cm_cc_snapshot *s, const
 
 static int cm_cc_snapshot_try(const char *path, struct cm_cc_snapshot *memo, uint8_t digest[32])
 {
+    size_t limit = cm_cc_snapshot_limit(memo);
+    if (limit == 0) return 0;
     FILE *fp = fopen(path, "rb"); struct stat st;
     if (!fp) return -1;
     bool eligible = fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-        (uint64_t)st.st_size <= CM_CC_SNAPSHOT_MAX;
+        (uint64_t)st.st_size <= (uint64_t)limit;
     struct cm_cc_snapshot_entry *s = eligible ? cm_cc_choose(memo, path, (size_t)st.st_size) : NULL;
     unsigned char *candidate = NULL; int result = 0;
     if (s) result = cm_cc_snapshot_read(fp, (size_t)st.st_size, s, &candidate, digest);

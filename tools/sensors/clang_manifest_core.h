@@ -128,7 +128,12 @@ struct cm_entry {
 
 struct cm_cc_snapshot_entry { char path[PATH_MAX]; unsigned char *bytes; size_t len; uint8_t digest[32]; };
 #define CM_CC_SNAPSHOT_SLOTS 3u
-struct cm_cc_snapshot { struct cm_cc_snapshot_entry entries[CM_CC_SNAPSHOT_SLOTS]; };
+#define CM_CC_SNAPSHOT_LIMIT_MAX_MIB 512u
+struct cm_cc_snapshot {
+    struct cm_cc_snapshot_entry entries[CM_CC_SNAPSHOT_SLOTS];
+    size_t max_bytes; /* effective byte cap when cap_set is true */
+    bool cap_set;     /* false => default CM_CC_SNAPSHOT_MAX */
+};
 
 struct cm_core {
     struct cm_cc_snapshot *cc_snapshot; /* owned by one session, NULL for cold calls */
