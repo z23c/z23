@@ -89,14 +89,23 @@ static pid_t spb_spawn_group(int *keepalive_write, pid_t *pids)
     return leader;
 }
 
-static void spb_reap_group(int keepalive_write, pid_t *pids)
+static uint64_t spb_reap_group(int keepalive_write, pid_t *pids)
 {
+    uint64_t remaining = OS_SANDBOX_CENSUS_UNAVAILABLE;
     close(keepalive_write);
     for (int i = 0; i < SPB_EXTRA; i++) {
         if (pids[i] <= 0) continue;
         int st = 0;
-        (void)waitpid(pids[i], &st, 0);
+        pid_t got;
+        do { got = waitpid(pids[i], &st, 0); } while (got < 0 && errno == EINTR);
+#if defined(__linux__)
+        /* The group survives its leader. Every other member is still live
+         * or an unreaped zombie with a visible procfs entry. */
+        if (i == 0 && got == pids[0])
+            remaining = os_sandbox_process_group_census(pids[0]);
+#endif
     }
+    return remaining;
 }
 
 /* THE defect, stated as an assertion: same requested ceiling, wildly
@@ -223,7 +232,13 @@ static int spb_live_reading_and_census(void)
         ASSERT_EQ(os_sandbox_process_group_census(0), UINT64_C(0));
         ASSERT_EQ(os_sandbox_process_group_census(-1), UINT64_C(0));
 
-        spb_reap_group(keepalive, pids);
+        uint64_t remaining = spb_reap_group(keepalive, pids);
+#if defined(__linux__)
+        ASSERT_EQ(census, (uint64_t)SPB_EXTRA);
+        ASSERT_EQ(remaining, (uint64_t)SPB_EXTRA - 1);
+#else
+        (void)remaining;
+#endif
         ASSERT_EQ(os_sandbox_process_group_census(pgid), UINT64_C(0));
         PASS();
     } _test_next:;

@@ -554,9 +554,9 @@ struct os_sandbox_process_budget os_sandbox_process_budget_live(
                                         os_sandbox_nproc_hard_limit());
 }
 
-static int sandbox_census_read(const char *path, char *buf, size_t cap)
+static int sandbox_census_read(int proc, const char *path, char *buf, size_t cap)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = openat(proc, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT || errno == ESRCH ? 0 : -1;
     ssize_t got;
     do { got = read(fd, buf, cap - 1); } while (got < 0 && errno == EINTR);
@@ -567,14 +567,33 @@ static int sandbox_census_read(const char *path, char *buf, size_t cap)
     return 1;
 }
 
-static int sandbox_census_entry(const char *name, pid_t pgid)
+/* getpgid takes the caller's PID numbers. A procfs mount inherited from
+ * an ancestor namespace may enumerate different ones. Require exactly one
+ * NStgid matching this process in the same open mount on every scan. */
+static bool sandbox_census_local_pids(int proc)
+{
+    char status[4096], row[64];
+    if (sandbox_census_read(proc, "self/status", status, sizeof(status)) != 1)
+        return false;
+    int n = snprintf(row, sizeof(row), "\nNStgid:\t%ld\n", (long)getpid());
+    return n > 0 && (size_t)n < sizeof(row) && strstr(status, row) != NULL;
+}
+
+static int sandbox_census_entry(int proc, const char *name, pid_t pgid, bool local)
 {
     long pid = sandbox_proc_pid(name);
     if (!pid) return 0;
+    if (local) {
+        pid_t group;
+        do { group = getpgid((pid_t)pid); } while (group < 0 && errno == EINTR);
+        if (group > 0) return group == pgid ? 1 : 0;
+    }
+    /* Retain the stat reader for other mounts, older kernels and any
+     * failed lookup. Only procfs can confirm that an entry vanished. */
     char path[64], buf[512];
-    int n = snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+    int n = snprintf(path, sizeof(path), "%ld/stat", pid);
     if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
-    int read_result = sandbox_census_read(path, buf, sizeof(buf));
+    int read_result = sandbox_census_read(proc, path, buf, sizeof(buf));
     if (read_result <= 0) return read_result;
     /* comm can contain spaces and parentheses; anchor on the last ')'. */
     const char *after = strrchr(buf, ')');
@@ -589,10 +608,12 @@ uint64_t os_sandbox_process_group_census(pid_t pgid)
     DIR *proc = opendir("/proc");
     if (!proc) { LOG_WARN("os_sandbox", "process-group census open failed errno=%d", errno); return OS_SANDBOX_CENSUS_UNAVAILABLE; }
     uint64_t total = 0; bool ok = true;
+    int fd = dirfd(proc);
+    bool local = sandbox_census_local_pids(fd);
     for (;;) {
         errno = 0; struct dirent *ent = readdir(proc);
         if (!ent) { if (errno) ok = false; break; }
-        int result = sandbox_census_entry(ent->d_name, pgid);
+        int result = sandbox_census_entry(fd, ent->d_name, pgid, local);
         if (result < 0) { ok = false; break; }
         total += (uint64_t)result;
     }
