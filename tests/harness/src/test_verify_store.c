@@ -28,6 +28,7 @@ int test_verify_store(void) { return 0; }
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define VS_OBJ TEST_VC_OBJ
@@ -920,6 +921,218 @@ static bool vs_refusal_clean(const struct vs_fixture *f,
     return ok && vs_open_fds() == fds && r.object == NULL && r.lock_fd == -1;
 }
 
+static int vs_test_identity(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: stale source, compiler, policy and relocated record") {
+        struct zcl_fixed_result_v2_roots pins = f->vc.pins;
+        pins.source_content[0] ^= 1u;
+        ASSERT(vs_expect_pins(f, &pins, ZCL_FR_WHY_PIN_MISMATCH));
+        pins = f->vc.pins;
+        pins.policy[31] ^= 1u;
+        ASSERT(vs_expect_pins(f, &pins, ZCL_FR_WHY_PIN_MISMATCH));
+        pins = f->vc.pins;
+        pins.tool_image[31] ^= 1u;
+        ASSERT(vs_expect_pins(f, &pins, ZCL_FR_WHY_PIN_MISMATCH));
+
+        /* Put the old record under the new key to force a binding check. */
+        char key[65], moved[PATH_MAX];
+        struct zcl_verify_attest_expected *e = &f->expected;
+        f->vc.toolchain_id[ZCL_FR_TOOLCHAIN_LEN - 1u] ^= 1;
+        zcl_verify_attest_store_key_hex(&e->toolchain_id, &e->argv_norm,
+            &e->recorded_cwd, e->pp_sha3, e->closure_sha3, key);
+        ASSERT(vs_path(moved, f->store, key));
+        ASSERT(rename(f->key_dir, moved) == 0);
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         ZCL_FR_WHY_RECEIPT_INPUT));
+        ASSERT(rename(moved, f->key_dir) == 0);
+        f->vc.toolchain_id[ZCL_FR_TOOLCHAIN_LEN - 1u] ^= 1;
+        memset(e->pp_sha3, 0, sizeof(e->pp_sha3));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         "store_expected_unqualified"));
+        f->expected = f->vc.expected;
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static void vs_revoke(void *context)
+{
+    struct vs_fixture *f = context;
+    (void)unlink(f->pubfile);
+}
+
+static void vs_change_lock(void *context)
+{
+    struct vs_fixture *f = context;
+    if (unlink(f->lock) == 0) (void)vs_write(f->lock, "", 0, 0644);
+}
+
+static void vs_cut_receipt(void *context)
+{
+    struct vs_fixture *f = context;
+    char path[PATH_MAX];
+    if (vs_child_path(f, f->pass_name, "launch.bin", path))
+        if (truncate(path, (off_t)f->vc.receipt_len - 1) != 0) return;
+}
+
+static void vs_late_fail(void *context)
+{
+    struct vs_fixture *f = context;
+    (void)vs_publish(f, vs_seed, 9, f->fail_name);
+}
+
+static bool vs_during_hit(struct vs_fixture *f, void (*change)(void *),
+                          enum zcl_verify_store_verdict verdict,
+                          const char *reason)
+{
+    zcl_verify_store_test_before_refresh(change, f);
+    bool ok = vs_refusal_clean(f, verdict, reason, vs_open_fds());
+    zcl_verify_store_test_before_refresh(NULL, NULL);
+    return ok;
+}
+
+static int vs_test_revocation(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: withdrawn pin and bare PASS have no authority") {
+        ASSERT(vs_during_hit(f, vs_revoke, ZCL_VERIFY_STORE_COLD,
+                             ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD,
+                         ZCL_VERIFY_ATTEST_WHY_NO_VERIFIER_KEY));
+        ASSERT(vs_write_pubkey(f->pubfile));
+        ASSERT(vs_hit(f));
+        uint8_t text[] = "PASS";
+        struct vs_saved original, claim = {text, sizeof(text) - 1u};
+        ASSERT(vs_save(f, f->pass_name, "attest.bin", &original));
+        ASSERT(vs_put_back(f, f->pass_name, "attest.bin", &claim));
+        ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_COLD,
+                                "store_record_name_mismatch", vs_open_fds()));
+        ASSERT(vs_put_back(f, f->pass_name, "attest.bin", &original));
+        free(original.bytes);
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int vs_test_partial(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: detached lock or torn launch invalidates pending HIT") {
+        ASSERT(vs_during_hit(f, vs_change_lock, ZCL_VERIFY_STORE_BLOCK,
+                             "store_scan_changed"));
+        ASSERT(vs_hit(f));
+        ASSERT(vs_during_hit(f, vs_cut_receipt, ZCL_VERIFY_STORE_BLOCK,
+                             "store_scan_changed"));
+        ASSERT(vs_expect(f, true, ZCL_VERIFY_STORE_COLD, ZCL_FR_WHY_TRUNCATED));
+        ASSERT(vs_replace_receipt(f, f->pass_name, f->vc.receipt_bytes,
+                                  f->vc.receipt_len));
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static void vs_overwrite_receipt(void *context)
+{
+    struct vs_fixture *f = context;
+    char path[PATH_MAX];
+    if (!vs_child_path(f, f->pass_name, "launch.bin", path)) return;
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t byte = f->vc.receipt_bytes[0] ^ 1u;
+    /* Force a distinct mtime even on a coarse filesystem clock. */
+    const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
+    if (write(fd, &byte, 1) == 1) (void)futimens(fd, times);
+    (void)close(fd);
+}
+
+static int vs_test_in_place(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: same-size overwrite after first check blocks HIT") {
+        char path[PATH_MAX];
+        struct stat before, after, key, current;
+        ASSERT(vs_child_path(f, f->pass_name, "launch.bin", path));
+        ASSERT(stat(path, &before) == 0 && stat(f->key_dir, &key) == 0);
+        ASSERT(vs_during_hit(f, vs_overwrite_receipt, ZCL_VERIFY_STORE_BLOCK,
+                             "store_scan_changed"));
+        ASSERT(stat(path, &after) == 0 && stat(f->key_dir, &current) == 0);
+        ASSERT(before.st_ino == after.st_ino && before.st_size == after.st_size &&
+               after.st_mtime == 1);
+        ASSERT(key.st_ino == current.st_ino && key.st_mtime == current.st_mtime &&
+               key.st_ctime == current.st_ctime);
+        ASSERT(vs_replace_receipt(f, f->pass_name, f->vc.receipt_bytes,
+                                  f->vc.receipt_len));
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool vs_record_intact(const struct vs_fixture *f, const char *name)
+{
+    struct vs_saved saved;
+    if (!vs_save(f, name, "attest.bin", &saved)) return false;
+    uint8_t hash[32];
+    char hex[65];
+    zcl_sha3_256(saved.bytes, saved.len, hash);
+    free(saved.bytes);
+    zcl_hex_encode(hash, sizeof(hash), hex);
+    return strcmp(name, hex) == 0;
+}
+
+static int vs_test_late_fail(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: late FAIL blocks pending PASS and both survive") {
+        ASSERT(vs_during_hit(f, vs_late_fail, ZCL_VERIFY_STORE_BLOCK,
+                             "store_scan_changed"));
+        for (unsigned i = 0; i < 2; ++i) {
+            ASSERT(vs_refusal_clean(f, ZCL_VERIFY_STORE_BLOCK,
+                ZCL_VERIFY_ATTEST_WHY_ELIGIBLE_CONFLICT, vs_open_fds()));
+            ASSERT(vs_record_intact(f, f->pass_name));
+            ASSERT(vs_record_intact(f, f->fail_name));
+        }
+        ASSERT(vs_remove_observation(f, f->fail_name));
+        ASSERT(vs_hit(f));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int vs_test_warm(struct vs_fixture *f)
+{
+    int failures = 0;
+    TEST("verify store: warm signed receipt lookup with release") {
+        struct timespec start, end;
+        const unsigned runs = 128;
+        ASSERT(vs_hit(f));
+        ASSERT(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+        for (unsigned i = 0; i < runs; ++i) ASSERT(vs_hit(f));
+        ASSERT(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
+        double us = (double)(end.tv_sec - start.tv_sec) * 1e6 +
+                    (double)(end.tv_nsec - start.tv_nsec) / 1e3;
+        fprintf(stderr, "verify_store warm: %.2f us/lookup (%u hits)\n",
+                us / runs, runs);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int vs_test_fabric(struct vs_fixture *f)
+{
+    int failures = vs_test_identity(f);
+    if (!failures) failures += vs_test_revocation(f);
+    if (!failures) failures += vs_test_partial(f);
+    if (!failures) failures += vs_test_in_place(f);
+    if (!failures) failures += vs_test_late_fail(f);
+    if (!failures) failures += vs_test_warm(f);
+    return failures;
+}
+
 static long vs_tree_entries;
 
 static int vs_count_entry(const char *path, const struct stat *st, int type,
@@ -1089,6 +1302,7 @@ int test_verify_store(void)
     if (!failures) failures += vs_test_entry_kinds(&f);
     if (!failures) failures += vs_test_tamper(&f);
     if (!failures) failures += vs_test_teardown(&f);
+    if (!failures) failures += vs_test_fabric(&f);
     if (!failures) failures += vs_test_conflicts(&f);
     (void)unsetenv(VS_KEY_ENV);
     if (f.root[0])

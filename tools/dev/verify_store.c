@@ -75,9 +75,12 @@ void zcl_verify_store_test_before_refresh(void (*hook)(void *), void *context)
 struct vs_bytes {
     uint8_t *p;
     size_t n;
+    struct stat snapshot;
 };
 
 struct vs_member {
+    char name[VS_KEY_HEX + 1u];
+    struct stat directory;
     struct zcl_verify_attest_observation view;
     struct vs_bytes record, object, dep, stderr_bytes, receipt;
     struct zcl_fr_binding binding; /* view.binding points here once bound */
@@ -149,7 +152,14 @@ static bool vs_same_file(const struct stat *a, const struct stat *b)
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
            a->st_uid == b->st_uid && a->st_mode == b->st_mode &&
            a->st_nlink == b->st_nlink && a->st_size == b->st_size &&
-           a->st_mtime == b->st_mtime && a->st_ctime == b->st_ctime;
+           a->st_mtime == b->st_mtime && a->st_ctime == b->st_ctime &&
+#if defined(__APPLE__)
+           a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
+           a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#else
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+#endif
 }
 
 static const char *vs_read_exact(int fd, const struct stat *before,
@@ -174,6 +184,7 @@ static const char *vs_read_exact(int fd, const struct stat *before,
     else {
         out->p = p;
         out->n = len;
+        out->snapshot = *before;
         *total += len;
     }
     return why;
@@ -351,6 +362,11 @@ static const char *vs_member_read(int key_fd, const char *name,
     *complete = false;
     int fd = vs_child_dir(key_fd, name, req->publisher);
     if (fd < 0) return "store_observation_unsafe";
+    memcpy(m->name, name, sizeof(m->name));
+    if (fstat(fd, &m->directory) != 0) {
+        (void)close(fd);
+        return "store_observation_unreadable";
+    }
     const char *children_why = vs_member_children(fd);
     const char *why = vs_member_artifacts(fd, name, req, total, m, complete);
     if (close(fd) != 0) *complete = false;
@@ -384,6 +400,32 @@ static bool vs_scan_entries(DIR *dir, int key_fd, const struct vs_request *req,
         if (!member_complete) incomplete = true;
     }
     return !incomplete;
+}
+
+/* A lock is advisory. Check the entire observed set again before handing
+ * out bytes, including siblings whose replacement could hide a FAIL. */
+static bool vs_member_current(int key_fd, const struct vs_member *m)
+{
+    const struct vs_bytes *files[VS_CHILDREN] = {
+        &m->record, &m->object, &m->dep, &m->stderr_bytes, &m->receipt
+    };
+    int fd = vs_child_dir(key_fd, m->name, m->directory.st_uid);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = true;
+    for (size_t i = 0; ok && i < VS_CHILDREN; ++i)
+        ok = fstatat(fd, k_vs_children[i], &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+             vs_same_file(&files[i]->snapshot, &st);
+    ok = ok && fstat(fd, &st) == 0 && vs_same_file(&m->directory, &st);
+    return close(fd) == 0 && ok;
+}
+
+static bool vs_members_current(int key_fd, const struct vs_member *members,
+                               size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (!vs_member_current(key_fd, &members[i])) return false;
+    return true;
 }
 
 static void vs_take_hit(struct vs_member *m, const char *store_key,
@@ -424,10 +466,17 @@ static void vs_scan_decide(struct vs_member *members, size_t count,
         vs_take_hit(&members[selected], store_key, root, out);
 }
 
+struct vs_snapshot {
+    struct stat key;
+    struct vs_member *members;
+    size_t count;
+};
+
 /* Full enumeration under LOCK_SH. A bounded overflow blocks rather than
  * compiling past an unseen signed failure. Other malformed children are
  * cold, but all readable records still reach admit_set first. */
-static void vs_scan(int key_fd, const struct vs_request *req,
+static void vs_scan(int key_fd, struct vs_snapshot *scan,
+                    const struct vs_request *req,
                     const char *store_key,
                     const struct zcl_verify_attest_trust_root *root,
                     struct zcl_verify_store_result *out)
@@ -446,16 +495,23 @@ static void vs_scan(int key_fd, const struct vs_request *req,
     }
     size_t count = 0;
     const char *scan_why = NULL;
-    bool complete = vs_scan_entries(dir, key_fd, req, members, &count,
-                                     &scan_why);
+    bool complete = fstat(key_fd, &scan->key) == 0 &&
+        vs_scan_entries(dir, key_fd, req, members, &count, &scan_why);
     if (closedir(dir) != 0) complete = false;
     if (!complete)
         vs_set(out, ZCL_VERIFY_STORE_BLOCK, "store_scan_incomplete");
     else
         vs_scan_decide(members, count, scan_why, store_key, req->expected,
                        root, out);
+    if (out->verdict == ZCL_VERIFY_STORE_HIT &&
+        !vs_members_current(key_fd, members, count)) {
+        zcl_verify_store_result_release(out);
+        vs_set(out, ZCL_VERIFY_STORE_BLOCK, "store_scan_changed");
+    }
     for (size_t i = 0; i < count; ++i) vs_member_free(&members[i]);
-    free(members);
+    /* Keep only the bounded metadata alive through policy refresh. */
+    scan->members = members;
+    scan->count = count;
 }
 
 static bool vs_expected_ready(const struct zcl_verify_attest_expected *e)
@@ -467,6 +523,7 @@ static bool vs_expected_ready(const struct zcl_verify_attest_expected *e)
            e->argv_norm.len <= ZCL_VERIFY_ATTEST_ARGV_MAX &&
            e->recorded_cwd.bytes && e->recorded_cwd.len > 0 &&
            e->recorded_cwd.len <= ZCL_VERIFY_ATTEST_CWD_MAX &&
+           !vs_bytes_equal(e->pp_sha3, zero, sizeof(zero)) &&
            !vs_bytes_equal(e->closure_sha3, zero, sizeof(zero));
 }
 
@@ -485,7 +542,7 @@ static int vs_open_store_lock(int base_fd, uid_t anchor_owner,
     (void)close(locks_fd);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || !vs_regular(&st, publisher) ||
-        (st.st_mode & 0777) != 0644) {
+        (st.st_mode & 07777) != 0644) {
         if (fd >= 0) (void)close(fd);
         vs_set(out, ZCL_VERIFY_STORE_COLD, "store_lock_unsafe");
         return -1;
@@ -570,7 +627,7 @@ static bool vs_read_policy_file(int fd, uid_t owner, uid_t *signer,
 {
     struct stat before, after;
     if (fstat(fd, &before) != 0 || !vs_regular(&before, owner) ||
-        (before.st_mode & 0777) != 0444 ||
+        (before.st_mode & 07777) != 0444 ||
         before.st_size < 0 || before.st_size > 96) {
         *why = "store_policy_unsafe";
         return false;
@@ -628,32 +685,30 @@ static void vs_refresh_hit(const struct vs_site *site, uid_t signer,
                            const struct zcl_verify_attest_trust_root *root,
                            struct zcl_verify_store_result *out)
 {
+#ifdef ZCL_TESTING
+    if (vs_before_refresh_hook)
+        vs_before_refresh_hook(vs_before_refresh_context);
+#endif
     struct zcl_verify_attest_trust_root current;
     struct zcl_fixed_result_v2_roots current_pins;
     uid_t fresh_signer = 0, fresh_publisher = 0;
-    const char *why = NULL, *policy_why = NULL, *pins_why = NULL;
+    const char *why = NULL, *policy_why = NULL;
     bool policy_current = !site ||
         (vs_site_policy(site, &fresh_signer, &fresh_publisher, &policy_why) &&
          fresh_signer == signer && fresh_publisher == publisher);
     bool pins_current = !site ||
         (vs_site_pins(site, &current_pins) == NULL &&
          vs_pins_equal(pins, &current_pins));
-    if (site && !pins_current) pins_why = "store_pins_changed";
     bool key_current = zcl_verify_attest_trust_root_load(NULL, box, &current,
                                                           &why) &&
         vs_bytes_equal(root->verifier_pubkey, current.verifier_pubkey,
                        ZCL_VERIFY_ATTEST_PUBKEY_BYTES);
     if (policy_current && pins_current && key_current)
         return;
-    free(out->object); free(out->depfile); free(out->stderr_bytes);
-    out->object = out->depfile = out->stderr_bytes = NULL;
-    out->object_len = out->depfile_len = out->stderr_len = 0;
-    memset(out->store_key, 0, sizeof(out->store_key));
-    memset(out->record_sha3, 0, sizeof(out->record_sha3));
-    memset(out->verifier_pubkey, 0, sizeof(out->verifier_pubkey));
+    zcl_verify_store_result_release(out);
     vs_set(out, ZCL_VERIFY_STORE_COLD,
            !policy_current ? "store_policy_changed" :
-           !pins_current ? pins_why :
+           !pins_current ? "store_pins_changed" :
            (why ? why : "verifier_key_changed"));
 }
 
@@ -662,6 +717,29 @@ static const char *vs_request_ready(const struct vs_request *req)
     if (!vs_expected_ready(req->expected)) return "store_expected_unqualified";
     if (!req->pins) return "store_pins_unqualified";
     return zcl_fr_roots_check(req->pins);
+}
+
+/* Rewalk from the trusted site. An open descriptor can still name a
+ * detached lock or an old key directory after an atomic replacement. */
+static bool vs_publication_current(const struct vs_site *site, int base_fd,
+                                   uid_t owner, int lock_fd, const char *key,
+                                   const struct stat *before)
+{
+    int base = site ? vs_site_dir(site, vs_base_path) : dup(base_fd);
+    if (base < 0) return false;
+    int locks = vs_child_dir(base, "locks", owner);
+    int store = vs_child_dir(base, "store", owner);
+    (void)close(base);
+    struct stat held, named, after;
+    bool ok = locks >= 0 && store >= 0 && fstat(lock_fd, &held) == 0 &&
+        vs_regular(&held, owner) && (held.st_mode & 07777) == 0644 &&
+        fstatat(locks, "fixed_result.lock", &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        vs_same_file(&held, &named) &&
+        fstatat(store, key, &after, AT_SYMLINK_NOFOLLOW) == 0 &&
+        vs_same_file(before, &after);
+    if (locks >= 0) (void)close(locks);
+    if (store >= 0) (void)close(store);
+    return ok;
 }
 
 static void vs_lookup_at(int base_fd, uid_t anchor_owner, uid_t signer,
@@ -706,19 +784,26 @@ static void vs_lookup_at(int base_fd, uid_t anchor_owner, uid_t signer,
                errno == ENOENT ? "attest_no_observation" : "store_key_unsafe");
         goto done;
     }
-    vs_scan(key_fd, req, key, &root, out);
-    if (out->verdict == ZCL_VERIFY_STORE_HIT) {
-#ifdef ZCL_TESTING
-        if (vs_before_refresh_hook)
-            vs_before_refresh_hook(vs_before_refresh_context);
-#endif
+    struct vs_snapshot scan = {0};
+    vs_scan(key_fd, &scan, req, key, &root, out);
+    if (out->verdict == ZCL_VERIFY_STORE_HIT)
         vs_refresh_hit(site, signer, req->publisher, req->pins, box, &root,
                        out);
-        if (out->verdict == ZCL_VERIFY_STORE_HIT) {
+    /* In-place writes leave the key directory unchanged. Compare every
+     * file to its read-time stat again after refresh, then check the named
+     * lock and key. The advisory lock serializes cooperating publishers. */
+    if (out->verdict == ZCL_VERIFY_STORE_HIT) {
+        if (!vs_members_current(key_fd, scan.members, scan.count) ||
+            !vs_publication_current(site, base_fd, req->publisher, lock_fd,
+                                    key, &scan.key)) {
+            zcl_verify_store_result_release(out);
+            vs_set(out, ZCL_VERIFY_STORE_BLOCK, "store_scan_changed");
+        } else {
             out->lock_fd = lock_fd;
             lock_fd = -1;
         }
     }
+    free(scan.members);
 done:
     if (key_fd >= 0) (void)close(key_fd);
     if (lock_fd >= 0) (void)close(lock_fd);
@@ -730,7 +815,7 @@ done:
  * read by descriptor. Every framing or value fault keeps its contract token. */
 static bool vs_pins_qualified(const struct stat *st, uid_t owner)
 {
-    return vs_regular(st, owner) && (st->st_mode & 0777) == 0444 &&
+    return vs_regular(st, owner) && (st->st_mode & 07777) == 0444 &&
            st->st_size > 0 && st->st_size <= (off_t)VS_MAX_PINS;
 }
 

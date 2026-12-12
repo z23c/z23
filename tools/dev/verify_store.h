@@ -39,6 +39,12 @@ struct zcl_verify_store_result {
  * and refuses store_owner_same_uid when the receiver runs as the signer or
  * the publisher. Every observation's launch.bin receipt is bound against
  * those pins (zcl_fr_receipt_bind) before its record can admit.
+ * Snapshot stability across the scan requires POSIX directories writable
+ * only by their owner and an advisory lock held exclusively by publishers
+ * throughout publication. Before HIT we recheck every observation file,
+ * its directory, the key directory and the named lock (store_scan_changed
+ * on mismatch). These checks cannot prevent root or the owner from writing
+ * after a file's final stat if they ignore the lock.
  * The caller must independently construct `expected` from an eligible input
  * closure; zcl_verify_store_pins_load() gives it the same pins to build
  * that closure from. This reader cannot make a probe-only closure eligible. */
@@ -58,7 +64,7 @@ bool zcl_verify_store_pins_load(struct zcl_fixed_result_v2_roots *out,
 void zcl_verify_store_result_release(struct zcl_verify_store_result *result);
 
 #ifdef ZCL_TESTING
-/* Deterministic pin-rotation witness after the store scan, before HIT refresh. */
+/* After the first observation check, before trust refresh and final checks. */
 void zcl_verify_store_test_before_refresh(void (*hook)(void *), void *context);
 /* Isolated fixture only. Production does not compile a path/UID override.
  * Both fixtures run production's lookup function, including its one
