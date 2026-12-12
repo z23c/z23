@@ -13,10 +13,12 @@
 #include "command/native_host_compute_policy.h"
 #include "config/boot_mesh_status_compute.h"
 #include "config/command_catalog.h"
+#include "config/mesh_distcc.h"
 #include "controllers/rpc_client.h"
 #include "dev/fleet_fanout_plan.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "platform/time_compat.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1071,6 +1073,8 @@ static int case_json_placement_requirements(void)
             "\"cpu_cores\":8,\"spare_pct\":80,\"c23_ready\":true},"
             "{\"id\":\"other-linux\",\"os\":\"linux\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\","
             "\"disk_free_mb\":4096,\"cpu_cores\":16,\"spare_pct\":80,\"c23_ready\":true},"
+            "{\"id\":\"arch-only\",\"compute\":{\"arch\":\"linux-x86_64\",\"toolchain_fp\":\"" FF_LINUX_FP "\","
+            "\"disk_free_mib\":4096,\"cpu_cores\":16,\"spare_pct\":80,\"c23_ready\":true}},"
             "{\"id\":\"windows\",\"cpu_cores\":8,\"spare_pct\":80,"
             "\"capabilities\":{\"os\":\"Win32\",\"toolchain_fp\":\"" FF_WINDOWS_FP "\","
             "\"disk_free_mb\":1024,\"c23_ready\":true}},"
@@ -1081,6 +1085,7 @@ static int case_json_placement_requirements(void)
         ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
         ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), 0);
         ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "other-linux"), "toolchain_mismatch");
+        ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "arch-only"), "os_unknown");
         const struct json_value *linux_job = ff_reply_assignment(&c.reply, "compile");
         const struct json_value *win_job = ff_reply_assignment(&c.reply, "lint");
         const struct json_value *mac_job = ff_reply_assignment(&c.reply, "dev-bin");
@@ -1299,7 +1304,7 @@ static int case_local_placement_facts(void)
 {
     int failures = 0;
     TEST("fanout live pool: local OS and unknown fingerprint and disk") {
-        const struct mesh_status_compute compute = {0};
+        struct mesh_status_compute compute = {0};
         struct fleet_fanout_machine local;
         zcl_fleet_fanout_test_local_machine(&local, &compute);
 #if defined(_WIN32)
@@ -1311,6 +1316,170 @@ static int case_local_placement_facts(void)
 #endif
         ASSERT_STR_EQ(local.toolchain_fp, "");
         ASSERT_EQ(local.disk_free_mb, 0);
+        memset(compute.toolchain_fp, 0xab, sizeof(compute.toolchain_fp));
+        compute.toolchain_fp_valid = true;
+        zcl_fleet_fanout_test_local_machine(&local, &compute);
+        ASSERT_STR_EQ(local.toolchain_fp, "abababababababababababababababab"
+                                          "abababababababababababababababab");
+        ASSERT(!local.has_c23);
+        compute.toolchain_fp_valid = false;
+        zcl_fleet_fanout_test_local_machine(&local, &compute);
+        ASSERT_EQ(local.disk_free_mb, 0);
+        ASSERT_STR_EQ(local.toolchain_fp, "");
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int case_local_workspace_floor(void)
+{
+    int failures = 0;
+    char dir[512] = {0}, missing[ZCL_HOST_POLICY_PATH_MAX];
+    TEST("fanout checks the job workspace even if the cached node volume has space") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "fanout_disk"));
+        int n = snprintf(missing, sizeof(missing), "%s/absent", dir);
+        ASSERT(n > 0 && (size_t)n < sizeof(missing));
+        zcl_host_compute_policy_set_test_path(missing);
+        struct mesh_status_compute compute = {
+            .cpu_cores = 8, .spare_cores_centi = 640, .ai_count = 1,
+            .ram_avail_mib = 4096, .ram_commit_avail_mib = 2048,
+            .ram_commit_measured = true,
+        };
+        for (int i = 0; i < 2; i++) {
+            struct ff_test_call c;
+            ASSERT(ff_test_begin(&c, "{\"kind\":\"ai\",\"dry_run\":true,"
+                "\"tasks\":[{\"name\":\"review\",\"min_disk_free_mb\":1}]}"));
+            ASSERT(json_push_kv_str(&c.input, "cwd", i ? missing : dir));
+            compute.disk_free_mib = i ? 4096 : -1;
+            mesh_status_compute_cache_set(&compute, platform_time_monotonic_ms());
+            ff_run_live(&c, "{\"machines\":[]}");
+            ASSERT_EQ(c.reply.status, ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_EQ(json_get_int(json_get(&c.reply.data, "unassigned_count")), i);
+            if (i) ASSERT_STR_EQ(ff_reply_skip_reason(&c.reply, "local"), "insufficient_disk");
+            ASSERT_EQ(ff_mock_calls, 0);
+            ff_test_end(&c);
+        }
+        PASS();
+    }
+_test_next:
+    mesh_status_compute_cache_reset();
+    zcl_host_compute_policy_set_test_path(NULL);
+    if (dir[0] && rmdir(dir) != 0) ++failures;
+    return failures;
+}
+
+/* A CLI process does not share the node's periodically refreshed probes. */
+static int case_local_compiler_discovery(void)
+{
+    int failures = 0;
+    TEST("fanout refreshes compiler evidence for live C23 plans only, without starting jobs") {
+        const uint8_t fingerprint[32] = {0x4d};
+        mesh_distcc_test_set_toolchain_fp(fingerprint);
+        const char *inputs[] = {
+            "{\"kind\":\"ai\",\"tasks\":\"review\",\"dry_run\":true}",
+            ("{\"kind\":\"test\",\"tasks\":\"test_lab_check\",\"dry_run\":true,"
+             "\"machines_json\":[{\"id\":\"fixture\",\"cpu_cores\":8,\"spare_pct\":80}]}"),
+            "{\"kind\":\"test\",\"tasks\":\"test_lab_check\",\"dry_run\":true}",
+            "{\"kind\":\"build\",\"tasks\":\"build\",\"dry_run\":true}"
+        };
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+            struct ff_test_call c;
+            mesh_status_compute_test_reset_toolchain();
+            ASSERT(ff_test_begin(&c, inputs[i]));
+            ff_run_live(&c, "{\"machines\":[]}");
+            bool passed = c.reply.status == ZCL_COMMAND_STATUS_PASSED;
+            ff_test_end(&c);
+            ASSERT(passed);
+            ASSERT_EQ(ff_mock_calls, 0);
+            ASSERT_EQ(ff_mock_starts, 0);
+            struct mesh_status_compute snapshot;
+            mesh_status_compute_snapshot(&snapshot);
+            ASSERT_EQ(snapshot.toolchain_fp_valid, i >= 2);
+            if (snapshot.toolchain_fp_valid)
+                ASSERT(!memcmp(snapshot.toolchain_fp, fingerprint, sizeof(fingerprint)));
+        }
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_clear_toolchain_fp();
+    mesh_status_compute_test_reset_toolchain();
+    return failures;
+}
+
+/* Exercise the same capsule and field projection used for paired machines. */
+static bool ff_observed_machine(const char *arch, const char *os, bool ready,
+                                bool fresh, struct fleet_fanout_machine *machine)
+{
+    struct mesh_status_compute compute = {
+        .cpu_cores = 8, .spare_cores_centi = 640, .ram_avail_mib = 4096,
+        .toolchain_verified_c23 = ready,
+    };
+    int n = snprintf(compute.arch, sizeof(compute.arch), "%s", arch);
+    if (n < 0 || (size_t)n >= sizeof(compute.arch))
+        return false;
+    uint8_t bytes[MESH_STATUS_CAPSULE_MAX];
+    size_t len;
+    struct json_value capsule = {0}, row = {0};
+    bool ok = mesh_status_capsule_with_compute("{}", 2, &compute, bytes, &len) &&
+              json_read(&capsule, (const char *)bytes, len);
+    if (ok) {
+        json_set_object(&row);
+        mesh_status_compute_test_project(&row, &capsule);
+        ok = json_push_kv_str(&row, "pairing_id", "worker") &&
+             json_push_kv_str(&row, "pairing_state", "active") &&
+             json_push_kv_str(&row, "observation_state", fresh ? "fresh" : "stale") &&
+             json_push_kv_str(&row, "live_reachability", "online") &&
+             (!os || json_push_kv_str(&row, "os", os)) &&
+             zcl_fleet_fanout_test_live_machine(&row, machine);
+    }
+    json_free(&row);
+    json_free(&capsule);
+    return ok;
+}
+
+static int case_observed_platforms(void)
+{
+    int failures = 0;
+    TEST("fanout live pool: match the advertised platform and preserve admission checks") {
+        const struct fleet_fanout_task lab = {
+            .name = "test_lab_check", .required_os = "linux", .requires_c23 = true,
+        };
+        const struct fleet_fanout_task mac = {
+            .name = "build", .required_os = "macos", .requires_c23 = true,
+        };
+        const struct {
+            const char *arch, *os;
+            bool ready, fresh;
+            const struct fleet_fanout_task *task;
+            const char *skip;
+        } cases[] = {
+            {"linux-x86_64", NULL, true, true, &lab, NULL},
+            {"linux-arm64", NULL, true, true, &lab, NULL},
+            {"macos-x86_64", NULL, true, true, &mac, NULL},
+            {"macos-arm64", NULL, true, true, &mac, NULL},
+            {"macos-arm64", NULL, true, true, &lab, "os_mismatch"},
+            {"linux-arm64", "Darwin", true, true, &lab, "os_mismatch"},
+            {"linux-arm64", "Darwin", true, true, &mac, NULL},
+            {"linux-arm64", "unknown", true, true, &lab, "os_unknown"},
+            {"linux-arm64-extra", NULL, true, true, &lab, "os_unknown"},
+            {"macos-aarch64", NULL, true, true, &mac, "os_unknown"},
+            {"unknown", NULL, true, true, &lab, "os_unknown"},
+            {"linux-x86_64", NULL, false, true, &lab, "missing_c23"},
+            {"linux-x86_64", NULL, true, false, &lab, "unhealthy"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct fleet_fanout_machine machine;
+            ASSERT(ff_observed_machine(cases[i].arch, cases[i].os, cases[i].ready,
+                                       cases[i].fresh, &machine));
+            struct fleet_fanout_plan plan;
+            ASSERT(fleet_fanout_plan_build(&machine, 1, cases[i].task, 1, 20, &plan));
+            ASSERT_EQ(plan.assignment_count, cases[i].skip ? 0u : 1u);
+            if (cases[i].skip) {
+                ASSERT_EQ(plan.skipped_machines, 1);
+                ASSERT_STR_EQ(plan.skipped[0].reason, cases[i].skip);
+            }
+        }
         PASS();
     }
 _test_next:;
@@ -1458,6 +1627,9 @@ int test_dev_fleet_fanout(void)
     failures += case_invalid_json_requirements();
     failures += case_unknown_live_remote_facts();
     failures += case_local_placement_facts();
+    failures += case_local_workspace_floor();
+    failures += case_local_compiler_discovery();
+    failures += case_observed_platforms();
     failures += case_windows_live_capacity();
     failures += case_unknown_live_local_facts();
     if (!failures)

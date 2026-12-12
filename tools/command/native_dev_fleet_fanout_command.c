@@ -8,7 +8,9 @@
 #include "native_dev_fleet_fanout_internal.h"
 
 #include "command/native_command.h"
+#include "config/boot_mesh_status_compute.h"
 #include "json/json.h"
+#include "platform/disk_space.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +21,7 @@ struct ff_req_args {
     struct fleet_fanout_task task_defaults;
     uint32_t min_spare_pct;
     bool dry_run;
+    bool needs_disk;
 };
 
 enum { FF_MAX_RAM_MIB = 1048576 };
@@ -499,20 +502,33 @@ static void ff_finalize_reply(struct zcl_command_reply *reply,
 }
 
 static bool ff_load_pool(const struct zcl_command_request *request,
-                         bool dry_run,
+                         const struct ff_req_args *args,
                          struct fleet_fanout_machine *machines,
                          struct fleet_fanout_route *routes,
                          size_t *machine_count,
                          struct zcl_command_reply *reply)
 {
     const struct json_value *mj = json_get(request->input, "machines_json");
-    if (mj && !dry_run) {
+    if (mj && !args->dry_run) {
         ff_fail(reply, "MACHINES_JSON_DRY_RUN_ONLY",
                 "machines_json may only be supplied with dry_run=true");
         return false;
     }
     if (!mj || mj->type == JSON_NULL) {
+        /* This command may run in a fresh process, outside the node's
+         * refresh loop. The snapshot's C23 check decides readiness even
+         * when the toolchain fingerprint is available. */
+        if (args->task_defaults.requires_c23)
+            (void)mesh_status_compute_refresh_toolchain();
         zcl_fleet_fanout_discover_live_pool(machines, routes, machine_count);
+        /* The first live row is local. Use the execution workspace, which
+         * may be on a different volume from the node's cached sample. */
+        if (args->needs_disk) {
+            const char *cwd = args->exec.cwd[0] ? args->exec.cwd : zcl_native_source_root(request);
+            uint64_t bytes;
+            if (cwd && platform_disk_space_available(cwd, &bytes))
+                machines[0].disk_free_mb = bytes / (1024u * 1024u);
+        }
         return true;
     }
     if (!zcl_fleet_fanout_parse_machines_json(mj, machines, routes, machine_count)) {
@@ -589,7 +605,9 @@ void zcl_native_handle_dev_fleet_fanout(
         ff_fail(reply, "TASK_CONFLICT", "duplicate task name or overlapping writer in fanout batch");
         return;
     }
-    if (!ff_load_pool(request, args.dry_run, machines, routes, &machine_count, reply))
+    for (size_t i = 0; i < task_count; i++)
+        args.needs_disk |= tasks[i].min_disk_free_mb != 0;
+    if (!ff_load_pool(request, &args, machines, routes, &machine_count, reply))
         return;
     if (strcmp(args.exec.kind, "test") == 0)
         zcl_fleet_fanout_load_weights(reply, zcl_native_source_root(request),

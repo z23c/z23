@@ -193,6 +193,22 @@ static int64_t ff_disk_mb(const struct json_value *src, bool *ok)
     return mb >= 0 ? mb : zcl_fleet_fanout_opt_int(src, "disk_free_mib", -1, ok);
 }
 
+/* mesh_machines carries the platform in compute.arch. Accept the exact
+ * Linux and macOS tokens emitted by compute_probe_arch on live rows.
+ * Keep the existing Windows capacity rule for all snapshots. */
+static const char *ff_arch_os(const char *arch, bool observed)
+{
+    if (strncmp(arch, "windows-", sizeof("windows-") - 1u) == 0)
+        return "windows";
+    if (!observed)
+        return NULL;
+    if (strcmp(arch, "linux-x86_64") == 0 || strcmp(arch, "linux-arm64") == 0)
+        return "linux";
+    if (strcmp(arch, "macos-x86_64") == 0 || strcmp(arch, "macos-arm64") == 0)
+        return "macos";
+    return NULL;
+}
+
 static void ff_parse_machine_caps(const struct json_value *row,
                                   const struct json_value *compute,
                                   struct fleet_fanout_machine *m,
@@ -202,12 +218,12 @@ static void ff_parse_machine_caps(const struct json_value *row,
     if (caps && caps->type != JSON_OBJ)
         caps = NULL;
     const char *os = ff_machine_fact(row, compute, caps, "os", ok);
+    if (!os)
+        os = ff_arch_os(m->arch, !synthetic && compute);
     if (os && !zcl_fleet_fanout_normalize_os(os, m->os, sizeof(m->os)))
         *ok = false;
     if (strcmp(m->os, "unknown") == 0)
         m->os[0] = '\0';
-    if (!os && strncmp(m->arch, "windows-", sizeof("windows-") - 1u) == 0)
-        memcpy(m->os, "windows", sizeof("windows"));
     const char *fp = ff_machine_fact(row, compute, caps, "toolchain_fp", ok);
     if (fp && !zcl_fleet_fanout_normalize_toolchain(fp, m->toolchain_fp))
         *ok = false;
@@ -461,6 +477,8 @@ static void ff_build_local_machine(struct fleet_fanout_machine *m,
         m->spare_pct = pct > 100 ? 100u : (uint32_t)pct;
     }
     m->ram_free_mb = c->ram_avail_mib > 0 ? (uint64_t)c->ram_avail_mib : 0u;
+    if (c->toolchain_fp_valid)
+        zcl_hex_encode(c->toolchain_fp, sizeof(c->toolchain_fp), m->toolchain_fp);
     m->has_c23 = c->c23_ready;
     m->has_ai = c->ai_count > 0;
     m->paused = loaded && policy.paused;
