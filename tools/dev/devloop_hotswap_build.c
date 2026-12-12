@@ -4405,23 +4405,25 @@ static bool hs_attach_proof_handoff(
 }
 
 /* Publishes the serialized event, then echoes it on stdout. */
-static bool hs_publish_event_wire(const char *root, struct json_value *doc,
+static int hs_publish_event_wire(const char *root, struct json_value *doc,
                                   bool flush_after)
 {
     char wire[16384];
     size_t n = json_write(doc, wire, sizeof(wire) - 1);
     json_free(doc);
     if (!n)
-        return false;
+        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     wire[n++] = '\n';
     wire[n] = 0;
     char state_why[160] = {0};
     int64_t epoch = 0;
+    if (zcl_devloop_watch_publication_obsolete())
+        return ZCL_DEVLOOP_RESTART_EVENT_CANCELLED;
     if (!zcl_devloop_cycle_stream_publish(root, wire, n, &epoch,
                                           state_why, sizeof(state_why))) {
         fprintf(stderr, "[devloop] resident event publication failed: %s\n",
                 state_why[0] ? state_why : "unknown");
-        return false;
+        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     }
     (void)fwrite(wire, 1, n, stdout);
     (void)fflush(stdout);
@@ -4429,9 +4431,9 @@ static bool hs_publish_event_wire(const char *root, struct json_value *doc,
                            root, epoch, state_why, sizeof(state_why))) {
         fprintf(stderr, "[devloop] async event journal flush failed: %s\n",
                 state_why[0] ? state_why : "unknown");
-        return false;
+        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     }
-    return true;
+    return ZCL_DEVLOOP_RESTART_EVENT_FINAL;
 }
 
 static void hs_push_event_head(struct json_value *doc, const char *source,
@@ -4458,7 +4460,7 @@ static void hs_push_event_head(struct json_value *doc, const char *source,
                                zcl_devloop_event_edit_epoch());
 }
 
-static bool hs_emit_event(const char *root, const char *source,
+static int hs_emit_event(const char *root, const char *source,
                           size_t changed_path_count,
                           const char *status, const char *phase,
                           bool published, int64_t elapsed_us,
@@ -4498,7 +4500,7 @@ static bool hs_emit_event(const char *root, const char *source,
         !hs_attach_proof_handoff(&doc, source, changed_path_count, build,
                                  resident)) {
         json_free(&doc);
-        return false;
+        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     }
     char why_not_live[512], next_command[256];
     zcl_devloop_hotswap_guidance(
@@ -4548,8 +4550,7 @@ static int hs_batch_reject(struct hs_batch *b, const char *source)
     return hs_emit_event(
         b->repo_root, source, b->path_count, "rejected", "compile",
         false, platform_time_monotonic_us() - b->started,
-        &b->build, 0, NULL, &b->process, b->why, true)
-        ? ZCL_DEVLOOP_RESTART_EVENT_FINAL : ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+        &b->build, 0, NULL, &b->process, b->why, true);
 }
 
 /* Compiles every static authority shell in the batch. Returns 0 when the
@@ -4575,13 +4576,14 @@ static int hs_batch_shells(struct hs_batch *b, const char *const *paths)
     /* Compiling an authority shell and executing its mapped service are
      * different facts.  Until a capsule executes this exact object, the
      * strongest honest result is COMPILE_ONLY. */
-    return hs_emit_event(
+    int rc = hs_emit_event(
         b->repo_root, paths[0], b->path_count, "compile_only",
         "candidate_compile", false,
         platform_time_monotonic_us() - b->started, &b->build, 0, NULL,
         &b->process, "exact shell object compiled; candidate bytes were not executed",
-        true) ? ZCL_DEVLOOP_RESTART_EVENT_SHELL_COMPILED
-              : ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+        true);
+    return rc == ZCL_DEVLOOP_RESTART_EVENT_FINAL
+        ? ZCL_DEVLOOP_RESTART_EVENT_SHELL_COMPILED : rc;
 }
 
 static int hs_batch_emit_resident(struct hs_batch *b, const char *status,
@@ -4589,14 +4591,13 @@ static int hs_batch_emit_resident(struct hs_batch *b, const char *status,
                                   int64_t activation_us,
                                   struct json_value *resident)
 {
-    bool emitted = hs_emit_event(
+    int rc = hs_emit_event(
         b->repo_root, b->owner, b->path_count, status, phase, published,
         platform_time_monotonic_us() - b->started, &b->build, activation_us,
         resident->type == JSON_OBJ ? resident : NULL, &b->process, b->why,
         true);
     json_free(resident);
-    return emitted ? ZCL_DEVLOOP_RESTART_EVENT_FINAL
-                   : ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    return rc;
 }
 
 /* Every service contract is already frozen into this resident parent. Run
@@ -4678,11 +4679,12 @@ int zcl_devloop_hotswap_batch_event(
         return hs_batch_reject(&b, owner);
     b.build.compile_us += b.shell_compile_us;
     b.build.total_us += b.shell_compile_us;
-    if (!hs_emit_event(repo_root, owner, path_count,
+    rc = hs_emit_event(repo_root, owner, path_count,
                        "reflex_ready", "candidate_compile", false,
                        platform_time_monotonic_us() - b.started, &b.build, 0,
-                       NULL, &b.process, "", false))
-        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+                       NULL, &b.process, "", false);
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL)
+        return rc;
     bool activate = zcl_devloop_publish_mode_applies(publish_mode);
     if (zcl_hotswap_service_source_for_path(owner) != NULL)
         return hs_batch_service(&b, activate);
@@ -4704,13 +4706,13 @@ static int hs_hotfork_owner_story_event(
         json_free(&resident);
         return ZCL_DEVLOOP_RESTART_EVENT_CANCELLED;
     }
-    bool emitted = hs_emit_event(
+    int rc = hs_emit_event(
         repo_root, def->source_tu, 1,
         story_ok ? "story_green" : "story_red", "hotfork_owner_story",
         false, platform_time_monotonic_us() - started, build, story_us,
         &resident, process, why, true);
     json_free(&resident);
-    if (!emitted) return -1;
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL) return rc;
     return story_ok ? ZCL_DEVLOOP_RESTART_EVENT_PROOF_PENDING
                     : ZCL_DEVLOOP_RESTART_EVENT_FINAL;
 }
@@ -4761,22 +4763,24 @@ int zcl_devloop_hotfork_batch_event(
         /* A shape refusal is not a compile failure: the candidate compiled,
          * its bytes never ran, and the save falls back to the restart path
          * (event 0 hands it back to the watcher) with the reason on record. */
-        if (zcl_hotfork_shape_refused(why))
-            return hs_emit_event(
+        if (zcl_hotfork_shape_refused(why)) {
+            int rc = hs_emit_event(
                 repo_root, def->source_tu, 1, "reflex_ready",
                 "hotfork_shape_refused", false,
                 platform_time_monotonic_us() - started, &build, 0, NULL,
-                &process, why, true) ? 0 : -1;
+                &process, why, true);
+            return rc == ZCL_DEVLOOP_RESTART_EVENT_FINAL ? 0 : rc;
+        }
         return hs_emit_event(
             repo_root, def->source_tu, 1, "rejected", "compile", false,
             platform_time_monotonic_us() - started, &build, 0, NULL,
-            &process, why, true) ? ZCL_DEVLOOP_RESTART_EVENT_FINAL : -1;
+            &process, why, true);
     }
-    if (!hs_emit_event(repo_root, def->source_tu, 1, "reflex_ready",
+    int rc = hs_emit_event(repo_root, def->source_tu, 1, "reflex_ready",
                        "candidate_compile", false,
                        platform_time_monotonic_us() - started, &build, 0,
-                       NULL, &process, "", false))
-        return -1;
+                       NULL, &process, "", false);
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL) return rc;
     return hs_hotfork_owner_story_event(repo_root, def, &build, &process,
                                         started);
 }

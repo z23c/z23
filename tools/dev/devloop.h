@@ -615,6 +615,9 @@ bool zcl_devloop_restart_prove_immediate(
     struct zcl_devloop_process_result *process,
     char *why, size_t why_len);
 
+/* Poll the foreground watcher immediately before publishing a reflex. */
+bool zcl_devloop_watch_publication_obsolete(void);
+
 enum zcl_devloop_restart_event_result {
     ZCL_DEVLOOP_RESTART_EVENT_ERROR = -1,
     ZCL_DEVLOOP_RESTART_EVENT_NOT_APPLICABLE = 0,

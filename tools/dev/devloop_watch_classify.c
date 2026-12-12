@@ -19,13 +19,28 @@ bool zcl_devloop_watch_c_source(const char *path)
     return n > 2 && path[n - 2] == '.' && path[n - 1] == 'c';
 }
 
+static bool watch_reflex_source(const char *path)
+{
+    if (!zcl_devloop_watch_c_source(path) || !strncmp(path, "core/", 5) ||
+        strchr(path, '\\') || strchr(path, ':'))
+        return false;
+    /* A final .c component cannot be empty, "." or "..". */
+    const char *slash;
+    while ((slash = strchr(path, '/')) != NULL) {
+        if (slash == path || !strncmp(path, "./", 2) || !strncmp(path, "../", 3))
+            return false;
+        path = slash + 1;
+    }
+    return true;
+}
+
 bool zcl_devloop_watch_epoch_all_c(const char *const *paths,
                                    size_t path_count)
 {
     if (!paths || path_count == 0)
         return false;
     for (size_t i = 0; i < path_count; i++)
-        if (!zcl_devloop_watch_c_source(paths[i]))
+        if (!watch_reflex_source(paths[i]))
             return false;
     return true;
 }
@@ -56,4 +71,53 @@ void zcl_devloop_watch_component_for_files(const char *const *files,
             return;
         }
     }
+}
+
+bool zcl_devloop_watch_result_current(uint64_t running, uint64_t latest,
+                                      bool queued)
+{
+    return running != 0 && running == latest && !queued;
+}
+
+static bool watch_has_extension(const char *base, const char *const *extensions)
+{
+    const char *dot = strrchr(base, '.');
+    if (!dot)
+        return false;
+    for (size_t i = 0; extensions[i]; i++)
+        if (strcmp(dot, extensions[i]) == 0)
+            return true;
+    return false;
+}
+
+static bool watch_extra_input(const char *path, const char *base)
+{
+    if (strncmp(path, "core/", 5) == 0)
+        return true;
+    static const char *const inputs[] = {
+        ".inc", ".inl", ".hpp", ".hh", ".cfg", ".conf", ".config",
+        ".cmake", ".in", ".toml", NULL
+    };
+    if (watch_has_extension(base, inputs) || strcmp(base, "CMakeLists.txt") == 0 ||
+        strcmp(base, "GNUmakefile") == 0 || strcmp(base, "configure") == 0)
+        return true;
+    /* Embedded editor suffixes and _*fixture* basenames can name real sources. */
+    static const char *const sources[] = {
+        ".c", ".h", ".mk", ".def", ".md", ".service", NULL
+    };
+    return watch_has_extension(base, sources) || strcmp(base, "Makefile") == 0;
+}
+
+bool zcl_devloop_watch_input(const char *path, bool planned)
+{
+    if (!path || !*path || strncmp(path, "build/", 6) == 0 ||
+        strncmp(path, ".git/", 5) == 0 || strstr(path, "/build/"))
+        return false;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    static const char *const noise[] = {".swp", ".swo", ".swx", ".tmp", NULL};
+    if (!*base || !strncmp(base, ".#", 2) || base[strlen(base) - 1] == '~' ||
+        watch_has_extension(base, noise))
+        return false;
+    return planned || watch_extra_input(path, base);
 }

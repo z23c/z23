@@ -61,6 +61,7 @@
 #include "dev_proof_budget.h"
 #include "dev_proof_receipt.h"
 #include "devloop.h"
+#include "devloop_watch_classify.h"
 #include "json/json.h"
 #include "platform/clock.h"
 #include "platform/disk_space.h"
@@ -10142,6 +10143,106 @@ static int test_ic_changed_set_refuses_above_its_ceiling(void)
     return failures;
 }
 
+static bool ic_watch_input(const char *path)
+{
+    return zcl_devloop_watch_input(path, zcl_devloop_path_is_relevant(path));
+}
+
+static int test_ic_watch_burst(void)
+{
+    int failures = 0;
+    TEST("watch: atomic rename destinations survive editor noise and broad inputs fence reflex") {
+        const char *burst[] = {"tools/.a.c.swp", "tools/a.c.tmp", "tools/a.c~",
+                               "tools/a.c", "tools/parser.tmp.c", "tools/b.c"};
+        const char *files[6];
+        size_t count = 0;
+        for (size_t i = 0; i < 6; i++)
+            if (ic_watch_input(burst[i])) files[count++] = burst[i];
+        ASSERT_EQ(count, 3);
+        ASSERT(files[0] == burst[3] && files[1] == burst[4] && files[2] == burst[5]);
+        ASSERT(zcl_devloop_watch_epoch_all_c(files, count));
+        const char *broad[] = {"core/math/a.c", "unknown.h", "input.inc",
+                               "build.cfg", "Makefile", "tools/rules.mk"};
+        for (size_t i = 0; i < 6; i++) {
+            files[count] = broad[i];
+            ASSERT(ic_watch_input(files[count]));
+            ASSERT(!zcl_devloop_watch_epoch_all_c(files, count + 1));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_watch_source_paths(void)
+{
+    int failures = 0;
+    TEST("watch: fixture sources survive and ambiguous paths block reflex") {
+        const char *files[] = {"tools/_fixture.c", "tools/_fixture.h"};
+        ASSERT(ic_watch_input(files[0]));
+        ASSERT(ic_watch_input(files[1]));
+        ASSERT(zcl_devloop_watch_epoch_all_c(files, 1));
+        ASSERT(!zcl_devloop_watch_epoch_all_c(files, 2));
+        const char *unsafe[] = {
+            "./core/math/a.c", "dir/../core/math/a.c", "/core/math/a.c",
+            "../core/math/a.c", "dir//a.c", "dir/./a.c", "core\\math\\a.c",
+            "C:/core/math/a.c"
+        };
+        for (size_t i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); i++) {
+            files[1] = unsafe[i];
+            ASSERT(!zcl_devloop_watch_epoch_all_c(files, 2));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_watch_generations(void)
+{
+    int failures = 0;
+    char root[4096] = {0};
+    TEST("watch: late save suppresses restart PASS, proof publication and scheduling") {
+        ASSERT(!zcl_devloop_watch_result_current(0, 0, false));
+        ASSERT(!zcl_devloop_watch_result_current(7, 7, true));
+        ASSERT(!zcl_devloop_watch_result_current(7, 8, false));
+        ASSERT(zcl_devloop_watch_result_current(8, 8, false));
+#if !defined(_WIN32)
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "watch_generations");
+        ASSERT(ic_write(root, "a.c", "int a;\n"));
+        ASSERT(ic_write(root, "b.h", "extern int a;\n"));
+        ASSERT(zcl_devloop_watch_generation_selftest(root));
+#endif
+        PASS();
+    } _test_next:;
+    if (root[0]) test_rm_rf_recursive(root);
+    return failures;
+}
+
+static int test_ic_watch_latency(void)
+{
+    int failures = 0;
+    TEST("watch: fixed warm classification workload") {
+        const char *paths[] = {"tools/dev/example.c", "core/math/a.c",
+                               "tools/dev/a.h", "tools/dev/.example.c.swp"};
+        unsigned eligible = 0;
+        for (unsigned pass = 0; pass < 2; pass++) {
+            int64_t start = platform_time_monotonic_us();
+            eligible = 0;
+            for (unsigned i = 0; i < 100000; i++) {
+                const char *path = paths[i % 4];
+                if (ic_watch_input(path) && zcl_devloop_watch_epoch_all_c(&path, 1))
+                    eligible++;
+            }
+            int64_t elapsed = platform_time_monotonic_us() - start;
+            ASSERT_EQ(eligible, 25000);
+            if (pass)
+                printf("watch classification: 100000 edits, %.2f ns/edit\n",
+                       (double)elapsed / 100.0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_ic_watch_overlay_keeps_its_own_ceiling(void)
 {
     int failures = 0;
@@ -10208,6 +10309,7 @@ static bool pw_stat_ino(const char *path, unsigned long long *ino_out)
     return true;
 }
 
+#if !defined(_WIN32)
 static long long pw_mtime_ns(const char *path, bool *ok_out)
 {
     struct stat st;
@@ -10225,6 +10327,7 @@ static long long pw_mtime_ns(const char *path, bool *ok_out)
     if (ok_out) *ok_out = ok;
     return ns;
 }
+#endif
 
 static int test_pw_tag_names_pool_entries(void)
 {
@@ -19748,6 +19851,10 @@ static int ic_run_shard_05(void)
     ic_isolate_state_root();
     failures += test_ic_changed_set_fresh_source_closure();
     failures += test_ic_watch_overlay_keeps_its_own_ceiling();
+    failures += test_ic_watch_burst();
+    failures += test_ic_watch_source_paths();
+    failures += test_ic_watch_generations();
+    failures += test_ic_watch_latency();
     failures += test_ic_harness_test_group_naming();
     failures += test_ic_harness_windows_acceptance_table();
     failures += test_ic_harness_name_reference_secondary_candidate();

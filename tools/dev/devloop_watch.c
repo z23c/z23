@@ -299,6 +299,7 @@ struct watch_context {
     char dependency_generation_kind[32];
     char parent_edit_epoch[65];
     uint64_t edit_epoch_sequence;
+    uint64_t publishing_sequence;
     bool snapshot_raced;
     bool snapshot_exact;
     struct watch_blob_state overlay[ZCL_DEVLOOP_WATCH_MAX_FILES];
@@ -341,6 +342,7 @@ struct watch_context {
 };
 
 static volatile sig_atomic_t g_watch_stop;
+static bool watch_cancel_poll(void *opaque);
 
 static int64_t watch_timeval_us(struct timeval tv)
 {
@@ -1150,6 +1152,7 @@ static void watch_proof_cancel(struct watch_context *ctx)
     if (!ctx)
         return;
     ctx->proof_pending_count = 0;
+    ctx->proof_pending_story = false;
     watch_proof_reap(ctx);
     if (ctx->proof_worker_pid <= 1 ||
         ctx->proof_worker_kind == WATCH_PROOF_WORKER_COMMIT)
@@ -1820,10 +1823,6 @@ static bool watch_fg_request(const char *root, const char *pair)
            zcl_dev_proof_queue_has_pending(root);
 }
 
-/* The poll the reactor actually installs. Declared here so the seam phase
- * below can install the real one rather than a stand-in. */
-static bool watch_cancel_poll(void *opaque);
-
 /* With an exact request queued for current HEAD on a clean tree, the loop
  * head establishes the verdict and the cycle yields on it. */
 static const char *watch_fg_queued_phase(struct watch_context *ctx,
@@ -2409,13 +2408,32 @@ static void watch_commit_edit_epoch_overlay(
     }
 }
 
+/* Reserve space for JSON escaping, both occurrences of each path, and
+ * the per-blob digests. Larger batches still run the full source cycle. */
+static bool watch_impact_fits(const char *const *files, size_t count)
+{
+    size_t bytes = 2048;
+    for (size_t i = 0; i < count; i++) {
+        bytes += 384;
+        for (const unsigned char *p = (const unsigned char *)files[i]; *p; p++)
+            bytes += *p < 32 ? 12 : (*p == '"' || *p == '\\') ? 4 : 2;
+    }
+    return bytes < ZCL_DEVLOOP_CYCLE_JSON_MAX;
+}
+
+static bool watch_epoch_admissible(const struct watch_context *ctx,
+    const char *const *files, size_t count)
+{
+    return ctx && files && count && count <= DEVLOOP_EDIT_EPOCH_MAX_FILES &&
+        ctx->edit_epoch_sequence != UINT64_MAX && watch_impact_fits(files, count);
+}
+
 static bool watch_build_edit_epoch(struct watch_context *ctx,
                                    const char *const *files, size_t count,
                                    int64_t seen_us,
                                    struct watch_edit_epoch *epoch)
 {
-    if (!ctx || !files || count == 0 ||
-        count > DEVLOOP_EDIT_EPOCH_MAX_FILES || !epoch)
+    if (!epoch || !watch_epoch_admissible(ctx, files, count))
         return false;
     const int64_t epoch_started_us = platform_time_monotonic_us();
     memset(epoch, 0, sizeof(*epoch));
@@ -2463,8 +2481,12 @@ static bool watch_build_edit_epoch(struct watch_context *ctx,
         if (!watch_overlay_find(ctx, files[i]))
             new_overlay_slots++;
     }
-    if (new_overlay_slots > ZCL_DEVLOOP_WATCH_MAX_FILES - ctx->overlay_count)
-        return false;
+    if (new_overlay_slots > ZCL_DEVLOOP_WATCH_MAX_FILES - ctx->overlay_count) {
+        /* Previous blobs were copied above. Evicted paths can no longer
+         * claim the startup tree as an exact predecessor. */
+        ctx->overlay_count = 0;
+        ctx->snapshot_exact = false;
+    }
 
     watch_hash_edit_epoch(epoch, count);
     epoch->impact_ready_us = platform_time_monotonic_us();
@@ -2670,6 +2692,26 @@ static bool watch_edit_seen_header(struct json_value *doc,
         json_push_kv_int(doc, "file_count", (int64_t)ctx->changed_count);
 }
 
+/* Acknowledgements can summarize a large batch. The actual proof input
+ * remains intact, and the total count is always in the header. */
+static bool watch_batch_paths(struct json_value *doc, struct json_value *paths,
+                              const struct watch_context *ctx)
+{
+    size_t budget = ZCL_DEVLOOP_CYCLE_JSON_MAX - 1024;
+    for (size_t i = 0; i < ctx->changed_count; i++) {
+        size_t bytes = 6 * strlen(ctx->changed[i]) + 4;
+        if (bytes > budget)
+            return json_push_kv_bool(doc, "paths_truncated", true);
+        budget -= bytes;
+        struct json_value item;
+        json_init(&item); json_set_str(&item, ctx->changed[i]);
+        bool ok = json_push_back(paths, &item);
+        json_free(&item);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static bool watch_emit_edit_seen(struct watch_context *ctx)
 {
     if (!ctx || ctx->changed_count == 0)
@@ -2677,13 +2719,8 @@ static bool watch_emit_edit_seen(struct watch_context *ctx)
     struct json_value doc, files;
     json_init(&doc); json_set_object(&doc);
     json_init(&files); json_set_array(&files);
-    bool ok = watch_edit_seen_header(&doc, ctx);
-    for (size_t i = 0; ok && i < ctx->changed_count; i++) {
-        struct json_value item;
-        json_init(&item); json_set_str(&item, ctx->changed[i]);
-        ok = json_push_back(&files, &item);
-        json_free(&item);
-    }
+    bool ok = watch_edit_seen_header(&doc, ctx) &&
+        watch_batch_paths(&doc, &files, ctx);
     ok = ok && json_push_kv(&doc, "files", &files) &&
         json_push_kv_str(&doc, "agent_next_action",
                          "impact analysis is running in the resident reactor");
@@ -2837,8 +2874,26 @@ static bool watch_emit_proof_pending_header(struct json_value *doc,
         json_push_kv_int(doc, "file_count", (int64_t)count);
 }
 
-static bool watch_emit_proof_pending(struct watch_context *ctx,
-                                     const char *const *files, size_t count)
+static bool watch_generation_obsolete(struct watch_context *ctx, uint64_t producing)
+{
+    return watch_cancel_poll(ctx) ||
+        !zcl_devloop_watch_result_current(producing, ctx->edit_epoch_sequence,
+            ctx->changed_count > 0 || ctx->prepared_epoch_ready);
+}
+
+/* Only the synchronous foreground publisher owns this reactor. Standalone
+ * callers and proof threads must never drain its filesystem events. */
+static _Thread_local struct watch_context *g_publishing_watch;
+
+static void watch_bind_publisher(struct watch_context *ctx, uint64_t sequence)
+{
+    ctx->publishing_sequence = sequence;
+    g_publishing_watch = ctx;
+}
+
+static bool watch_handoff_proof(struct watch_context *ctx, uint64_t producing,
+                                const char *const *files, size_t count,
+                                bool story_proof, int lock_fd)
 {
     if (!ctx || !files || count == 0)
         return false;
@@ -2862,12 +2917,20 @@ static bool watch_emit_proof_pending(struct watch_context *ctx,
     if (!n)
         return false;
     body[n] = 0;
+    /* Cancellation is a successful retirement, never a publication error. */
+    if (watch_generation_obsolete(ctx, producing))
+        return true;
     if (!watch_stream_enqueue(ctx, body, n))
         return false;
     (void)fwrite(body, 1, n, stdout);
     (void)fputc('\n', stdout);
     (void)fflush(stdout);
-    return watch_stream_flush(ctx);
+    if (!watch_stream_flush(ctx))
+        return false;
+    /* Sealing can block long enough for another save. */
+    return watch_generation_obsolete(ctx, producing) ||
+        watch_proof_schedule(ctx, files, count, ZCL_DEVLOOP_PUBLISH_VERIFY_ONLY,
+                             story_proof, lock_fd);
 }
 
 static bool watch_emit_superseded_header(struct json_value *doc,
@@ -2896,13 +2959,8 @@ static bool watch_emit_superseded(struct watch_context *ctx)
     if (ok && zcl_devloop_event_edit_epoch()[0])
         ok = json_push_kv_str(&doc, "edit_epoch",
                               zcl_devloop_event_edit_epoch());
-    for (size_t i = 0; ok && i < ctx->changed_count; i++) {
-        struct json_value item;
-        json_init(&item); json_set_str(&item, ctx->changed[i]);
-        ok = json_push_back(&paths, &item);
-        json_free(&item);
-    }
-    ok = ok && json_push_kv(&doc, "queued_files", &paths) &&
+    ok = ok && watch_batch_paths(&doc, &paths, ctx) &&
+        json_push_kv(&doc, "queued_files", &paths) &&
         json_push_kv_str(&doc, "agent_next_action",
                          "ignore obsolete foreground work; latest edit starts next");
     json_free(&paths);
@@ -2944,11 +3002,8 @@ static bool ignored_dir(const char *name)
 
 static bool relevant_file(const char *path)
 {
-    /* Shared with the dev-platform unit test — see
-     * zcl_devloop_path_is_relevant() in devloop_plan.c. Keeps the watcher's
-     * change filter (including the transient lint-fixture exclusion) in one
-     * testable, pure place. */
-    return zcl_devloop_path_is_relevant(path);
+    /* The watcher also sees source names suppressed by planner heuristics. */
+    return zcl_devloop_watch_input(path, zcl_devloop_path_is_relevant(path));
 }
 
 #if !defined(__APPLE__)
@@ -3055,6 +3110,7 @@ static void add_changed(struct watch_context *ctx, const char *path)
     if (ctx->changed_count >= ZCL_DEVLOOP_WATCH_MAX_FILES) {
         /* A broad/overflowing edit must fail toward reload, never silently
          * drop paths and accidentally qualify for hot-swap. */
+        ctx->force_full_source_rescan = true;
         ctx->changed_count = 1;
         snprintf(ctx->changed[0], sizeof(ctx->changed[0]), "%s", "Makefile");
         return;
@@ -3198,8 +3254,10 @@ static bool collect_inotify_event(struct watch_context *ctx,
     int rn = dir->rel[0]
         ? snprintf(rel, sizeof(rel), "%s/%s", dir->rel, ev->name)
         : snprintf(rel, sizeof(rel), "%s", ev->name);
-    if (rn <= 0 || (size_t)rn >= sizeof(rel))
-        return saw;
+    if (rn <= 0 || (size_t)rn >= sizeof(rel)) {
+        collect_events_request_rescan(ctx);
+        return true;
+    }
     if (ev->mask & IN_ISDIR) {
         /* The recursive watch deliberately never enters generated,
          * dependency, or dot-prefixed scratch directories. Their
@@ -3416,13 +3474,153 @@ static bool prime_source_snapshot(struct watch_context *ctx)
     return true;
 }
 
+#if defined(ZCL_TESTING)
+static bool watch_test_generation(struct watch_context *ctx, uint64_t seq)
+{
+    const char *files[] = {seq % 2 ? "a.c" : "b.h"};
+    ctx->proof_pending_count = 1;
+    ctx->proof_pending_story = true;
+    add_changed(ctx, ".a.c.swp");
+    add_changed(ctx, "a.c.tmp");
+    if (!ctx->proof_pending_count || ctx->changed_count) return false;
+    add_changed(ctx, files[0]);
+    add_changed(ctx, files[0]);
+    if (ctx->proof_pending_count || ctx->proof_pending_story ||
+        ctx->changed_count != 1 || strcmp(ctx->changed[0], files[0]))
+        return false;
+    struct watch_edit_epoch next;
+    char parent[65];
+    memcpy(parent, ctx->parent_edit_epoch, sizeof(parent));
+    if (!watch_build_edit_epoch(ctx, files, 1, ctx->first_mutation_us, &next))
+        return false;
+    ctx->changed_count = 0;
+    ctx->first_mutation_us = 0;
+    return next.sequence == seq && !strcmp(next.parent, parent) &&
+        strcmp(next.id, parent) && ctx->overlay_count == (seq == 1 ? 1u : 2u) &&
+        !zcl_devloop_watch_result_current(seq - 1, ctx->edit_epoch_sequence, false) &&
+        zcl_devloop_watch_result_current(seq, ctx->edit_epoch_sequence, false);
+}
+
+static bool watch_test_cancellation_stream(struct watch_context *ctx);
+
+extern bool zcl_devloop_restart_test_late_save(const char *root, const char **files);
+
+static bool watch_test_late_save(struct watch_context *ctx, bool terminal)
+{
+    char why[160] = {0};
+    const char *files[] = {"a.c"};
+    uint64_t producing = ctx->edit_epoch_sequence;
+    ctx->fd = -1;
+#if defined(__APPLE__)
+    platform_directory_watcher_init(&ctx->directory_watcher);
+#endif
+    if (setenv("HOME", ctx->root, 1) ||
+        !zcl_devloop_cycle_stream_reset(ctx->root, 0, why, sizeof(why)) ||
+        !zcl_devloop_event_edit_epoch_set(ctx->parent_edit_epoch) ||
+        watch_generation_obsolete(ctx, producing))
+        return false;
+    /* The prior poll succeeded. Only the publication fence can see this save. */
+    watch_bind_publisher(ctx, producing);
+    add_changed(ctx, "b.h");
+    bool cancelled = terminal
+        ? zcl_devloop_restart_test_late_save(ctx->root, files)
+        : watch_handoff_proof(ctx, producing, files, 1, false, -1);
+    g_publishing_watch = NULL;
+    if (!cancelled ||
+        !ctx->prepared_epoch_ready || ctx->prepared_epoch.sequence != producing + 1 ||
+        ctx->proof_pending_count || ctx->proof_worker_pid || g_watch_stop)
+        return false;
+    return watch_test_cancellation_stream(ctx);
+}
+
+static bool watch_test_cancellation_stream(struct watch_context *ctx)
+{
+    int64_t latest = 0, durable = 0;
+    return ctx->pending_count == 3 &&
+        strstr(ctx->pending[0].body, "\"status\":\"edit_seen\"") &&
+        strstr(ctx->pending[1].body, "\"status\":\"superseded\"") &&
+        strstr(ctx->pending[2].body, "\"status\":\"impact_ready\"") &&
+        zcl_devloop_cycle_stream_marks(ctx->root, &latest, &durable) &&
+        latest == 3 && durable == 0;
+}
+
+/* Isolate HOME, the event ring and the thread-local producer identity. */
+static bool watch_test_handoff(struct watch_context *ctx, bool terminal)
+{
+    (void)fflush(stdout);
+    pid_t child = fork();
+    if (child == 0)
+        _exit(watch_test_late_save(ctx, terminal) ? 0 : 1);
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool zcl_devloop_watch_generation_selftest(const char *root)
+{
+    struct watch_context ctx = {0};
+    if (snprintf(ctx.root, sizeof(ctx.root), "%s", root) >= (int)sizeof(ctx.root))
+        return false;
+    struct ci_merkle_cost cost = {0};
+    ctx.verified_tree = ci_merkle_refresh_reconciled(root, &cost);
+    if (!ctx.verified_tree) return false;
+    ctx.overlay_count = ZCL_DEVLOOP_WATCH_MAX_FILES;
+    ctx.snapshot_exact = true;
+    bool ok = true;
+    for (uint64_t seq = 1; ok && seq <= 33; seq++)
+        ok = watch_test_generation(&ctx, seq);
+    if (ok) ok = watch_test_handoff(&ctx, false) && watch_test_handoff(&ctx, true);
+    ci_merkle_free(ctx.verified_tree);
+    for (size_t i = 0; i <= ZCL_DEVLOOP_WATCH_MAX_FILES; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "burst%zu.c", i);
+        add_changed(&ctx, path);
+    }
+    return ok && !ctx.snapshot_exact && ctx.force_full_source_rescan &&
+        ctx.changed_count == 1 && !strcmp(ctx.changed[0], "Makefile");
+}
+#endif
+
+static void watch_prepare_successor(struct watch_context *ctx)
+{
+    const char *files[ZCL_DEVLOOP_WATCH_MAX_FILES];
+    size_t count = ctx->changed_count;
+    int64_t seen_us = ctx->first_mutation_us > 0
+        ? ctx->first_mutation_us : platform_time_monotonic_us();
+    for (size_t i = 0; i < count; i++)
+        files[i] = ctx->changed[i];
+    struct watch_edit_epoch epoch;
+    if (watch_build_edit_epoch(ctx, files, count, seen_us, &epoch)) {
+        /* IMPACT_READY carries its own ID. Keep the thread-local ID
+         * bound to the old producer until watch_announce_epoch: its
+         * cancellation callbacks can still emit a terminal event. */
+        if (!watch_emit_superseded(ctx) ||
+            !watch_emit_impact_ready(ctx, &epoch)) {
+            g_watch_stop = 1;
+            return;
+        }
+        ctx->prepared_epoch = epoch;
+        ctx->prepared_epoch_ready = true;
+        ctx->prepared_full_rescan = ctx->force_full_source_rescan;
+        ctx->changed_count = 0;
+        ctx->first_mutation_us = 0;
+        ctx->edit_seen_emitted = false;
+        ctx->force_full_source_rescan = false;
+    }
+}
+
 static bool watch_cancel_poll(void *opaque)
 {
     struct watch_context *ctx = opaque;
     g_watch_stop |= watch_stop_request_poll(ctx);
     if (g_watch_stop)
         return true;
-    bool changed = collect_events(ctx) && ctx->changed_count > 0;
+    /* Once a successor is prepared, leave further events queued for its
+     * cycle. Repeated polls must still cancel the old foreground. */
+    if (ctx->prepared_epoch_ready)
+        return true;
+    (void)collect_events(ctx);
+    bool changed = ctx->changed_count > 0;
 #if defined(__APPLE__)
     if (ctx->watch_backend_failed) {
         g_watch_stop = 1;
@@ -3433,33 +3631,8 @@ static bool watch_cancel_poll(void *opaque)
         g_watch_stop = 1;
         return true;
     }
-    if (changed && !ctx->prepared_epoch_ready) {
-        const char *files[ZCL_DEVLOOP_WATCH_MAX_FILES];
-        size_t count = ctx->changed_count;
-        int64_t seen_us = ctx->first_mutation_us > 0
-            ? ctx->first_mutation_us : platform_time_monotonic_us();
-        for (size_t i = 0; i < count; i++)
-            files[i] = ctx->changed[i];
-        struct watch_edit_epoch epoch;
-        if (watch_build_edit_epoch(ctx, files, count, seen_us, &epoch)) {
-            /* This event names the old foreground epoch. The new immutable
-             * epoch becomes current only after obsolete work is visibly
-             * superseded, so a drive consumer cannot confuse the two. */
-            if (!watch_emit_superseded(ctx) ||
-                !zcl_devloop_event_edit_epoch_set(epoch.id) ||
-                !watch_emit_impact_ready(ctx, &epoch)) {
-                g_watch_stop = 1;
-                return true;
-            }
-            ctx->prepared_epoch = epoch;
-            ctx->prepared_epoch_ready = true;
-            ctx->prepared_full_rescan = ctx->force_full_source_rescan;
-            ctx->changed_count = 0;
-            ctx->first_mutation_us = 0;
-            ctx->edit_seen_emitted = false;
-            ctx->force_full_source_rescan = false;
-        }
-    }
+    if (changed)
+        watch_prepare_successor(ctx);
     (void)watch_request_hint_poll(ctx);
     return watch_cycle_should_yield(ctx, changed);
 }
@@ -4802,6 +4975,8 @@ static int watch_poll_ready(struct watch_context *ctx, int lock_fd,
 {
     if (watch_stop_request_poll(ctx)) return -1;
     watch_commit_proof_prioritize(ctx);
+    if (ctx->proof_pending_count)
+        (void)collect_events(ctx);
     if (!watch_proof_start(ctx, lock_fd)) {
         fprintf(stderr, "[devloop] complete proof worker start failed\n");
         return -1;
@@ -4970,8 +5145,9 @@ static bool watch_announce_epoch(struct watch_context *ctx,
     /* The volatile events are now sufficient to start the reflex. Their
      * ordered sealed copies are flushed only after useful feedback is
      * visible, so storage acknowledgement is not a candidate prerequisite. */
-    if (epoch->full_rescan) {
+    if (epoch->full_rescan || !epoch->edit_epoch_ready) {
         ctx->snapshot_exact = false;
+        ctx->overlay_count = 0;
         (void)ci_merkle_forget(ctx->root);
     }
     if (!zcl_devloop_watch_path_event(stdout, epoch->epoch_changed[0],
@@ -4994,6 +5170,33 @@ void zcl_devloop_watch_test_foreground_set(
 }
 #endif
 
+static bool watch_reflex_obsolete(struct watch_context *ctx,
+                                  const struct watch_run_epoch *epoch)
+{
+    return epoch->edit_epoch_ready
+        ? watch_generation_obsolete(ctx, epoch->edit_epoch.sequence)
+        : watch_cancel_poll(ctx);
+}
+
+static int watch_dispatch_reflex(struct watch_context *ctx,
+    const struct watch_run_epoch *epoch, enum zcl_devloop_publish_mode mode,
+    struct zcl_devloop_epoch_proof *proof)
+{
+    if (watch_reflex_obsolete(ctx, epoch))
+        return ZCL_DEVLOOP_RESTART_EVENT_FINAL;
+    if (epoch->edit_epoch_ready && !epoch->full_rescan &&
+        zcl_devloop_watch_epoch_all_c(epoch->files, epoch->epoch_count))
+        return zcl_devloop_epoch_reflex(ctx->root, epoch->files,
+            epoch->epoch_count, mode, &ctx->restart_sources,
+            &g_watch_epoch_lanes, proof);
+
+    /* Keep contract refusals and source invalidation, but never offer a
+     * broad or unbound edit to a speculative lane. Zero selects VERIFY_ONLY. */
+    (void)zcl_devloop_restart_source_set_add(&ctx->restart_sources,
+                                            epoch->files, epoch->epoch_count);
+    return service_contract_restart_event(ctx->root, epoch->files, epoch->epoch_count);
+}
+
 static void watch_run_reflex(struct watch_context *ctx,
     const struct watch_run_epoch *epoch,
     enum zcl_devloop_publish_mode publish_mode, int lock_fd)
@@ -5007,10 +5210,10 @@ static void watch_run_reflex(struct watch_context *ctx,
 #endif
     watch_request_hint_arm(ctx);
     zcl_devloop_process_cancel_poll_set(watch_cancel_poll, ctx);
-    struct zcl_devloop_epoch_proof epoch_proof;
-    int fast = zcl_devloop_epoch_reflex(
-        ctx->root, epoch->files, epoch->epoch_count, publish_mode, &ctx->restart_sources,
-        &g_watch_epoch_lanes, &epoch_proof);
+    struct zcl_devloop_epoch_proof epoch_proof = {0};
+    watch_bind_publisher(ctx, epoch->edit_epoch_ready ? epoch->edit_epoch.sequence : 0);
+    int fast = watch_dispatch_reflex(ctx, epoch, publish_mode, &epoch_proof);
+    g_publishing_watch = NULL;
     const char *const *proof_files = epoch_proof.files;
     size_t proof_count = epoch_proof.count;
     watch_trace_mark(&ctx->trace.reflex_return_us);
@@ -5022,6 +5225,12 @@ static void watch_run_reflex(struct watch_context *ctx,
         fast = ZCL_DEVLOOP_RESTART_EVENT_FINAL;
     }
     watch_trace_mark(&ctx->trace.stream_flushed_us);
+    /* A late return can race the last child poll or the journal flush.
+     * Do not resurrect an already cancelled proof or run stale fallback. */
+    if (watch_reflex_obsolete(ctx, epoch)) {
+        zcl_devloop_process_cancel_poll_clear();
+        return;
+    }
     /* A green HOT_SHADOW story is already useful foreground knowledge.
      * Only after publishing it do we build/run the exact affected proof.
      * The ordinary restart lane reaches this same state after its focused
@@ -5035,19 +5244,10 @@ static void watch_run_reflex(struct watch_context *ctx,
      * stale epochs never anchor. */
     if (fast == ZCL_DEVLOOP_RESTART_EVENT_PROOF_PENDING ||
         fast == ZCL_DEVLOOP_RESTART_EVENT_FALLBACK_PENDING) {
-        if (!watch_emit_proof_pending(ctx, proof_files, proof_count)) {
-            fprintf(stderr,
-                    "[devloop] PROOF_PENDING event publication failed\n");
+        if (!watch_handoff_proof(ctx, epoch->edit_epoch.sequence, proof_files,
+                                 proof_count, story_proof, lock_fd)) {
+            fprintf(stderr, "[devloop] complete proof handoff failed\n");
             g_watch_stop = 1;
-        } else {
-            if (!watch_proof_schedule(
-                    ctx, proof_files, proof_count,
-                    ZCL_DEVLOOP_PUBLISH_VERIFY_ONLY,
-                    story_proof, lock_fd)) {
-                fprintf(stderr,
-                        "[devloop] complete proof worker schedule failed\n");
-                g_watch_stop = 1;
-            }
         }
         fast = ZCL_DEVLOOP_RESTART_EVENT_FINAL;
     }
@@ -5218,3 +5418,15 @@ int zcl_devloop_watch(const char *repo_root)
 }
 
 #endif
+
+bool zcl_devloop_watch_publication_obsolete(void)
+{
+#if !defined(_WIN32) && (defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING))
+    struct watch_context *ctx = g_publishing_watch;
+    if (ctx)
+        return ctx->publishing_sequence
+            ? watch_generation_obsolete(ctx, ctx->publishing_sequence)
+            : watch_cancel_poll(ctx);
+#endif
+    return false;
+}

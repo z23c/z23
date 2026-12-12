@@ -3886,10 +3886,12 @@ static void rr_emit_event_next_action(struct json_value *doc,
             : "repair the named restart refusal; no service or source was replaced");
 }
 
-static bool rr_emit_event_publish(const char *root, char *wire, size_t n)
+static int rr_emit_event_publish(const char *root, char *wire, size_t n)
 {
     char state_why[160] = {0};
     int64_t epoch = 0;
+    if (zcl_devloop_watch_publication_obsolete())
+        return ZCL_DEVLOOP_RESTART_EVENT_CANCELLED;
     if (zcl_devloop_cycle_stream_publish(root, wire, n, &epoch,
                                          state_why, sizeof(state_why))) {
         (void)fwrite(wire, 1, n, stdout); (void)fflush(stdout);
@@ -3898,9 +3900,9 @@ static bool rr_emit_event_publish(const char *root, char *wire, size_t n)
             fprintf(stderr,
                     "[devloop] async restart journal flush failed: %s\n",
                     state_why[0] ? state_why : "unknown");
-            return false;
+            return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
         }
-        return true;
+        return ZCL_DEVLOOP_RESTART_EVENT_FINAL;
     }
     /* Standalone unit/API callers do not own a resident ring. Preserve their
      * durable behavior; the actual watcher always initializes the ring before
@@ -3909,13 +3911,13 @@ static bool rr_emit_event_publish(const char *root, char *wire, size_t n)
                                        sizeof(state_why))) {
         fprintf(stderr, "[devloop] restart receipt persistence failed: %s\n",
                 state_why[0] ? state_why : "unknown");
-        return false;
+        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     }
     (void)fwrite(wire, 1, n, stdout); (void)fflush(stdout);
-    return true;
+    return ZCL_DEVLOOP_RESTART_EVENT_FINAL;
 }
 
-static bool rr_emit_event(
+static int rr_emit_event(
     const char *root, const char *const *sources, size_t source_count,
     const char *status, const char *phase, int64_t elapsed_us,
     enum zcl_devloop_publish_mode requested_mode,
@@ -3986,7 +3988,7 @@ static bool rr_emit_event(
     char wire[16384];
     size_t n = json_write(&doc, wire, sizeof(wire) - 1);
     json_free(&doc);
-    if (!n) return false;
+    if (!n) return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
     wire[n++] = '\n'; wire[n] = 0;
     return rr_emit_event_publish(root, wire, n);
 }
@@ -4115,7 +4117,7 @@ static int rr_event_handle_build_failure(struct rr_event_ctx *ctx)
         ctx->proof.integration_proof_deferred = true;
         ctx->proof.bounded_proof_deferred = true;
     }
-    bool emitted = rr_emit_event(
+    int rc = rr_emit_event(
         ctx->repo_root, ctx->source_tus, ctx->source_count,
         fallback_pending ? "fallback_ready" : "rejected",
         fallback_pending ? "conservative_proof_selected"
@@ -4127,8 +4129,8 @@ static int rr_event_handle_build_failure(struct rr_event_ctx *ctx)
         ctx->source_bytes_total, ctx->source_byte_accounting_complete,
         ctx->impact_us, ctx->closure_us, ctx->plan.closure_snapshot, false,
         NULL);
-    if (!emitted)
-        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL)
+        return rc;
     return fallback_pending ? ZCL_DEVLOOP_RESTART_EVENT_FALLBACK_PENDING
                             : ZCL_DEVLOOP_RESTART_EVENT_FINAL;
 }
@@ -4217,7 +4219,7 @@ static const char *rr_focused_detail(
 
 static int rr_event_superseded(struct rr_event_ctx *ctx)
 {
-    bool emitted = rr_emit_event(
+    int rc = rr_emit_event(
         ctx->repo_root, ctx->source_tus, ctx->source_count, "superseded",
         "source_epoch_cas", platform_time_monotonic_us() - ctx->started,
         ctx->publish_mode, &ctx->build, NULL, &ctx->build_process, ctx->why,
@@ -4225,8 +4227,8 @@ static int rr_event_superseded(struct rr_event_ctx *ctx)
         ctx->source_guard_bytes_read, ctx->source_bytes_total, false,
         ctx->impact_us, ctx->closure_us, ctx->plan.closure_snapshot, false,
         NULL);
-    return emitted ? ZCL_DEVLOOP_RESTART_EVENT_CANCELLED
-                   : ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    return rc == ZCL_DEVLOOP_RESTART_EVENT_FINAL
+        ? ZCL_DEVLOOP_RESTART_EVENT_CANCELLED : rc;
 }
 
 static int rr_event_finish(struct rr_event_ctx *ctx, bool ok)
@@ -4243,7 +4245,7 @@ static int rr_event_finish(struct rr_event_ctx *ctx, bool ok)
         ctx->proof.integration_proof_deferred = true;
         ctx->proof.bounded_proof_deferred = true;
     }
-    bool emitted = rr_emit_event(
+    int rc = rr_emit_event(
         ctx->repo_root, ctx->source_tus, ctx->source_count,
         rr_focused_status(ok, fallback_pending, &ctx->proof),
         rr_focused_detail(ok, fallback_pending, &ctx->proof),
@@ -4255,8 +4257,8 @@ static int rr_event_finish(struct rr_event_ctx *ctx, bool ok)
         ctx->source_guard_bytes_read, ctx->source_bytes_total,
         ctx->source_byte_accounting_complete, ctx->impact_us, ctx->closure_us,
         ctx->plan.closure_snapshot, false, &ctx->early);
-    if (!emitted)
-        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL)
+        return rc;
     if (ok) {
         /* FOCUSED_GREEN, never a partial: the verdict ran every selected
          * immediate group against these exact bytes, and the link that
@@ -4268,6 +4270,22 @@ static int rr_event_finish(struct rr_event_ctx *ctx, bool ok)
     return fallback_pending ? ZCL_DEVLOOP_RESTART_EVENT_FALLBACK_PENDING
                             : ZCL_DEVLOOP_RESTART_EVENT_FINAL;
 }
+
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+/* Enter the actual success continuation after the last child has exited. */
+bool zcl_devloop_restart_test_late_save(const char *root, const char **files)
+{
+    bool focused = false;
+    struct rr_event_ctx ctx = {
+        .repo_root = root, .source_tus = files, .source_count = 1,
+        .started = platform_time_monotonic_us(), .focused_complete = &focused,
+        .proof = {.group_count = 1, .groups_immediate_selected = 1,
+                  .groups_selected = 1, .test_processes = 1},
+    };
+    return rr_event_finish(&ctx, true) == ZCL_DEVLOOP_RESTART_EVENT_CANCELLED &&
+        !focused;
+}
+#endif
 
 int zcl_devloop_restart_event(const char *repo_root,
                               const char *const *source_tus,
@@ -4307,15 +4325,16 @@ int zcl_devloop_restart_event_proving(const char *repo_root,
     /* REFLEX ends at a source-bound candidate probe. Affected tests are a
      * separate proof stage and may be slow; persist the useful candidate
      * result first so `dev drive` never waits on them. */
-    if (!rr_emit_event(
-            ctx.repo_root, ctx.source_tus, ctx.source_count, "reflex_ready",
-            "candidate_probe", platform_time_monotonic_us() - ctx.started,
-            ctx.publish_mode, &ctx.build, NULL, &ctx.build_process, "",
-            ctx.source_guard_us, ctx.source_guard_captures,
-            ctx.source_guard_bytes_read, ctx.source_bytes_total,
-            ctx.source_byte_accounting_complete, ctx.impact_us,
-            ctx.closure_us, ctx.plan.closure_snapshot, false, NULL))
-        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    int rc = rr_emit_event(
+        ctx.repo_root, ctx.source_tus, ctx.source_count, "reflex_ready",
+        "candidate_probe", platform_time_monotonic_us() - ctx.started,
+        ctx.publish_mode, &ctx.build, NULL, &ctx.build_process, "",
+        ctx.source_guard_us, ctx.source_guard_captures,
+        ctx.source_guard_bytes_read, ctx.source_bytes_total,
+        ctx.source_byte_accounting_complete, ctx.impact_us,
+        ctx.closure_us, ctx.plan.closure_snapshot, false, NULL);
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL)
+        return rc;
 
     ok = rr_event_prove_phase(&ctx);
     return rr_event_finish(&ctx, ok);
@@ -4371,15 +4390,15 @@ static int rr_story_finish(const char *repo_root,
         proof->integration_proof_deferred = true;
         proof->bounded_proof_deferred = true;
     }
-    bool emitted = rr_emit_event(
+    int rc = rr_emit_event(
         repo_root, source_tus, source_count,
         rr_focused_status(ok, fallback, proof),
         rr_focused_detail(ok, fallback, proof),
         platform_time_monotonic_us() - started, publish_mode, NULL, proof,
         process, why, 0, proof->source_guard_captures, 0, 0, false,
         0, 0, plan->closure_snapshot, false, NULL);
-    if (!emitted)
-        return ZCL_DEVLOOP_RESTART_EVENT_ERROR;
+    if (rc != ZCL_DEVLOOP_RESTART_EVENT_FINAL)
+        return rc;
     if (ok)
         return ZCL_DEVLOOP_RESTART_EVENT_PROOF_PENDING;
     return fallback ? ZCL_DEVLOOP_RESTART_EVENT_FALLBACK_PENDING
