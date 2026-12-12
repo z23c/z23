@@ -2182,6 +2182,171 @@ static int test_code_packet_delta(void)
     return failures;
 }
 
+static bool pkt_delta_sections(const struct zcl_command_reply *reply,
+                               bool excerpts_same, bool context_same)
+{
+    const struct json_value *data = &reply->data;
+    const struct json_value *excerpts = json_get(data, "excerpts_unchanged");
+    const struct json_value *context = json_get(data, "context_unchanged");
+    return reply->status == ZCL_COMMAND_STATUS_PASSED &&
+           excerpts && json_get_bool(excerpts) == excerpts_same &&
+           context && json_get_bool(context) == context_same &&
+           (json_get(data, "excerpts") == NULL) == excerpts_same &&
+           (json_get(data, "context") == NULL) == context_same;
+}
+
+static bool pkt_call_max_lines(const char *cursor, int max_lines,
+                               struct zcl_command_reply *reply)
+{
+    struct json_value in, symbols;
+    json_init(&in); json_set_object(&in);
+    json_init(&symbols); json_set_array(&symbols);
+    pkt_push_str(&symbols, "pk_small_add");
+    bool ok = json_push_kv_str(&in, "goal", "Inspect fixture") &&
+              json_push_kv(&in, "symbols", &symbols) &&
+              json_push_kv_int(&in, "max_lines", max_lines);
+    if (ok) pkt_run_cursor(PKT_FIX, &in, 0, cursor, reply);
+    json_free(&symbols); json_free(&in);
+    return ok;
+}
+
+static bool pkt_delta_v2_unrelated(const char *cursor, const char *v1_cursor,
+                                   const struct json_value *first_data)
+{
+    struct zcl_command_reply next = {0};
+    if (!pkt_write("core/modules/net/src/pk_peer.c",
+                   "int pk_peer(void) { return 1; }\n"))
+        return false;
+    pkt_call_format(0, cursor, &next);
+    bool stale = strcmp(next.error.code, "CODEINDEX_STALE") == 0;
+    zcl_command_reply_free(&next);
+    if (!stale || !pkt_index_build()) return false;
+    pkt_call_format(0, cursor, &next);
+    const char *got = json_get_str(json_get(&next.data, "packet_cursor"));
+    size_t v2_bytes = json_write(&next.data, NULL, 0);
+    bool ok = pkt_delta_sections(&next, true, true) && got && strcmp(got, cursor) == 0 &&
+              !pkt_same_value(json_get(first_data, "source_root_sha3"),
+                              json_get(&next.data, "source_root_sha3"));
+    zcl_command_reply_free(&next);
+    if (!ok) return false;
+    pkt_call_format(0, v1_cursor, &next);
+    size_t v1_bytes = json_write(&next.data, NULL, 0);
+    ok = pkt_full_pair(&next) && v2_bytes < v1_bytes;
+    zcl_command_reply_free(&next);
+    if (ok)
+        printf("    unrelated edit replay: packet-v1 %zu bytes, packet-v2 %zu bytes "
+               "(%zu bytes saved)\n", v1_bytes, v2_bytes, v1_bytes - v2_bytes);
+    return ok;
+}
+
+static bool pkt_delta_v2_scoped_edits(const char *cursor)
+{
+    struct zcl_command_reply next = {0};
+    if (!pkt_write("core/modules/net/src/pk_peer.c",
+                   "#include \"net/pk_small.h\"\n"
+                   "int pk_peer(void) { return pk_small_add(1); }\n") ||
+        !pkt_index_build())
+        return false;
+    pkt_call_format(0, cursor, &next);
+    const char *ctx_cur = json_get_str(json_get(&next.data, "packet_cursor"));
+    bool ok = pkt_delta_sections(&next, true, false) && ctx_cur &&
+              strlen(ctx_cur) == 139 && strcmp(ctx_cur, cursor) != 0;
+    char ctx_cursor[140] = {0};
+    if (ok) memcpy(ctx_cursor, ctx_cur, sizeof(ctx_cursor));
+    zcl_command_reply_free(&next);
+    if (!ok) return false;
+
+    char changed[] = PKT_SMALL;
+    *strstr(changed, "1;") = '3';
+    if (!pkt_write("core/modules/net/src/pk_small.c", changed) || !pkt_index_build())
+        return false;
+    pkt_call_format(0, ctx_cursor, &next);
+    const char *updated = json_get_str(json_get(pkt_first(&next, "excerpts"), "text"));
+    ok = pkt_delta_sections(&next, false, true) && updated &&
+         strstr(updated, "return x + 3;") != NULL;
+    zcl_command_reply_free(&next);
+    return ok;
+}
+
+static int test_code_packet_delta_v2(void)
+{
+    int failures = 0;
+    struct zcl_command_reply v1 = {0}, first = {0}, next = {0};
+    TEST("code_packet: v2 cursor scopes edits and replay to individual sections") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture() && pkt_index_build());
+        pkt_call_format(0, "packet-v1", &v1);
+        pkt_call_format(0, "packet-v2", &first);
+        ASSERT(pkt_full_pair(&v1));
+        ASSERT(pkt_delta_sections(&first, false, false));
+        const char *cursor = json_get_str(json_get(&first.data, "packet_cursor"));
+        const char *v1_cursor = json_get_str(json_get(&v1.data, "packet_cursor"));
+        const char *hex = "0123456789abcdef";
+        ASSERT(cursor && strlen(cursor) == 139 && strncmp(cursor, "packet-v2:", 10) == 0);
+        ASSERT(cursor[74] == ':' && strspn(cursor + 10, hex) == 64 &&
+               strspn(cursor + 75, hex) == 64);
+        ASSERT(v1_cursor && strlen(v1_cursor) == 64);
+        const struct json_value *context = json_get(&v1.data, "context");
+        const struct json_value *scoped = json_get(&first.data, "context");
+        ASSERT(json_size(context) == json_size(scoped));
+        for (size_t i = 0; i < context->num_children; i++)
+            ASSERT(pkt_same_value(&context->children[i], json_get(scoped, context->keys[i])));
+
+        pkt_call_format(0, cursor, &next);
+        ASSERT(pkt_delta_sections(&next, true, true));
+        ASSERT_STR_EQ(json_get_str(json_get(&next.data, "packet_cursor")), cursor);
+        ASSERT(pkt_same_value(json_get(&first.data, "gates"), json_get(&next.data, "gates")));
+        ASSERT(json_write(&next.data, NULL, 0) * 2 <= json_write(&first.data, NULL, 0));
+        zcl_command_reply_free(&next);
+
+        ASSERT_EQ(json_get_int(json_get(&first.data, "max_lines_effective")), 20);
+        ASSERT(pkt_call_max_lines(cursor, 40, &next));
+        ASSERT(pkt_delta_sections(&next, false, true));
+        ASSERT_EQ(json_get_int(json_get(&next.data, "max_lines_effective")), 40);
+        ASSERT(strcmp(json_get_str(json_get(&next.data, "packet_cursor")), cursor) != 0);
+        zcl_command_reply_free(&next);
+
+        char invalid[141];
+        const struct {
+            size_t offset;
+            char replacement;
+            bool excerpts_same;
+            bool context_same;
+        } cases[] = {
+            {74, '-', false, false},
+            {138, '\0', false, false},
+            {10, 'A', false, false},
+            {75, 'A', false, false},
+            {139, '0', false, false},
+            {10, cursor[10] ^ (cursor[10] == 'a' || cursor[10] == 'f' ? 2 : 1), false, true},
+            {75, cursor[75] ^ (cursor[75] == 'a' || cursor[75] == 'f' ? 2 : 1), true, false},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            memset(invalid, 0, sizeof(invalid));
+            memcpy(invalid, cursor, 139);
+            invalid[cases[i].offset] = cases[i].replacement;
+            pkt_call_format(0, invalid, &next);
+            ASSERT(pkt_delta_sections(&next, cases[i].excerpts_same, cases[i].context_same));
+            ASSERT_STR_EQ(json_get_str(json_get(&next.data, "packet_cursor")), cursor);
+            zcl_command_reply_free(&next);
+        }
+
+        ASSERT(pkt_delta_v2_unrelated(cursor, v1_cursor, &first.data));
+        ASSERT(pkt_delta_v2_scoped_edits(cursor));
+
+        pkt_call_target(0, "pk_long", cursor, &next);
+        ASSERT(pkt_delta_sections(&next, false, false));
+        ASSERT(!pkt_same_value(json_get(scoped, "files"),
+                               json_get(json_get(&next.data, "context"), "files")));
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&v1);
+    zcl_command_reply_free(&first);
+    zcl_command_reply_free(&next);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
 /* Also compiled by the bounded single-TU text-builder regression runner. */
 static int pkt_text_builder_bounds(void)
 {
@@ -2579,6 +2744,7 @@ int test_code_packet(void)
     failures += test_code_packet_index_recovery();
     failures += test_code_packet_saturated();
     failures += test_code_packet_delta();
+    failures += test_code_packet_delta_v2();
     failures += test_code_packet_unmatched();
     return failures;
 }

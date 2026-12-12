@@ -40,6 +40,8 @@
 #define PK_LOOKUP_CAP 64
 #define PK_DECL_CAP 4
 #define PK_CURSOR "packet-v1"
+#define PK_CURSOR_V2 "packet-v2"
+#define PK_CURSOR_V2_PREFIX PK_CURSOR_V2 ":"
 
 struct pk_declaration {
     char file[256];
@@ -1609,36 +1611,90 @@ static bool pk_json_format_tail(const struct pk_run *run, struct json_value *out
            json_push_kv_str(out, "packer_notes", run->notes.p ? run->notes.p : "");
 }
 
-/* --cursor=packet-v1 starts a full pair. Only its entire digest can
- * reference both sections. Context includes HEAD and both index roots. */
+static void pk_cursor_hash_init(struct sha3_256_ctx *hash, const struct pk_run *run,
+                                const char *domain)
+{
+    sha3_256_init(hash);
+    pk_hash_field(hash, domain);
+    for (int i = 0; i < run->in.nfile; i++)
+        pk_hash_field(hash, run->in.files[i]);
+    pk_hash_field(hash, "");
+    for (int i = 0; i < run->in.nsym; i++)
+        pk_hash_field(hash, run->in.symbols[i]);
+    pk_hash_field(hash, "");
+}
+
+static void pk_cursor_hex(struct sha3_256_ctx *hash, char hex[65])
+{
+    unsigned char digest[32];
+    sha3_256_finalize(hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), hex);
+}
+
+/* Packet-v1 binds both sections and all three revision fields. */
 static bool pk_cursor_digest(const struct pk_run *run, const struct json_value *context,
                              char hex[65])
 {
     struct sha3_256_ctx hash;
-    unsigned char digest[32];
-    sha3_256_init(&hash);
-    pk_hash_field(&hash, PK_CURSOR);
-    for (int i = 0; i < run->in.nfile; i++)
-        pk_hash_field(&hash, run->in.files[i]);
-    pk_hash_field(&hash, "");
-    for (int i = 0; i < run->in.nsym; i++)
-        pk_hash_field(&hash, run->in.symbols[i]);
-    pk_hash_field(&hash, "");
+    pk_cursor_hash_init(&hash, run, PK_CURSOR);
     if (!pk_hash_json(&hash, run->ctx.fr, &run->excerpts) ||
         !pk_hash_json(&hash, run->ctx.fr, context)) return false;
-    sha3_256_finalize(&hash, digest);
-    zcl_hex_encode(digest, sizeof(digest), hex);
+    pk_cursor_hex(&hash, hex);
     return true;
 }
 
-static bool pk_cursor_matches(const char *prior, const char *current)
+static bool pk_cursor_hex_equal(const char *prior, const char *current)
 {
-    if (strlen(prior) != 64 || strspn(prior, "0123456789abcdef") != 64)
-        return false;
     volatile unsigned diff = 0;
     for (size_t i = 0; i < 64; i++)
         diff = diff | (unsigned)(prior[i] ^ current[i]);
     return diff == 0;
+}
+
+static bool pk_delta_emit(const struct pk_run *run, struct json_value *out,
+                          const struct json_value *context, const char *cursor,
+                          bool excerpts_same, bool context_same)
+{
+    return json_push_kv_str(out, "packet_cursor", cursor) &&
+           json_push_kv_bool(out, "excerpts_unchanged", excerpts_same) &&
+           json_push_kv_bool(out, "context_unchanged", context_same) &&
+           (excerpts_same || json_push_kv(out, "excerpts", &run->excerpts)) &&
+           (context_same || json_push_kv(out, "context", context));
+}
+
+static bool pk_delta_v2(const struct pk_run *run, struct json_value *out,
+                        struct json_value *context)
+{
+    struct sha3_256_ctx hash;
+    char excerpts_hex[65], context_hex[65], max_lines[32];
+    pk_cursor_hash_init(&hash, run, "packet-v2-excerpts");
+    (void)snprintf(max_lines, sizeof(max_lines), "%d", run->ctx.max_lines);
+    pk_hash_field(&hash, max_lines);
+    if (!pk_hash_json(&hash, run->ctx.fr, &run->excerpts)) return false;
+    pk_cursor_hex(&hash, excerpts_hex);
+
+    pk_cursor_hash_init(&hash, run, "packet-v2-context");
+    if (!pk_hash_json(&hash, run->ctx.fr, context)) return false;
+    pk_cursor_hex(&hash, context_hex);
+
+    char cursor[sizeof(PK_CURSOR_V2_PREFIX) + 64 + 1 + 64];
+    (void)snprintf(cursor, sizeof(cursor), PK_CURSOR_V2_PREFIX "%s:%s",
+                   excerpts_hex, context_hex);
+    const char *prior = run->in.packet_cursor;
+    bool excerpts_same = false, context_same = false;
+    if (strlen(prior) == sizeof(cursor) - 1) {
+        /* Only the v2 prefix can reach here with this length. */
+        const char *excerpts = prior + sizeof(PK_CURSOR_V2_PREFIX) - 1;
+        const char *scoped = excerpts + 65;
+        if (excerpts[64] == ':' && strspn(excerpts, "0123456789abcdef") == 64 &&
+            strspn(scoped, "0123456789abcdef") == 64) {
+            excerpts_same = pk_cursor_hex_equal(excerpts, excerpts_hex);
+            context_same = pk_cursor_hex_equal(scoped, context_hex);
+        }
+    }
+    /* Keep the v1 context schema while keeping revision out of the v2 digest. */
+    return (context_same || pk_revision(&run->f, context)) &&
+           pk_delta_emit(run, out, context, cursor, excerpts_same, context_same);
 }
 
 static bool pk_delta(const struct pk_run *run, struct json_value *out,
@@ -1648,17 +1704,18 @@ static bool pk_delta(const struct pk_run *run, struct json_value *out,
     json_init(&context);
     json_set_object(&context);
     char cursor[65];
-    bool ok = pk_revision(&run->f, &context) &&
+    const char *prior = run->in.packet_cursor;
+    bool v2 = strcmp(prior, PK_CURSOR_V2) == 0 ||
+              strncmp(prior, PK_CURSOR_V2_PREFIX, sizeof(PK_CURSOR_V2_PREFIX) - 1) == 0;
+    bool ok = (v2 || pk_revision(&run->f, &context)) &&
               pk_context_sections(run, &context) &&
-              pk_json_format_tail(run, &context, doc) &&
-              pk_cursor_digest(run, &context, cursor);
-    if (ok) {
-        bool same = pk_cursor_matches(run->in.packet_cursor, cursor);
-        ok = json_push_kv_str(out, "packet_cursor", cursor) &&
-             json_push_kv_bool(out, "excerpts_unchanged", same) &&
-             json_push_kv_bool(out, "context_unchanged", same) &&
-             (same || (json_push_kv(out, "excerpts", &run->excerpts) &&
-                       json_push_kv(out, "context", &context)));
+              pk_json_format_tail(run, &context, doc);
+    if (ok && v2) {
+        ok = pk_delta_v2(run, out, &context);
+    } else if (ok && (ok = pk_cursor_digest(run, &context, cursor))) {
+        bool same = strlen(prior) == 64 && strspn(prior, "0123456789abcdef") == 64 &&
+                    pk_cursor_hex_equal(prior, cursor);
+        ok = pk_delta_emit(run, out, &context, cursor, same, same);
     }
     json_free(&context);
     return ok;
