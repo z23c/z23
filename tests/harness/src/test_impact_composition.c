@@ -49,6 +49,7 @@
 #include <utime.h>
 
 #include "base/hex.h"
+#include "zbase64/zbase64.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex.h"
 #include "command/native_command.h"
@@ -85,6 +86,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
+#include "test/test_dev_land_common.h"
 #include <dirent.h>
 #include <poll.h>
 #include <signal.h>
@@ -4440,6 +4442,275 @@ static bool ic_binding_settle(const char *root, char attempt[4096])
         ic_failure_record_base, attempt, 4096) &&
         zcl_dev_proof_test_failure_attempt_settle(root, ic_failure_record_local,
         ic_failure_record_base, attempt, ic_failure_record_reason);
+}
+
+static bool ic_repair_dispatch(const char *path, struct json_value *input,
+    struct zcl_command_reply *reply)
+{
+    struct zcl_command_request request = {
+        .spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL), .input = input
+    };
+    char why[256] = {0};
+    zcl_command_reply_init(reply, "zcl.dev_proof_status.v1");
+    if (!request.spec || !zcl_command_registry_input_validate(request.spec, input, why, sizeof(why)))
+        return false;
+    zcl_native_dev_proof_dispatch(&request, reply);
+    return true;
+}
+
+static bool ic_repair_binding(const struct json_value *input, const struct json_value *route,
+    const struct zcl_dev_proof_failure_identity *id)
+{
+    uint8_t actual[96], expected[96];
+    size_t size;
+    const char *encoded = json_get_str(json_get(route, "binding_b64"));
+    return zbase64_decode(encoded, strlen(encoded), actual, sizeof(actual), &size) &&
+        size == sizeof(actual) && zcl_hex_decode_lower(id->archive_sha3, expected, 32) &&
+        zcl_hex_decode_lower(json_get_str(json_get(input, "publisher_signer")), expected + 32, 32) &&
+        zcl_hex_decode_lower(json_get_str(json_get(input, "target_identity_root")), expected + 64, 32) &&
+        !memcmp(actual, expected, sizeof(actual));
+}
+
+static bool ic_repair_route(struct json_value *input, const char *command, const char *fallback,
+    const struct zcl_dev_proof_failure_identity *id)
+{
+    struct zcl_command_reply reply;
+    bool ok = ic_repair_dispatch(command, input, &reply) && reply.next_count == 2 &&
+        !strcmp(reply.next[0].command, "dev.proof.repair-packet") &&
+        !strcmp(reply.next[1].command, fallback);
+    struct json_value route = {0};
+    const char *wire = reply.next[0].input_json;
+    ok = ok && json_read(&route, wire, strlen(wire)) &&
+        !strcmp(json_get_str(json_get(&route, "root")), id->canonical_root) &&
+        !strcmp(json_get_str(json_get(&route, "bound_attempt")), id->attempt) &&
+        ic_repair_binding(input, &route, id);
+    const char *keys[] = {"bundle", "target_ref"};
+    for (size_t i = 0; ok && i < 2; i++)
+        ok = !strcmp(json_get_str(json_get(&route, keys[i])), json_get_str(json_get(input, keys[i])));
+    zcl_command_reply_free(&reply);
+    if (ok) {
+        /* This fixture has real native history but no signed bundle. The
+         * route must reach signed verification and refuse the absent file. */
+        ok = ic_repair_dispatch("dev.proof.repair-packet", &route, &reply) &&
+            !strcmp(reply.error.code, "REPAIR_PACKET_SOURCE_REFUSED");
+        zcl_command_reply_free(&reply);
+    }
+    if (ok) {
+        struct json_value *binding = json_get_mut(&route, "binding_b64");
+        binding->val.s[0] = binding->val.s[0] == 'A' ? 'B' : 'A';
+        ok = ic_repair_dispatch("dev.proof.repair-packet", &route, &reply) &&
+            !strcmp(reply.error.code, "BAD_FAILURE_IDENTITY_INPUT");
+        zcl_command_reply_free(&reply);
+    }
+    json_free(&route);
+    return ok;
+}
+
+static bool ic_repair_boundary(struct json_value *input)
+{
+    struct zcl_command_reply reply;
+    bool ok = ic_repair_dispatch("dev.proof.status", input, &reply) && reply.next_count == 2;
+    size_t original = ok ? strlen(reply.next[0].input_json) : 0;
+    zcl_command_reply_free(&reply);
+    struct json_value *bundle = json_get_mut(input, "bundle");
+    if (!ok || original > 511 || !bundle) return false;
+    size_t length = strlen(json_get_str(bundle)) + 511 - original;
+    char pad[513];
+    memset(pad, 'x', sizeof(pad));
+    for (size_t i = 0; i < 2; i++) {
+        pad[length + i] = 0;
+        json_set_str(bundle, pad);
+        pad[length + i] = 'x';
+        ok = ic_repair_dispatch("dev.proof.status", input, &reply);
+        if (!i)
+            ok = ok && reply.next_count == 2 && strlen(reply.next[0].input_json) == 511 &&
+                !strcmp(reply.next[0].command, "dev.proof.repair-packet");
+        else
+            ok = ok && reply.next_count == 1 && !strcmp(reply.next[0].command, "dev.proof.retry") &&
+                !strcmp(json_get_str(json_get(&reply.data, "repair_packet_error")), "input_too_large");
+        zcl_command_reply_free(&reply);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool ic_repair_candidate(const struct dlx_rig *rig, const char *base,
+    const uint8_t signer[32], uint8_t root[32])
+{
+    struct vcs_zcode_task_v1 task = {
+        .schema_version = 1, .capabilities = VCS_ZCODE_TASK_CAP_SOURCE_READ |
+            VCS_ZCODE_TASK_CAP_CANDIDATE_WRITE,
+        .max_changed_files = 2, .max_patch_bytes = 1024, .max_context_bytes = 1024,
+        .max_cpu_seconds = 1, .max_memory_bytes = 1048576,
+        .max_output_bytes = 1024, .expires_unix = 2000,
+    };
+    uint8_t *roots[] = {task.dependency_lock_root, task.toolchain_capsule_root,
+        task.write_scope_root, task.acceptance_tests_root, task.proof_policy_root,
+        task.model_policy_root, task.goal_root};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) memset(roots[i], 1, 32);
+    struct vcs_zcode_candidate_v1 candidate = {
+        .schema_version = 1, .sequence = 1, .created_unix = 1000,
+    };
+    const char *checkout[] = {"checkout", "--quiet", "--detach", base, NULL};
+    const char *restore[] = {"checkout", "--quiet", "main", NULL};
+    char seed[700], change[700];
+    snprintf(seed, sizeof(seed), "%s/seed.txt", rig->clone);
+    snprintf(change, sizeof(change), "%s/change.txt", rig->clone);
+    /* Match the Git manifest even under a private fixture umask. */
+    if (dlx_git(rig->clone, checkout) || chmod(seed, 0644) ||
+        vcs_tree_capture_path(rig->clone, task.source_root) || dlx_git(rig->clone, restore) ||
+        chmod(change, 0644) || vcs_tree_capture_path(rig->clone, candidate.candidate_source_root))
+        return false;
+    memcpy(candidate.base_source_root, task.source_root, 32);
+    memcpy(candidate.author_pubkey, signer, 32);
+    memset(candidate.patch_root, 3, 32);
+    memset(candidate.adapter_policy_root, 4, 32);
+    uint8_t tw[VCS_ZCODE_TASK_WIRE_BYTES], cw[VCS_ZCODE_CANDIDATE_WIRE_BYTES];
+    return vcs_zcode_task_root(&task, candidate.task_root) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_task_serialize(&task, tw) == VCS_ZCODE_DEV_OK &&
+        vcs_object_put_addressed(rig->clone, candidate.task_root, tw, sizeof(tw)) &&
+        vcs_zcode_candidate_root(&candidate, root) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_candidate_serialize(&candidate, cw) == VCS_ZCODE_DEV_OK &&
+        vcs_object_put_addressed(rig->clone, root, cw, sizeof(cw));
+}
+
+static bool ic_repair_publish(const struct dlx_rig *rig, const char *base,
+    uint8_t roots[4][32])
+{
+    /* RFC 8032 section 7.1, test 1. Public test material only. */
+    uint8_t secret[32];
+    if (!zcl_hex_decode_lower("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", secret, 32) ||
+        !zcl_hex_decode_lower("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", roots[2], 32))
+        return false;
+    struct vcs_zcode_publication_v1 intent = {
+        .schema_version = 1, .git_object_format = VCS_ZCODE_PUBLICATION_GIT_OID_20,
+        .target_ref = "refs/heads/main", .created_unix = 1001,
+    };
+    memset(intent.proof_set_root, 5, 32);
+    memset(intent.target_identity_root, 6, 32);
+    memcpy(roots[3], intent.target_identity_root, 32);
+    memset(intent.authority_root, 7, 32);
+    if (!ic_repair_candidate(rig, base, roots[2], intent.candidate_root) ||
+        !zcl_hex_decode_lower(base, intent.expected_base, 20) ||
+        !zcl_hex_decode_lower(rig->tip, intent.head_commit, 20) ||
+        vcs_zcode_publication_seal(&intent, secret, roots[2]) != VCS_ZCODE_DEV_OK ||
+        !vcs_zcode_publication_store_verified(rig->clone, &intent, roots[2], roots[0])) return false;
+    struct vcs_zcode_publication_attachment_v1 attachment = {.schema_version = 1, .created_unix = 1002};
+    memcpy(attachment.publication_root, roots[0], 32);
+    memcpy(attachment.expected_base, intent.expected_base, 32);
+    memcpy(attachment.head_commit, intent.head_commit, 32);
+    return zcl_hex_decode_lower("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            attachment.bundle_sha256, 32) &&
+        vcs_zcode_publication_attachment_seal(&attachment, secret, roots[2]) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_publication_attachment_store_verified(rig->clone, &attachment, roots[2], roots[1]);
+}
+
+static int test_ic_signed_repair(void)
+{
+    int failures = 0;
+    TEST("proof repair: signed source yields exact feedback through compact status action") {
+        struct dlx_rig rig;
+        char base[64], bundle[700], attempt[4096], signer[65], target[65];
+        uint8_t roots[4][32];
+        ASSERT(dlx_rig_make(&rig, "compact_repair"));
+        ASSERT(dlx_origin_main(&rig, base));
+        ASSERT(dlx_write_dep(rig.clone, ".git/info/exclude", ".zvcs/\n"));
+        ASSERT(ic_repair_publish(&rig, base, roots));
+        snprintf(bundle, sizeof(bundle), "%s/.zvcs/test.bundle", rig.clone);
+        ASSERT(dlx_write(bundle, "abc"));
+        struct zcl_dev_git_source_pair_check pair;
+        struct zcl_dev_proof_status status;
+        ASSERT(zcl_dev_proof_enqueue_source(rig.clone, roots[0], roots[1], bundle, roots[2],
+            roots[3], "refs/heads/main", base, rig.tip, 67108864, 10000, NULL, &pair, &status));
+        ASSERT(zcl_dev_proof_test_claim_request(rig.clone, rig.tip, base, attempt, sizeof(attempt)));
+        ASSERT(zcl_dev_proof_test_failure_attempt_settle(rig.clone, rig.tip, base, attempt,
+            "proof_test_failed\ntest test_dev_proof_failure_source: isolated diagnostic"));
+        zcl_hex_encode(roots[2], 32, signer);
+        zcl_hex_encode(roots[3], 32, target);
+        struct json_value input = {0}, route = {0};
+        json_set_object(&input);
+        const char *keys[] = {"root", "local_commit", "remote_base", "bundle",
+            "publisher_signer", "target_identity_root", "target_ref"};
+        const char *values[] = {rig.clone, rig.tip, base, bundle, signer, target, "refs/heads/main"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            ASSERT(json_push_kv_str(&input, keys[i], values[i]));
+        struct zcl_command_reply reply;
+        ASSERT(ic_repair_dispatch("dev.proof.status", &input, &reply));
+        ASSERT(reply.next_count == 2);
+        ASSERT_STR_EQ(reply.next[0].command, "dev.proof.repair-packet");
+        ASSERT(json_read(&route, reply.next[0].input_json, strlen(reply.next[0].input_json)));
+        zcl_command_reply_free(&reply);
+        ASSERT(ic_repair_dispatch("dev.proof.repair-packet", &route, &reply));
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "packet_kind")), "zcl.dev_proof_repair_packet.v1");
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "failure_reason")), "proof_test_failed");
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "failure_feedback")),
+            "test test_dev_proof_failure_source: isolated diagnostic");
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "suggested_test_group")), "test_dev_proof_failure_source");
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "test_group_status")), "known");
+        zcl_command_reply_free(&reply);
+        json_free(&route);
+        json_free(&input);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_repair_route(void)
+{
+    int failures = 0;
+    TEST("proof repair: only a settled v2 failure routes exact bounded diagnostics") {
+        char root[4096], attempt[4096], body[1024];
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "repair");
+        const char hash[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, sizeof(attempt)));
+        ASSERT(snprintf(body, sizeof(body), "zcl.dev_proof_request.v2\n%s\n%s\n1700000000\n1\n"
+            "%s\n%s\n%s\n%s\n%s\n%s\n", ic_failure_record_local, ic_failure_record_base,
+            hash, hash, hash, hash, hash, hash) < (int)sizeof(body));
+        ASSERT(ic_proof_private_write(attempt, "request", body));
+        ASSERT(zcl_dev_proof_test_failure_attempt_settle(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, ic_failure_record_reason));
+        struct zcl_dev_proof_status status = {0};
+        ASSERT(zcl_dev_proof_status_read(root, ic_failure_record_local, ic_failure_record_base, &status));
+        ASSERT(status.failure_identity.valid && status.failure_identity.request_source.present);
+        struct json_value input = {0};
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "root", root));
+        ASSERT(json_push_kv_str(&input, "local_commit", ic_failure_record_local));
+        ASSERT(json_push_kv_str(&input, "remote_base", ic_failure_record_base));
+        ASSERT(json_push_kv_str(&input, "bundle", "missing.bundle"));
+        ASSERT(json_push_kv_str(&input, "publisher_signer", hash));
+        struct zcl_command_reply reply;
+        ASSERT(ic_repair_dispatch("dev.proof.status", &input, &reply));
+        const struct json_value *missing = json_get(&reply.data, "repair_packet_missing_or_invalid");
+        ASSERT(json_size(missing) == 2);
+        ASSERT_STR_EQ(json_get_str(json_at(missing, 0)), "target_identity_root");
+        ASSERT_STR_EQ(json_get_str(json_at(missing, 1)), "target_ref");
+        ASSERT(reply.next_count == 1);
+        ASSERT_STR_EQ(reply.next[0].command, "dev.proof.retry");
+        zcl_command_reply_free(&reply);
+        ASSERT(json_push_kv_str(&input, "target_identity_root",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        ASSERT(json_push_kv_str(&input, "target_ref", "refs/heads/main"));
+        ASSERT(ic_repair_route(&input, "dev.proof.status", "dev.proof.retry", &status.failure_identity));
+        ASSERT(ic_repair_route(&input, "dev.proof.wait", "dev.proof.status", &status.failure_identity));
+        ASSERT(ic_repair_boundary(&input));
+        json_free(&input);
+        for (int i = 0; i < 2; i++) {
+            status.failure_identity.request_source.present = i != 0;
+            if (i) status.state = ZCL_DEV_PROOF_STATE_NO_VERDICT;
+            zcl_command_reply_init(&reply, "zcl.dev_proof_status.v1");
+            zcl_dev_proof_status_conclude(&reply, &status);
+            ASSERT(!json_get(&reply.data, "repair_packet_missing_or_invalid"));
+            ASSERT(reply.next_count == 1);
+            ASSERT_STR_EQ(reply.next[0].command, "dev.proof.retry");
+            zcl_command_reply_free(&reply);
+        }
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 extern bool zcl_dev_proof_test_attempt_id_valid(const char *id);
@@ -19991,6 +20262,8 @@ static int ic_run_shard_01(void)
     failures += test_ic_landing_proof_holds_lock_through_worker();
     failures += test_ic_proof_environment_no_verdict();
     failures += test_ic_proof_failure_history();
+    failures += test_ic_proof_repair_route();
+    failures += test_ic_signed_repair();
     failures += test_ic_proof_failure_history_refusals();
     failures += test_ic_proof_failure_history_classes();
     failures += test_ic_proof_attempt_id();

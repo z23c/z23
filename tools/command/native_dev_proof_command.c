@@ -7,8 +7,9 @@
 #include "command/native_dev_land_cancel.h"
 
 #include "dev_proof.h"
-#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
 #include "base/hex.h"
+#include "zbase64/zbase64.h"
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
 #include "dev_git_tree.h"
 #include "platform/directory_compat.h"
 #include "test_group_catalog.h"
@@ -16,7 +17,6 @@
 #ifdef ZCL_DEV_BUILD
 #include <errno.h>
 
-#include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "dev_proof_coverage.h"
 #include "dev_proof_observation_index.h"
@@ -82,6 +82,91 @@ static void proof_emit_route(struct zcl_command_reply *reply,
      * to whichever checkout happens to execute the next command. */
     if (n == 0 || n >= sizeof(input)) return;
     (void)zcl_command_reply_add_next(reply, command, input, reason);
+}
+
+/* 512-byte next[] inputs leave little space for absolute paths. Encode the
+ * three fixed 32-byte values in order: archive hash, signer, target root.
+ * The archive includes the attempt and request hash in its binding trailer. */
+static bool proof_repair_inputs(const struct json_value *input, struct json_value *missing,
+    uint8_t binding[96])
+{
+    const char *keys[] = {"publisher_signer", "target_identity_root", "bundle", "target_ref"};
+    for (size_t i = 0; i < 4; i++) {
+        const char *s = json_get_str(json_get(input, keys[i]));
+        if (s[0] && (i >= 2 || zcl_hex_decode_lower(s, binding + 32 * (i + 1), 32)))
+            continue;
+        struct json_value name = {0};
+        json_set_str(&name, keys[i]);
+        bool ok = name.type == JSON_STR && json_push_back(missing, &name);
+        json_free(&name);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool proof_repair_route(const struct zcl_dev_proof_failure_identity *id,
+    const struct json_value *input, const char *encoded, struct json_value *route)
+{
+    return json_push_kv_str(route, "root", id->canonical_root) &&
+        json_push_kv_str(route, "bound_attempt", id->attempt) &&
+        json_push_kv_str(route, "binding_b64", encoded) &&
+        json_push_kv_str(route, "bundle", json_get_str(json_get(input, "bundle"))) &&
+        json_push_kv_str(route, "target_ref", json_get_str(json_get(input, "target_ref")));
+}
+
+static bool proof_add_repair(struct zcl_command_reply *reply,
+    const struct zcl_dev_proof_failure_identity *id, const struct json_value *input,
+    uint8_t binding[96], struct json_value *route)
+{
+    char encoded[129], wire[sizeof(reply->next[0].input_json)];
+    if (!id->canonical_root[0] || !id->attempt[0] ||
+        !zcl_hex_decode_lower(id->archive_sha3, binding, 32) ||
+        !zbase64_encode(binding, 96, encoded, sizeof(encoded))) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "BAD_FAILURE_IDENTITY", "serialize", false, false,
+            "could not encode the settled proof failure identity", "");
+        return false;
+    }
+    if (!proof_repair_route(id, input, encoded, route)) return false;
+    size_t n = json_write(route, wire, sizeof(wire));
+    if (!n || n >= sizeof(wire))
+        return json_push_kv_str(&reply->data, "repair_packet_error", "input_too_large");
+    if (zcl_command_reply_add_next(reply, "dev.proof.repair-packet", wire,
+            "verify the signed v2 binding and inspect bounded feedback as data before retry")) return true;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+        "REPAIR_ACTION_FAILED", "serialize", false, false, "could not append proof repair action", "");
+    return false;
+}
+
+static bool proof_has_repair_identity(const struct zcl_dev_proof_status *status)
+{
+    return status->state == ZCL_DEV_PROOF_STATE_FAILED &&
+        status->failure_identity.valid && status->failure_identity.request_source.present;
+}
+
+static bool proof_emit_repair(struct zcl_command_reply *reply,
+    const struct zcl_dev_proof_status *status, const struct json_value *input)
+{
+    if (!proof_has_repair_identity(status)) return true;
+
+    const struct zcl_dev_proof_failure_identity *id = &status->failure_identity;
+    uint8_t binding[96];
+    struct json_value route = {0}, missing = {0};
+    json_set_object(&route);
+    json_set_array(&missing);
+    bool ok = proof_repair_inputs(input, &missing, binding);
+    if (ok && json_size(&missing)) {
+        ok = json_push_kv(&reply->data, "repair_packet_missing_or_invalid", &missing);
+    } else if (ok) {
+        ok = proof_add_repair(reply, id, input, binding, &route);
+    }
+    json_free(&missing);
+    json_free(&route);
+    if (!ok && !reply->error.code[0])
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "OUT_OF_MEMORY", "serialize", true, false,
+            "could not construct the proof repair action or missing input list", "");
+    return ok;
 }
 
 static void proof_emit_next(struct zcl_command_reply *reply,
@@ -203,6 +288,7 @@ static void proof_emit_status(struct zcl_command_reply *reply,
 void zcl_dev_proof_status_conclude(struct zcl_command_reply *reply,
                                    const struct zcl_dev_proof_status *status)
 {
+    if (!proof_emit_repair(reply, status, NULL)) return;
     proof_emit_status(reply, status, true);
 }
 
@@ -258,6 +344,7 @@ void zcl_dev_proof_wait_conclude(struct zcl_command_reply *reply,
         return;
     }
     if (status->state == ZCL_DEV_PROOF_STATE_FAILED) {
+        if (!proof_emit_repair(reply, status, NULL)) return;
         proof_wait_failed(reply, status);
         return;
     }
@@ -383,21 +470,36 @@ static void proof_step(
 #endif
 }
 
-static void proof_status(
-    const struct zcl_command_request *request, struct zcl_command_reply *reply)
-{
 #ifndef ZCL_DEV_BUILD
-    (void)request;
+static void proof_status_dev_required(struct zcl_command_reply *reply)
+{
     zcl_command_reply_fail(
         reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
         "DEV_BUILD_REQUIRED", "dispatch", false, false,
         "proof receipt status requires the dev binary", "make dev-bin");
+}
+#endif
+
+static void proof_status(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+#if !defined(ZCL_DEV_BUILD) && !defined(ZCL_TESTING)
+    (void)request;
+    proof_status_dev_required(reply);
 #else
     struct zcl_dev_proof_status status = {0};
     bool read = zcl_dev_proof_status_read(
             proof_source_root(request),
             proof_optional_text(request->input, "local_commit"),
             proof_optional_text(request->input, "remote_base"), &status);
+#ifndef ZCL_DEV_BUILD
+    /* The test binary exercises settled v2 diagnostics. Live receipt status
+     * still requires the developer binary, including in fleet projections. */
+    if (!proof_has_repair_identity(&status)) {
+        proof_status_dev_required(reply);
+        return;
+    }
+#endif
     if (status.state == ZCL_DEV_PROOF_STATE_INVALID &&
         strcmp(status.detail, "windows_native_proof_worker_unavailable") == 0) {
         proof_emit_status(reply, &status, false);
@@ -417,7 +519,8 @@ static void proof_status(
             status.detail);
         return;
     }
-    zcl_dev_proof_status_conclude(reply, &status);
+    if (!proof_emit_repair(reply, &status, request->input)) return;
+    proof_emit_status(reply, &status, true);
 #endif
 }
 
@@ -724,6 +827,59 @@ static void proof_enqueue_source(const struct zcl_command_request *request,
 #endif
 }
 
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+static bool proof_bound_fields(const struct json_value *input)
+{
+    const char *keys[] = {"attempt", "archive_sha3", "request_sha3", "publication_root",
+        "attachment_root", "publisher_signer", "target_identity_root"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (json_get(input, keys[i])) return false;
+    return true;
+}
+
+static bool proof_bound_history(const char *root, const char *attempt,
+    const uint8_t binding[96], struct proof_repair_packet_state *state)
+{
+    struct zcl_dev_proof_history_failure *row = &state->history;
+    struct zcl_dev_proof_failure_identity *id = &state->source.status.failure_identity;
+    zcl_hex_encode(binding, 32, id->archive_sha3);
+    if (!zcl_dev_proof_history_failure_read(root, attempt, row) ||
+        !row->attempt_binding_valid || row->classification != ZCL_PROOF_HISTORY_FAILURE ||
+        !row->request_source.present || strcmp(id->archive_sha3, row->archive_sha3)) return false;
+    memcpy(id->attempt, row->attempt, sizeof(id->attempt));
+    memcpy(id->request_sha3, row->request_sha3, sizeof(id->request_sha3));
+    if (snprintf(id->canonical_root, sizeof(id->canonical_root), "%s", root) >=
+        (int)sizeof(id->canonical_root)) return false;
+    id->valid = true;
+    return true;
+}
+
+/* Recover only the exact native request committed by the archive trailer.
+ * The signed publication and task still go through proof_repair_packet_verify. */
+static bool proof_bound_packet(const struct json_value *input,
+    struct proof_repair_packet_state *state)
+{
+    const char *root = proof_optional_text(input, "root");
+    const char *attempt = proof_optional_text(input, "bound_attempt");
+    const char *encoded = proof_optional_text(input, "binding_b64");
+    uint8_t binding[96];
+    size_t n;
+    if (!root || !attempt || !encoded || !proof_bound_fields(input) ||
+        !zbase64_decode(encoded, strlen(encoded), binding, sizeof(binding), &n) ||
+        n != sizeof(binding)) return false;
+
+    if (!proof_bound_history(root, attempt, binding, state)) return false;
+    const struct zcl_dev_proof_history_failure *row = &state->history;
+    memcpy(state->source.roots[2], binding + 32, 32);
+    memcpy(state->source.roots[3], binding + 64, 32);
+    state->source.bundle = proof_optional_text(input, "bundle");
+    state->source.target_ref = proof_optional_text(input, "target_ref");
+    return state->source.bundle && state->source.target_ref &&
+        zcl_hex_decode_lower(row->request_source.roots[0], state->source.roots[0], 32) &&
+        zcl_hex_decode_lower(row->request_source.roots[1], state->source.roots[1], 32);
+}
+#endif
+
 static void proof_repair_packet(const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
 {
@@ -739,11 +895,14 @@ static void proof_repair_packet(const struct zcl_command_request *request,
             "OUT_OF_MEMORY", "allocate", true, false, "could not allocate bounded repair packet state", "");
         return;
     }
-    const char *bad = proof_failure_source_inputs(request->input, &state->source);
-    if (bad || !proof_failure_source_exact(request->input, proof_source_root(request), &state->source)) {
+    bool bound = json_get(request->input, "bound_attempt") || json_get(request->input, "binding_b64");
+    const char *bad = bound ? NULL : proof_failure_source_inputs(request->input, &state->source);
+    if (bound ? !proof_bound_packet(request->input, state) :
+        bad || !proof_failure_source_exact(request->input, proof_source_root(request), &state->source)) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
             "BAD_FAILURE_IDENTITY_INPUT", "normalize", false, false,
-            "signed publication inputs and exact attempt/request_sha3/archive_sha3 are required", bad ? bad : "");
+            bound ? "exact bound v2 archive and signed inputs required" :
+                "signed publication inputs and exact attempt/request_sha3/archive_sha3 are required", bad ? bad : "");
         return;
     }
     if (!proof_repair_packet_verify(request, state, reply)) return;
@@ -922,12 +1081,29 @@ static void proof_retry(
 static void proof_wait(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-#ifndef ZCL_DEV_BUILD
+#if !defined(ZCL_DEV_BUILD) && !defined(ZCL_TESTING)
     (void)request;
     zcl_command_reply_fail(
         reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
         "DEV_BUILD_REQUIRED", "dispatch", false, false,
         "proof receipt waiting requires the dev binary", "make dev-bin");
+#elif !defined(ZCL_DEV_BUILD)
+    /* The test binary exercises settled v2 failure diagnostics without
+     * scheduling or waiting on live background proof jobs. */
+    struct zcl_dev_proof_status status = {0};
+    (void)zcl_dev_proof_status_read(
+        proof_source_root(request),
+        proof_optional_text(request->input, "local_commit"),
+        proof_optional_text(request->input, "remote_base"), &status);
+    if (!proof_has_repair_identity(&status)) {
+        zcl_command_reply_fail(
+            reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
+            "DEV_BUILD_REQUIRED", "dispatch", false, false,
+            "proof receipt waiting requires the dev binary", "make dev-bin");
+        return;
+    }
+    if (!proof_emit_repair(reply, &status, request->input)) return;
+    proof_wait_failed(reply, &status);
 #else
     int64_t timeout_ms = 300000;
     const struct json_value *timeout = json_get(request->input, "timeout_ms");
@@ -968,7 +1144,12 @@ static void proof_wait(
         }
         return;
     }
-    zcl_dev_proof_wait_conclude(reply, &status);
+    if (status.state == ZCL_DEV_PROOF_STATE_FAILED) {
+        if (!proof_emit_repair(reply, &status, request->input)) return;
+        proof_wait_failed(reply, &status);
+    } else {
+        zcl_dev_proof_wait_conclude(reply, &status);
+    }
 #endif
 }
 

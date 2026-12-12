@@ -792,10 +792,11 @@ ZCL_COMMAND_DEV_READ(
     "Read exact commit/base proof status",
     "Validates the immutable local receipt seal and its complete generated, "
     "compile, lint and test accounting. Missing, stale, incomplete and "
-    "tampered receipts remain explicit non-passing states.", 0,
+    "tampered receipts remain explicit non-passing states. Supply bundle, publisher_signer, "
+    "target_identity_root and target_ref for a bound v2 repair-packet route.", 0,
     "dev,proof,status,receipt,push",
     "zcl.dev_proof_input.v1", "zcl.dev_proof_status.v1",
-    "root,local_commit,remote_base,mode", "",
+    "root,local_commit,remote_base,mode,bundle,publisher_signer,target_identity_root,target_ref", "",
     "z23-dev dev proof status",
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
     ZCL_COMMAND_LATENCY_INSTANT, ZCL_COMMAND_COST_TINY,
@@ -831,14 +832,16 @@ ZCL_COMMAND_DEV_COMMAND(
 ZCL_COMMAND_DEV_READ(
     "dev.proof.repair-packet", "dev.proof", "",
     "Project one exact v2 failed request into bounded advisory model input",
-    "Requires exact attempt/request_sha3/archive_sha3 and verifies retained native failure "
+    "Requires exact attempt/request_sha3/archive_sha3 or bound_attempt and binding_b64 "
+    "(base64 of concatenated archive hash, signer and target identity root) with canonical "
+    "root to recover the request hash and publication roots. Verifies retained failure "
     "bytes plus signed publication/task/source identities. V1 historical requests refuse. "
     "Returns bounded archived feedback and an advisory currently registered test group; "
     "unavailable groups remain unknown. It reads no mutable logs or worktree excerpts and "
     "grants no model execution, patch, proof acceptance or publication authority.", 16384,
     "dev,proof,repair,packet,failure,source,advisory",
     "zcl.dev_proof_repair_packet_input.v1", "zcl.dev_proof_repair_packet.v1",
-    "root,local_commit,remote_base,attempt,request_sha3,archive_sha3,publication_root,attachment_root,bundle,publisher_signer,target_identity_root,target_ref", "",
+    "root,local_commit,remote_base,attempt,request_sha3,archive_sha3,publication_root,attachment_root,bundle,publisher_signer,target_identity_root,target_ref,bound_attempt,binding_b64", "",
     "z23-dev dev proof repair-packet --root=/checkout --attempt=ATTEMPT --request_sha3=HASH --archive_sha3=HASH --publication_root=ROOT --attachment_root=ROOT --bundle=/bundle --publisher_signer=KEY --target_identity_root=ROOT --target_ref=refs/heads/main",
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
     ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
@@ -875,10 +878,11 @@ ZCL_COMMAND_DEV_COMMAND(
     "Wait for one exact commit/base receipt",
     "Schedules the exact local proof when it is missing, then waits without "
     "running a push gate. A timeout or failed proof returns a typed refusal "
-    "with the same exact commit/base identity.", ZCL_COMMAND_LIST_BUDGET,
+    "with the same exact commit/base identity. Optional signed publication inputs "
+    "enable the same v2 diagnostic route as status.", ZCL_COMMAND_LIST_BUDGET,
     "dev,proof,wait,receipt,push",
     "zcl.dev_proof_wait_input.v1", "zcl.dev_proof_status.v1",
-    "root,local_commit,remote_base,timeout_ms", "",
+    "root,local_commit,remote_base,timeout_ms,bundle,publisher_signer,target_identity_root,target_ref", "",
     "z23-dev dev proof wait",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER,
