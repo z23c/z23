@@ -11,6 +11,7 @@
 #include "native_zcode_work_priv.h"
 
 #include "base/hex.h"
+#include "crypto/sha3.h"
 #include "json/json.h"
 #include "models/build_fabric.h"
 #include "models/build_proof_event.h"
@@ -18,7 +19,6 @@
 #include "platform/directory_compat.h"
 #include "platform/positioned_file.h"
 #include "services/build_fabric_service.h"
-#include "sha3/sha3.h"
 #include "util/safe_alloc.h"
 #include "vcs/package_recipe.h"
 #include "vcs/vcs.h"
@@ -66,35 +66,76 @@ static size_t zwork_line_count(const uint8_t *bytes, size_t len)
 static size_t zwork_line_hash_fill(const uint8_t *bytes, size_t len,
                                    uint8_t *hashes)
 {
-    size_t start = 0, at = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (bytes[i] != '\n') continue;
-        sha3_256(bytes + start, i + 1u - start, hashes + at++ * 32u);
-        start = i + 1u;
+    uint8_t (*rows)[32] = (uint8_t (*)[32])hashes;
+    size_t at = 0;
+    while (len) {
+        const uint8_t *lines[4];
+        size_t sizes[4], n = 0;
+        /* Keep all four lanes to one padded block. A long line would
+         * otherwise make every lane walk its remaining blocks. */
+        bool one_block;
+        do {
+            const uint8_t *nl = memchr(bytes, '\n', len);
+            size_t size = nl ? (size_t)(nl - bytes) + 1u : len;
+            lines[n] = bytes;
+            sizes[n++] = size;
+            bytes += size;
+            len -= size;
+            one_block = size < SHA3_256_RATE_BITS / 8u;
+        } while (one_block && n < 4 && len);
+        if (n == 4 && one_block)
+            sha3_256_x4(lines, sizes, rows + at);
+        else
+            for (size_t i = 0; i < n; i++)
+                sha3_256(lines[i], sizes[i], rows[at + i]);
+        at += n;
     }
-    if (start < len)
-        sha3_256(bytes + start, len - start, hashes + at++ * 32u);
     return at;
 }
 
-static bool zwork_line_hashes(const uint8_t *bytes, size_t len,
-                              uint8_t **out, size_t *count_out,
-                              bool *text_out)
+struct zwork_lines {
+    const uint8_t *bytes;
+    size_t len;
+};
+
+static bool zwork_line_text(struct zwork_lines text)
 {
-    *out = NULL; *count_out = 0; *text_out = false;
-    if (len > 0 && (!bytes || memchr(bytes, '\0', len))) return true;
-    size_t count = zwork_line_count(bytes, len);
-    if (count > ZWORK_LINE_COUNT_MAX) return true;
-    uint8_t *hashes = count > 0
-        ? zcl_malloc(count * 32u, "zcode.work.line_hashes") : NULL;
-    if (count > 0 && !hashes) return false;
-    if (zwork_line_hash_fill(bytes, len, hashes) != count) {
-        free(hashes); return false;
+    return !text.len || (text.bytes && !memchr(text.bytes, '\0', text.len) &&
+        zwork_line_count(text.bytes, text.len) <= ZWORK_LINE_COUNT_MAX);
+}
+
+/* Equal whole lines cancel in a multiset even when duplicates occur
+ * elsewhere. A shared suffix must start on a line boundary in both files. */
+static void zwork_cancel_edges(struct zwork_lines *a, struct zwork_lines *b)
+{
+    size_t limit = a->len < b->len ? a->len : b->len;
+    size_t prefix = 0, suffix = 0;
+    for (size_t i = 0; i < limit && a->bytes[i] == b->bytes[i]; i++)
+        if (a->bytes[i] == '\n') prefix = i + 1u;
+    if (prefix) {
+        a->bytes += prefix; a->len -= prefix;
+        b->bytes += prefix; b->len -= prefix;
+    }
+    while (suffix < limit - prefix &&
+           a->bytes[a->len - suffix - 1u] == b->bytes[b->len - suffix - 1u])
+        suffix++;
+    while (suffix && ((suffix < a->len && a->bytes[a->len - suffix - 1u] != '\n') ||
+                      (suffix < b->len && b->bytes[b->len - suffix - 1u] != '\n')))
+        suffix--;
+    a->len -= suffix;
+    b->len -= suffix;
+}
+
+static uint8_t *zwork_line_hashes(struct zwork_lines text, size_t count)
+{
+    uint8_t *hashes = zcl_malloc(count * 32u, "zcode.work.line_hashes");
+    if (!hashes) return NULL;
+    if (zwork_line_hash_fill(text.bytes, text.len, hashes) != count) {
+        free(hashes); return NULL;
     }
     if (count > 1)
         qsort(hashes, count, 32u, zwork_line_hash_compare);
-    *out = hashes; *count_out = count; *text_out = true;
-    return true;
+    return hashes;
 }
 
 static bool zwork_blob(const char *workspace, const uint8_t root[32],
@@ -117,6 +158,30 @@ static size_t zwork_line_common(const uint8_t *old_hashes, size_t old_count,
     return common;
 }
 
+static bool zwork_text_delta(struct zwork_lines old, struct zwork_lines next,
+                             uint64_t *added, uint64_t *deleted, bool *exact)
+{
+    /* Apply the binary and line limits to the original blobs. */
+    if (!zwork_line_text(old) || !zwork_line_text(next)) {
+        *exact = false;
+        return true;
+    }
+    zwork_cancel_edges(&old, &next);
+    size_t old_count = zwork_line_count(old.bytes, old.len);
+    size_t new_count = zwork_line_count(next.bytes, next.len);
+    size_t common = 0;
+    if (old_count && new_count) {
+        uint8_t *a = zwork_line_hashes(old, old_count);
+        uint8_t *b = a ? zwork_line_hashes(next, new_count) : NULL;
+        if (!b) { free(a); return false; }
+        common = zwork_line_common(a, old_count, b, new_count);
+        free(b); free(a);
+    }
+    *deleted += old_count - common;
+    *added += new_count - common;
+    return true;
+}
+
 static bool zwork_line_delta(const char *workspace,
                              const struct vcs_zcode_patch_change_v1 *change,
                              uint64_t *added, uint64_t *deleted,
@@ -132,23 +197,11 @@ static bool zwork_line_delta(const char *workspace,
                                  &new_bytes, &new_len))) {
         free(new_bytes); free(old_bytes); return false;
     }
-    uint8_t *old_hashes = NULL, *new_hashes = NULL;
-    size_t old_count = 0, new_count = 0;
-    bool old_text = true, new_text = true;
-    bool ok = (!have_old || zwork_line_hashes(
-                   old_bytes, old_len, &old_hashes, &old_count, &old_text)) &&
-        (!have_new || zwork_line_hashes(
-                   new_bytes, new_len, &new_hashes, &new_count, &new_text));
+    bool ok = zwork_text_delta((struct zwork_lines){old_bytes, old_len},
+                               (struct zwork_lines){new_bytes, new_len},
+                               added, deleted, exact);
     free(new_bytes); free(old_bytes);
-    if (!ok) { free(new_hashes); free(old_hashes); return false; }
-    if (!old_text || !new_text) {
-        *exact = false; free(new_hashes); free(old_hashes); return true;
-    }
-    size_t common = zwork_line_common(old_hashes, old_count,
-                                      new_hashes, new_count);
-    *deleted += old_count - common;
-    *added += new_count - common;
-    free(new_hashes); free(old_hashes); return true;
+    return ok;
 }
 
 static bool zwork_recipe_load(const char *workspace, const char *root_hex,

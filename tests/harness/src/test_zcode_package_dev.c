@@ -6562,6 +6562,18 @@ static __attribute__((unused)) int zpd_test_standard_profile(void)
                        "test-tmp/zcode-standard-%ld", (long)getpid());
         ASSERT(zpd_fixture(root, false));
 
+        /* The first batch ends with a 135-byte line including LF.
+         * Its surviving lines must match scalar hashes in groups
+         * interrupted by 136- and 303-byte lines in the candidate. */
+        char source[4500], body[1024];
+        (void)snprintf(source, sizeof(source), "%s/src/x.c", root);
+        int n = snprintf(body, sizeof(body),
+                         "// header\n// dup\n// dup\n// moved\n//%0132d\n"
+                         "// middle\n//%0133d\n//%0300d\n"
+                         "int x(void) { return 1; }\n// tail\n// end\n", 0, 0, 0);
+        ASSERT(n > 0 && (size_t)n < sizeof(body));
+        ASSERT(zpd_write(source, body));
+
         struct json_value input;
         json_init(&input); json_set_object(&input);
         ASSERT(json_push_kv_str(&input, "workspace", root));
@@ -6594,9 +6606,13 @@ static __attribute__((unused)) int zpd_test_standard_profile(void)
                                              "candidate_workspace")));
         zcl_command_reply_free(&reply); json_free(&input);
 
-        char source[4500];
         (void)snprintf(source, sizeof(source), "%s/src/x.c", candidate);
-        ASSERT(zpd_write(source, "int x(void) { return 2; }\n"));
+        n = snprintf(body, sizeof(body),
+                     "// header\n// moved\n//%0132d\n//%0133d\n"
+                     "// dup\n// middle\n//%0300d\n"
+                     "int x(void) { return 2; }\n// new // tail\n// end\n", 0, 0, 0);
+        ASSERT(n > 0 && (size_t)n < sizeof(body));
+        ASSERT(zpd_write(source, body));
 #if !defined(_WIN32)
         ASSERT(zpd_cli_foreground_json(root, work_id));
         ASSERT(zpd_normal_boot_stdout(root));
@@ -6630,6 +6646,12 @@ static __attribute__((unused)) int zpd_test_standard_profile(void)
         zcl_command_reply_init(&reply, "zcl.zcode_standard_status_test.v1");
         zcl_native_handle_zcode_work_status(&request, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        /* Only the header and end cancel at the edges. The old tail
+         * occurs mid-line in the new text. One duplicate disappeared. */
+        ASSERT(json_get_bool(json_get(&reply.data, "line_counts_complete")));
+        ASSERT(json_get_int(json_get(&reply.data, "changed_files")) == 1);
+        ASSERT(json_get_int(json_get(&reply.data, "added_lines")) == 2);
+        ASSERT(json_get_int(json_get(&reply.data, "deleted_lines")) == 3);
         ASSERT(strcmp(json_get_str(json_get(&reply.data,
                                             "sanitizer_result")),
                       "passed_asan_ubsan") == 0);
