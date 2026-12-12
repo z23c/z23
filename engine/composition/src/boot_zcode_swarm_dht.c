@@ -10,6 +10,7 @@
 #include "config/boot_zcode_swarm_dht.h"
 
 #include "config/boot_zcode_dht.h"
+#include "net/netbase.h"
 #include "platform/time_compat.h"
 #include "vcs/package_swarm_node.h"
 #include "vcs/zcode_dht_msgs.h"
@@ -21,16 +22,13 @@
 /* Half of the DHT service's own operation slots: normal record traffic
  * keeps room even while every swarm download is stalled at once. */
 #define SWARM_DISCOVERY_MAX_LEASES 4u
-#define SWARM_DISCOVERY_MAX_ROOTS 16u
+#define SWARM_DISCOVERY_MAX_ROOTS VCS_SWARM_MAX_DOWNLOADS
 
 /* Backoff ladder for terminal-but-unhelpful outcomes (no usable route,
  * discovery rejected). Short start: providers often enroll within one
  * membership-sync period. */
 #define SWARM_DISCOVERY_RETRY_MIN_S 15u
 #define SWARM_DISCOVERY_RETRY_CAP_S 1800u
-/* After offers land, re-check this rarely: the root leaves the work list
- * on its own once an advertisement (ours included) goes live. */
-#define SWARM_DISCOVERY_APPLIED_RECHECK_S 600u
 /* Providers known to the record store but not yet enrolled as swarm
  * peers: retry inside one membership-sync horizon, without counting a
  * failed attempt. */
@@ -39,7 +37,7 @@
 #define SWARM_DISCOVERY_POLL_PERIOD_S 1u
 
 enum swarm_discovery_state {
-    LEASE_IDLE = 0,
+    LEASE_RECHECK = 0,
     LEASE_DISCOVERING,
     LEASE_RETRY, /* parked until next_mono; begin() again after */
 };
@@ -54,9 +52,10 @@ struct swarm_discovery_lease {
     uint64_t next_mono; /* poll gate when DISCOVERING, retry gate else */
 };
 
-static struct swarm_discovery_lease s_leases[SWARM_DISCOVERY_MAX_LEASES];
+static struct swarm_discovery_lease s_leases[SWARM_DISCOVERY_MAX_ROOTS];
 
 static const struct boot_zcode_swarm_dht_ops *s_ops;
+static uint64_t s_last_wall, s_last_mono;
 
 /* Same pair, and same intent, as dht_now() in boot_zcode_dht.c — that
  * file sits at the size ceiling, so this derivation lives here instead
@@ -118,23 +117,11 @@ static bool prod_route(void *ctx, const uint8_t root[32], uint64_t now_mono,
     uint64_t wall_now = (uint64_t)platform_time_wall_time_t();
     if (!boot_zcode_dht_provider_route(wall_now, &selector, &route))
         return false;
-    size_t n = 0;
-    for (size_t i = 0; i < VCS_ZCODE_DHT_K && n < max; i++) {
-        uint64_t id = route.peer_ids[i];
-        if (id == 0)
-            continue;
-        bool dup = false;
-        for (size_t j = 0; j < n; j++)
-            if (known_peer_ids[j] == id) {
-                dup = true;
-                break;
-            }
-        if (!dup) {
-          known_peer_ids[n++] = id;
-          expires_at[n - 1] = route.expires_at[i];
-        }
-    }
-    *count_out = n;
+    if (route.authenticated_count > max || route.authenticated_count > VCS_ZCODE_DHT_K)
+        return false;
+    *count_out = route.authenticated_count;
+    memcpy(known_peer_ids, route.peer_ids, *count_out * sizeof(*known_peer_ids));
+    memcpy(expires_at, route.expires_at, *count_out * sizeof(*expires_at));
     return true;
 }
 
@@ -143,12 +130,14 @@ static const struct boot_zcode_swarm_dht_ops g_prod_ops = {
     .begin = prod_begin,
     .poll = prod_poll,
     .route = prod_route,
+    .poll_consumes = true,
 };
 
 void boot_zcode_swarm_dht_test_install(
     const struct boot_zcode_swarm_dht_ops *ops)
 {
     s_ops = ops;
+    s_last_wall = s_last_mono = 0;
     memset(s_leases, 0, sizeof(s_leases));
 }
 
@@ -173,7 +162,7 @@ static bool root_known(const uint8_t roots[][32], size_t n,
 
 static struct swarm_discovery_lease *lease_for(const uint8_t root[32])
 {
-    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_LEASES; i++)
+    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_ROOTS; i++)
         if (s_leases[i].used && memcmp(s_leases[i].root, root, 32) == 0)
             return &s_leases[i];
     return NULL;
@@ -183,21 +172,37 @@ static struct swarm_discovery_lease *lease_for(const uint8_t root[32])
  * an offer here: enrollment rides the ordinary membership sync, and an
  * ENROLL_WAIT re-poll re-runs the route once those sessions show up.
  * Offers are idempotent by design. */
-static size_t apply_route(const uint8_t root[32], const uint64_t *ids,
+static size_t apply_route(const uint8_t root[32], uint64_t *ids,
                           const uint64_t *expires_at, size_t count)
 {
     struct vcs_swarm_engine *engine = vcs_swarm_engine_global();
     if (!engine)
         return 0;
-    uint64_t now = (uint64_t)platform_time_wall_time_t();
+    if (count > VCS_ZCODE_DHT_K)
+        return 0;
+    uint64_t now = s_last_wall;
     size_t offered = 0;
-    for (size_t i = 0; i < count; i++)
-        if (vcs_swarm_engine_peer_known(engine, ids[i]) &&
-            vcs_swarm_engine_peer_offer(engine, ids[i], root,
-                                        expires_at[i], now))
+    for (size_t i = 0; i < count; i++) {
+        if (!ids[i] || expires_at[i] <= now ||
+            !vcs_swarm_engine_peer_known(engine, ids[i]))
+            continue;
+        /* One offer per session. An expired duplicate must not mask a
+         * fresh one. Preserve the longest remaining verified window. */
+        uint64_t expiry = expires_at[i];
+        for (size_t j = i + 1; j < count; j++) {
+            if (ids[j] != ids[i])
+                continue;
+            if (expires_at[j] > expiry)
+                expiry = expires_at[j];
+            ids[j] = 0;
+        }
+        if (expiry - now > VCS_ZCODE_DHT_PROVIDER_MAX_SECONDS)
+            expiry = now + VCS_ZCODE_DHT_PROVIDER_MAX_SECONDS;
+        if (vcs_swarm_engine_peer_offer(engine, ids[i], root, expiry, now))
             offered++;
+    }
     if (offered > 0)
-        vcs_swarm_engine_schedule_ready(engine, 0, 0);
+        vcs_swarm_engine_schedule_ready(engine, (int64_t)(now / 86400u), now);
     return offered;
 }
 
@@ -209,15 +214,16 @@ static size_t apply_route(const uint8_t root[32], const uint64_t *ids,
  * old flapping worry bought nothing worth eight slots' silence. */
 static void reap_absent_leases(const uint8_t roots[][32], size_t stalled)
 {
-    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_LEASES; i++) {
+    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_ROOTS; i++) {
         struct swarm_discovery_lease *lease = &s_leases[i];
         if (!lease->used ||
             root_known(roots, stalled, lease->root))
             continue;
         /* Free the DHT operation slot with the lease so an adopted root
          * hands its capacity to the next waiting demand at once. */
-        boot_zcode_dht_record_discovery_cancel(lease->operation_id,
-                                               lease->generation);
+        if (lease->state == LEASE_DISCOVERING && s_ops == &g_prod_ops)
+            boot_zcode_dht_record_discovery_cancel(lease->operation_id,
+                                                   lease->generation);
         lease->used = false;
     }
 }
@@ -226,7 +232,7 @@ static void reap_absent_leases(const uint8_t roots[][32], size_t stalled)
 static size_t count_discovering_leases(void)
 {
     size_t active = 0;
-    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_LEASES; i++)
+    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_ROOTS; i++)
         active +=
             s_leases[i].used && s_leases[i].state == LEASE_DISCOVERING;
     return active;
@@ -238,10 +244,13 @@ static size_t count_discovering_leases(void)
 static bool lease_start_discovery(struct swarm_discovery_lease *lease,
                                   uint64_t now_mono)
 {
+    lease->state = LEASE_RETRY;
+    if (!s_ops->begin(s_ops->ctx, lease->root, now_mono,
+                      &lease->operation_id, &lease->generation))
+        return false;
     lease->state = LEASE_DISCOVERING;
     lease->next_mono = now_mono;
-    return s_ops->begin(s_ops->ctx, lease->root, now_mono,
-                        &lease->operation_id, &lease->generation);
+    return true;
 }
 
 /* Take a root with no lease yet into a free slot and start discovery. */
@@ -251,7 +260,7 @@ static void adopt_root_for_discovery(const uint8_t root[32],
     if (*active >= SWARM_DISCOVERY_MAX_LEASES)
         return; /* honest cap: existing work advances first */
     struct swarm_discovery_lease *fresh = NULL;
-    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_LEASES && !fresh; i++)
+    for (size_t i = 0; i < SWARM_DISCOVERY_MAX_ROOTS && !fresh; i++)
         if (!s_leases[i].used)
             fresh = &s_leases[i];
     if (!fresh)
@@ -275,29 +284,29 @@ static void poll_discovering_lease(struct swarm_discovery_lease *lease,
 {
     if (now_mono < lease->next_mono)
         return;
+    bool recheck = lease->state == LEASE_RECHECK;
     lease->next_mono = now_mono + SWARM_DISCOVERY_POLL_PERIOD_S;
-    int state = s_ops->poll(s_ops->ctx, lease->operation_id,
+    int state = VCS_ZCODE_DHT_RECORD_OPERATION_COMPLETE;
+    if (!recheck || !s_ops->poll_consumes)
+        state = s_ops->poll(s_ops->ctx, lease->operation_id,
                             lease->generation, now_mono);
     if (state == VCS_ZCODE_DHT_RECORD_OPERATION_PENDING)
         return;
-    (*active)--;
-    if (state != VCS_ZCODE_DHT_RECORD_OPERATION_COMPLETE) {
-        lease->state = LEASE_RETRY;
-        lease->next_mono =
-            now_mono + retry_delay(lease->attempts++);
+    if (!recheck)
+        (*active)--;
+    lease->state = LEASE_RETRY;
+    lease->next_mono = now_mono + retry_delay(lease->attempts++);
+    if (state != VCS_ZCODE_DHT_RECORD_OPERATION_COMPLETE)
         return;
-    }
-    uint64_t ids[VCS_ZCODE_DHT_K];
-    uint64_t expires_at[VCS_ZCODE_DHT_K];
+    uint64_t ids[VCS_ZCODE_DHT_K] = {0}, expires_at[VCS_ZCODE_DHT_K] = {0};
     size_t count = 0;
     if (s_ops->route(s_ops->ctx, lease->root, now_mono, ids, expires_at,
                      VCS_ZCODE_DHT_K, &count) &&
-        apply_route(lease->root, ids, expires_at, count) > 0) {
-        /* Parked on RECHECK; stall-reap drops it when the root
-         * gets advertised (by us or anyone). */
-        lease->next_mono =
-            now_mono + SWARM_DISCOVERY_APPLIED_RECHECK_S;
-    } else {
+        apply_route(lease->root, ids, expires_at, count)) {
+        /* If all offers vanish before the next tick, restart immediately. */
+        lease->used = false;
+    } else if (!recheck) {
+        lease->state = LEASE_RECHECK;
         lease->next_mono = now_mono + SWARM_DISCOVERY_ENROLL_WAIT_S;
     }
 }
@@ -327,6 +336,20 @@ void boot_zcode_swarm_discovery_tick(uint64_t now_mono)
         return;
 
     uint8_t roots[SWARM_DISCOVERY_MAX_ROOTS][32];
+    uint64_t wall = s_ops->wall_now ? s_ops->wall_now(s_ops->ctx)
+                                    : (uint64_t)platform_time_wall_time_t();
+    if (now_mono < s_last_mono)
+        reap_absent_leases(NULL, 0);
+    s_last_mono = now_mono;
+    /* The provider adapter can enqueue IPv4/IPv6 reachability before it
+     * returns opaque session IDs. No endpoint classification is available
+     * here, so refuse discovery before that side effect in onion mode. */
+    if (netbase_onlynet_onion() || !wall || wall > INT64_MAX || wall < s_last_wall) {
+        reap_absent_leases(NULL, 0);
+        (void)boot_zcode_package_import_tick(engine);
+        return;
+    }
+    s_last_wall = wall;
     size_t stalled =
         vcs_swarm_engine_unadvertised_roots(engine, roots,
                                             SWARM_DISCOVERY_MAX_ROOTS);
@@ -343,14 +366,12 @@ void boot_zcode_swarm_discovery_tick(uint64_t now_mono)
         }
 
         switch (lease->state) {
+        case LEASE_RECHECK:
         case LEASE_DISCOVERING:
             poll_discovering_lease(lease, now_mono, &active);
             break;
         case LEASE_RETRY:
             retry_lease_when_due(lease, now_mono, &active);
-            break;
-        case LEASE_IDLE:
-            lease->used = false;
             break;
         }
     }

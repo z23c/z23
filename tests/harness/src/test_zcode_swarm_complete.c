@@ -4,6 +4,8 @@
  * package root to known peers that have not already been announced it.
  * Completing a fetch does not pin. The frozen v1 swarm wire is unchanged. */
 
+#include "config/boot_zcode_swarm_dht.h"
+#include "vcs/zcode_dht_service.h"
 #include "test/accepted_work_fixture.h"
 #include "test/test_core.h"
 
@@ -619,11 +621,135 @@ static int sc_offline_recovery(void)
     return failures;
 }
 
+/* Only the discovery service is scripted. No mirror is passed to fetch,
+ * and no ANNOUNCE or external transport reaches the receiver. */
+struct sc_lookup {
+    const struct sc_publication *publication;
+    unsigned begun, routed;
+};
+
+static bool sc_begin(void *ctx, const uint8_t root[32], uint64_t now,
+                     uint64_t *id, uint64_t *generation)
+{
+    struct sc_lookup *lookup = ctx;
+    if (memcmp(root, lookup->publication->package, 32) &&
+        memcmp(root, lookup->publication->evidence, 32))
+        return false;
+    *id = ++lookup->begun;
+    *generation = now;
+    return true;
+}
+
+static int sc_poll(void *ctx, uint64_t id, uint64_t generation, uint64_t now)
+{
+    struct sc_lookup *lookup = ctx;
+    return id && id <= lookup->begun && now == generation + 1
+        ? VCS_ZCODE_DHT_RECORD_OPERATION_COMPLETE
+        : VCS_ZCODE_DHT_RECORD_OPERATION_REJECTED;
+}
+
+static bool sc_route(void *ctx, const uint8_t root[32], uint64_t now,
+                     uint64_t *ids, uint64_t *expiry, size_t max, size_t *count)
+{
+    struct sc_lookup *lookup = ctx;
+    (void)root;
+    if (max < 3) return false;
+    ids[0] = 1; /* offline publisher */
+    ids[1] = 3; /* disconnected worker */
+    ids[2] = 2;
+    expiry[0] = expiry[1] = expiry[2] = now + 120;
+    *count = 3;
+    lookup->routed++;
+    return true;
+}
+
+static uint64_t sc_wall(void *ctx)
+{
+    (void)ctx;
+    return SC_NOW;
+}
+
+static bool sc_replicate(struct sc_node *publisher, struct sc_node *mirror,
+                         struct sc_publication *p, char *dir, uint64_t *now)
+{
+    if (!sc_node_open(publisher, "dht-publisher") ||
+        !sc_node_open(mirror, "dht-mirror") || !sc_publish(publisher, dir, p) ||
+        !sc_connect(mirror, publisher, 1) ||
+        !sc_copy(mirror, publisher, 1, p->package, now) ||
+        !sc_copy(mirror, publisher, 1, p->evidence, now))
+        return false;
+    vcs_swarm_engine_peer_drop(mirror->engine, 1);
+    sc_node_close(publisher);
+    test_rm_rf_recursive(dir);
+    dir[0] = 0;
+    return true;
+}
+
+static int sc_dht_recovery(void)
+{
+    int failures = 0;
+    struct sc_node nodes[4] = {0};
+    struct sc_node *mirror = &nodes[1], *worker = &nodes[2], *c = &nodes[3];
+    char dir[1024] = {0};
+    struct sc_publication p = {0};
+    struct sc_lookup lookup = {.publication = &p};
+    struct boot_zcode_swarm_dht_ops ops = {
+        .ctx = &lookup, .begin = sc_begin, .poll = sc_poll, .route = sc_route,
+        .wall_now = sc_wall, .poll_consumes = true,
+    };
+    TEST("two DHT ticks recover mirror routing for source and evidence after disconnect") {
+        uint64_t now = SC_NOW;
+        test_make_tmpdir(dir, sizeof(dir), "zcode_swarm_complete", "dht-source");
+        ASSERT(sc_replicate(nodes, mirror, &p, dir, &now));
+        ASSERT(sc_node_open(worker, "dht-worker") && sc_node_open(c, "dht-client"));
+        ASSERT(sc_connect(c, worker, 3));
+        ASSERT(vcs_swarm_engine_peer_offer(c->engine, 3, p.package, now + 60, now));
+        ASSERT_EQ(vcs_swarm_engine_fetch(c->engine, p.package, SC_DAY, ++now),
+                  VCS_SWARM_FETCH_OK);
+        vcs_swarm_engine_tick(c->engine, SC_DAY, ++now);
+        struct vcs_swarm_download_status st;
+        ASSERT(vcs_swarm_engine_download_status(c->engine, p.package, &st));
+        ASSERT_EQ(st.inflight, 1u);
+        vcs_swarm_engine_peer_drop(c->engine, 3);
+        sc_node_close(worker);
+        ASSERT(sc_connect(c, mirror, 2));
+        ASSERT_EQ(vcs_swarm_engine_fetch(c->engine, p.evidence, SC_DAY, ++now),
+                  VCS_SWARM_FETCH_OK);
+        vcs_swarm_engine_set_global(c->engine);
+        boot_zcode_swarm_dht_test_install(&ops);
+        uint64_t start = ++now;
+        boot_zcode_swarm_discovery_tick(start);
+        ASSERT_EQ(lookup.begun, 2u);
+        ASSERT_EQ(lookup.routed, 0u);
+        boot_zcode_swarm_discovery_tick(++now);
+        ASSERT_EQ(lookup.routed, 2u);
+        struct vcs_swarm_peer_info peers[3];
+        ASSERT_EQ(vcs_swarm_engine_peers_for(c->engine, p.package, peers, 3), 1u);
+        ASSERT_EQ(peers[0].peer, 2u);
+        ASSERT_EQ(vcs_swarm_engine_peers_for(c->engine, p.evidence, peers, 3), 1u);
+        ASSERT_EQ(peers[0].peer, 2u);
+        ASSERT(sc_finish(c, mirror, 2, p.package, &now));
+        ASSERT(sc_finish(c, mirror, 2, p.evidence, &now));
+        ASSERT(now - start < 120);
+        failures += sc_verify_recovery(c, &p);
+        PASS();
+    } _test_next:;
+    boot_zcode_swarm_dht_test_install(NULL);
+    vcs_swarm_engine_set_global(NULL);
+    if (dir[0]) test_rm_rf_recursive(dir);
+    for (size_t i = 0; i < 4; i++) {
+        sc_node_close(&nodes[i]);
+        if (nodes[i].datadir[0]) test_rm_rf_recursive(nodes[i].datadir);
+    }
+    return failures;
+}
+
 int test_zcode_swarm_complete(void)
 {
     int failures = 0;
     failures += sc_t_announce_on_complete();
     failures += sc_offline_recovery();
+    failures += sc_dht_recovery();
     failures += sc_manifest_budget(false);
     failures += sc_manifest_budget(true);
     return failures;

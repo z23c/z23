@@ -10,6 +10,7 @@
 #include "config/boot_zcode_dht.h"
 #include "config/boot_zcode_swarm_dht.h"
 #include "json/json.h"
+#include "net/netbase.h"
 #include "test/test_core.h"
 #include "test/test_zcode_swarm_priv.h"
 #include "vcs/package_store.h"
@@ -527,6 +528,166 @@ static int t_routed_carrier_reconstructs_without_second_request(void)
     return failures;
 }
 
+struct scripted_route {
+    struct fake_ops fake;
+    uint64_t wall;
+    uint64_t ids[VCS_ZCODE_DHT_K], expiry[VCS_ZCODE_DHT_K];
+    size_t count;
+};
+
+static uint64_t script_wall(void *ctx)
+{
+    return ((struct scripted_route *)ctx)->wall;
+}
+
+static bool script_route(void *ctx, const uint8_t root[32], uint64_t now,
+                         uint64_t *ids, uint64_t *expiry, size_t max, size_t *count)
+{
+    struct scripted_route *s = ctx;
+    (void)root;
+    (void)now;
+    s->fake.routes++;
+    *count = s->count;
+    size_t n = s->count < max ? s->count : max;
+    memcpy(ids, s->ids, n * sizeof(*ids));
+    memcpy(expiry, s->expiry, n * sizeof(*expiry));
+    return true;
+}
+
+static struct vcs_swarm_engine *script_open(struct scripted_route *s, const char *tag)
+{
+    s->fake.begin_ok = s->fake.complete_every_poll = true;
+    s->fake.poll_state = VCS_ZCODE_DHT_RECORD_OPERATION_COMPLETE;
+    s->fake.ops = (struct boot_zcode_swarm_dht_ops){
+        .ctx = s, .begin = fake_begin, .poll = fake_poll, .route = script_route,
+        .poll_consumes = true, .wall_now = script_wall,
+    };
+    boot_zcode_swarm_dht_test_install(&s->fake.ops);
+    struct vcs_swarm_engine *engine = fixture_engine(tag);
+    vcs_swarm_engine_set_global(engine);
+    return engine;
+}
+
+static void script_close(struct vcs_swarm_engine *engine)
+{
+    vcs_swarm_engine_set_global(NULL);
+    boot_zcode_swarm_dht_test_install(NULL);
+    if (engine) fixture_teardown(engine);
+}
+
+static int t_route_limits(void)
+{
+    int failures = 0;
+    struct scripted_route s = {.wall = 1000, .count = VCS_ZCODE_DHT_K};
+    struct vcs_swarm_engine *e = script_open(&s, "limits");
+    TEST("one full peer and duplicate hints cannot displace the last mirror") {
+        uint8_t key[33], root[32] = {4}, other[32] = {5};
+        sw_key(1, key);
+        ASSERT(e && vcs_swarm_engine_peer_add(e, 1, key));
+        sw_key(2, key);
+        ASSERT(vcs_swarm_engine_peer_add(e, 2, key));
+        for (unsigned i = 0; i < VCS_SWARM_MAX_PEER_ADS; i++) {
+            other[1] = (uint8_t)i;
+            ASSERT(vcs_swarm_engine_peer_offer(e, 1, other, 1100, s.wall));
+        }
+        ASSERT(!vcs_swarm_engine_peer_offer(e, 1, root, 1100, s.wall));
+        ASSERT_EQ(vcs_swarm_engine_fetch(e, root, SW_DAY, s.wall), VCS_SWARM_FETCH_OK);
+        for (size_t i = 0; i < s.count; i++) {
+            s.ids[i] = 1;
+            s.expiry[i] = 1100;
+        }
+        s.ids[0] = 0;
+        s.ids[1] = 99;
+        s.ids[2] = s.ids[3] = s.ids[s.count - 1] = 2;
+        s.expiry[2] = s.wall;
+        s.expiry[3] = 1001;
+        boot_zcode_swarm_discovery_tick(10);
+        boot_zcode_swarm_discovery_tick(11);
+        struct vcs_swarm_peer_info peers[3];
+        ASSERT_EQ(vcs_swarm_engine_peers_for(e, root, peers, 3), 1u);
+        ASSERT_EQ(peers[0].peer, 2u);
+        ASSERT_EQ(peers[0].offer_expires_at, 1100u);
+        vcs_swarm_engine_schedule_ready(e, SW_DAY, 1100);
+        ASSERT_EQ(vcs_swarm_engine_peers_for(e, root, peers, 3), 0u);
+        PASS();
+    } _test_next:;
+    script_close(e);
+    return failures;
+}
+
+static int t_route_clock(void)
+{
+    int failures = 0;
+    bool prior = netbase_onlynet_onion();
+    struct scripted_route s = {.wall = 1000, .count = VCS_ZCODE_DHT_K + 1,
+                               .ids = {7}, .expiry = {1001}};
+    struct vcs_swarm_engine *e = script_open(&s, "clock");
+    TEST("onion-only blocks reachability before begin, malformed and rolled-back routes fail closed") {
+        uint8_t key[33], root[32] = {8};
+        sw_key(7, key);
+        ASSERT(e && vcs_swarm_engine_peer_add(e, 7, key));
+        ASSERT_EQ(vcs_swarm_engine_fetch(e, root, SW_DAY, s.wall), VCS_SWARM_FETCH_OK);
+        netbase_set_onlynet_onion(true);
+        boot_zcode_swarm_discovery_tick(100);
+        boot_zcode_swarm_discovery_tick(101);
+        ASSERT_EQ(s.fake.begins, 0u);
+        netbase_set_onlynet_onion(false);
+        boot_zcode_swarm_discovery_tick(102);
+        boot_zcode_swarm_discovery_tick(103);
+        struct vcs_swarm_peer_info peer;
+        ASSERT_EQ(vcs_swarm_engine_peers_for(e, root, &peer, 1), 0u);
+        s.count = 1;
+        s.wall = 1001;
+        boot_zcode_swarm_discovery_tick(118);
+        ASSERT_EQ(s.fake.polls, 1u);
+        ASSERT_EQ(s.fake.routes, 2u);
+        ASSERT_EQ(vcs_swarm_engine_peers_for(e, root, &peer, 1), 0u);
+        s.wall = 999;
+        boot_zcode_swarm_discovery_tick(200);
+        boot_zcode_swarm_discovery_tick(201);
+        ASSERT_EQ(s.fake.begins, 1u);
+        s.wall = 1002;
+        s.expiry[0] = 1010;
+        boot_zcode_swarm_discovery_tick(202);
+        boot_zcode_swarm_discovery_tick(1);
+        boot_zcode_swarm_discovery_tick(2);
+        ASSERT_EQ(s.fake.begins, 3u);
+        ASSERT_EQ(vcs_swarm_engine_peers_for(e, root, &peer, 1), 1u);
+        PASS();
+    } _test_next:;
+    netbase_set_onlynet_onion(prior);
+    script_close(e);
+    return failures;
+}
+
+static int t_parked_roots(void)
+{
+    int failures = 0;
+    struct scripted_route s = {.wall = 1000};
+    struct vcs_swarm_engine *e = script_open(&s, "parked");
+    TEST("four empty routes release capacity for a fifth root in the completion tick") {
+        uint8_t root[32] = {0};
+        ASSERT(e);
+        for (root[0] = 1; root[0] <= 5; root[0]++)
+            ASSERT_EQ(vcs_swarm_engine_fetch(e, root, SW_DAY, 1), VCS_SWARM_FETCH_OK);
+        boot_zcode_swarm_discovery_tick(10);
+        ASSERT_EQ(s.fake.begins, 4u);
+        boot_zcode_swarm_discovery_tick(11);
+        ASSERT_EQ(s.fake.begins, 5u);
+        ASSERT_EQ(s.fake.polls, 4u);
+        s.fake.begin_ok = false;
+        boot_zcode_swarm_discovery_tick(12);
+        boot_zcode_swarm_discovery_tick(27);
+        boot_zcode_swarm_discovery_tick(60);
+        boot_zcode_swarm_discovery_tick(61);
+        ASSERT_EQ(s.fake.begins, 10u);
+        ASSERT_EQ(s.fake.polls, 5u);
+        PASS();
+    } _test_next:;
+    script_close(e);
+    return failures;
+}
+
 int test_zcode_swarm_dht(void)
 {
     int failures = t_discovery_inert_before_hosting() +
@@ -535,6 +696,7 @@ int test_zcode_swarm_dht(void)
            t_expired_route_never_advertises() +
            t_adopted_root_frees_its_slot_at_once() +
            t_routed_carrier_reconstructs_without_second_request();
+    failures += t_route_limits() + t_route_clock() + t_parked_roots();
     /* Every case has ended (pass or fail); drop this run's RAM trees. */
     test_shm_reap_own("zcode_swarm-test-tmp_");
     return failures;

@@ -38,6 +38,10 @@ struct boot_zcode_swarm_dht_ops {
   bool (*route)(void *ctx, const uint8_t root[32], uint64_t now_mono,
                 uint64_t *known_peer_ids, uint64_t *expires_at,
                 size_t max, size_t *count_out);
+  /* Production poll consumes terminal operations. Replayable fixtures may
+   * instead require a poll before each route read. */
+  bool poll_consumes;
+  uint64_t (*wall_now)(void *ctx);
 };
 
 /* Install stub ops (NULL restores production adapters and clears all
