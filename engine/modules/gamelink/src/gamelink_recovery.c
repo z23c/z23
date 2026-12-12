@@ -101,6 +101,10 @@ void gamelink_recovery_sent(struct gamelink_recovery *r, uint64_t pn,
     uint64_t now_us, uint16_t bytes, bool eliciting, bool pmtu_probe,
     uint64_t frame_id)
 {
+    struct gamelink_sent_packet *slot = &r->sent[pn % GAMELINK_SENT_HISTORY];
+    if (pn == UINT64_MAX || (r->sent_any && pn <= r->largest_sent) ||
+        (eliciting && slot->state == GAMELINK_SENT_PENDING))
+        return;
     if (now_us >= r->departure_us)
         r->burst = 0;
     if (r->burst < GAMELINK_PACING_BURST)
@@ -109,7 +113,6 @@ void gamelink_recovery_sent(struct gamelink_recovery *r, uint64_t pn,
     uint64_t work = bytes * UINT64_C(1000000);
     r->departure_us = add(maximum(now_us, r->departure_us),
                           work / rate + (work % rate != 0));
-    struct gamelink_sent_packet *slot = &r->sent[pn % GAMELINK_SENT_HISTORY];
     if (slot->state != GAMELINK_SENT_PENDING)
         *slot = (struct gamelink_sent_packet){
             .number = pn, .sent_us = now_us, .frame_id = frame_id,
@@ -136,13 +139,16 @@ static uint64_t pto_base(const struct gamelink_recovery *r)
 uint64_t gamelink_recovery_pto(const struct gamelink_recovery *r)
 {
     uint64_t base = pto_base(r);
-    return base > (UINT64_MAX >> r->pto_count) ? UINT64_MAX : base << r->pto_count;
+    if (r->pto_count >= 64 || base > (UINT64_MAX >> r->pto_count))
+        return UINT64_MAX;
+    return base << r->pto_count;
 }
 
 bool gamelink_recovery_pto_due(const struct gamelink_recovery *r, uint64_t now_us)
 {
     return r->in_flight > 0 && r->loss_time_us == UINT64_MAX &&
-           now_us >= add(r->last_eliciting_us, gamelink_recovery_pto(r));
+           now_us >= r->last_eliciting_us &&
+           now_us - r->last_eliciting_us >= gamelink_recovery_pto(r);
 }
 
 void gamelink_recovery_pto_sent(struct gamelink_recovery *r)
@@ -175,7 +181,7 @@ static bool persistent_congestion(const struct gamelink_recovery *r)
         } else if (!p->pmtu_probe && p->sent_us >= r->first_sample_us) {
             if (start == UINT64_MAX)
                 start = p->sent_us;
-            if (p->sent_us - start > duration)
+            if (p->sent_us >= start && p->sent_us - start > duration)
                 return true;
         }
     }
@@ -202,9 +208,9 @@ static void recovery_congestion(struct gamelink_recovery *r, uint64_t now_us,
 }
 
 static bool wait_for_gap(struct gamelink_recovery *r, struct gamelink_sent_packet *p,
-                         uint64_t now_us, uint64_t due)
+                         uint64_t now_us, uint64_t delay)
 {
-    if (now_us >= due)
+    if (now_us >= p->sent_us && now_us - p->sent_us >= delay)
         return false;
     uint64_t gap = r->largest_acked - p->number;
     if (gap >= PACKET_THRESHOLD && !p->pmtu_probe)
@@ -212,6 +218,7 @@ static bool wait_for_gap(struct gamelink_recovery *r, struct gamelink_sent_packe
     unsigned threshold = r->reorder_acks_left ? REORDER_THRESHOLD : PACKET_THRESHOLD;
     if (gap >= threshold)
         return false;
+    uint64_t due = add(p->sent_us, delay);
     if (due < r->loss_time_us)
         r->loss_time_us = due;
     return true;
@@ -221,7 +228,7 @@ void gamelink_recovery_detect(struct gamelink_recovery *r, uint64_t now_us,
                               gamelink_recovery_event_fn lost, void *user)
 {
     r->loss_time_us = UINT64_MAX;
-    if (!r->acked_any)
+    if (!r->acked_any || !r->in_flight)
         return;
     uint64_t basis = maximum(r->rtt.latest_rtt, r->rtt.smoothed_rtt);
     uint64_t delay = maximum(GAMELINK_GRANULARITY_US,
@@ -235,7 +242,7 @@ void gamelink_recovery_detect(struct gamelink_recovery *r, uint64_t now_us,
         if (p->state != GAMELINK_SENT_PENDING || p->generation != r->generation ||
             p->number >= r->largest_acked)
             continue;
-        if (wait_for_gap(r, p, now_us, add(p->sent_us, delay)))
+        if (wait_for_gap(r, p, now_us, delay))
             continue;
         p->state = GAMELINK_SENT_LOST;
         r->in_flight -= p->wire_bytes;
@@ -307,7 +314,10 @@ static bool ack_history(struct gamelink_recovery *r,
     bool reordered = false;
     /* ACK-only transmissions may share an index with old outstanding flight.
      * Retire each retained packet independently of the highest ACK endpoint. */
-    for (size_t i = 0; i < GAMELINK_SENT_HISTORY; i++) {
+    bool single = count == 1 && ranges[0].first == ranges[0].last;
+    size_t begin = single ? ranges[0].first % GAMELINK_SENT_HISTORY : 0;
+    size_t end = single ? begin + 1 : GAMELINK_SENT_HISTORY;
+    for (size_t i = begin; i < end; i++) {
         struct gamelink_sent_packet *p = &r->sent[i];
         if (p->state != GAMELINK_SENT_EMPTY && p->generation == r->generation &&
             ack_covers(ranges, count, p->number)) {
@@ -324,12 +334,24 @@ static bool ack_history(struct gamelink_recovery *r,
     return newly_eliciting;
 }
 
+static bool valid_ranges(const struct gamelink_ack_range *ranges, size_t count)
+{
+    if (!ranges || !count || count > GAMELINK_V2_MAX_ACK_RANGES)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        if (ranges[i].first > ranges[i].last || ranges[i].last == UINT64_MAX ||
+            (i && ranges[i - 1].first <= ranges[i].last + 1))
+            return false;
+    }
+    return true;
+}
+
 void gamelink_recovery_ack(struct gamelink_recovery *r,
     const struct gamelink_ack_range *ranges, size_t count, uint64_t now_us,
     uint64_t ack_delay_us, gamelink_recovery_event_fn acked,
     gamelink_recovery_event_fn lost, void *user)
 {
-    if (!ranges || count == 0 || count > GAMELINK_V2_MAX_ACK_RANGES ||
+    if (!valid_ranges(ranges, count) ||
         !r->sent_any || ranges[0].last > r->largest_sent)
         return;
     uint64_t largest_pn = ranges[0].last;

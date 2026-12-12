@@ -189,28 +189,31 @@ enum gamelink_fec_mode gamelink_fec_select(const struct gamelink_fec_policy *pol
     return (enum gamelink_fec_mode)policy->mode;
 }
 
+static void advance_window(struct gamelink_delivery_window *window, uint64_t shift)
+{
+    /* Descending destinations keep both source words intact. */
+    size_t words = shift >= 256 ? 4 : (size_t)(shift / 64);
+    unsigned bits = (unsigned)(shift % 64);
+    for (size_t i = 4; i-- > 0;) {
+        uint64_t value = i >= words ? window->bits[i - words] << bits : 0;
+        if (bits && i > words)
+            value |= window->bits[i - words - 1] >> (64 - bits);
+        window->bits[i] = value;
+    }
+}
+
 bool gamelink_delivery_accept(struct gamelink_delivery_window *window, uint64_t id,
                                 int64_t now, int64_t deadline)
 {
-    if (!window || now < 0 || (deadline != 0 && deadline <= now))
+    if (!window || !id || now < 0 || (deadline != 0 && deadline <= now))
         return false;
     if (!window->initialized) {
-        window->initialized = true;
-        window->highest = id;
-        window->bits[0] = 1;
+        *window = (struct gamelink_delivery_window){
+            .initialized = true, .highest = id, .bits = {1}};
         return true;
     }
     if (id > window->highest) {
-        uint64_t shift = id - window->highest;
-        uint64_t old[4];
-        memcpy(old, window->bits, sizeof old);
-        memset(window->bits, 0, sizeof window->bits);
-        if (shift < 256)
-            for (unsigned bit = 0; bit + shift < 256; bit++)
-                if (old[bit / 64] & (UINT64_C(1) << (bit % 64))) {
-                    unsigned dest = bit + (unsigned)shift;
-                    window->bits[dest / 64] |= UINT64_C(1) << (dest % 64);
-                }
+        advance_window(window, id - window->highest);
         window->bits[0] |= 1;
         window->highest = id;
         return true;
@@ -243,11 +246,18 @@ void gamelink_delivery_clear(struct gamelink_delivery_queue *queue,
     memory_cleanse(frame, sizeof *frame);
 }
 
+static bool valid_delivery(enum directlink_delivery kind, int64_t deadline_us)
+{
+    return kind >= DIRECTLINK_ONE_SHOT && kind <= DIRECTLINK_RELIABLE_CONTROL &&
+           deadline_us >= 0 && (kind != DIRECTLINK_UNTIL_DEADLINE || deadline_us > 0);
+}
+
 bool gamelink_delivery_push(struct gamelink_delivery_queue *queue,
     const uint8_t *payload, size_t len, enum directlink_delivery kind,
     int64_t deadline_us, bool high_priority)
 {
-    if (len > GAMELINK_MAX_PAYLOAD || (len > 0 && !payload) || queue->next_id == UINT64_MAX)
+    if (!valid_delivery(kind, deadline_us) || len > GAMELINK_MAX_PAYLOAD ||
+        (len > 0 && !payload) || queue->next_id == UINT64_MAX)
         return false;
     /* An outstanding logical ID must stay inside the receiver dedup window. */
     for (size_t i = 0; i < GAMELINK_DELIVERY_SLOTS; i++)

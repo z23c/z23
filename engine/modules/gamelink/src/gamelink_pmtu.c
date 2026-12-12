@@ -89,18 +89,15 @@ static bool pmtu_probe_ready(struct gamelink_pmtu *p, uint64_t now_us)
 
 uint16_t gamelink_pmtu_next(struct gamelink_pmtu *p, uint64_t now_us)
 {
-    if (!p || !p->base || !pmtu_probe_ready(p, now_us))
+    if (!p || !p->base || !pmtu_probe_ready(p, now_us) ||
+        now_us > UINT64_MAX - PMTU_RETRY_US)
         return 0;
     if (p->state == GAMELINK_PMTU_BLACKHOLE)
         p->state = GAMELINK_PMTU_BASE;
-    if (p->state == GAMELINK_PMTU_ERROR && now_us < p->due_us)
+    /* Recovery and revalidation both wait before probing the current limit. */
+    if ((p->state == GAMELINK_PMTU_ERROR || p->state == GAMELINK_PMTU_SEARCH_COMPLETE) &&
+        now_us < p->due_us)
         return 0;
-    if (p->state == GAMELINK_PMTU_SEARCH_COMPLETE) {
-        if (now_us < p->due_us)
-            return 0;
-        /* Revalidate the current size before opening a fresh upward search. */
-        p->target = p->limit;
-    }
     if (!p->target) {
         if (p->state == GAMELINK_PMTU_SEARCHING)
             p->target = pmtu_candidate(p);
@@ -128,7 +125,9 @@ uint16_t gamelink_pmtu_next(struct gamelink_pmtu *p, uint64_t now_us)
 
 void gamelink_pmtu_sent(struct gamelink_pmtu *p, uint64_t now_us)
 {
-    if (!p || !p->target || p->pending)
+    /* Confirmation recovers the send time from due_us. Never commit a
+     * truncated retry interval, even after a delayed socket handoff. */
+    if (!p || !p->target || p->pending || now_us > UINT64_MAX - PMTU_RETRY_US)
         return;
     p->pending = true;
     ++p->attempts;
@@ -158,17 +157,19 @@ bool gamelink_pmtu_confirm(struct gamelink_pmtu *p, uint32_t generation,
 void gamelink_pmtu_emsgsize(struct gamelink_pmtu *p, uint16_t size,
                            uint64_t now_us)
 {
-    if (!p || !size)
+    if (!p || !size || size > p->upper)
         return;
-    p->pending = false;
-    p->target = 0;
-    p->attempts = 0;
     if (size <= p->base && size <= p->limit) {
         pmtu_error(p, now_us);
         return;
     }
-    if (size <= p->upper)
-        p->upper = (uint16_t)(size - 1u);
+    p->upper = (uint16_t)(size - 1u);
+    /* A late error for a larger datagram leaves this probe viable. */
+    if (p->pending && p->target < size)
+        return;
+    p->pending = false;
+    p->target = 0;
+    p->attempts = 0;
     if (p->limit >= size) {
         p->limit = p->base;
         p->state = GAMELINK_PMTU_BASE;
@@ -184,8 +185,12 @@ void gamelink_pmtu_blackhole(struct gamelink_pmtu *p, uint64_t now_us)
     if (!p)
         return;
     p->state = GAMELINK_PMTU_BLACKHOLE;
+    /* A path already operating below BASE must not retry the failing
+     * size as its safe floor or increase the usable size without proof. */
     if (p->limit > p->base)
         p->limit = p->base;
+    else if (p->limit < p->base && p->limit > PMTU_MIN)
+        p->limit = PMTU_MIN;
     p->upper = p->ceiling;
     p->pending = false;
     p->target = 0;
