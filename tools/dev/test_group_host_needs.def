@@ -324,7 +324,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_contrib_inbox", "build/bin/z23-engine-unit",
                          "engine-unit")
 ZCL_TEST_GROUP_BUILD_NEED("test_contrib_inbox", "build/bin/z23-contrib-inbox", "contrib-inbox")
 ZCL_TEST_GROUP_BUILD_NEED("test_lab_peer", "build/bin/z23-lab-peer", "lab-peer")
-ZCL_TEST_GROUP_BUILD_NEED("test_lab_peer", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_lab_peer", "build/bin/z23-dev", "dev-proof-producer")
 ZCL_TEST_GROUP_BUILD_NEED("test_engine", "build/bin/z23-engine-unit",
                          "engine-unit")
 ZCL_TEST_GROUP_BUILD_NEED("test_engine_gate_capture", "build/bin/z23-engine-unit",
@@ -559,7 +559,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_dev_platform_shard_06", "build/bin/z23-dev",
                           "dev-bin")
 ZCL_TEST_GROUP_BUILD_NEED("test_dev_platform", "build/bin/z23-dev", "dev-bin")
 /* dev_fleet runs the real z23-dev binary on its fixture checkout. */
-ZCL_TEST_GROUP_BUILD_NEED("test_dev_fleet", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_dev_fleet", "build/bin/z23-dev", "dev-proof-producer")
 
 /* Bounded native pipe preparation; actual guest SSH route remains refused. */
 ZCL_TEST_GROUP_BUILD_NEED("test_rvmachine_freebsd_ssh_fd", "build/bin/z23-machine-freebsd-ssh",
@@ -580,7 +580,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_rvmachine_public_fixtures", "build/bin/test-rvma
 #endif
 
 /* Headless z23-dev must not list GTK or WebKit, and -gui must still map them. */
-ZCL_TEST_GROUP_BUILD_NEED("test_wallet_gui_load", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_wallet_gui_load", "build/bin/z23-dev", "dev-proof-producer")
 
 /* Exact PUBLIC copied kernel, no guest execution. */
 ZCL_TEST_GROUP_NEED("test_guest_image_admission", ZCL_HOST_NEED_ENV,
@@ -622,7 +622,7 @@ ZCL_TEST_GROUP_NEED("test_app_journey_skycombat", ZCL_HOST_NEED_ENV,
 /* The game journey and its X11 driver exist only on Linux (Xvfb); other hosts
  * build nothing and the group prints its own explicit SKIP. */
 #if defined(__linux__)
-ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/z23-dev", "dev-proof-producer")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/native_ui_driver", "native-ui-driver")
 #endif
 #endif
@@ -630,8 +630,8 @@ ZCL_TEST_GROUP_BUILD_NEED("test_app_journey_skycombat", "build/bin/native_ui_dri
 /* mcp_serve drives `z23 mcp serve` over pipes against the dev binary; so does
  * the end-to-end half of mcp_telemetry (its writer/reader cases need nothing). */
 ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve", "build/bin/z23-dev", "dev-proof-producer")
-ZCL_TEST_GROUP_BUILD_NEED("test_mcp_telemetry", "build/bin/z23-dev", "dev-bin")
-ZCL_TEST_GROUP_BUILD_NEED("test_mcp_plugin_call", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_mcp_telemetry", "build/bin/z23-dev", "dev-proof-producer")
+ZCL_TEST_GROUP_BUILD_NEED("test_mcp_plugin_call", "build/bin/z23-dev", "dev-proof-producer")
 
 /* `z23 app open`: app_launch spawns the display-free stand-in app in
  * process; mcp_serve_apps reaches it through the dev binary's MCP adapter.
@@ -660,15 +660,15 @@ ZCL_TEST_GROUP_NEED("test_mcp_serve_apps", ZCL_HOST_NEED_ENV,
 #endif
 ZCL_TEST_GROUP_BUILD_NEED("test_app_launch",
     "build/bin/z23-app-launch-fixture", "app-launch-fixture")
-ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve_apps", "build/bin/z23-dev", "dev-bin")
-ZCL_TEST_GROUP_BUILD_NEED("test_app_open_selected", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve_apps", "build/bin/z23-dev", "dev-proof-producer")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_open_selected", "build/bin/z23-dev", "dev-proof-producer")
 #if !defined(_WIN32)
-ZCL_TEST_GROUP_BUILD_NEED("test_spawn", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_spawn", "build/bin/z23-dev", "dev-proof-producer")
 #endif
 #if !defined(_WIN32)
-ZCL_TEST_GROUP_BUILD_NEED("test_app_get", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_get", "build/bin/z23-dev", "dev-proof-producer")
 #endif
-ZCL_TEST_GROUP_BUILD_NEED("test_app_kept_journey", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_kept_journey", "build/bin/z23-dev", "dev-proof-producer")
 ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve_apps",
     "build/bin/z23-app-launch-fixture", "app-launch-fixture")
 /* The real game on a private Xvfb display. `make game` needs no system -dev
@@ -681,7 +681,7 @@ ZCL_TEST_GROUP_BUILD_NEED("test_mcp_serve_apps",
 ZCL_TEST_GROUP_NEED("test_app_launch_skycombat", ZCL_HOST_NEED_ENV,
     "ZCL_TEST_DISPLAY_APPS")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_launch_skycombat", "build/bin/z23-dev",
-    "dev-bin")
+    "dev-proof-producer")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_launch_skycombat",
     "build/bin/z23-skycombat", "game")
 #endif
@@ -717,10 +717,10 @@ ZCL_TEST_GROUP_BUILD_NEED("test_make_lint_gates_shard_06",
 ZCL_TEST_GROUP_NEED("test_app_receive_ui", ZCL_HOST_NEED_ENV,
     "ZCL_TEST_DISPLAY_APPS")
 #if defined(__linux__)
-ZCL_TEST_GROUP_BUILD_NEED("test_app_receive_ui", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_receive_ui", "build/bin/z23-dev", "dev-proof-producer")
 ZCL_TEST_GROUP_BUILD_NEED("test_app_receive_ui", "build/bin/native_ui_driver", "native-ui-driver")
 #endif
-ZCL_TEST_GROUP_BUILD_NEED("test_app_host_worker", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_app_host_worker", "build/bin/z23-dev", "dev-proof-producer")
 
 /* The job-budget CLI checks execute the source-built native lint binary. */
 ZCL_TEST_GROUP_BUILD_NEED("test_lint_run", "build/bin/z23-lint",
@@ -731,4 +731,4 @@ ZCL_TEST_GROUP_BUILD_NEED("test_lint_precheck", "build/bin/z23-lint",
 ZCL_TEST_GROUP_BUILD_NEED("test_ironwood_template_worker", "build/bin/z23_ironwood_template_worker", "z23_ironwood_template_worker")
 
 /* Exact fleet evidence exercises proof status through the real dev binary. */
-ZCL_TEST_GROUP_BUILD_NEED("test_fleet_steer", "build/bin/z23-dev", "dev-bin")
+ZCL_TEST_GROUP_BUILD_NEED("test_fleet_steer", "build/bin/z23-dev", "dev-proof-producer")
