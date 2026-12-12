@@ -180,6 +180,11 @@ bool hotswap_path_is_acceptable(const char *so_path, char *why, size_t why_sz)
         if (why) snprintf(why, why_sz, "file does not exist / unreadable");
         return false;
     }
+    struct stat st;
+    if (lstat(so_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (why) snprintf(why, why_sz, "expected a regular module file");
+        return false;
+    }
     return path_location_check(so_path, why, why_sz) == 0;
 #endif
 }
@@ -362,6 +367,105 @@ bool hotswap_dump_state_json(struct json_value *out, const char *key)
     return true;
 }
 
+#if (defined(ZCL_DEV_BUILD) && !defined(_WIN32)) || defined(ZCL_TESTING)
+/* Loads are serialized under g_lock, so only the current stack transaction is
+ * ever reachable. */
+static thread_local struct hotswap_leaf_tx *g_active_leaf_tx;
+
+static bool leaf_name_valid(const char *path)
+{
+    for (;;) {
+        size_t n = strspn(path, "abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+        if (!n) return false;
+        if (!path[n]) return true;
+        if (path[n] != '.') return false;
+        path += n + 1;
+    }
+}
+
+static bool hotswap_leaf_stage_thunk(const char *path,
+                                     zcl_command_handler_fn handler)
+{
+    struct hotswap_leaf_tx *tx = g_active_leaf_tx;
+    if (!tx)
+        return false;
+    if (tx->staged_count >= ZCL_HOTSWAP_GEN_MAX_REPLACED) {
+        tx->stage_failed = true;
+        copy_text(tx->stage_error, sizeof(tx->stage_error),
+                  "generation staged too many native leaves");
+        return false;
+    }
+    char *name = tx->names[tx->staged_count];
+    size_t cap = sizeof(tx->names[0]);
+    size_t n = path ? strnlen(path, cap) : cap;
+    if (n < cap) memcpy(name, path, n + 1);
+    if (n == cap || !leaf_name_valid(name) || !handler) {
+        tx->stage_failed = true;
+        copy_text(tx->stage_error, sizeof(tx->stage_error),
+                  "generation staged a malformed native leaf");
+        return false;
+    }
+    for (size_t i = 0; i < tx->staged_count; i++) {
+        if (strcmp(tx->staged[i].path, name) == 0) {
+            tx->stage_failed = true;
+            snprintf(tx->stage_error, sizeof(tx->stage_error),
+                     "generation staged duplicate leaf '%s'", name);
+            return false;
+        }
+    }
+    tx->staged[tx->staged_count++] =
+        (struct zcl_hotswap_leaf_replacement){ .path = name, .handler = handler };
+    return true;
+}
+
+static void snapshot_text(char *dst, size_t capacity, const char *src)
+{
+    size_t n = src ? strnlen(src, capacity) : 0;
+    if (n == capacity) n = 0;
+    if (n) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void manifest_copy(struct hotswap_generation *slot,
+                          struct hotswap_load_report *report,
+                          const struct zcl_hotswap_manifest_v2 *manifest)
+{
+#define SNAPSHOT(field, limit) do {                                          \
+        snapshot_text(slot->field, limit, manifest->field);                  \
+        copy_text(report->field, sizeof(report->field), slot->field);        \
+    } while (0)
+    SNAPSHOT(provider_id, sizeof(slot->provider_id));
+    SNAPSHOT(build_identity, 65);
+    SNAPSHOT(source_identity, sizeof(slot->source_identity));
+    SNAPSHOT(input_digest, 65);
+#undef SNAPSHOT
+    snapshot_text(slot->mapped_tests_csv, sizeof(slot->mapped_tests_csv),
+                  manifest->mapped_tests_csv);
+    snapshot_text(slot->probe_tools_csv, sizeof(slot->probe_tools_csv),
+                  manifest->probe_tools_csv);
+}
+
+#ifdef ZCL_TESTING
+bool hotswap_test_stage(struct hotswap_leaf_tx *tx, const char *path,
+                        zcl_command_handler_fn handler)
+{
+    struct hotswap_leaf_tx *previous = g_active_leaf_tx;
+    g_active_leaf_tx = tx;
+    bool ok = hotswap_leaf_stage_thunk(path, handler);
+    g_active_leaf_tx = previous;
+    return ok;
+}
+
+void hotswap_test_snapshot(struct hotswap_load_report *report,
+                           const struct zcl_hotswap_manifest_v2 *manifest)
+{
+    struct hotswap_generation slot = {0};
+    manifest_copy(&slot, report, manifest);
+}
+#endif
+#endif
+
 /* Host exclusions nest INSIDE the plain `#ifdef ZCL_DEV_BUILD` region so a
  * dl* call site can never leave the dev-only region (check-hotswap-dev-only
  * reads that exact toggle; a release build must link zero dl* code). */
@@ -403,7 +507,7 @@ static bool artifact_sha256_fd(int fd, char hex_out[65])
  * step fails (an already-opened descriptor is closed before returning). */
 static int artifact_open_and_hash(const char *so_path, char hex_out[65])
 {
-    int artifact_fd = open(so_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int artifact_fd = open(so_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (artifact_fd < 0)
         return -1;
     struct stat artifact_stat;
@@ -414,48 +518,6 @@ static int artifact_open_and_hash(const char *so_path, char hex_out[65])
         return -1;
     }
     return artifact_fd;
-}
-
-struct hotswap_leaf_tx {
-    struct zcl_hotswap_leaf_replacement staged[ZCL_HOTSWAP_GEN_MAX_REPLACED];
-    size_t staged_count;
-    bool stage_failed;
-    char stage_error[256];
-};
-
-/* Loads are serialized under g_lock, so only the current stack transaction is
- * ever reachable. */
-static struct hotswap_leaf_tx *g_active_leaf_tx;
-
-static bool hotswap_leaf_stage_thunk(const char *path,
-                                     zcl_command_handler_fn handler)
-{
-    struct hotswap_leaf_tx *tx = g_active_leaf_tx;
-    if (!tx)
-        return false;
-    if (!path || !path[0] || !handler) {
-        tx->stage_failed = true;
-        copy_text(tx->stage_error, sizeof(tx->stage_error),
-                  "generation staged a malformed native leaf");
-        return false;
-    }
-    if (tx->staged_count >= ZCL_HOTSWAP_GEN_MAX_REPLACED) {
-        tx->stage_failed = true;
-        copy_text(tx->stage_error, sizeof(tx->stage_error),
-                  "generation staged too many native leaves");
-        return false;
-    }
-    for (size_t i = 0; i < tx->staged_count; i++) {
-        if (strcmp(tx->staged[i].path, path) == 0) {
-            tx->stage_failed = true;
-            snprintf(tx->stage_error, sizeof(tx->stage_error),
-                     "generation staged duplicate leaf '%s'", path);
-            return false;
-        }
-    }
-    tx->staged[tx->staged_count++] =
-        (struct zcl_hotswap_leaf_replacement){ .path = path, .handler = handler };
-    return true;
 }
 
 static struct hotswap_generation *generation_add_locked(uint32_t gen,
@@ -486,32 +548,6 @@ static struct hotswap_generation *generation_add_locked(uint32_t gen,
     slot->loaded_at = platform_time_wall_time_t();
     copy_text(slot->so_path, sizeof(slot->so_path), so_path);
     return slot;
-}
-
-static void manifest_copy(struct hotswap_generation *slot,
-                          struct hotswap_load_report *report,
-                          const struct zcl_hotswap_manifest_v2 *manifest)
-{
-#define COPY_MANIFEST_TEXT(slot_field_, report_field_, source_) do {         \
-        if (manifest_text_present(source_)) {                                \
-            copy_text(slot->slot_field_, sizeof(slot->slot_field_), source_); \
-            copy_text(report->report_field_, sizeof(report->report_field_),  \
-                      source_);                                              \
-        }                                                                    \
-    } while (0)
-    COPY_MANIFEST_TEXT(provider_id, provider_id, manifest->provider_id);
-    COPY_MANIFEST_TEXT(build_identity, build_identity,
-                       manifest->build_identity);
-    COPY_MANIFEST_TEXT(source_identity, source_identity,
-                       manifest->source_identity);
-    COPY_MANIFEST_TEXT(input_digest, input_digest, manifest->input_digest);
-    if (manifest_text_present(manifest->mapped_tests_csv))
-        copy_text(slot->mapped_tests_csv, sizeof(slot->mapped_tests_csv),
-                  manifest->mapped_tests_csv);
-    if (manifest_text_present(manifest->probe_tools_csv))
-        copy_text(slot->probe_tools_csv, sizeof(slot->probe_tools_csv),
-                  manifest->probe_tools_csv);
-#undef COPY_MANIFEST_TEXT
 }
 
 /* Manifest-stage checks shared by every provider class: resolve the exported
@@ -771,6 +807,7 @@ bool hotswap_load_leaves(const char *so_path,
 
     char why[256] = {0};
     if (!prep.manifest->self_test(&host, why, sizeof(why))) {
+        why[sizeof(why) - 1] = '\0';
         bool result = generation_reject_locked(
             prep.slot, report, "self_test",
             why[0] ? why : "generation self-test returned false");
@@ -781,6 +818,7 @@ bool hotswap_load_leaves(const char *so_path,
     why[0] = '\0';
     if (!commit_cb(ctx, prep.gen, tx.staged, tx.staged_count,
                    why, sizeof(why))) {
+        why[sizeof(why) - 1] = '\0';
         bool result = generation_reject_locked(
             prep.slot, report, "commit",
             why[0] ? why : "transactional leaf commit failed");

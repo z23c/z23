@@ -22,7 +22,14 @@
 #include "vcs/build_action.h"
 #include "vcs/zcode_lane.h"
 
-#include <stdatomic.h>
+#include "platform/clock.h"
+#ifndef _WIN32
+#include "../../../engine/modules/hotswap/src/hotswap_loader_internal.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include <string.h>
 
 struct arithmetic_vtable {
@@ -1318,12 +1325,152 @@ static int t_reflex_root_bounds(void)
     return policy->handoff_validate(&handoff, NULL, 0) ? 0 : 1;
 }
 
+static int t_invalid_metadata(void)
+{
+    int failures = 0;
+    TEST("empty and unrepresentable service metadata cannot pass a matching contract") {
+        struct zcl_hotswap_service_report report;
+        char long_id[97];
+        memset(long_id, 'a', 96);
+        long_id[96] = 0;
+        const char *stages[] = {"fields", "fields", "service", "abi", "schema", "wire", "kat", "abi"};
+        uint32_t before = zcl_hotswap_service_generation();
+        for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
+            struct zcl_hotswap_service_contract k = k_contract;
+            struct zcl_hotswap_service_candidate c = candidate();
+            switch (i) {
+            case 0: k.service_id = c.service_id = ""; break;
+            case 1: k.service_id = c.service_id = long_id; break;
+            case 2: k.source_tu = c.source_tu = ""; break;
+            case 3: k.abi_fingerprint = c.abi_fingerprint = ""; break;
+            case 4: k.schema_fingerprint = c.schema_fingerprint = ""; break;
+            case 5: k.wire_fingerprint = c.wire_fingerprint = ""; break;
+            case 6: k.kat_fingerprint = c.kat_fingerprint = ""; break;
+            default: k.vtable_size = c.vtable_size = 0; break;
+            }
+            ASSERT(!zcl_hotswap_service_publish(&k, &c, false, &report));
+            ASSERT_STR_EQ(report.stage, stages[i]);
+            ASSERT(!report.probed && report.rolled_back);
+            ASSERT_EQ(zcl_hotswap_service_generation(), before);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#ifndef _WIN32
+static int t_registry_capacity(void)
+{
+    int failures = 0;
+    TEST("registry owns its ids and allows replacement at capacity") {
+        zcl_hotswap_service_reset();
+        struct zcl_hotswap_service_report report;
+        struct zcl_hotswap_service_contract k = k_contract;
+        struct zcl_hotswap_service_candidate c = candidate();
+        char id[32];
+        k.service_id = c.service_id = id;
+        for (unsigned i = 0; i < ZCL_HOTSWAP_SERVICE_MAX; i++) {
+            snprintf(id, sizeof(id), "test.slot.%u", i);
+            ASSERT(zcl_hotswap_service_publish(&k, &c, true, &report));
+        }
+        snprintf(id, sizeof(id), "test.overflow");
+        ASSERT(!zcl_hotswap_service_publish(&k, &c, true, &report));
+        ASSERT_STR_EQ(report.stage, "capacity");
+        ASSERT_EQ(zcl_hotswap_service_generation(), ZCL_HOTSWAP_SERVICE_MAX);
+        snprintf(id, sizeof(id), "test.slot.0");
+        ASSERT(zcl_hotswap_service_publish(&k, &c, true, &report));
+        struct zcl_hotswap_service_lease lease = {0};
+        ASSERT(zcl_hotswap_service_acquire("test.slot.1", &lease) == &k_candidate);
+        zcl_hotswap_service_release(&lease);
+        PASS();
+    } _test_next:;
+    zcl_hotswap_service_reset();
+    return failures;
+}
+
+static void *replace_and_reset(void *arg)
+{
+    struct zcl_hotswap_service_candidate c = candidate();
+    struct zcl_hotswap_service_report report;
+    for (unsigned i = 0; i < 256; i++) {
+        if (!zcl_hotswap_service_publish(&k_contract, &c, true, &report))
+            return arg;
+        if (zcl_hotswap_service_all_retired_quiesced()) return arg;
+        zcl_hotswap_service_reset();
+    }
+    return NULL;
+}
+
+static int t_pinned_reset(void)
+{
+    int failures = 0;
+    struct zcl_hotswap_service_lease a = {0}, b = {0}, tmp = {0};
+    TEST("two readers pin the image descriptor across replacement and reset") {
+        zcl_hotswap_service_reset();
+        struct zcl_hotswap_service_candidate c = candidate();
+        struct zcl_hotswap_service_report report;
+        int fd = open("/dev/null", O_RDONLY);
+        ASSERT(fd >= 0);
+        bool published = hotswap_test_publish_fd(fd, &k_contract, &c, &report);
+        if (!published) (void)close(fd);
+        ASSERT(published);
+        const struct arithmetic_vtable *v = zcl_hotswap_service_acquire(c.service_id, &a);
+        ASSERT(v == &k_candidate);
+        ASSERT(zcl_hotswap_service_acquire(c.service_id, &b) == v);
+        int64_t start = clock_now_monotonic_ns();
+        unsigned hits = 0;
+        for (unsigned i = 0; i < 100000; i++) {
+            hits += zcl_hotswap_service_acquire(c.service_id, &tmp) == v;
+            zcl_hotswap_service_release(&tmp);
+        }
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        ASSERT_EQ(hits, 100000u);
+        printf("warm service acquire/release %.2f ns/op (100000 pairs)\n",
+               (double)elapsed / 100000);
+        pthread_t writer;
+        void *result = NULL;
+        ASSERT_EQ(pthread_create(&writer, NULL, replace_and_reset, &report), 0);
+        unsigned invalid = 0;
+        for (unsigned i = 0; i < 4096; i++) {
+            const void *found = zcl_hotswap_service_acquire(c.service_id, &tmp);
+            if (found && found != v) invalid++;
+            zcl_hotswap_service_release(&tmp);
+        }
+        ASSERT_EQ(pthread_join(writer, &result), 0);
+        ASSERT(result == NULL);
+        ASSERT_EQ(invalid, 0u);
+        ASSERT(fcntl(fd, F_GETFD) >= 0);
+        ASSERT_EQ(zcl_hotswap_service_generation(), 0u);
+        ASSERT(zcl_hotswap_service_acquire(c.service_id, &tmp) == NULL);
+        zcl_hotswap_service_release(&a);
+        zcl_hotswap_service_release(&a);
+        ASSERT(!zcl_hotswap_service_all_retired_quiesced());
+        ASSERT_EQ(v->sum(20, 22), 49u);
+        ASSERT(fcntl(fd, F_GETFD) >= 0);
+        zcl_hotswap_service_release(&b);
+        ASSERT(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+        ASSERT(zcl_hotswap_service_all_retired_quiesced());
+        PASS();
+    } _test_next:;
+    zcl_hotswap_service_release(&a);
+    zcl_hotswap_service_release(&b);
+    zcl_hotswap_service_reset();
+    return failures;
+}
+
+#endif
+
 int test_hotswap_service_registry(void)
 {
     int failures = t_publish_and_lease() + t_contract_drift_restarts() +
                    t_manifest_mapping() + t_market_purchase_view() +
                    t_market_moderation_view() + t_zcode_package_view();
     failures += t_service_field_diagnostics();
+    failures += t_invalid_metadata();
+#ifndef _WIN32
+    failures += t_registry_capacity();
+    failures += t_pinned_reset();
+#endif
     failures += t_reflex_root_bounds();
     failures += t_zcode_moderation_view() + t_shop_reputation_view() +
                 t_zcode_workspace_view() + t_zcode_passport_view() +

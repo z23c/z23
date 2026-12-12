@@ -3,7 +3,7 @@
 
 #include "hotswap/hotswap_service.h"
 
-#include "hotswap/hotswap.h"
+#include "hotswap_loader_internal.h"
 #include "hotswap/hotswap_module.h"
 #include "hotswap/hotswap_artifact_digest.h"
 #include "hotswap/hotswap_elf_probe.h"
@@ -18,35 +18,41 @@
 
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #if ZCL_HOTSWAP_NATIVE_AVAILABLE
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
 #endif
 
+struct service_image {
+    void *handle;
+    int fd;
+};
+
+/* A lease pins just the selected publication. The registry lock protects
+ * membership, refs and retirement together. No module code runs under it. */
 struct service_slot {
-    const char *service_id; /* resident contract string */
-    const void *vtable;     /* immutable candidate object */
+    char service_id[96];
+    const void *vtable;
+    struct service_image image;
+    size_t refs;
+    bool retired;
 };
 
-struct service_snapshot {
-    uint32_t generation;
-    size_t count;
-    struct service_slot slots[ZCL_HOTSWAP_SERVICE_MAX];
-    _Atomic uint32_t refs;
-    struct service_snapshot *published_prev;
-};
-
-static struct service_snapshot *_Atomic g_active_services;
-static struct service_snapshot *_Atomic g_published_services;
-static atomic_flag g_service_write_lock = ATOMIC_FLAG_INIT;
+static struct service_slot *g_services[ZCL_HOTSWAP_SERVICE_MAX];
+static size_t g_service_count;
+static size_t g_retired_pinned;
+static uint32_t g_service_generation;
+static atomic_flag g_service_lock = ATOMIC_FLAG_INIT;
 
 struct service_manifest_row {
     const char *service_id;
@@ -177,20 +183,32 @@ const char *zcl_hotswap_service_probe_for_id(const char *service_id)
 
 static void service_lock(void)
 {
-    while (atomic_flag_test_and_set_explicit(&g_service_write_lock,
-                                             memory_order_acquire))
-        ;
+#ifndef _WIN32
+    unsigned spins = 0;
+#endif
+    while (atomic_flag_test_and_set_explicit(&g_service_lock,
+                                             memory_order_acquire)) {
+#ifndef _WIN32
+        /* Readers also take this lock. Back off if its owner was preempted
+         * instead of continuously invalidating the shared cache line. */
+        if (++spins == 64) {
+            const struct timespec pause = {.tv_nsec = 10000L};
+            (void)nanosleep(&pause, NULL);
+            spins = 0;
+        }
+#endif
+    }
 }
 
 static void service_unlock(void)
 {
-    atomic_flag_clear_explicit(&g_service_write_lock, memory_order_release);
+    atomic_flag_clear_explicit(&g_service_lock, memory_order_release);
 }
 
 static void copy_text(char *out, size_t out_sz, const char *text)
 {
     if (!out || !out_sz) return;
-    (void)snprintf(out, out_sz, "%s", text ? text : "");
+    (void)snprintf(out, out_sz, "%.*s", (int)(out_sz - 1), text ? text : "");
 }
 
 static bool reject(struct zcl_hotswap_service_report *report,
@@ -207,84 +225,107 @@ static bool reject(struct zcl_hotswap_service_report *report,
 
 static bool equal_text(const char *a, const char *b)
 {
-    return a && b && strcmp(a, b) == 0;
+    return a && b && a[0] && strncmp(a, b, 4096) == 0 &&
+           strnlen(a, 4096) < 4096;
 }
 
-static const void *snapshot_lookup(const struct service_snapshot *snapshot,
-                                   const char *service_id)
+static size_t service_index_locked(const char *id)
 {
-    if (!snapshot || !service_id) return NULL;
-    for (size_t i = 0; i < snapshot->count; i++)
-        if (strcmp(snapshot->slots[i].service_id, service_id) == 0)
-            return snapshot->slots[i].vtable;
+    for (size_t i = 0; i < g_service_count; i++)
+        if (strcmp(g_services[i]->service_id, id) == 0)
+            return i;
+    return g_service_count;
+}
+
+static void service_image_close(struct service_image image)
+{
+#ifdef ZCL_DEV_BUILD
+#if defined(__linux__) && !defined(_WIN32)
+    if (image.handle) (void)dlclose(image.handle);
+#endif
+#endif
+#ifndef _WIN32
+    if (image.fd >= 0) (void)close(image.fd);
+#else
+    (void)image;
+#endif
+}
+
+static void service_dispose(struct service_slot *slot)
+{
+    if (!slot) return;
+    service_image_close(slot->image);
+    free(slot);
+}
+
+/* Return only unpinned slots for disposal outside the lock. */
+static struct service_slot *service_retire_locked(struct service_slot *slot)
+{
+    if (!slot || !slot->refs) return slot;
+    slot->retired = true;
+    g_retired_pinned++;
     return NULL;
-}
-
-static struct service_snapshot *snapshot_acquire(void)
-{
-    for (;;) {
-        struct service_snapshot *snapshot = atomic_load_explicit(
-            &g_active_services, memory_order_acquire);
-        if (!snapshot) return NULL;
-        atomic_fetch_add_explicit(&snapshot->refs, 1, memory_order_acq_rel);
-        if (snapshot == atomic_load_explicit(&g_active_services,
-                                             memory_order_acquire))
-            return snapshot;
-        atomic_fetch_sub_explicit(&snapshot->refs, 1, memory_order_acq_rel);
-    }
 }
 
 const void *zcl_hotswap_service_acquire(
     const char *service_id, struct zcl_hotswap_service_lease *lease)
 {
-    if (lease) lease->snapshot = NULL;
-    if (!service_id || !service_id[0] || !lease)
-        return NULL;
-    struct service_snapshot *snapshot = snapshot_acquire();
-    const void *vtable = snapshot_lookup(snapshot, service_id);
-    if (!vtable) {
-        if (snapshot)
-            atomic_fetch_sub_explicit(&snapshot->refs, 1,
-                                      memory_order_release);
-        return NULL;
+    if (!lease) return NULL;
+    lease->snapshot = NULL;
+    if (!service_id || !service_id[0]) return NULL;
+    service_lock();
+    size_t i = service_index_locked(service_id);
+    struct service_slot *slot = i < g_service_count ? g_services[i] : NULL;
+    if (slot && slot->refs < SIZE_MAX) {
+        slot->refs++;
+        lease->snapshot = slot;
     }
-    lease->snapshot = snapshot;
-    return vtable;
+    service_unlock();
+    return lease->snapshot ? slot->vtable : NULL;
 }
 
 void zcl_hotswap_service_release(struct zcl_hotswap_service_lease *lease)
 {
     if (!lease || !lease->snapshot) return;
-    struct service_snapshot *snapshot = lease->snapshot;
+    struct service_slot *slot = lease->snapshot;
     lease->snapshot = NULL;
-    atomic_fetch_sub_explicit(&snapshot->refs, 1, memory_order_release);
+    service_lock();
+    bool dispose = --slot->refs == 0 && slot->retired;
+    if (dispose) g_retired_pinned--;
+    service_unlock();
+    if (dispose) service_dispose(slot);
 }
 
 uint32_t zcl_hotswap_service_generation(void)
 {
-    const struct service_snapshot *snapshot = atomic_load_explicit(
-        &g_active_services, memory_order_acquire);
-    return snapshot ? snapshot->generation : 0u;
+    service_lock();
+    uint32_t generation = g_service_generation;
+    service_unlock();
+    return generation;
 }
 
 bool zcl_hotswap_service_all_retired_quiesced(void)
 {
-    const struct service_snapshot *active = atomic_load_explicit(
-        &g_active_services, memory_order_acquire);
-    const struct service_snapshot *snapshot = atomic_load_explicit(
-        &g_published_services, memory_order_acquire);
-    for (; snapshot; snapshot = snapshot->published_prev)
-        if (snapshot != active &&
-            atomic_load_explicit(&snapshot->refs, memory_order_acquire) != 0)
-            return false;
-    return true;
+    service_lock();
+    bool quiet = g_retired_pinned == 0;
+    service_unlock();
+    return quiet;
 }
 
 void zcl_hotswap_service_reset(void)
 {
+    struct service_slot *retired[ZCL_HOTSWAP_SERVICE_MAX];
     service_lock();
-    atomic_store_explicit(&g_active_services, NULL, memory_order_release);
+    size_t count = g_service_count;
+    for (size_t i = 0; i < count; i++) {
+        retired[i] = service_retire_locked(g_services[i]);
+        g_services[i] = NULL;
+    }
+    g_service_count = 0;
+    g_service_generation = 0;
     service_unlock();
+    for (size_t i = 0; i < count; i++)
+        service_dispose(retired[i]);
 }
 
 static bool service_fields_reject(
@@ -338,7 +379,8 @@ static bool service_contract_drift_reject(
     const struct zcl_hotswap_service_candidate *candidate,
     struct zcl_hotswap_service_report *report)
 {
-    if (contract->abi_version != candidate->abi_version ||
+    if (!contract->vtable_size || !contract->abi_version ||
+        contract->abi_version != candidate->abi_version ||
         contract->vtable_size != candidate->vtable_size ||
         !equal_text(contract->abi_fingerprint,
                     candidate->abi_fingerprint)) {
@@ -367,12 +409,38 @@ static bool service_contract_drift_reject(
     return false;
 }
 
-static bool service_snapshot_activate(
+static bool service_activate(
     const struct zcl_hotswap_service_contract *contract,
     const struct zcl_hotswap_service_candidate *candidate,
-    struct zcl_hotswap_service_report *report);
+    struct service_image image, struct zcl_hotswap_service_report *report)
+{
+    struct service_slot *next = zcl_calloc(1, sizeof(*next), "service slot");
+    if (!next)
+        return reject(report, "publish", false, "service slot allocation failed");
+    copy_text(next->service_id, sizeof(next->service_id), contract->service_id);
+    next->vtable = candidate->vtable;
+    next->image = image;
+    service_lock();
+    size_t i = service_index_locked(next->service_id);
+    if (i == ZCL_HOTSWAP_SERVICE_MAX || g_service_generation == UINT32_MAX) {
+        service_unlock();
+        free(next); /* image ownership transfers only on success */
+        return reject(report, "capacity", false, "service registry capacity exceeded");
+    }
+    struct service_slot *old = service_retire_locked(g_services[i]);
+    if (i == g_service_count) g_service_count++;
+    g_services[i] = next;
+    report->generation = ++g_service_generation;
+    service_unlock();
+    service_dispose(old);
+    report->ok = true;
+    report->activated = true;
+    copy_text(report->stage, sizeof(report->stage), "activated");
+    return true;
+}
 
-bool zcl_hotswap_service_publish(
+static bool service_publish_image(
+    struct service_image image,
     const struct zcl_hotswap_service_contract *contract,
     const struct zcl_hotswap_service_candidate *candidate,
     bool activate, struct zcl_hotswap_service_report *report)
@@ -391,6 +459,9 @@ bool zcl_hotswap_service_publish(
 #endif
     if (service_fields_missing(contract, candidate))
         return service_fields_reject(contract, candidate, report);
+    if (!contract->service_id[0] ||
+        strnlen(contract->service_id, sizeof(report->service_id)) == sizeof(report->service_id))
+        return reject(report, "fields", false, "invalid contract.service_id");
     if (!equal_text(contract->service_id, candidate->service_id) ||
         !equal_text(contract->source_tu, candidate->source_tu))
         return service_identity_reject(contract, candidate, report);
@@ -399,6 +470,7 @@ bool zcl_hotswap_service_publish(
     char why[192] = {0};
     int64_t execute_started = platform_time_monotonic_us();
     bool kat_ok = contract->frozen_kat(candidate->vtable, why, sizeof(why));
+    why[sizeof(why) - 1] = '\0';
     report->execute_us = platform_time_monotonic_us() - execute_started;
     if (!kat_ok)
         return reject(report, "kat", false,
@@ -410,76 +482,35 @@ bool zcl_hotswap_service_publish(
         return true;
     }
 
-    return service_snapshot_activate(contract, candidate, report);
+    return service_activate(contract, candidate, image, report);
 }
 
-/* Build and install the next service snapshot; the caller already verified
- * the candidate against the frozen contract. */
-static bool service_snapshot_activate(
+bool zcl_hotswap_service_publish(
+    const struct zcl_hotswap_service_contract *contract,
+    const struct zcl_hotswap_service_candidate *candidate,
+    bool activate, struct zcl_hotswap_service_report *report)
+{
+    return service_publish_image((struct service_image){.fd = -1}, contract,
+                                 candidate, activate, report);
+}
+
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+/* A descriptor-only image follows the same ownership transfer as a module. */
+bool hotswap_test_publish_fd(int fd,
     const struct zcl_hotswap_service_contract *contract,
     const struct zcl_hotswap_service_candidate *candidate,
     struct zcl_hotswap_service_report *report)
 {
-    service_lock();
-    const struct service_snapshot *old = atomic_load_explicit(
-        &g_active_services, memory_order_acquire);
-    struct service_snapshot *next = zcl_malloc(
-        sizeof(*next), "hot-swap service snapshot");
-    if (!next) {
-        service_unlock();
-        return reject(report, "publish", false,
-                      "service snapshot allocation failed");
-    }
-    if (old) memcpy(next, old, sizeof(*next));
-    else memset(next, 0, sizeof(*next));
-    next->generation = old ? old->generation + 1u : 1u;
-    atomic_store_explicit(&next->refs, 0, memory_order_relaxed);
-    next->published_prev = NULL;
-    size_t slot = next->count;
-    for (size_t i = 0; i < next->count; i++)
-        if (strcmp(next->slots[i].service_id, contract->service_id) == 0) {
-            slot = i;
-            break;
-        }
-    if (slot == next->count) {
-        if (next->count >= ZCL_HOTSWAP_SERVICE_MAX) {
-            service_unlock();
-            /* Unpublished candidate is private, but snapshots follow the
-             * never-free discipline; retain it rather than introduce a raw
-             * deallocator into this safety-critical publication path. */
-            return reject(report, "capacity", false,
-                          "service registry capacity exceeded");
-        }
-        next->count++;
-    }
-    next->slots[slot].service_id = contract->service_id;
-    next->slots[slot].vtable = candidate->vtable;
-    next->published_prev = atomic_load_explicit(&g_published_services,
-                                                memory_order_acquire);
-    atomic_store_explicit(&g_published_services, next, memory_order_release);
-    atomic_store_explicit(&g_active_services, next, memory_order_release);
-    service_unlock();
-    report->ok = true;
-    report->activated = true;
-    report->generation = next->generation;
-    copy_text(report->stage, sizeof(report->stage), "activated");
-    return true;
+    return service_publish_image((struct service_image){.fd = fd}, contract,
+                                 candidate, true, report);
 }
+#endif
 
 /* Host exclusions nest INSIDE the plain `#ifdef ZCL_DEV_BUILD` region so a
  * dl* call site can never leave the dev-only region (check-hotswap-dev-only
  * reads that exact toggle; a release build must link zero dl* code). */
 #ifdef ZCL_DEV_BUILD
 #if defined(__linux__) && !defined(_WIN32)
-struct service_handle_slot {
-    char service_id[96];
-    void *handle;
-};
-
-static pthread_mutex_t g_handle_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct service_handle_slot g_handles[ZCL_HOTSWAP_SERVICE_MAX];
-static size_t g_handle_count;
-
 static bool service_image_sha256(int fd, char digest_hex[65])
 {
     if (lseek(fd, 0, SEEK_SET) < 0) return false;
@@ -526,7 +557,7 @@ static int service_sealed_image(const char *path, char sha256[65],
                                 char sha3[65],
                                 char *why, size_t why_sz)
 {
-    int source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int source = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     if (source < 0 || fstat(source, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (source >= 0) (void)close(source);
@@ -548,7 +579,7 @@ static int service_sealed_image(const char *path, char sha256[65],
 
 static void *service_open_image(const char *path, char sha256[65],
                                 char sha3[65],
-                                int64_t *load_us,
+                                int64_t *load_us, int *image_fd,
                                 struct zcl_hotswap_service_report *report)
 {
     char why[256] = {0};
@@ -567,24 +598,14 @@ static void *service_open_image(const char *path, char sha256[65],
     int64_t started = platform_time_monotonic_us();
     void *handle = dlopen(pinned, RTLD_NOW | RTLD_LOCAL);
     *load_us = platform_time_monotonic_us() - started;
-    (void)close(image);
-    if (!handle) (void)reject(report, "dlopen", false, dlerror());
-    return handle;
-}
-
-static void service_close_after_quiesce(void *handle)
-{
-    if (!handle) return;
-    struct timespec pause = {.tv_nsec = 1000000L};
-    for (unsigned i = 0; i < 250; i++) {
-        if (zcl_hotswap_service_all_retired_quiesced()) {
-            (void)dlclose(handle);
-            return;
-        }
-        (void)nanosleep(&pause, NULL);
+    if (!handle) {
+        (void)reject(report, "dlopen", false, dlerror());
+        (void)close(image);
+    } else {
+        /* Keep /proc/self/fd/N unique while dlopen caches that name. */
+        *image_fd = image;
     }
-    /* Safety wins over reclamation: retain a still-referenced mapping. */
-    LOG_WARN("hotswap.service", "retaining superseded mapping: readers did not quiesce");
+    return handle;
 }
 
 static const struct zcl_hotswap_service_contract *service_contract_for(
@@ -592,38 +613,14 @@ static const struct zcl_hotswap_service_contract *service_contract_for(
     size_t contract_count,
     const struct zcl_hotswap_service_candidate *candidate)
 {
+    const struct zcl_hotswap_service_contract *match = NULL;
     for (size_t i = 0; i < contract_count; i++)
         if (contracts && contracts[i] &&
-            equal_text(contracts[i]->service_id, candidate->service_id))
-            return contracts[i];
-    return NULL;
-}
-
-/* Record the loaded mapping for a service id under the handle lock. Returns
- * false (lock released, nothing recorded) when the table is full; otherwise
- * *old_handle receives the superseded mapping, if any. */
-static bool service_handle_register(const char *service_id, void *handle,
-                                    void **old_handle)
-{
-    pthread_mutex_lock(&g_handle_lock);
-    size_t slot = g_handle_count;
-    for (size_t i = 0; i < g_handle_count; i++)
-        if (strcmp(g_handles[i].service_id, service_id) == 0) {
-            slot = i;
-            break;
+            equal_text(contracts[i]->service_id, candidate->service_id)) {
+            if (match) return NULL;
+            match = contracts[i];
         }
-    if (slot == g_handle_count && g_handle_count < ZCL_HOTSWAP_SERVICE_MAX)
-        g_handle_count++;
-    if (slot >= ZCL_HOTSWAP_SERVICE_MAX) {
-        pthread_mutex_unlock(&g_handle_lock);
-        return false;
-    }
-    *old_handle = g_handles[slot].handle;
-    (void)snprintf(g_handles[slot].service_id,
-                   sizeof(g_handles[slot].service_id), "%s", service_id);
-    g_handles[slot].handle = handle;
-    pthread_mutex_unlock(&g_handle_lock);
-    return true;
+    return match;
 }
 
 bool zcl_hotswap_service_activate_so_any(
@@ -644,7 +641,10 @@ bool zcl_hotswap_service_activate_so_any(
         return reject(report, "authorize", false, why);
     int64_t load_us = 0;
     char sha256[65] = {0}, sha3[65] = {0};
-    void *handle = service_open_image(so_path, sha256, sha3, &load_us, report);
+    struct service_image image = {0};
+    void *handle = service_open_image(so_path, sha256, sha3, &load_us,
+                                      &image.fd, report);
+    image.handle = handle;
     if (!handle) return false;
     copy_text(report->loaded_image_sha256,
               sizeof(report->loaded_image_sha256), sha256);
@@ -655,7 +655,7 @@ bool zcl_hotswap_service_activate_so_any(
         dlsym(handle, ZCL_HOTSWAP_SERVICE_SYMBOL);
     const char *sym_error = dlerror();
     if (sym_error || !candidate) {
-        (void)dlclose(handle);
+        service_image_close(image);
         return reject(report, "symbol", false,
                       "artifact does not export a service descriptor");
     }
@@ -665,38 +665,21 @@ bool zcl_hotswap_service_activate_so_any(
     if (!contract) {
         copy_text(report->service_id, sizeof(report->service_id),
                   candidate->service_id);
-        (void)dlclose(handle);
+        service_image_close(image);
         return reject(report, "service", true,
-                      "service id has no resident frozen contract; select DEV_RESTART");
+                      "service id has no unique resident frozen contract; select DEV_RESTART");
     }
-    bool published = zcl_hotswap_service_publish(
+    bool published = service_publish_image(image,
         contract, candidate, request_activate, report);
     copy_text(report->loaded_image_sha256,
               sizeof(report->loaded_image_sha256), sha256);
     copy_text(report->loaded_image_sha3_256,
               sizeof(report->loaded_image_sha3_256), sha3);
-    if (!published) {
-        report->load_us = load_us;
-        report->recognized = true;
-        (void)dlclose(handle);
-        return false;
-    }
     report->load_us = load_us;
     report->recognized = true;
-    if (!request_activate) {
-        (void)dlclose(handle);
-        return true;
-    }
-
-    void *old_handle = NULL;
-    if (!service_handle_register(candidate->service_id, handle, &old_handle)) {
-        /* The vtable is already published, so this mapping must remain loaded.
-         * Refuse only reclamation bookkeeping, never invalidate live code. */
-        LOG_WARN("hotswap.service", "handle table full; retaining active mapping");
-        return true;
-    }
-    service_close_after_quiesce(old_handle);
-    return true;
+    if (!published || !request_activate)
+        service_image_close(image);
+    return published;
 }
 
 bool zcl_hotswap_service_activate_so(
@@ -748,7 +731,7 @@ bool zcl_hotswap_service_probe_fd_any(
     bool ok = false;
     if (!contract)
         ok = reject(report, "service", true,
-                    "service id has no resident frozen contract; select DEV_RESTART");
+                    "service id has no unique resident frozen contract; select DEV_RESTART");
     else if (loaded && !loaded(loaded_ctx, why, sizeof(why)))
         ok = reject(report, "confine", false,
                     why[0] ? why : "post-load confinement failed");

@@ -11,7 +11,9 @@
  * hotswap-so` / `make hotswap-sim` (see docs/dev/HOTSWAP.md). */
 
 #include "test/test_core.h"
-#include "hotswap/hotswap.h"
+#include "../../../engine/modules/hotswap/src/hotswap_loader_internal.h"
+#include "platform/clock.h"
+#include <sys/stat.h>
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #include "util/clientversion.h"
@@ -408,6 +410,115 @@ static int loader_diagnostic_utf8(void)
     return failures;
 }
 
+static void staged_handler(const struct zcl_command_request *req,
+                           struct zcl_command_reply *reply)
+{
+    (void)req;
+    (void)reply;
+}
+
+static int test_staged_names(void)
+{
+    int failures = 0;
+    TEST("staged paths survive caller reuse and retain duplicate identity") {
+        struct hotswap_leaf_tx tx = {0};
+        char path[] = "test.one";
+        ASSERT(hotswap_test_stage(&tx, path, staged_handler));
+        memcpy(path, "test.two", sizeof(path));
+        ASSERT(hotswap_test_stage(&tx, path, staged_handler));
+        path[0] = 0;
+        ASSERT_STR_EQ(tx.staged[0].path, "test.one");
+        ASSERT_STR_EQ(tx.staged[1].path, "test.two");
+        ASSERT(!hotswap_test_stage(&tx, "test.one", staged_handler));
+        ASSERT(tx.stage_failed && tx.staged_count == 2);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_manifest_snapshot(void)
+{
+    int failures = 0;
+    TEST("unterminated 65-byte digests are neither captured nor admitted") {
+        struct zcl_hotswap_manifest_v2 m = valid_leaf_manifest();
+        struct hotswap_load_report report = {0};
+        char digest[65], why[256];
+        memset(digest, 'a', sizeof(digest));
+        hotswap_test_snapshot(&report, &m);
+        ASSERT_STR_EQ(report.input_digest, m.input_digest);
+        ASSERT_STR_EQ(report.build_identity, m.build_identity);
+        m.input_digest = digest;
+        hotswap_test_snapshot(&report, &m);
+        ASSERT(!report.input_digest[0]);
+        ASSERT(!hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+        m = valid_leaf_manifest();
+        m.build_identity = digest;
+        hotswap_test_snapshot(&report, &m);
+        ASSERT(!report.build_identity[0]);
+        ASSERT(!hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_manifest_bounds_and_latency(void)
+{
+    int failures = 0;
+    TEST("manifest digest diagnostics and mapped groups are bounded") {
+        struct zcl_hotswap_manifest_v2 m = valid_leaf_manifest();
+        char why[512], digest[66], oversized[257];
+        memset(digest, 'a', 65);
+        digest[65] = 0;
+        memset(oversized, 'x', 256);
+        oversized[256] = 0;
+        m.input_digest = digest;
+        ASSERT(!hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+        ASSERT_STR_EQ(why, "input content SHA-256 must be 64 lowercase hex chars");
+        m = valid_leaf_manifest();
+        m.build_identity = oversized;
+        ASSERT(!hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+        ASSERT(strstr(why, " host=") == why + strlen("build source identity mismatch: generation=") + 65);
+        m = valid_leaf_manifest();
+        const char *bad[] = {",a", "a,", "a,,b", "a b", "a\nb", oversized};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            m.mapped_tests_csv = bad[i];
+            ASSERT(!hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+            ASSERT_STR_EQ(why, "invalid mapped tests CSV");
+        }
+        m = valid_leaf_manifest();
+        ASSERT(hotswap_manifest_v2_validate(&m, why, sizeof(why)));
+        int64_t start = clock_now_monotonic_ns();
+        unsigned accepted = 0;
+        for (unsigned i = 0; i < 100000; i++)
+            accepted += hotswap_manifest_v2_validate(&m, why, sizeof(why));
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        ASSERT_EQ(accepted, 100000u);
+        printf("warm manifest validation %.2f ns/op (100000 calls)\n",
+               (double)elapsed / 100000);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int test_fifo_refusal(void)
+{
+    int failures = 0;
+    TEST("a readable FIFO cannot block the module loader") {
+        char path[PATH_MAX], why[128];
+        ASSERT(test_ensure_tmproot());
+        test_fmt_tmpdir(path, sizeof(path), "hotswap", "fifo.so");
+        ASSERT_EQ(mkfifo(path, 0600), 0);
+        bool accepted = hotswap_path_is_acceptable(path, why, sizeof(why));
+        unlink(path);
+        ASSERT(!accepted);
+        ASSERT_STR_EQ(why, "expected a regular module file");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 int test_hotswap_loader(void);
 
 int test_hotswap_loader(void)
@@ -416,8 +527,12 @@ int test_hotswap_loader(void)
     failures += test_hotswap_path_acceptance();
     failures += test_hotswap_datadir_guard();
 #if !defined(_WIN32)
+    failures += test_fifo_refusal();
     failures += test_datadir_home_bounds();
 #endif
+    failures += test_staged_names();
+    failures += test_manifest_snapshot();
+    failures += test_manifest_bounds_and_latency();
     failures += test_hotswap_leaf_manifest_v4_contract();
     failures += test_hotswap_load_leaves_stub_and_registry();
     failures += test_hotswap_dump_state();

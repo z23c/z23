@@ -11,7 +11,6 @@
  * schema, host ABI/capability contract, build-source identity, and
  * eligibility/probe pairing are acceptable. */
 #include "hotswap/hotswap.h"
-#include "hotswap_loader_internal.h"
 #include "util/clientversion.h"
 #include "util/path_util.h"
 #include <stdio.h>
@@ -40,7 +39,7 @@ static const char *eligible_probe(const char *source_identity)
     return NULL;
 }
 
-bool manifest_text_present(const char *value)
+static bool manifest_text_present(const char *value)
 {
     if (!value || !value[0])
         return false;
@@ -97,6 +96,28 @@ static bool hotswap_manifest_v2_host_contract_ok(
     return true;
 }
 
+/* zcl_is_lower_hex expects a terminated string. Check the digest field
+ * within its wire extent before passing it to any string routine. */
+static bool manifest_digest_ok(const char *value)
+{
+    return value && strnlen(value, 65) == 64 && zcl_is_lower_hex(value, 64);
+}
+
+/* Keep the complete list representable in the generation diagnostic. */
+static bool mapped_tests_valid(const char *csv)
+{
+    if (!csv || strnlen(csv, 256) == 256) return false;
+    const char *item = csv;
+    for (;;) {
+        size_t n = strspn(item, "abcdefghijklmnopqrstuvwxyz"
+                                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+        if (!n) return false;
+        if (!item[n]) return true;
+        if (item[n] != ',') return false;
+        item += n + 1;
+    }
+}
+
 /* Stage 3: build-source identity and runtime-eligible source. On success
  * *required_probe is the probe metadata the eligible-source table demands. */
 static bool hotswap_manifest_v2_build_source_ok(
@@ -104,11 +125,11 @@ static bool hotswap_manifest_v2_build_source_ok(
     const char **required_probe, char *why, size_t why_sz)
 {
     const char *host_source_id = zcl_build_source_id_sha256();
-    if (!zcl_is_lower_hex(manifest->build_identity, 64) ||
-        !zcl_is_lower_hex(host_source_id, 64) ||
+    if (!manifest_digest_ok(manifest->build_identity) ||
+        !manifest_digest_ok(host_source_id) ||
         strcmp(manifest->build_identity, host_source_id) != 0)
         MANIFEST_REJECT(
-            "build source identity mismatch: generation=%s host=%s",
+            "build source identity mismatch: generation=%.65s host=%.65s",
             manifest->build_identity ? manifest->build_identity : "",
             host_source_id ? host_source_id : "");
     *required_probe = manifest_text_present(manifest->source_identity)
@@ -125,15 +146,17 @@ static bool hotswap_manifest_v2_payload_contract_ok(
     const struct zcl_hotswap_manifest_v2 *manifest,
     const char *required_probe, char *why, size_t why_sz)
 {
-    if (!zcl_is_lower_hex(manifest->input_digest, 64))
+    if (!manifest_digest_ok(manifest->input_digest))
         MANIFEST_REJECT("input content SHA-256 must be 64 lowercase hex chars");
     if (!manifest->stateless || manifest->state_schema_version != 0)
         MANIFEST_REJECT("stateful provider is reload-required");
     if (manifest->quiescence != ZCL_HOTSWAP_QUIESCENCE_NONE)
         MANIFEST_REJECT("quiescence contract is unsupported in stateless v2");
-    if (!manifest_text_present(manifest->mapped_tests_csv) ||
+    if (!manifest->mapped_tests_csv || !manifest->mapped_tests_csv[0] ||
         !manifest_text_present(manifest->probe_tools_csv))
         MANIFEST_REJECT("mapped tests/probe metadata is required");
+    if (!mapped_tests_valid(manifest->mapped_tests_csv))
+        MANIFEST_REJECT("invalid mapped tests CSV");
     if (strcmp(manifest->probe_tools_csv, required_probe) != 0)
         MANIFEST_REJECT("probe metadata mismatch: generation=%s required=%s",
                         manifest->probe_tools_csv, required_probe);

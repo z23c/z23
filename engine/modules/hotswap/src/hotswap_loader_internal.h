@@ -1,19 +1,30 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Private declarations shared between hotswap_loader.c and
- * hotswap_manifest_validate.c. Neither symbol here is part of the public
- * hotswap API in include/hotswap/; both files are the only translation
- * units that may include this header. */
+ * Private loader transaction and test interfaces. */
 #ifndef ZCL_HOTSWAP_LOADER_INTERNAL_H
 #define ZCL_HOTSWAP_LOADER_INTERNAL_H
 
-#include <stdbool.h>
+#include "hotswap/hotswap.h"
 
-/* Defined in hotswap_manifest_validate.c. True when `value` is a non-NULL,
- * non-empty, NUL-terminated string shorter than 4096 bytes. Used both by
- * hotswap_manifest_v2_validate() to require manifest text fields and by
- * hotswap_loader.c's manifest_copy() to decide which fields are safe to
- * snapshot into a generation slot / load report. */
-bool manifest_text_present(const char *value);
+struct hotswap_leaf_tx {
+    struct zcl_hotswap_leaf_replacement staged[ZCL_HOTSWAP_GEN_MAX_REPLACED];
+    char names[ZCL_HOTSWAP_GEN_MAX_REPLACED][sizeof(((struct hotswap_load_report *)0)->replaced[0])];
+    size_t staged_count;
+    bool stage_failed;
+    char stage_error[256];
+};
 
-#endif /* ZCL_HOTSWAP_LOADER_INTERNAL_H */
+#ifdef ZCL_TESTING
+bool hotswap_test_stage(struct hotswap_leaf_tx *tx, const char *path,
+                        zcl_command_handler_fn handler);
+void hotswap_test_snapshot(struct hotswap_load_report *report,
+                           const struct zcl_hotswap_manifest_v2 *manifest);
+#ifndef _WIN32
+#include "hotswap/hotswap_service.h"
+bool hotswap_test_publish_fd(int fd,
+    const struct zcl_hotswap_service_contract *contract,
+    const struct zcl_hotswap_service_candidate *candidate,
+    struct zcl_hotswap_service_report *report);
+#endif
+#endif
+#endif
