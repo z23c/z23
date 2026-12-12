@@ -2102,21 +2102,23 @@ int dl_budget_ms(int limit_ms)
     return left < limit_ms ? (int)left : limit_ms;
 }
 
-/* Run one git command in `dir` and capture its stdout. No shell is ever
- * involved: argv goes straight to execvp through util/spawn.h. Returns the
- * child's exit status, or -1 when the launch itself failed. */
-int dl_git(const char *dir, const char *const *args, char *out,
-                  size_t cap, int timeout_ms)
+static int dl_git_observed(const char *dir, const char *const *args, char *out,
+                           size_t cap, int timeout_ms, bool *timed_out)
 {
     const char *argv[96];
     size_t n = 0;
+    if (timed_out)
+        *timed_out = false;
     if (out && cap)
         out[0] = '\0';
     if (!dir || !args)
         return -1;
     timeout_ms = dl_budget_ms(timeout_ms);
-    if (g_dl_deadline_ms && timeout_ms <= 0)
+    if (g_dl_deadline_ms && timeout_ms <= 0) {
+        if (timed_out)
+            *timed_out = true;
         return -1;
+    }
     argv[n++] = "git";
     argv[n++] = "-C";
     argv[n++] = dir;
@@ -2134,9 +2136,19 @@ int dl_git(const char *dir, const char *const *args, char *out,
     argv[n] = NULL;
     {
         char sink[2];
-        return zcl_spawn_capture(argv, out ? out : sink,
-                                 out ? cap : sizeof(sink), timeout_ms);
+        return zcl_spawn_capture_observed(argv, out ? out : sink,
+                                          out ? cap : sizeof(sink),
+                                          timeout_ms, timed_out);
     }
+}
+
+/* Run one git command in `dir` and capture its stdout. No shell is ever
+ * involved: argv goes straight to execvp through util/spawn.h. Returns the
+ * child's exit status, or -1 when the launch itself failed. */
+int dl_git(const char *dir, const char *const *args, char *out,
+                  size_t cap, int timeout_ms)
+{
+    return dl_git_observed(dir, args, out, cap, timeout_ms, NULL);
 }
 
 static void dl_trim_suffix(char *s, const char *chars)
@@ -6143,11 +6155,27 @@ static void dl_status_read_failure(struct zcl_command_reply *reply,
 static int dl_status_ancestor_probe(const struct dl_dirs *d,
                                     const struct dl_row *row,
                                     const struct dl_row *target,
-                                    int timeout_ms)
+                                    int timeout_ms,
+                                    bool *timed_out)
 {
     const char *args[] = { "--no-replace-objects", "merge-base", "--is-ancestor",
                            row->tip, target->tip, NULL };
-    return dl_git(d->wt, args, NULL, 0, timeout_ms);
+    return dl_git_observed(d->wt, args, NULL, 0, timeout_ms, timed_out);
+}
+
+static bool dl_status_ancestor_skip(const struct dl_row *row,
+                                    const struct dl_row *target)
+{
+    return row->seq == target->seq ||
+           (strcmp(row->state, "queued") && strcmp(row->state, "inflight")) ||
+           !strcmp(row->tip, target->tip);
+}
+
+static const char *dl_status_ancestor_probe_fail(int rc, bool timed_out)
+{
+    if (timed_out) return "comparison budget exhausted";
+    if (rc != 0 && rc != 1) return "ancestry unavailable";
+    return NULL;
 }
 
 static bool dl_status_ancestor_record(struct json_value *rows,
@@ -6191,18 +6219,20 @@ static const char *dl_status_ancestor_scan(const struct dl_dirs *d,
 {
     for (size_t i = 0; i < nrows; ++i) {
         const struct dl_row *row = &rows[i];
-        if (row->seq == target->seq ||
-            (strcmp(row->state, "queued") && strcmp(row->state, "inflight")) ||
-            !strcmp(row->tip, target->tip)) continue;
+        if (dl_status_ancestor_skip(row, target)) continue;
         int64_t now = platform_time_monotonic_ms();
         if (now < start) return "clock unavailable";
         int64_t remaining = 500 - (now - start);
         if (*checked == 64 || remaining <= 0) return "comparison budget exhausted";
         if (!dl_sha_ok(row->tip)) return "queued tip unavailable";
-        int rc = dl_status_ancestor_probe(d, row, target, remaining < 100 ? (int)remaining : 100);
+        bool timed_out = false;
+        int rc = dl_status_ancestor_probe(d, row, target,
+                                          remaining < 100 ? (int)remaining : 100,
+                                          &timed_out);
         ++*checked;
+        const char *fail = dl_status_ancestor_probe_fail(rc, timed_out);
+        if (fail) return fail;
         if (rc == 0 && !dl_status_ancestor_record(found, row)) { *ok = false; return ""; }
-        if (rc != 0 && rc != 1) return "ancestry unavailable";
     }
     return "";
 }
@@ -6215,8 +6245,10 @@ static const char *dl_status_ancestor_ready(const struct dl_dirs *d,
     if (!dl_sha_ok(target->tip)) return "target tip unavailable";
     if (stat(d->wt, &st) != 0 || !S_ISDIR(st.st_mode)) return "repository unavailable";
     if (start <= 0) return "clock unavailable";
-    if (dl_status_ancestor_probe(d, target, target, 100) != 0)
-        return "target object or repository unavailable";
+    bool timed_out = false;
+    int rc = dl_status_ancestor_probe(d, target, target, 100, &timed_out);
+    if (timed_out) return "comparison budget exhausted";
+    if (rc != 0) return "target object or repository unavailable";
     return "";
 }
 
@@ -6290,9 +6322,11 @@ static void dl_status_exact_probe(const struct dl_dirs *d, struct dl_exact_relat
     else if (stat(d->wt, &st) != 0 || !S_ISDIR(st.st_mode))
         r->reason = "repository unavailable";
     else {
-        int rc = dl_status_ancestor_probe(d, r->prior, r->target, 100);
+        bool timed_out = false;
+        int rc = dl_status_ancestor_probe(d, r->prior, r->target, 100, &timed_out);
         r->comparisons = 1;
-        if (rc == 0) r->relation = "ancestor";
+        if (timed_out) r->reason = "comparison budget exhausted";
+        else if (rc == 0) r->relation = "ancestor";
         else if (rc == 1) r->relation = "not_ancestor";
         else r->reason = "ancestry unavailable";
     }
