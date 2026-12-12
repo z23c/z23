@@ -1685,9 +1685,10 @@ static int test_code_devagent_routes(void)
     return failures;
 }
 
-/* Independent original predicate: every bounded slice goes directly through
- * the platform glob authority, with no caller prefix rejection. */
-static bool ci_reference_pattern(const char *path, const char *patterns)
+/* Test each bounded alternative independently of the lookup index. The
+ * literal presentation excludes even globs matching the input verbatim. */
+static bool ci_reference_pattern(const char *path, const char *patterns,
+                                 bool literal_only)
 {
     if (!path || !path[0]) return false;
     for (const char *p = patterns; *p;) {
@@ -1697,7 +1698,12 @@ static bool ci_reference_pattern(const char *path, const char *patterns)
         if (len && len < sizeof(pattern)) {
             memcpy(pattern, p, len);
             pattern[len] = 0;
-            if (platform_glob_match(pattern, path, false)) return true;
+            if (literal_only) {
+                if (!strpbrk(pattern, "*?[\\") && !strcmp(pattern, path))
+                    return true;
+            } else if (platform_glob_match(pattern, path, false)) {
+                return true;
+            }
         }
         if (!bar) break;
         p = bar + 1;
@@ -1705,15 +1711,16 @@ static bool ci_reference_pattern(const char *path, const char *patterns)
     return false;
 }
 
-static bool ci_reference_rules(const char *path, struct agent_impact_acc *acc)
+static bool ci_reference_rules(const char *path, struct agent_impact_acc *acc,
+                               bool literal_only)
 {
     bool matched = false;
 #define AGENT_IMPACT_RULE(patterns, groups) \
     do { \
-        if (ci_reference_pattern(path, (patterns))) { \
+        if (ci_reference_pattern(path, (patterns), literal_only)) { \
             if (!acc) return true; \
             agent_impact_add_group_list(acc, (groups)); \
-            acc->shared_rule_hits++; \
+            if (!literal_only) acc->shared_rule_hits++; \
             matched = true; \
         } \
     } while (0);
@@ -1722,22 +1729,30 @@ static bool ci_reference_rules(const char *path, struct agent_impact_acc *acc)
     return matched;
 }
 
-static bool ci_rule_fold_parity(const char *path, bool fill)
+static bool ci_rule_fold_parity(const char *path, bool literal_only,
+                                size_t prefill)
 {
     struct agent_impact_acc expected = {0}, actual = {0};
-    if (fill) {
+    if (prefill) {
+        if (prefill == ZCL_AGENT_IMPACT_MAX_GROUPS - 1)
+            expected.shared_rule_hits = actual.shared_rule_hits = 7;
         char group[32];
-        for (size_t i = 0; i < ZCL_AGENT_IMPACT_MAX_GROUPS; i++) {
+        for (size_t i = 0; i < prefill; i++) {
             (void)snprintf(group, sizeof(group), "parity_%zu", i);
             agent_impact_add_group(&expected, group);
             agent_impact_add_group(&actual, group);
         }
     }
-    bool a = ci_reference_rules(path, &expected);
-    bool b = agent_impact_apply_shared_rules(path, &actual);
-    if (a != b || ci_reference_rules(path, NULL) !=
-        agent_impact_apply_shared_rules(path, NULL) ||
-        actual.shared_rule_hits != expected.shared_rule_hits ||
+    bool a = ci_reference_rules(path, &expected, literal_only);
+    if (literal_only) {
+        agent_impact_collect_literal_groups(path, &actual);
+        agent_impact_collect_literal_groups(path, NULL);
+    } else if (a != agent_impact_apply_shared_rules(path, &actual) ||
+               ci_reference_rules(path, NULL, false) !=
+               agent_impact_apply_shared_rules(path, NULL)) {
+        return false;
+    }
+    if (actual.shared_rule_hits != expected.shared_rule_hits ||
         actual.groups_len != expected.groups_len ||
         actual.groups_lost != expected.groups_lost) return false;
     for (size_t i = 0; i < actual.groups_len; i++)
@@ -1748,9 +1763,14 @@ static bool ci_rule_fold_parity(const char *path, bool fill)
 static int test_code_rule_prefix_parity(void)
 {
     int failures = 0;
-    TEST("code impact: literal prefix rejection preserves full reference fold") {
+    TEST("code impact: shared and literal rules preserve ordered reference folds") {
         const char *paths[] = {NULL, "", "t", "tools", "tools/", "Tools/command/native_devagent_claim.c",
             "zz_no_rule.c", "tools/command/native_devagent_claim.c",
+            /* One rule matches twice. Other files have several literal and
+             * glob owners with overlapping groups in different orders. */
+            "engine/controllers/src/api_controller_internal.h",
+            "cognition/modules/codeindex/src/codeindex_build.c",
+            "engine/modules/chainlog/src/*.c",
             "tools/command/native_devagent_claim.c.extra", "tools/command/native_code_command.c",
             "tests/harness/src/test_devagent_claim.c", "tests/harness/src/test_zcode_policy.c",
             "engine/composition/src/boot_services.c", "engine/modules/chainlog/src/nested/fixture.c",
@@ -1758,8 +1778,13 @@ static int test_code_rule_prefix_parity(void)
             "tests/fixtures/lab/rev_cases.json", "core/modules/validation/src/fixture.c",
             "docs/README.md", "tools/command/native_fleet_triggers_extra.c"};
         for (size_t i = 0; i < sizeof(paths)/sizeof(paths[0]); i++) {
-            ASSERT(ci_rule_fold_parity(paths[i], false));
-            ASSERT(ci_rule_fold_parity(paths[i], true));
+            const size_t cap = ZCL_AGENT_IMPACT_MAX_GROUPS;
+            ASSERT(ci_rule_fold_parity(paths[i], false, 0));
+            ASSERT(ci_rule_fold_parity(paths[i], false, cap - 1));
+            ASSERT(ci_rule_fold_parity(paths[i], false, cap));
+            ASSERT(ci_rule_fold_parity(paths[i], true, 0));
+            ASSERT(ci_rule_fold_parity(paths[i], true, cap - 1));
+            ASSERT(ci_rule_fold_parity(paths[i], true, cap));
         }
         PASS();
     } _test_next:;
