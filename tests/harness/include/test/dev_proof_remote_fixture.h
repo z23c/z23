@@ -4,6 +4,8 @@
 #define ZCL_TEST_DEV_PROOF_REMOTE_FIXTURE_H
 #include "test/test_core.h"
 #include "dev_proof_remote.h"
+#include "dev_proof_coverage.h"
+#include "dev_proof_observation.h"
 #include "base/hex.h"
 #include "command/native_dev_land_remote_shared.h"
 #include "crypto/sha3.h"
@@ -228,6 +230,43 @@ static inline bool rpp_setup(struct rpp_fixture *f, const char *source)
         !rpp_base(f, source) || !rpp_candidate(f)) return false;
     rpp_assignment(f);
     return rpp_transport(f);
+}
+
+#define DPR_PAIR "1111111111111111111111111111111111111111-2222222222222222222222222222222222222222"
+#define DPR_STATE ".cache/zcl-dev-proof/"
+#define DPR_STORE DPR_STATE "observations." DPR_PAIR
+
+static inline bool rpp_manifest(const char *root, struct zcl_dev_acceptance_receipt_v1 r, const char *store,
+    const struct zcl_dev_coverage_log_row *row, uint8_t pass[32])
+{
+    struct zcl_dev_coverage_binding binding = {.policy_version = r.policy_version,
+        .local_commit_len = r.local_commit_len, .remote_base_len = r.remote_base_len};
+    memcpy(binding.local_commit, r.local_commit, 32);
+    memcpy(binding.remote_base, r.remote_base, 32);
+    memcpy(binding.impact_policy_root, r.impact_policy_root, 32);
+    char kh[65], rh[65], line[320], log[4096], why[160];
+    if (!zcl_dev_proof_receipt_child_set_root(&r, binding.child_set_root) ||
+        (mkdir(store, 0700) && errno != EEXIST) || !zcl_dev_observation_record(store, row->key, row->group,
+            ZCL_DEV_VERDICT_LEAF_PASS, 10, pass, why, sizeof(why))) return false;
+    zcl_hex_encode(row->key, 32, kh);
+    zcl_hex_encode(pass, 32, rh);
+    int n = snprintf(line, sizeof(line), "OBSERVATION group=%s verdict=PASS "
+        "key=%s root=%s source=independent_execution\n", row->group, kh, rh);
+    uint8_t envelope[ZCL_DEV_COVERAGE_WIRE_BYTES], *blob = NULL;
+    size_t size = 0;
+    if (n <= 0 || (size_t)n >= sizeof(line) || !rpp_text(root, "run.log", line) ||
+        !rpp_path(log, sizeof(log), root, "run.log") ||
+        !zcl_dev_coverage_manifest_derive(store, log, &binding, 1, envelope,
+            &blob, &size, why, sizeof(why))) return false;
+    const char *leaf = DPR_STATE "coverage/" DPR_PAIR ".coverage";
+    char path[4096];
+    bool ok = rpp_write(root, leaf, envelope, sizeof(envelope), 0600) &&
+        rpp_path(path, sizeof(path), root, leaf);
+    FILE *file = ok ? fopen(path, "ab") : NULL;
+    ok = file && fwrite(blob, 1, size, file) == size;
+    if (file && fclose(file)) ok = false;
+    free(blob);
+    return ok;
 }
 
 #endif

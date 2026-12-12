@@ -50,6 +50,53 @@ bool zcl_dev_proof_remote_verify(
     struct zcl_dev_acceptance_receipt_v1 *out,
     char *why, size_t why_len);
 
+/* Receiver estimates in milliseconds. Discount only inputs already present
+ * in a validated cache. Eligibility includes host and toolchain admission.
+ * Keep the receiver's peer list (unique signer per slot) in stable order.
+ * Only eligibility and estimates may change between calls. */
+struct zcl_dev_proof_remote_peer {
+    uint8_t signer_pubkey[32];
+    uint32_t queue_ms, missing_input_ms, execution_ms, result_ms;
+    bool eligible;
+};
+
+/* One zero-initialized, single-writer cursor per immutable receiver request.
+ * Keep the policy and its backing storage alive. The peer roster supplies
+ * the assigned signer in place of policy->expected->signer_pubkey.
+ * This is local scheduling state. It grants no dispatch or publication rights. */
+struct zcl_dev_proof_remote_run {
+    const struct zcl_dev_proof_replay_policy *policy;
+    const struct zcl_dev_proof_remote_peer *peers;
+    size_t count, selected;
+    uint64_t attempted, generation, predicted_ms;
+    int64_t started_ms, deadline_ms;
+    uint64_t selected_unix;
+    /* Optional exact ZCL_DEV_PROOF_WIRE_BYTES pin for a read-only replay.
+     * Only this immutable wire may predate selection. Age limits still apply. */
+    const uint8_t *reuse_wire;
+    bool settled;
+    /* Required before fresh selection with a policy. Keep the root immutable
+     * and alive. Policy-free scheduling alone cannot authorize settlement. */
+    const char *store_root;
+    /* Set by selection after observing either a digest or an absent wire. */
+    const char *snapshot_root;
+    uint8_t prior_receipt_sha3[32];
+    bool has_prior_receipt;
+};
+
+/* Pass receiver monotonic milliseconds. Replanning a live assignment is
+ * idempotent. Timeout or loss of eligibility permanently fences that slot. */
+bool zcl_dev_proof_remote_select(struct zcl_dev_proof_remote_run *run,
+    int64_t now_ms, uint32_t lease_ms);
+
+/* Replay retained pair evidence under receiver policy, including the complete
+ * observation CAS. Check the receiver clock again after replay. A generation
+ * is a local callback fence, never a signed field of the legacy receipt. */
+bool zcl_dev_proof_remote_settle(struct zcl_dev_proof_remote_run *run,
+    uint64_t generation, const char *root,
+    zcl_dev_proof_host_toolchain_fn capture, void *ctx,
+    struct zcl_dev_acceptance_receipt_v1 *out, char *why, size_t cap);
+
 /* Only the existing LOCAL operator-authorized receiver may call placement.
  * Its callback binds the canonical destination to the invocation source root
  * and a registered existing linked lane, never canonical main. Neither a path

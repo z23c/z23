@@ -8,6 +8,10 @@
 #include "base/safe_alloc.h"
 #include "command/native_dev_job.h"
 #include "dev_proof_remote.h"
+#include "dev_proof_coverage.h"
+#include "dev_proof_observation_lookup.h"
+#include "platform/clock.h"
+#include "dev_proof_signer.h"
 #include "platform/directory_compat.h"
 #include "platform/positioned_file.h"
 #include "platform/private_directory.h"
@@ -21,7 +25,7 @@
 #include <unistd.h>
 #endif
 
-static const char *remote_text(const struct json_value *input, const char *key)
+static const struct json_value *remote_field(const struct json_value *input, const char *key)
 {
     if (!input || input->type != JSON_OBJ) return NULL;
     const struct json_value *found = NULL;
@@ -30,6 +34,12 @@ static const char *remote_text(const struct json_value *input, const char *key)
         if (found) return NULL;
         found = json_at(input, i);
     }
+    return found;
+}
+
+static const char *remote_text(const struct json_value *input, const char *key)
+{
+    const struct json_value *found = remote_field(input, key);
     return found && found->type == JSON_STR && json_get_str(found)[0]
         ? json_get_str(found) : NULL;
 }
@@ -60,7 +70,47 @@ static bool remote_oid(const char *s)
     return true;
 }
 
-static bool remote_expected(const struct json_value *input,
+/* Owner-supplied JSON object mapping required group names to exact hex
+ * keys. Never infer the required set from the producer's manifest. */
+static bool remote_required(struct zcl_command_reply *reply, const struct json_value *groups,
+                            struct zcl_dev_proof_replay_policy *policy)
+{
+    size_t count = json_size(groups);
+    struct zcl_dev_coverage_log_row *rows = count && count <= ZCL_DEV_COVERAGE_MAX_ROWS
+        ? zcl_reply_alloc(reply, count * sizeof(*rows), "remote required groups") : NULL;
+    bool ok = rows != NULL;
+    for (size_t i = 0; ok && i < count; i++) {
+        const char *group = groups->keys[i];
+        size_t len = strlen(group);
+        ok = len && len <= ZCL_DEV_VERDICT_LEAF_GROUP_MAX &&
+            remote_hex(groups, group, rows[i].key) && zcl_bytes_any_set(rows[i].key, 32);
+        if (!ok) break;
+        memcpy(rows[i].group, group, len + 1);
+        rows[i].group_len = (uint8_t)len;
+    }
+    policy->required = rows;
+    policy->required_count = count;
+    return ok;
+}
+
+/* The command registry transports this field as a string. Accept the
+ * legacy hex pin or encoded JSON {"root":hex,"required_groups":{group:key}}. */
+static bool remote_impact(struct zcl_command_reply *reply, const struct json_value *input,
+    struct zcl_dev_proof_replay_policy *policy, uint8_t root[32])
+{
+    const char *text = remote_text(input, "impact_policy_root");
+    if (!text || text[0] != '{') return remote_hex(input, "impact_policy_root", root);
+    struct json_value pin = {0};
+    bool parsed = json_read(&pin, text, strlen(text));
+    const struct json_value *groups = parsed ? remote_field(&pin, "required_groups") : NULL;
+    bool ok = groups && groups->type == JSON_OBJ && json_size(&pin) == 2 &&
+        remote_hex(&pin, "root", root) && remote_required(reply, groups, policy);
+    json_free(&pin);
+    return ok;
+}
+
+static bool remote_expected(struct zcl_command_reply *reply,
+    const struct json_value *input, struct zcl_dev_proof_replay_policy *policy,
                             struct zcl_dev_proof_remote_expectation *expected)
 {
     expected->local_commit = remote_text(input, "local_commit");
@@ -70,10 +120,11 @@ static bool remote_expected(const struct json_value *input,
         remote_hex(input, "source_root", expected->source_root) &&
         remote_hex(input, "source_cas_root", expected->source_cas_root) &&
         remote_hex(input, "changed_set_root", expected->changed_set_root) &&
-        remote_hex(input, "impact_policy_root", expected->impact_policy_root);
+        remote_impact(reply, input, policy, expected->impact_policy_root);
 }
 
-static bool remote_assignment(const struct json_value *input,
+static bool remote_assignment(struct zcl_command_reply *reply,
+    const struct json_value *input, struct zcl_dev_proof_replay_policy *policy,
                               struct zcl_dev_proof_remote_assignment *a)
 {
     a->repository = remote_text(input, "repository");
@@ -81,7 +132,7 @@ static bool remote_assignment(const struct json_value *input,
     a->bundle = remote_text(input, "bundle");
     a->offer = remote_text(input, "offer");
     return a->repository && a->destination && a->bundle && a->offer &&
-        remote_expected(input, &a->expected) &&
+        remote_expected(reply, input, policy, &a->expected) &&
         remote_copy_hex(input, "bundle_sha256", a->bundle_sha256) &&
         remote_oid(remote_text(input, "git_tree")) &&
         snprintf(a->git_tree, sizeof(a->git_tree), "%s", remote_text(input, "git_tree")) > 0 &&
@@ -452,6 +503,64 @@ static bool remote_receipt(const char *root, const char *path,
     return ok;
 }
 
+static bool remote_replay(const char *root,
+    const struct zcl_dev_proof_remote_expectation *expected, struct zcl_dev_proof_replay_policy policy,
+    const uint8_t *wire, char *why, size_t cap)
+{
+    struct zcl_dev_observation_domain domain = {0};
+    struct zcl_dev_proof_remote_peer peer = {.eligible = true, .execution_ms = 1};
+    memcpy(peer.signer_pubkey, expected->signer_pubkey, 32);
+    memcpy(domain.producer_pubkey, expected->signer_pubkey, 32);
+    memcpy(domain.domain_root, expected->signer_pubkey, 32);
+    policy.expected = expected;
+    policy.domains = &domain;
+    policy.domain_count = 1;
+    policy.required_independent_domains = 1;
+    policy.max_age_seconds = 3600;
+    struct zcl_dev_proof_remote_run run = {
+        .policy = &policy, .peers = &peer, .count = 1, .reuse_wire = wire
+    };
+    int64_t ns = clock_now_monotonic_ns();
+    if (ns < 0 ||
+        !zcl_dev_proof_remote_select(&run, ns / 1000000, 600000)) {
+        (void)snprintf(why, cap, "coverage_receiver_policy_invalid");
+        return false;
+    }
+    struct zcl_dev_acceptance_receipt_v1 receipt;
+    return zcl_dev_proof_remote_settle(&run, run.generation, root,
+        zcl_dev_proof_host_toolchain_capture, (void *)root, &receipt, why, cap);
+}
+
+/* Capture can run external build queries. Reopen the named artifact before
+ * reporting success so a replaced generation cannot inherit the verdict. */
+static bool remote_verify_file(const struct zcl_dev_proof_replay_policy *policy,
+    const char *root, const char *path,
+    const struct zcl_dev_proof_remote_expectation *expected, char *why, size_t cap)
+{
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES], current[ZCL_DEV_PROOF_WIRE_BYTES];
+    struct zcl_dev_acceptance_receipt_v1 receipt;
+    if (!remote_receipt(root, path, wire)) {
+        (void)snprintf(why, cap, "remote_receipt_missing_or_unsafe");
+        return false;
+    }
+    if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), expected,
+            zcl_dev_proof_host_toolchain_capture, (void *)root, &receipt, why, cap))
+        return false;
+    if (policy->required_count) {
+        if (!remote_replay(root, expected, *policy, wire, why, cap)) return false;
+    } else if (receipt.coverage_required || !zcl_dev_proof_receipt_signer_is_local(&receipt)) {
+        (void)snprintf(why, cap, "coverage_missing");
+        return false;
+    } else if (!zcl_dev_proof_receipt_settle_local(&receipt, root, expected->local_commit,
+                   expected->remote_base, why, cap)) return false;
+    if (!remote_receipt(root, path, current) ||
+        !zcl_dev_proof_ct_equal(wire, current, sizeof(wire))) {
+        (void)snprintf(why, cap, "remote_receipt_changed");
+        return false;
+    }
+    return true;
+}
+
 static void remote_fail(struct zcl_command_reply *reply, const char *phase,
                         const char *why, bool mutated, bool busy)
 {
@@ -472,7 +581,8 @@ static void remote_verify_fail(struct zcl_command_reply *reply,
 }
 
 #if !defined(_WIN32)
-static bool remote_verify_inputs(const struct json_value *input,
+static bool remote_verify_inputs(struct zcl_command_reply *reply,
+    const struct json_value *input, struct zcl_dev_proof_replay_policy *policy,
     struct zcl_dev_proof_remote_expectation *expected, const char **path)
 {
     static const char *const allowed[] = {
@@ -488,7 +598,7 @@ static bool remote_verify_inputs(const struct json_value *input,
         if (!known) return false;
     }
     *path = remote_text(input, "receipt_path");
-    return *path && remote_expected(input, expected);
+    return *path && remote_expected(reply, input, policy, expected);
 }
 
 static bool remote_verify_emit(struct zcl_command_reply *reply)
@@ -518,10 +628,10 @@ static void remote_verify_command(const struct zcl_command_request *request,
     remote_verify_fail(reply, "remote_verify_platform_unavailable", false);
 #else
     struct zcl_dev_proof_remote_expectation expected = {0};
-    struct zcl_dev_acceptance_receipt_v1 receipt;
     const char *path = NULL;
     char why[256] = "remote_verify_invalid_input";
-    if (!remote_verify_inputs(request->input, &expected, &path) ||
+    struct zcl_dev_proof_replay_policy policy = {0};
+    if (!remote_verify_inputs(reply, request->input, &policy, &expected, &path) ||
         !remote_read_environment(why, sizeof(why))) {
         remote_verify_fail(reply, why, false);
         return;
@@ -536,16 +646,7 @@ static void remote_verify_command(const struct zcl_command_request *request,
         remote_verify_fail(reply, why, false);
         return;
     }
-    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
-    if (!remote_receipt(root, path, wire)) {
-        remote_verify_fail(reply, "remote_receipt_missing_or_unsafe", false);
-        return;
-    }
-    why[0] = '\0';
-    if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), &expected,
-            zcl_dev_proof_host_toolchain_capture, (void *)root, &receipt, why, sizeof(why)) ||
-        !zcl_dev_proof_receipt_settle_local(&receipt, root, expected.local_commit,
-            expected.remote_base, why, sizeof(why))) {
+    if (!remote_verify_file(&policy, root, path, &expected, why, sizeof(why))) {
         remote_verify_fail(reply, why[0] ? why : "remote_receipt_verification_failed", false);
         return;
     }
@@ -646,21 +747,12 @@ static void remote_execute_failure(struct zcl_command_reply *reply, int rc,
 }
 
 static void remote_verify_result(struct zcl_command_reply *reply,
+    const struct zcl_dev_proof_replay_policy *policy,
     const struct zcl_dev_proof_remote_assignment *a,
     const struct zcl_dev_proof_remote_placement *placement,
     const struct zcl_dev_proof_status *status, char *root, char *why, size_t why_cap)
 {
-    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
-    struct zcl_dev_acceptance_receipt_v1 receipt;
-    if (!remote_receipt(root, status->receipt_path, wire)) {
-        remote_fail(reply, "verify", "remote_receipt_missing_or_unsafe", true, false);
-        (void)remote_failure_details(reply, a, placement, status, root);
-        return;
-    }
-    if (!zcl_dev_proof_remote_verify(wire, sizeof(wire), &a->expected,
-            zcl_dev_proof_host_toolchain_capture, root, &receipt, why, why_cap) ||
-        !zcl_dev_proof_receipt_settle_local(&receipt, root, a->expected.local_commit,
-            a->expected.remote_base, why, why_cap)) {
+    if (!remote_verify_file(policy, root, status->receipt_path, &a->expected, why, why_cap)) {
         remote_fail(reply, "verify", why, true, false);
         (void)remote_failure_details(reply, a, placement, status, root);
         return;
@@ -678,7 +770,8 @@ static void remote_execute_command(const struct zcl_command_request *request,
     struct zcl_dev_proof_remote_placement placement = {0};
     struct zcl_dev_proof_status status = {0};
     char destination[4096], why[256] = "remote_invalid_input";
-    if (!remote_assignment(request->input, &a) ||
+    struct zcl_dev_proof_replay_policy policy = {0};
+    if (!remote_assignment(reply, request->input, &policy, &a) ||
         !platform_directory_canonical_real(a.destination, destination, sizeof(destination)) ||
         strcmp(root, destination) != 0) {
         remote_fail(reply, "input", why, false, false);
@@ -695,7 +788,7 @@ static void remote_execute_command(const struct zcl_command_request *request,
         remote_execute_failure(reply, rc, &a, &placement, &status, root);
         return;
     }
-    remote_verify_result(reply, &a, &placement, &status, root, why, sizeof(why));
+    remote_verify_result(reply, &policy, &a, &placement, &status, root, why, sizeof(why));
 }
 #endif
 

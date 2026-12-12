@@ -728,8 +728,41 @@ static bool rpp_environment(const char *root)
         setenv("XDG_STATE_HOME", root, 1) == 0 && setenv("XDG_CACHE_HOME", root, 1) == 0;
 }
 
+static bool rpp_exhaustion(struct zcl_dev_proof_remote_run *run,
+                           struct zcl_dev_proof_remote_peer *peers)
+{
+    peers[0].eligible = false;
+    if (zcl_dev_proof_remote_select(run, 251, 150) || run->deadline_ms) return false;
+    peers[3].eligible = true;
+    return zcl_dev_proof_remote_select(run, 252, 150) && run->selected == 3 &&
+        run->generation == 3 && run->predicted_ms == 1;
+}
+
+static bool rpp_prediction(void)
+{
+    struct zcl_dev_proof_remote_peer peers[] = {
+        {.signer_pubkey = {1}, .eligible = true, .execution_ms = 10,
+         .queue_ms = 5, .missing_input_ms = 80, .result_ms = 5},
+        {.signer_pubkey = {2}, .eligible = true, .execution_ms = 30,
+         .queue_ms = 10, .result_ms = 10},
+        {.signer_pubkey = {3}, .eligible = true, .execution_ms = 1,
+         .queue_ms = UINT32_MAX, .result_ms = 1},
+        {.signer_pubkey = {4}, .execution_ms = 1},
+    };
+    struct zcl_dev_proof_remote_run run = {.peers = peers, .count = 4};
+    if (!zcl_dev_proof_remote_select(&run, 100, 150) || run.selected != 1 ||
+        run.predicted_ms != 50 || run.generation != 1) return false;
+    peers[0].missing_input_ms = 0;
+    if (!zcl_dev_proof_remote_select(&run, 249, 150) || run.generation != 1 ||
+        run.deadline_ms != 250) return false;
+    if (!zcl_dev_proof_remote_select(&run, 250, 150) || run.selected != 0 ||
+        run.predicted_ms != 20 || run.generation != 2) return false;
+    return rpp_exhaustion(&run, peers);
+}
+
 static int rpp_child(const char *source)
 {
+    if (!rpp_prediction()) return 1;
     struct rpp_fixture fixture = {0};
     /* Private environment root is a native harness fixture, not a worktree. */
     char home[512];

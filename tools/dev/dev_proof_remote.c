@@ -8,7 +8,12 @@
 #include "dev_proof_signer.h"
 #include "base/bytes.h"
 #include "base/hex.h"
+#include "platform/clock.h"
+#include "platform/positioned_file.h"
+#include "platform/time_compat.h"
+#include "sha3/sha3.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -683,6 +688,29 @@ int zcl_dev_proof_remote_execute(
 #endif
 }
 
+struct remote_capture {
+    zcl_dev_proof_host_toolchain_fn fn;
+    void *ctx;
+    bool measured;
+};
+
+/* Do not echo arbitrary callback diagnostics. Preserve known reason codes
+ * and the native missing-plan diagnostic for the receiver's own workspace. */
+static bool remote_measure(void *ctx, uint8_t roots[4][32], char *why, size_t cap)
+{
+    struct remote_capture *host = ctx;
+    memset(roots, 0, 4u * 32u);
+    host->measured = host->fn(host->ctx, roots, why, cap);
+    if (host->measured || !why || !cap) return host->measured;
+    why[cap - 1] = 0;
+    if (host->fn == zcl_dev_proof_host_toolchain_capture &&
+        (!why[0] || !strncmp(why, "proof_plan_missing:/", 20))) return false;
+    static const char *const allowed[] = {"capture_failed", "fixture_capture_failed"};
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+        if (!strcmp(why, allowed[i])) return false;
+    return remote_refuse(why, cap, "capture_failed");
+}
+
 /* Native policy retains its historical local-signer exception. This remote
  * return contract also binds a local return to the CURRENT requested build. */
 static bool remote_local_identity(
@@ -690,7 +718,6 @@ static bool remote_local_identity(
     zcl_dev_proof_host_toolchain_fn capture, void *ctx,
     char *why, size_t size)
 {
-    if (!zcl_dev_proof_receipt_signer_is_local(receipt)) return true;
     uint8_t roots[4][32];
     char cause[96] = "capture_failed";
     bool captured = capture(ctx, roots, cause, sizeof(cause));
@@ -728,12 +755,14 @@ bool zcl_dev_proof_remote_verify(
     if (wire_len != ZCL_DEV_PROOF_WIRE_BYTES ||
         !zcl_dev_proof_receipt_parse(wire, wire_len, &receipt))
         return remote_refuse(why, why_len, "remote_receipt_parse_failed");
+    struct remote_capture host = {.fn = capture, .ctx = capture_ctx};
     if (!zcl_dev_proof_receipt_admit(&receipt, expected->local_commit,
-            expected->remote_base, capture, capture_ctx, why, why_len))
+            expected->remote_base, remote_measure, &host, why, why_len))
         return false;
     if (!remote_receipt_pair_match(&receipt, expected))
         return remote_refuse(why, why_len, "receipt_commit_or_base_mismatch");
-    if (!remote_local_identity(&receipt, capture, capture_ctx, why, why_len) ||
+    /* Follow the actual admission path even if local key ownership changed. */
+    if ((!host.measured && !remote_local_identity(&receipt, remote_measure, &host, why, why_len)) ||
         !remote_bindings_match(&receipt, expected, why, why_len))
         return false;
     /* Host capture can outlast a trust grant. Revalidate after the last
@@ -741,5 +770,194 @@ bool zcl_dev_proof_remote_verify(
     if (!remote_current_signer(receipt.signer_pubkey, why, why_len)) return false;
     *out = receipt;
     if (why && why_len) why[0] = '\0';
+    return true;
+}
+
+static bool remote_run_live(const struct zcl_dev_proof_remote_run *run, int64_t now)
+{
+    return run && run->peers && run->generation && !run->settled &&
+        run->selected < run->count && run->peers[run->selected].eligible &&
+        now >= run->started_ms && now < run->deadline_ms;
+}
+
+static bool remote_tried(const struct zcl_dev_proof_remote_run *run, const uint8_t key[32])
+{
+    for (size_t i = 0; i < run->count; i++)
+        if ((run->attempted & (UINT64_C(1) << i)) &&
+            remote_bytes_equal(key, run->peers[i].signer_pubkey, 32)) return true;
+    return false;
+}
+
+static size_t remote_fastest(const struct zcl_dev_proof_remote_run *run, uint32_t lease,
+                             uint64_t *best)
+{
+    size_t choice = run->count;
+    *best = lease;
+    for (size_t i = 0; i < run->count; i++) {
+        const struct zcl_dev_proof_remote_peer *p = &run->peers[i];
+        uint64_t total = (uint64_t)p->queue_ms + p->missing_input_ms +
+                         p->execution_ms + p->result_ms;
+        if (!p->eligible || !p->execution_ms || total >= *best ||
+            !zcl_bytes_any_set(p->signer_pubkey, 32) || remote_tried(run, p->signer_pubkey))
+            continue;
+        choice = i;
+        *best = total;
+    }
+    return choice;
+}
+
+static bool remote_snapshot_wire(struct zcl_dev_proof_remote_run *run, const char *path)
+{
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    errno = 0;
+    if (!platform_positioned_file_open_beneath(&file, run->store_root, path))
+        return errno == ENOENT;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    struct platform_positioned_file_snapshot before, after;
+    bool ok = platform_positioned_file_snapshot(&file, &before) &&
+        before.size == sizeof(wire) &&
+        platform_positioned_file_read(&file, wire, sizeof(wire), 0) == sizeof(wire) &&
+        platform_positioned_file_snapshot(&file, &after) &&
+        platform_positioned_file_snapshot_equal(&before, &after);
+    platform_positioned_file_close(&file);
+    if (!ok) return false;
+    zcl_sha3_256(wire, sizeof(wire), run->prior_receipt_sha3);
+    run->has_prior_receipt = true;
+    return true;
+}
+
+/* Replay reads one signed wire per commit/base. Snapshot it once per new
+ * assignment, even if its creation time is ahead of the receiver clock. */
+static bool remote_snapshot_pair(struct zcl_dev_proof_remote_run *run)
+{
+    run->has_prior_receipt = false;
+    run->snapshot_root = NULL;
+    if (run->reuse_wire || !run->policy) return true;
+    if (!run->store_root || !*run->store_root) return false;
+    const struct zcl_dev_proof_remote_expectation *e =
+        run->policy->expected;
+    uint8_t oid[ZCL_DEV_PROOF_OID_MAX], len;
+    if (!e || !zcl_dev_proof_oid_decode(e->local_commit, oid, &len) ||
+        !zcl_dev_proof_oid_decode(e->remote_base, oid, &len)) return false;
+    char path[192];
+    int n = snprintf(path, sizeof(path), ".cache/zcl-dev-proof/receipts/%s-%s.receipt",
+                     e->local_commit, e->remote_base);
+    if (n <= 0 || (size_t)n >= sizeof(path) || !remote_snapshot_wire(run, path))
+        return false;
+    run->snapshot_root = run->store_root;
+    return true;
+}
+
+static bool remote_snapshot_ready(const struct zcl_dev_proof_remote_run *run)
+{
+    return run->reuse_wire || (run->store_root && *run->store_root &&
+        run->snapshot_root && !strcmp(run->snapshot_root, run->store_root));
+}
+
+bool zcl_dev_proof_remote_select(struct zcl_dev_proof_remote_run *run,
+    int64_t now_ms, uint32_t lease_ms)
+{
+    if (!run || !run->peers || !run->count || run->count > 64 || run->settled ||
+        now_ms < run->started_ms || !lease_ms || now_ms > INT64_MAX - lease_ms)
+        return false;
+    if (remote_run_live(run, now_ms)) return !run->policy || remote_snapshot_ready(run);
+    run->deadline_ms = 0;
+    uint64_t best;
+    size_t i = remote_fastest(run, lease_ms, &best);
+    if (i == run->count || run->generation == UINT64_MAX) return false;
+    int64_t wall = platform_time_wall_unix();
+    if (wall <= 0 || !remote_snapshot_pair(run)) return false;
+    run->selected_unix = (uint64_t)wall;
+    run->selected = i;
+    run->attempted |= UINT64_C(1) << i;
+    run->generation++;
+    run->predicted_ms = best;
+    run->started_ms = now_ms;
+    run->deadline_ms = now_ms + lease_ms;
+    return true;
+}
+
+static bool remote_generation_live(const struct zcl_dev_proof_remote_run *run,
+                                   uint64_t generation)
+{
+    int64_t ns = clock_now_monotonic_ns();
+    return ns >= 0 && remote_run_live(run, ns / 1000000) && generation == run->generation;
+}
+
+static bool remote_fresh(const struct zcl_dev_acceptance_receipt_v1 *receipt,
+                         const struct zcl_dev_proof_replay_policy *policy)
+{
+    int64_t wall = platform_time_wall_unix();
+    if (wall <= 0 || !receipt->created_unix) return false;
+    uint64_t now = (uint64_t)wall;
+    return receipt->created_unix > now
+        ? receipt->created_unix - now <= policy->max_future_seconds
+        : now - receipt->created_unix <= policy->max_age_seconds;
+}
+
+static bool remote_policy_ready(const struct zcl_dev_proof_remote_run *run, const char *root)
+{
+    const struct zcl_dev_proof_replay_policy *policy = run->policy;
+    if (!*root || !remote_snapshot_ready(run)) return false;
+    if (run->store_root && *run->store_root && strcmp(root, run->store_root)) return false;
+    return policy && policy->expected && policy->required && policy->required_count &&
+        policy->required_independent_domains && policy->max_age_seconds;
+}
+
+/* Convert the absolute floor to the replay API's relative window before
+ * lookup. A later lookup can only tighten it. Zero means this second only. */
+static bool remote_attempt_window(const struct zcl_dev_proof_remote_run *run,
+                                  struct zcl_dev_proof_replay_policy *policy)
+{
+    if (run->reuse_wire) return true;
+    int64_t wall = platform_time_wall_unix();
+    if (!run->selected_unix || wall <= 0 || (uint64_t)wall < run->selected_unix) return false;
+    uint64_t age = (uint64_t)wall - run->selected_unix;
+    if (age < policy->max_age_seconds) policy->max_age_seconds = age;
+    return true;
+}
+
+static bool remote_attempt_matches(const struct zcl_dev_proof_remote_run *run,
+    const struct zcl_dev_acceptance_receipt_v1 *receipt)
+{
+    if (!run->reuse_wire && receipt->created_unix < run->selected_unix) return false;
+    if (!run->reuse_wire && !run->has_prior_receipt) return true;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    if (!zcl_dev_proof_receipt_serialize(receipt, wire)) return false;
+    if (run->reuse_wire) return zcl_dev_proof_ct_equal(wire, run->reuse_wire, sizeof(wire));
+    uint8_t digest[32];
+    zcl_sha3_256(wire, sizeof(wire), digest);
+    return !zcl_dev_proof_ct_equal(digest, run->prior_receipt_sha3, sizeof(digest));
+}
+
+bool zcl_dev_proof_remote_settle(struct zcl_dev_proof_remote_run *run,
+    uint64_t generation, const char *root,
+    zcl_dev_proof_host_toolchain_fn capture, void *ctx,
+    struct zcl_dev_acceptance_receipt_v1 *out, char *why, size_t cap)
+{
+    if (!remote_generation_live(run, generation))
+        return remote_refuse(why, cap, "remote_generation_inactive");
+    if (!root || !out || !capture || !remote_policy_ready(run, root))
+        return remote_refuse(why, cap, "coverage_receiver_policy_invalid");
+    struct zcl_dev_proof_replay_policy policy = *run->policy;
+    struct zcl_dev_proof_remote_expectation expected = *policy.expected;
+    memcpy(expected.signer_pubkey, run->peers[run->selected].signer_pubkey, 32);
+    policy.expected = &expected;
+    struct zcl_dev_acceptance_receipt_v1 receipt;
+    if (!remote_attempt_window(run, &policy))
+        return remote_refuse(why, cap, "remote_receipt_outside_window");
+    if (!zcl_dev_proof_replay_required(root, &policy, capture, ctx, &receipt, why, cap))
+        return false;
+    if (!remote_fresh(&receipt, run->policy))
+        return remote_refuse(why, cap, "remote_receipt_outside_window");
+    if (!remote_generation_live(run, generation))
+        return remote_refuse(why, cap, "remote_generation_inactive");
+    if (!remote_attempt_matches(run, &receipt))
+        return remote_refuse(why, cap, run->reuse_wire ? "remote_receipt_changed" :
+                                                       "remote_receipt_before_selection");
+    run->settled = true;
+    *out = receipt;
+    if (why && cap) why[0] = 0;
     return true;
 }

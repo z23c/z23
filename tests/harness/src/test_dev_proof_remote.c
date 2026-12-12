@@ -9,6 +9,10 @@
 #include "test/test_core.h"
 #include "base/hex.h"
 #include "dev_proof_remote.h"
+#include "dev_proof_coverage.h"
+#include "dev_proof_observation.h"
+#include "dev_proof_observation_lookup.h"
+#include "platform/time_compat.h"
 #include "dev_proof_signer.h"
 #include "util/safe_alloc.h"
 
@@ -20,6 +24,7 @@
 
 #if !defined(_WIN32)
 #include "test/dev_proof_remote_fixture.h"
+#include "vcs/vcs_object.h"
 #include <dirent.h>
 #include <unistd.h>
 
@@ -455,6 +460,241 @@ static int dpr_missing_pins(struct dpr_fixture *f)
     return failures;
 }
 
+static bool dpr_publish_timed(struct dpr_fixture *f, uint64_t created, uint32_t elapsed)
+{
+    struct zcl_dev_acceptance_receipt_v1 r = dpr_claim(f);
+    r.created_unix = created;
+    r.elapsed_ms = elapsed;
+    r.coverage_required = true;
+    uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+    return dpr_signed(f, &r, 0, wire) &&
+        rpp_write(f->root, DPR_STATE "receipts/" DPR_PAIR ".receipt", wire, sizeof(wire), 0600);
+}
+
+static bool dpr_publish_fixture(struct dpr_fixture *f, uint64_t created)
+{
+    return dpr_publish_timed(f, created, 1234);
+}
+
+static bool dpr_secret(void *ctx, uint8_t roots[4][32], char *why, size_t cap)
+{
+    (void)ctx;
+    (void)roots;
+    (void)snprintf(why, cap, "%s", (const char *)ctx);
+    return false;
+}
+
+static int dpr_prechecks(struct dpr_fixture *f, struct zcl_dev_proof_remote_run run)
+{
+    int failures = 0;
+    char why[160];
+    struct zcl_dev_acceptance_receipt_v1 out = {0};
+#define DPR_SETTLE(gen) zcl_dev_proof_remote_settle(&run, gen, f->root, dpr_capture, f, \
+                                                     &out, why, sizeof(why))
+    DPR_CHECK("late callback fenced", !DPR_SETTLE(1) && !strcmp(why, "remote_generation_inactive"));
+    DPR_CHECK("capture diagnostic redacted", !zcl_dev_proof_remote_settle(&run, 2,
+        f->root, dpr_secret, "token=fixture-only", &out, why, sizeof(why)) &&
+        !strcmp(why, "remote_toolchain_unverifiable:capture_failed"));
+    DPR_CHECK("symbol-shaped secret redacted", !zcl_dev_proof_remote_settle(&run, 2,
+        f->root, dpr_secret, "private_token_12345", &out, why, sizeof(why)) &&
+        !strcmp(why, "remote_toolchain_unverifiable:capture_failed"));
+    DPR_CHECK("signed pair alone insufficient", !DPR_SETTLE(2) && !strcmp(why, "coverage_missing"));
+    return failures;
+}
+
+static int dpr_missing_store(struct dpr_fixture *f, struct zcl_dev_proof_remote_run run)
+{
+    int failures = 0;
+    char why[160];
+    struct zcl_dev_acceptance_receipt_v1 out = {0};
+    int64_t now = clock_now_monotonic_ns() / 1000000;
+    const char *roots[] = {NULL, ""};
+    for (size_t i = 0; i < 2; i++) {
+        struct zcl_dev_proof_remote_run fresh = run;
+        fresh.store_root = roots[i];
+        DPR_CHECK("missing store refuses fresh selection",
+            !zcl_dev_proof_remote_select(&fresh, now, 60000) &&
+            !fresh.generation && !fresh.attempted && !fresh.deadline_ms);
+    }
+    const struct zcl_dev_proof_replay_policy *policy = run.policy;
+    run.policy = NULL;
+    run.store_root = NULL;
+    DPR_CHECK("scheduling alone needs no store", zcl_dev_proof_remote_select(&run, now, 60000));
+    run.policy = policy;
+    for (size_t i = 0; i < 2; i++) {
+        run.store_root = roots[i];
+        DPR_CHECK("missing store refuses live selection and settlement",
+            !zcl_dev_proof_remote_select(&run, now, 60000) && !DPR_SETTLE(1) &&
+            !strcmp(why, "coverage_receiver_policy_invalid") && !run.settled && !out.has_signature);
+    }
+    run.store_root = f->root;
+    DPR_CHECK("late store cannot replace pre-selection snapshot",
+        !zcl_dev_proof_remote_select(&run, now, 60000) && !DPR_SETTLE(1) &&
+        !strcmp(why, "coverage_receiver_policy_invalid") && !run.settled && !out.has_signature);
+    return failures;
+}
+
+static int dpr_replay_checks(struct dpr_fixture *f, struct zcl_dev_proof_remote_run run,
+    struct zcl_dev_proof_replay_policy policy)
+{
+    int failures = 0;
+    char why[160];
+    struct zcl_dev_acceptance_receipt_v1 out = {0};
+    run.policy = &policy;
+    DPR_CHECK("stale signed pair refused", !DPR_SETTLE(2) && !strcmp(why, "remote_receipt_outside_window"));
+    DPR_CHECK("selected signer cannot settle a prior receipt inside the age window",
+        dpr_publish_fixture(f, run.selected_unix - 1) && !DPR_SETTLE(2) &&
+        !strcmp(why, "remote_receipt_before_selection") && !out.has_signature && !run.settled);
+    policy.required_count = 2;
+    DPR_CHECK("omitted required group refused", dpr_publish_fixture(f, (uint64_t)platform_time_wall_unix()) &&
+        !DPR_SETTLE(2) && strstr(why, "coverage_group_missing") && !out.has_signature);
+    policy.required_count = 1;
+    DPR_CHECK("replacement settles once", DPR_SETTLE(2) && out.has_signature && run.settled);
+    DPR_CHECK("duplicate settlement fenced", !DPR_SETTLE(2) && !strcmp(why, "remote_generation_inactive"));
+    return failures;
+}
+
+static int64_t dpr_fixed_wall_ms(void *ctx)
+{
+    (void)ctx;
+    return INT64_C(1757030400000);
+}
+
+static int dpr_retained_pair(struct dpr_fixture *f, struct zcl_dev_proof_remote_run run,
+    struct zcl_dev_proof_replay_policy policy, uint64_t offset, const char *label)
+{
+    int failures = 0;
+    char why[160];
+    struct zcl_dev_acceptance_receipt_v1 out = {0};
+    int64_t now = clock_now_monotonic_ns() / 1000000;
+    policy.max_future_seconds = 5;
+    run.policy = &policy;
+    uint64_t created = (uint64_t)platform_time_wall_unix() + offset;
+    bool ready = dpr_publish_fixture(f, created) &&
+        zcl_dev_proof_remote_select(&run, now, 60000) &&
+        created == run.selected_unix + offset;
+    DPR_CHECK(label,
+        ready && !DPR_SETTLE(1) && !strcmp(why, "remote_receipt_before_selection") &&
+        !out.has_signature && !run.settled);
+    DPR_CHECK("new signed bytes at the same timestamp settle after live reselect",
+        ready && dpr_publish_timed(f, created, 1235) &&
+        zcl_dev_proof_remote_select(&run, now, 60000) &&
+        DPR_SETTLE(1) && out.elapsed_ms == 1235 && run.settled);
+    return failures;
+}
+
+static bool dpr_record_fail(struct dpr_fixture *f, const char *store,
+    const struct zcl_dev_coverage_log_row *row, uint8_t root[32])
+{
+    char why[160];
+    bool ready = setenv("XDG_STATE_HOME", f->workers[1], 1) == 0 &&
+        zcl_dev_observation_record(store, row->key, row->group,
+            ZCL_DEV_VERDICT_LEAF_FAIL, 4, root, why, sizeof(why));
+    return setenv("XDG_STATE_HOME", f->requester, 1) == 0 && ready;
+}
+
+/* Derive a valid PASS manifest at the producer even when the receiver
+ * already holds a FAIL. Transfer the exact signed observation last. */
+static bool dpr_later_pass(struct dpr_fixture *f, const char *store,
+    const struct zcl_dev_coverage_log_row *row, uint8_t pass[32])
+{
+    char producer[4096];
+    bool ready = rpp_path(producer, sizeof(producer), f->root, "producer") &&
+        !setenv("XDG_STATE_HOME", f->workers[0], 1) &&
+        rpp_manifest(f->root, dpr_claim(f), producer, row, pass);
+    if (setenv("XDG_STATE_HOME", f->requester, 1) || !ready) return false;
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    bool ok = !vcs_object_load_raw_bounded(producer, pass, ZCL_DEV_VERDICT_LEAF_WIRE_BYTES,
+        &wire, &len) && len == ZCL_DEV_VERDICT_LEAF_WIRE_BYTES &&
+        vcs_object_put_addressed(store, pass, wire, len);
+    free(wire);
+    return ok;
+}
+
+static int dpr_conflict(struct dpr_fixture *f, struct zcl_dev_proof_remote_run run,
+    const char *store, uint8_t roots[2][32], bool fail_first)
+{
+    int failures = 0;
+    char why[160];
+    struct zcl_dev_acceptance_receipt_v1 out = {0};
+    const struct zcl_dev_coverage_log_row *rows = run.policy->required;
+    bool ready = dpr_record_fail(f, store, rows, roots[1]);
+    DPR_CHECK("independent signed failure", ready);
+    if (!ready) return failures;
+    if (fail_first) {
+        ready = dpr_later_pass(f, store, rows, roots[0]);
+        DPR_CHECK("PASS arrives after retained FAIL", ready);
+        if (!ready) return failures;
+    }
+    DPR_CHECK("conflict blocks subsequent reuse", zcl_dev_proof_remote_select(&run, clock_now_monotonic_ns() / 1000000, 60000) &&
+        !DPR_SETTLE(1) && strstr(why, "proof_observation_conflict") && !out.has_signature && !run.settled);
+    size_t ineligible = 0;
+    DPR_CHECK("both signed observations retained", zcl_dev_observation_admit(store,
+        rows[0].key, rows[0].group, roots, 2, &ineligible, why, sizeof(why)) ==
+        ZCL_DEV_OBSERVATION_CONFLICT && !ineligible);
+    return failures;
+}
+#undef DPR_SETTLE
+
+static int dpr_settlement(struct dpr_fixture *f)
+{
+    int failures = 0;
+    struct zcl_dev_coverage_log_row rows[] = {
+        {.group = "test_alpha", .group_len = 10, .key = {42}},
+        {.group = "test_gamma", .group_len = 10, .key = {43}}
+    };
+    struct zcl_dev_observation_domain domains[2] = {
+        {.domain_root = {1}}, {.domain_root = {2}}
+    };
+    struct zcl_dev_proof_remote_peer peers[2] = {
+        {.eligible = true, .execution_ms = 10}, {.eligible = true, .execution_ms = 5}
+    };
+    for (size_t i = 0; i < 2; i++) {
+        memcpy(domains[i].producer_pubkey, f->keys[i], 32);
+        memcpy(peers[i].signer_pubkey, f->keys[i], 32);
+    }
+    struct zcl_dev_proof_replay_policy policy = {
+        .expected = &f->expected, .required = rows, .required_count = 1,
+        .domains = domains, .domain_count = 2, .required_independent_domains = 1,
+        .max_age_seconds = 3600
+    };
+    const struct zcl_dev_proof_remote_run initial = {
+        .peers = peers, .count = 2, .policy = &policy, .store_root = f->root
+    };
+    struct zcl_dev_proof_remote_run run = initial;
+    char store[4096];
+    uint8_t roots[2][32];
+    int64_t now = clock_now_monotonic_ns() / 1000000;
+    bool ready = rpp_path(store, sizeof(store), f->root, DPR_STORE) &&
+        dpr_publish_fixture(f, 1) && zcl_dev_proof_remote_select(&run, now, 60000);
+    peers[1].eligible = false;
+    DPR_CHECK("lost verifier replaced", ready && zcl_dev_proof_remote_select(&run, now, 60000) &&
+        run.generation == 2 && run.selected == 0);
+    if (failures) return failures;
+    failures += dpr_prechecks(f, run);
+    ready = setenv("XDG_STATE_HOME", f->workers[0], 1) == 0 &&
+        rpp_manifest(f->root, dpr_claim(f), store, rows, roots[0]);
+    DPR_CHECK("signed required group", setenv("XDG_STATE_HOME", f->requester, 1) == 0 && ready);
+    if (!ready) return failures;
+    failures += dpr_replay_checks(f, run, policy);
+    run = initial;
+    failures += dpr_missing_store(f, run);
+    failures += dpr_retained_pair(f, run, policy, 0, "retained same-second receipt fenced");
+    failures += dpr_retained_pair(f, run, policy, 5, "retained +5s receipt fenced");
+    DPR_CHECK("restore current pair for conflict checks",
+        dpr_publish_fixture(f, (uint64_t)platform_time_wall_unix()));
+    /* The first PASS settled in dpr_replay_checks before this late FAIL. */
+    failures += dpr_conflict(f, run, store, roots, false);
+    rows[0].key[0]++;
+    ready = !setenv("XDG_STATE_HOME", f->workers[0], 1) &&
+        rpp_manifest(f->root, dpr_claim(f), store, rows, roots[0]);
+    DPR_CHECK("PASS before FAIL without settlement", !setenv("XDG_STATE_HOME", f->requester, 1) && ready);
+    if (ready) failures += dpr_conflict(f, run, store, roots, false);
+    rows[0].key[0]++;
+    return failures + dpr_conflict(f, run, store, roots, true);
+}
+
 static int dpr_cases(void)
 {
     printf("\n=== dev_proof_remote: returned receipt verification only ===\n");
@@ -473,6 +713,13 @@ static int dpr_cases(void)
         failures += dpr_incomplete(f);
         failures += dpr_frames(f);
         failures += dpr_missing_pins(f);
+        /* Coverage observations and selection share the same wall second. */
+        const clock_iface_t *saved = clock_default();
+        clock_iface_t fixed = *saved;
+        fixed.now_wall_ms = dpr_fixed_wall_ms;
+        clock_set_default(&fixed);
+        failures += dpr_settlement(f);
+        clock_set_default(saved);
     }
     DPR_CHECK("restore environment and retire only isolated test state", dpr_cleanup(f));
     free(f);

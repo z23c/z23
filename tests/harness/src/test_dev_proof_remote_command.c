@@ -29,6 +29,7 @@ _test_next:;
 }
 #else
 #include "test/dev_proof_remote_fixture.h"
+#include "platform/time_compat.h"
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -939,6 +940,16 @@ static bool rcv_path_sentinel(struct rcv_fixture *f)
         access(marker, F_OK) != 0 && errno == ENOENT;
 }
 
+static bool rcv_incomplete(struct rcv_fixture *f)
+{
+    struct zcl_dev_acceptance_receipt_v1 r = rcv_claim(f);
+    r.dimensions[ZCL_DEV_PROOF_TEST].skipped = 1;
+    return rpp_write(f->linked, "returned.receipt", "PASS", 4, 0600) &&
+        rcv_case(f, "bare PASS", f->receipt, "remote_receipt_missing_or_unsafe", NULL, true) &&
+        rcv_wire(f, &r, 1) &&
+        rcv_case(f, "signed skipped group", f->receipt, "receipt_dimension_incomplete", NULL, true);
+}
+
 static bool rcv_controls(struct rcv_fixture *f)
 {
     struct zcl_dev_acceptance_receipt_v1 r = rcv_claim(f);
@@ -959,13 +970,56 @@ static bool rcv_controls(struct rcv_fixture *f)
         rcv_case(f, "revoked producer", f->receipt, "signer_unknown", NULL, true);
 }
 
+static bool rcv_replay_case(struct rcv_fixture *f, const char *reason)
+{
+    char input[8192], out[16384];
+    if (!rcv_input(f, input, sizeof(input), f->receipt)) return false;
+    char *pin = strstr(input, "\"impact_policy_root\":");
+    if (!pin) return false;
+    char impact[65];
+    zcl_hex_encode(f->expected.impact_policy_root, 32, impact);
+    size_t cap = sizeof(input) - (size_t)(pin - input);
+    int n = snprintf(pin, cap, "\"impact_policy_root\":\"{\\\"root\\\":\\\"%s\\\","
+        "\\\"required_groups\\\":{\\\"test_alpha\\\":\\\""
+        "2a00000000000000000000000000000000000000000000000000000000000000\\\"}}\"}", impact);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    int rc = rcv_run(f, input, NULL, true, out, sizeof(out));
+    struct json_value envelope = {0};
+    bool ok = json_read(&envelope, out, strlen(out)) && rcv_reply(&envelope, rc, reason);
+    json_free(&envelope);
+    printf("verify CLI receiver replay %s: %s\n", reason ? reason : "accepted", ok ? "PASS" : out);
+    return ok;
+}
+
+static bool rcv_replay(struct rcv_fixture *f)
+{
+    struct zcl_dev_acceptance_receipt_v1 r = rcv_claim(f);
+    r.coverage_required = true;
+    r.created_unix = (uint64_t)platform_time_wall_unix();
+    struct zcl_dev_coverage_log_row row = {.group = "test_alpha", .group_len = 10, .key = {42}};
+    char store[4096];
+    uint8_t pass[32];
+    bool ready = rcv_wire(f, &r, 1) &&
+        rpp_write(f->linked, DPR_STATE "receipts/" DPR_PAIR ".receipt", f->wire, sizeof(f->wire), 0600) &&
+        rpp_path(store, sizeof(store), f->linked, DPR_STORE) &&
+        !setenv("XDG_STATE_HOME", f->states[1], 1) && rpp_manifest(f->linked, r, store, &row, pass);
+    if (setenv("XDG_STATE_HOME", f->states[0], 1) || !ready || !rcv_replay_case(f, NULL)) return false;
+    r.elapsed_ms++;
+    return rcv_wire(f, &r, 1) && rcv_replay_case(f, "remote_receipt_changed");
+}
+
 static bool rcv_fixture_run(void)
 {
     struct rcv_fixture *f = calloc(1, sizeof(*f));
     if (!f) return false;
     bool ok = rcv_setup(f);
     if (!ok) printf("verify CLI setup failed\n");
-    if (ok) ok = rcv_controls(f);
+    if (ok) ok = rcv_incomplete(f) && rcv_controls(f);
+    if (ok) ok = test_rm_rf_recursive(f->root) == 0;
+    if (ok) {
+        memset(f, 0, sizeof(*f));
+        ok = rcv_setup(f) && rcv_replay(f);
+    }
     if (ok) ok = test_rm_rf_recursive(f->root) == 0;
     else printf("verify CLI fixture retained: %s\n", f->root);
     free(f);
