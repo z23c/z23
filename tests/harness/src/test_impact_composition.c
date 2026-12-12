@@ -66,6 +66,7 @@
 #include "platform/clock.h"
 #include "platform/disk_space.h"
 #include "platform/file_clone.h"
+#include "platform/os_proc.h"
 #include "platform/ram_scratch.h"
 #include "platform/time_compat.h"
 #include "sha3/sha3.h"
@@ -3478,6 +3479,86 @@ static int test_ic_reused_proof_artifact(void)
 }
 #endif
 
+static int test_ic_receipt_bounds(void)
+{
+    int failures = 0;
+    TEST("proof receipt: signed clock range, framing and child conservation") {
+        struct zcl_dev_acceptance_receipt_v1 r = ic_valid_dev_proof_receipt(), parsed;
+        uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES], child[ZCL_DEV_PROOF_CHILD_WIRE_BYTES];
+        ASSERT(zcl_dev_proof_receipt_serialize(&r, wire));
+        ASSERT(!zcl_dev_proof_receipt_parse(wire, sizeof(wire) - 1, &parsed));
+        ASSERT(!zcl_dev_proof_receipt_parse(wire, sizeof(wire) + 1, &parsed));
+        for (size_t off = 608; off <= 616; off += 8) {
+            wire[off + 7] = 0x80;
+            ASSERT(!zcl_dev_proof_receipt_parse(wire, sizeof(wire), &parsed));
+            ASSERT(!parsed.has_signature && !parsed.local_commit_len);
+            wire[off + 7] = 0;
+        }
+        r.created_unix = UINT64_MAX;
+        ASSERT(!zcl_dev_proof_receipt_serialize(&r, wire));
+        r.created_unix = 0;
+        r.elapsed_ms = UINT64_MAX;
+        ASSERT(!zcl_dev_proof_receipt_seal(&r));
+        struct zcl_dev_proof_dimension d = r.dimensions[ZCL_DEV_PROOF_TEST];
+        d.ran = UINT32_MAX;
+        d.reused = 2;
+        ASSERT(!zcl_dev_proof_child_receipt_create(ZCL_DEV_PROOF_TEST, &d, child));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_receipt_settlement(void)
+{
+    int failures = 0;
+    TEST("proof receipt: local settlement binds the exact signed pair") {
+        struct zcl_dev_acceptance_receipt_v1 r = ic_valid_dev_proof_receipt();
+        char local[65], base[65], why[128];
+        const char *root = IC_FIX_ROOT "/settle";
+        ASSERT(ic_write(root, ".keep", ""));
+        ASSERT(zcl_dev_proof_oid_encode(r.local_commit, r.local_commit_len, local, sizeof(local)));
+        ASSERT(zcl_dev_proof_oid_encode(r.remote_base, r.remote_base_len, base, sizeof(base)));
+        ASSERT(zcl_dev_proof_receipt_settle_local(&r, root, local, base, why, sizeof(why)));
+        ASSERT(!zcl_dev_proof_plain_paths(root, "../x", base, why, sizeof(why)));
+        ASSERT(!zcl_dev_proof_receipt_settle_local(&r, root, base, local, why, sizeof(why)));
+        r.source_root[0] ^= 1;
+        ASSERT(!zcl_dev_proof_receipt_settle_local(&r, root, local, base, why, sizeof(why)));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_latency(void)
+{
+    int failures = 0;
+    TEST("proof receipt and budget: fixed workload latency") {
+        struct zcl_dev_acceptance_receipt_v1 r = ic_valid_dev_proof_receipt(), parsed;
+        struct zcl_dev_proof_budget b = {500, 1000, 400};
+        uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+        char local[65], base[65], why[128];
+        ASSERT(zcl_dev_proof_oid_encode(r.local_commit, r.local_commit_len, local, sizeof(local)));
+        ASSERT(zcl_dev_proof_oid_encode(r.remote_base, r.remote_base_len, base, sizeof(base)));
+        int64_t start = platform_time_monotonic_us();
+        for (int i = 0; i < 16384; i++) ASSERT(zcl_dev_proof_receipt_serialize(&r, wire));
+        int64_t write_end = platform_time_monotonic_us();
+        for (int i = 0; i < 16384; i++) ASSERT(zcl_dev_proof_receipt_parse(wire, sizeof(wire), &parsed));
+        int64_t parse_end = platform_time_monotonic_us();
+        for (int i = 0; i < 64; i++)
+            ASSERT(zcl_dev_proof_receipt_validate(&parsed, local, base, why, sizeof(why)));
+        int64_t verify_end = platform_time_monotonic_us();
+        unsigned kills = 0;
+        for (int i = 0; i < 1000000; i++)
+            kills += zcl_dev_proof_budget_verdict(&b, i % 2000, 0) == ZCL_DEV_PROOF_KILL_HARD_CEILING;
+        int64_t end = platform_time_monotonic_us();
+        ASSERT(kills == 500000);
+        printf("proof us/op serialize=%.5f parse=%.5f verify=%.5f budget=%.6f\n",
+               (write_end - start) / 16384., (parse_end - write_end) / 16384.,
+               (verify_end - parse_end) / 64., (end - verify_end) / 1000000.);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_ic_dev_proof_receipt_admission(void)
 {
     int failures = 0;
@@ -5964,6 +6045,109 @@ static void ic_budget_fixture(const char *sub, char out[4096])
     (void)remove(table);
 }
 
+static int test_ic_budget_invalid(void)
+{
+    int failures = 0;
+    TEST("proof budget: invalid clocks and unbounded windows refuse") {
+        struct zcl_dev_proof_budget b = {100, 0, 1};
+        ASSERT(zcl_dev_proof_budget_verdict(&b, 0, 0) == ZCL_DEV_PROOF_KILL_HARD_CEILING);
+        b.no_progress_ms = 0;
+        ASSERT(zcl_dev_proof_budget_verdict(&b, 99, 0) == ZCL_DEV_PROOF_KILL_NONE);
+        ASSERT(zcl_dev_proof_budget_verdict(&b, 100, 0) == ZCL_DEV_PROOF_KILL_NO_PROGRESS);
+        b.ceiling_ms = INT64_MAX;
+        ASSERT(zcl_dev_proof_budget_verdict(&b, 0, 0) == ZCL_DEV_PROOF_KILL_HARD_CEILING);
+        b.ceiling_ms = 200;
+        ASSERT(zcl_dev_proof_budget_verdict(&b, -1, 0) == ZCL_DEV_PROOF_KILL_HARD_CEILING);
+        ASSERT(zcl_dev_proof_budget_verdict(&b, 0, -1) == ZCL_DEV_PROOF_KILL_HARD_CEILING);
+#if defined(ZCL_TESTING) && (defined(__linux__) || defined(__APPLE__))
+        struct zcl_dev_proof_step_report report = {0};
+        zcl_dev_proof_test_cpu_sample(&report, INT64_MAX / 1000000, INT64_MAX % 1000000, 0, 0);
+        ASSERT(report.cpu_available && report.cpu_user_us == INT64_MAX);
+        zcl_dev_proof_test_cpu_sample(&report, INT64_MAX / 1000000, INT64_MAX % 1000000 + 1, 0, 0);
+        ASSERT(!report.cpu_available && report.cpu_user_us == 0);
+        zcl_dev_proof_test_cpu_sample(&report, 1, 0, -1, 0);
+        ASSERT(!report.cpu_available);
+#endif
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int test_ic_timing_corrupt(void)
+{
+    int failures = 0;
+    TEST("proof timing: reject torn or ambiguous history before replacement") {
+        char state[4096], log[4352], table[4352];
+        ic_budget_fixture("corrupt", state);
+        snprintf(table, sizeof(table), "%s/timing/table.tsv", state);
+        size_t before, after;
+        ASSERT(os_proc_open_fd_count(&before));
+        ASSERT(zcl_dev_proof_timing_note(state, "alpha", 1));
+        static const char binary[] = "alpha\t123\0junk\n";
+        ASSERT(ic_binary_write(state, "timing/table.tsv", binary, sizeof(binary) - 1));
+        ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 7) == 7);
+        ASSERT(!zcl_dev_proof_timing_note(state, "beta", 1));
+        ASSERT(ic_bytes_equal(table, binary, sizeof(binary) - 1));
+        const char *bad[] = {
+            "", "alpha\t1", "alpha\t1\nalpha\t2\n", "alpha\t1\nbad\t-1\n",
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            ASSERT(ic_write(state, "timing/table.tsv", bad[i]));
+            ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 7) == 7);
+            ASSERT(!zcl_dev_proof_timing_note(state, "beta", 1));
+            ASSERT(ic_bytes_equal(table, bad[i], strlen(bad[i])));
+        }
+        snprintf(log, sizeof(log), "%s/test.log", state);
+        ASSERT(ic_write(state, "test.log", "==================== alpha (PASS, 1s) ====\n"));
+        ASSERT(zcl_dev_proof_timing_ingest_test_log(state, log) == 0);
+        ASSERT(ic_write(state, "timing/table.tsv", "a\t1\n"));
+        static const char banner[] = "==================== alpha (PASS, 1s) ====\0junk\n";
+        ASSERT(ic_binary_write(state, "test.log", banner, sizeof(banner) - 1));
+        ASSERT(zcl_dev_proof_timing_ingest_test_log(state, log) == 0);
+        ASSERT(os_proc_open_fd_count(&after));
+        ASSERT_EQ(after, before);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_timing_links(void)
+{
+    int failures = 0;
+    TEST("proof timing: linked staging, table and parent cannot redirect writes") {
+        char state[4096], stage[4352], table[4352], alias[4352], linked_parent[4368];
+        ic_budget_fixture("links", state);
+        snprintf(stage, sizeof(stage), "%s/timing/table.tsv.tmp", state);
+        snprintf(table, sizeof(table), "%s/timing/table.tsv", state);
+        snprintf(alias, sizeof(alias), "%s/alias", state);
+        snprintf(linked_parent, sizeof(linked_parent), "%s/alias/timing", state);
+        size_t before, after;
+        ASSERT(os_proc_open_fd_count(&before));
+        for (int i = 0; i < 4; i++) {
+            ASSERT(zcl_dev_proof_timing_note(state, "alpha", 123));
+            ASSERT(symlink("table.tsv", stage) == 0);
+            ASSERT(!zcl_dev_proof_timing_note(state, "alpha", 999));
+            ASSERT(unlink(stage) == 0);
+            ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 7) == 60246);
+            ASSERT(symlink(".", alias) == 0);
+            ASSERT(!zcl_dev_proof_timing_note(alias, "alpha", 999));
+            ASSERT(!zcl_dev_proof_timing_note(linked_parent, "alpha", 999));
+            ASSERT(unlink(alias) == 0);
+            ASSERT(unlink(table) == 0);
+            ASSERT(symlink("../.keep", table) == 0);
+            ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 7) == 7);
+            ASSERT(!zcl_dev_proof_timing_note(state, "alpha", 999));
+            ASSERT(unlink(table) == 0);
+        }
+        ASSERT(os_proc_open_fd_count(&after));
+        ASSERT_EQ(after, before);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 static int test_ic_proof_budget_grows_with_groups(void)
 {
     int failures = 0;
@@ -6063,14 +6247,17 @@ static int test_ic_proof_decimal_inputs(void)
         ASSERT(zcl_dev_proof_timing_note(state, "valid", 456));
         ASSERT(zcl_dev_proof_timing_allowance_ms(state, "valid", 7) == 60912);
         ASSERT(ic_write(state, "timing/table.tsv",
-            "zero\t0\nedge\t9223372036854775807\n"
-            "suffix\t1junk\nsign\t1 +2\nnegative\t1 -2\n"
-            "space\t1  2\noverflow\t9223372036854775808\n"));
+            "zero\t0\nedge\t9223372036854775807\n"));
         ASSERT(zcl_dev_proof_timing_allowance_ms(state, "zero", 7) == 60000);
         ASSERT(zcl_dev_proof_timing_allowance_ms(state, "edge", 7) == INT64_MAX);
-        const char *const keys[] = {"suffix", "sign", "negative", "space", "overflow"};
-        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
-            ASSERT(zcl_dev_proof_timing_allowance_ms(state, keys[i], 7) == 7);
+        const char *const bad_rows[] = {
+            "alpha\t1junk\n", "alpha\t1 +2\n", "alpha\t1 -2\n",
+            "alpha\t1  2\n", "alpha\t9223372036854775808\n",
+        };
+        for (size_t i = 0; i < sizeof(bad_rows) / sizeof(*bad_rows); i++) {
+            ASSERT(ic_write(state, "timing/table.tsv", bad_rows[i]));
+            ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 7) == 7);
+        }
         PASS();
     } _test_next:;
     unsetenv("ZCL_PROOF_TIMEOUT_MS");
@@ -6466,8 +6653,7 @@ static int test_ic_proof_reads_the_harness_banners(void)
             "noise before\n"
             "==================== alpha (PASS, 40s) ====================\n"
             "==================== beta (FAIL, 9s) ====================\n"
-            "==================== gamma (PASS, 2 SKIP, 5s) ====================\n"
-            "SUITE VERDICT groups_ran=3\n"));
+            "==================== gamma (PASS, 2 SKIP, 5s) ===================="));
         ASSERT(zcl_dev_proof_timing_ingest_test_log(state, log) == 2);
         ASSERT(zcl_dev_proof_timing_allowance_ms(state, "alpha", 1) ==
                40000 * 2 + 60000);
@@ -12140,6 +12326,7 @@ static bool ic_checkout_diagnostic_fixture(void)
 }
 #endif
 
+#endif
 static int test_ic_checkout_diagnostics(void)
 {
     int failures = 0;
@@ -12155,6 +12342,7 @@ static int test_ic_checkout_diagnostics(void)
     return failures;
 }
 
+#if !defined(_WIN32)
 static bool ic_worktree_diagnostic_read(
     const char *root, char *text, size_t cap, size_t *size)
 {
@@ -16252,12 +16440,14 @@ static int test_ic_release_readmission_alias(void)
     return failures;
 }
 
+#endif
 static bool ic_union_read(const char *dir, const char *rel, char *out, size_t cap)
 {
     char path[4352]; size_t n;
     if (snprintf(path, sizeof(path), "%s/%s", dir, rel) >= (int)sizeof(path)) return false;
     return pw_read_all(path, out, cap, &n);
 }
+#if !defined(_WIN32)
 /* Extract the actual list assignment/guard, not a fixture copy of its logic. */
 static bool ic_union_guard(char *out, size_t cap)
 {
@@ -17122,6 +17312,7 @@ static int test_ic_proof_enqueue_requires_commit_objects(void)
     return failures;
 }
 
+#endif
 static const struct zcl_command_reply *ic_proof_captured_reply;
 
 static void ic_proof_captured_handler(const struct zcl_command_request *request,
@@ -17163,6 +17354,7 @@ static bool ic_proof_reply_serializes(const struct zcl_command_reply *reply)
     return ok;
 }
 
+#if !defined(_WIN32)
 static int test_ic_foreground_selected_pair(void)
 {
     int failures = 0;
@@ -19783,6 +19975,9 @@ static int ic_run_shard_01(void)
 #if !defined(_WIN32)
     failures += test_ic_reused_proof_artifact();
 #endif
+    failures += test_ic_receipt_bounds();
+    failures += test_ic_receipt_settlement();
+    failures += test_ic_proof_latency();
     failures += test_ic_dev_proof_receipt_admission();
     failures += test_ic_dev_proof_receipt_requires_full_lint();
     failures += test_ic_dev_proof_child_action_identity();
@@ -19896,8 +20091,12 @@ static int ic_run_shard_04(void)
     failures += test_ic_makefile_semantic_floor();
     failures += test_ic_local_selection_build_needs();
     failures += test_ic_proof_prefork_builds_the_shared_targets();
+#if !defined(_WIN32)
     failures += test_ic_generation_docs_tools_builds_the_checker_binaries();
     failures += test_ic_generation_vendor_precheck_order();
+#else
+    printf("SKIP (generation checker and vendor fixtures require POSIX processes)\n");
+#endif
     failures += test_ic_generation_hooks_configure_points_at_its_own_copy();
     ic_shard_cleanup();
     return failures;
@@ -19975,7 +20174,10 @@ static int ic_run_shard_07(bool include_bundle)
     failures += test_ic_capsule_argv_write();
     failures += test_ic_capsule_argv_use();
     failures += test_pw_original_plan_refreshes_before_sealing();
+    failures += test_ic_timing_corrupt();
+    failures += test_ic_timing_links();
 #endif
+    failures += test_ic_budget_invalid();
     failures += test_ic_proof_budget_grows_with_groups();
     failures += test_ic_proof_budget_learns_from_this_checkout();
     failures += test_ic_proof_ceiling_env_raises_only();

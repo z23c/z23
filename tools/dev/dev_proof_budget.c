@@ -23,6 +23,7 @@
 #include "devloop.h"
 
 #include "base/safe_alloc.h"
+#include "platform/directory_transaction.h"
 #include "platform/private_directory.h"
 #include "platform/os_proc.h"
 #include "platform/process_compat.h"
@@ -112,11 +113,21 @@ struct zcl_dev_proof_budget zcl_dev_proof_budget_make(int64_t planned_ms,
     return budget;
 }
 
+static bool budget_valid(const struct zcl_dev_proof_budget *b)
+{
+    if (!b || b->budget_ms < 0 || b->no_progress_ms < 0 ||
+        b->ceiling_ms < 0 || b->ceiling_ms > PROOF_TIMEOUT_MAX_MS) return false;
+    /* Serial docs capture uses an exact timeout with both windows zero. */
+    return b->ceiling_ms || (!b->no_progress_ms && b->budget_ms > 0 &&
+                             b->budget_ms <= PROOF_TIMEOUT_MAX_MS);
+}
+
 enum zcl_dev_proof_kill_cause zcl_dev_proof_budget_verdict(
     const struct zcl_dev_proof_budget *budget, int64_t elapsed_ms,
     int64_t last_progress_age_ms)
 {
-    if (!budget) return ZCL_DEV_PROOF_KILL_NONE;
+    if (!budget_valid(budget) || elapsed_ms < 0 || last_progress_age_ms < 0)
+        return ZCL_DEV_PROOF_KILL_HARD_CEILING;
     if (budget->ceiling_ms > 0 && elapsed_ms >= budget->ceiling_ms)
         return ZCL_DEV_PROOF_KILL_HARD_CEILING;
     if (elapsed_ms >= budget->budget_ms &&
@@ -127,13 +138,58 @@ enum zcl_dev_proof_kill_cause zcl_dev_proof_budget_verdict(
 
 /* ── The rolling table ─────────────────────────────────────────────────── */
 
-static bool timing_paths(const char *state_dir, char dir[PATH_MAX],
-                         char table[PATH_MAX])
+/* Keep the directory and writer lock across the entire read-modify-replace.
+ * A reader needs only the retained directory and a snapshot of table.tsv. */
+struct timing_state {
+    struct platform_directory_transaction dir;
+    struct platform_directory_lock lock;
+    struct timing_table table;
+};
+
+#if defined(__APPLE__)
+/* Traverse the fixed Darwin aliases from their canonical root, keeping
+ * O_NOFOLLOW on /private and on every component below it. */
+static bool timing_darwin_alias(const char *state)
 {
-    if (!state_dir || !*state_dir) return false;
-    return snprintf(dir, PATH_MAX, "%s/timing", state_dir) < PATH_MAX &&
-           snprintf(table, PATH_MAX, "%s/timing/table.tsv", state_dir) <
-               PATH_MAX;
+    if (strncmp(state, "/tmp", 4) != 0 &&
+        strncmp(state, "/var", 4) != 0 &&
+        strncmp(state, "/etc", 4) != 0) return false;
+    return state[4] == '\0' || state[4] == '/';
+}
+#endif
+
+static bool timing_directory(const char *state, bool create,
+                             struct platform_directory_transaction *dir)
+{
+    char path[PATH_MAX];
+    if (!state || !*state || strlen(state) >= sizeof(path)) return false;
+#if defined(_WIN32)
+    return _fullpath(path, state, sizeof(path)) &&
+           platform_directory_transaction_bootstrap_child(path, "timing", create, dir)
+               == PLATFORM_DIRECTORY_OK;
+#else
+    const char *prefix = "";
+#if defined(__APPLE__)
+    if (timing_darwin_alias(state)) prefix = "/private";
+#endif
+    int n = snprintf(path, sizeof(path), "%s%s", prefix, state);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open(*path == '/' ? "/" : ".", flags);
+    char *next = NULL;
+    for (char *part = strtok_r(path, "/", &next); fd >= 0 && part;
+         part = strtok_r(NULL, "/", &next)) {
+        int child = strcmp(part, "..") == 0 ? -1 : openat(fd, part, flags);
+        close(fd);
+        fd = child;
+    }
+    if (fd < 0) return false;
+    struct platform_directory_transaction parent = {.native = (uintptr_t)fd};
+    bool ok = platform_directory_transaction_open_child(&parent, "timing", create, dir)
+              == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&parent);
+    return ok;
+#endif
 }
 
 static bool timing_samples(const char *scan, struct timing_row *row)
@@ -162,50 +218,6 @@ static bool timing_parse_row(char *line, struct timing_row *row)
     return timing_samples(tab + 1, row);
 }
 
-static void timing_load(const char *table_path, struct timing_table *out)
-{
-    out->count = 0;
-    FILE *f = fopen(table_path, "r");
-    if (!f) return;
-    char line[TIMING_LINE_MAX];
-    while (out->count < TIMING_ROWS_MAX && fgets(line, sizeof(line), f)) {
-        struct timing_row *row = &out->rows[out->count];
-        if (timing_parse_row(line, row)) out->count++;
-    }
-    fclose(f);
-}
-
-static bool timing_write_row(FILE *f, const struct timing_row *row)
-{
-    bool ok = fprintf(f, "%s", row->key) >= 0;
-    for (size_t s = 0; s < row->count && ok; s++)
-        ok = fprintf(f, "%c%lld", s == 0 ? '\t' : ' ',
-                     (long long)row->samples[s]) >= 0;
-    return ok && fputc('\n', f) != EOF;
-}
-
-static bool timing_store(const char *dir_path, const char *table_path,
-                         const struct timing_table *table)
-{
-    if (!platform_private_directory_ensure(dir_path)) return false;
-    char temporary[PATH_MAX];
-    if (snprintf(temporary, sizeof(temporary), "%s.tmp", table_path) >=
-        (int)sizeof(temporary))
-        return false;
-    FILE *f = fopen(temporary, "w");
-    if (!f) return false;
-    bool ok = true;
-    for (size_t i = 0; i < table->count && ok; i++)
-        ok = timing_write_row(f, &table->rows[i]);
-    if (fflush(f) != 0) ok = false;
-    if (fclose(f) != 0) ok = false;
-    if (!ok || rename(temporary, table_path) != 0) {
-        (void)remove(temporary);
-        return false;
-    }
-    return true;
-}
-
 static struct timing_row *timing_find(struct timing_table *table,
                                       const char *key)
 {
@@ -218,8 +230,126 @@ static bool timing_key_ok(const char *key)
 {
     if (!key || !*key || strlen(key) >= PROOF_TIMING_KEY_MAX) return false;
     for (const char *p = key; *p; p++)
-        if (*p == '\t' || *p == '\n' || *p == ' ') return false;
+        if ((unsigned char)*p <= ' ' || *p == 127) return false;
     return true;
+}
+
+/* Old tables used the process umask. Accept owner-written regular files
+ * inside the private directory, including the original 0644 tables. */
+static enum platform_directory_result timing_open_table(
+    struct platform_directory_transaction *dir, struct platform_directory_child *file)
+{
+#if defined(_WIN32)
+    return platform_directory_child_open_result(dir, "table.tsv", false, false, file, NULL);
+#else
+    int fd = openat((int)dir->native, "table.tsv", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? PLATFORM_DIRECTORY_MISSING : PLATFORM_DIRECTORY_IO;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        st.st_nlink != 1 || (st.st_mode & 022)) {
+        close(fd);
+        return PLATFORM_DIRECTORY_REFUSED;
+    }
+    file->native = (uintptr_t)fd;
+    return PLATFORM_DIRECTORY_OK;
+#endif
+}
+
+static bool timing_decode(char *data, size_t size, struct timing_table *table)
+{
+    if (size == 0) goto corrupt;
+    for (char *p = data, *end = data + size; p < end;) {
+        char *lf = memchr(p, '\n', (size_t)(end - p));
+        if (!lf || table->count == TIMING_ROWS_MAX) goto corrupt;
+        *lf = 0;
+        struct timing_row *row = &table->rows[table->count];
+        if (lf - p >= TIMING_LINE_MAX || memchr(p, 0, (size_t)(lf - p)) ||
+            !timing_parse_row(p, row) || !timing_key_ok(row->key) ||
+            timing_find(table, row->key))
+            goto corrupt;
+        table->count++;
+        p = lf + 1;
+    }
+    return true;
+
+corrupt:
+    memset(table, 0, sizeof(*table));
+    return false;
+}
+
+static bool timing_load(struct timing_state *state)
+{
+    struct platform_directory_child file;
+    platform_directory_child_init(&file);
+    enum platform_directory_result rc = timing_open_table(&state->dir, &file);
+    if (rc != PLATFORM_DIRECTORY_OK) return rc == PLATFORM_DIRECTORY_MISSING;
+    struct platform_directory_child_info info;
+    char *data = NULL;
+    bool ok = platform_directory_child_info(&file, &info) &&
+              info.size > 0 && info.size <= TIMING_ROWS_MAX * TIMING_LINE_MAX &&
+              (data = zcl_calloc(1, (size_t)info.size, "proof_history")) &&
+              platform_directory_child_read_exact(&file, data, (size_t)info.size, 0) &&
+              timing_decode(data, (size_t)info.size, &state->table);
+    platform_directory_child_close(&file);
+    free(data);
+    return ok;
+}
+
+static void timing_close(struct timing_state *state)
+{
+    if (!state) return;
+    platform_directory_lock_release(&state->lock);
+    platform_directory_transaction_close(&state->dir);
+    free(state);
+}
+
+static struct timing_state *timing_begin(const char *root, bool write)
+{
+    struct timing_state *state = zcl_calloc(1, sizeof(*state), "dev_proof_timing_table");
+    if (!state) return NULL;
+    platform_directory_transaction_init(&state->dir);
+    platform_directory_lock_init(&state->lock);
+    if (!timing_directory(root, write, &state->dir) ||
+        (write && platform_directory_lock_acquire(&state->dir, "table.lock", true,
+            PLATFORM_DIRECTORY_LOCK_EXCLUSIVE, &state->lock) != PLATFORM_DIRECTORY_OK) ||
+        !timing_load(state)) {
+        timing_close(state);
+        return NULL;
+    }
+    return state;
+}
+
+static bool timing_write_row(struct platform_directory_child *file,
+                             const struct timing_row *row, uint64_t *offset)
+{
+    char line[TIMING_LINE_MAX];
+    size_t used = strlen(row->key);
+    memcpy(line, row->key, used);
+    for (size_t s = 0; s < row->count; s++) {
+        int n = snprintf(line + used, sizeof(line) - used, "%c%lld",
+                         s ? ' ' : '\t', (long long)row->samples[s]);
+        if (n < 0 || (size_t)n >= sizeof(line) - used) return false;
+        used += (size_t)n;
+    }
+    line[used++] = '\n';
+    if (!platform_directory_child_write_exact(file, line, used, *offset)) return false;
+    *offset += used;
+    return true;
+}
+
+static bool timing_store(struct timing_state *state)
+{
+    struct platform_directory_child file;
+    platform_directory_child_init(&file);
+    if (!platform_directory_child_create(&state->dir, "table.tsv.tmp", &file)) return false;
+    uint64_t offset = 0;
+    bool ok = true;
+    for (size_t i = 0; i < state->table.count && ok; i++)
+        ok = timing_write_row(&file, &state->table.rows[i], &offset);
+    ok = ok && platform_directory_child_flush(&file) &&
+         platform_directory_child_replace(&state->dir, &file, "table.tsv", false);
+    platform_directory_child_close(&file);
+    return ok;
 }
 
 static void timing_row_append(struct timing_row *row, int64_t observed_ms)
@@ -232,30 +362,28 @@ static void timing_row_append(struct timing_row *row, int64_t observed_ms)
     row->samples[row->count++] = observed_ms;
 }
 
-bool zcl_dev_proof_timing_note(const char *state_dir, const char *key,
-                               int64_t observed_ms)
+static bool timing_add(struct timing_table *table, const char *key, int64_t observed_ms)
 {
-    char dir[PATH_MAX], table_path[PATH_MAX];
-    if (!timing_key_ok(key) || observed_ms < 0 ||
-        !timing_paths(state_dir, dir, table_path))
-        return false;
-    struct timing_table *table =
-        zcl_calloc(1, sizeof(*table), "dev_proof_timing_table");
-    if (!table) return false;
-    timing_load(table_path, table);
+    if (!timing_key_ok(key) || observed_ms < 0) return false;
     struct timing_row *row = timing_find(table, key);
     if (!row) {
-        if (table->count == TIMING_ROWS_MAX) {
-            free(table);
-            return false;
-        }
+        if (table->count == TIMING_ROWS_MAX) return false;
         row = &table->rows[table->count++];
         memset(row, 0, sizeof(*row));
         (void)snprintf(row->key, sizeof(row->key), "%s", key);
     }
     timing_row_append(row, observed_ms);
-    bool ok = timing_store(dir, table_path, table);
-    free(table);
+    return true;
+}
+
+bool zcl_dev_proof_timing_note(const char *state_dir, const char *key,
+                               int64_t observed_ms)
+{
+    if (!timing_key_ok(key) || observed_ms < 0) return false;
+    struct timing_state *state = timing_begin(state_dir, true);
+    if (!state) return false;
+    bool ok = timing_add(&state->table, key, observed_ms) && timing_store(state);
+    timing_close(state);
     return ok;
 }
 
@@ -275,17 +403,13 @@ static int64_t allowance_from_samples(const struct timing_row *row)
 int64_t zcl_dev_proof_timing_allowance_ms(const char *state_dir,
                                           const char *key, int64_t fallback_ms)
 {
-    char dir[PATH_MAX], table_path[PATH_MAX];
-    if (!timing_key_ok(key) || !timing_paths(state_dir, dir, table_path))
-        return fallback_ms;
-    struct timing_table *table =
-        zcl_calloc(1, sizeof(*table), "dev_proof_timing_table");
-    if (!table) return fallback_ms;
-    timing_load(table_path, table);
-    const struct timing_row *row = timing_find(table, key);
+    if (!timing_key_ok(key)) return fallback_ms;
+    struct timing_state *state = timing_begin(state_dir, false);
+    if (!state) return fallback_ms;
+    const struct timing_row *row = timing_find(&state->table, key);
     int64_t allowance = !row || row->count == 0 ? fallback_ms
                                                 : allowance_from_samples(row);
-    free(table);
+    timing_close(state);
     return allowance;
 }
 
@@ -385,42 +509,51 @@ bool zcl_dev_proof_timing_parse_group_line(const char *line, char *group,
     return true;
 }
 
+/* Discard an entire malformed line, never interpret a continuation as a banner. */
+static bool timing_log_line(FILE *f, char line[TIMING_LINE_MAX])
+{
+    size_t n = 0;
+    for (int c; (c = fgetc(f)) != EOF;) {
+        if (c == '\n') {
+            if (n < TIMING_LINE_MAX) {
+                line[n] = 0;
+                return true;
+            }
+            n = 0;
+        } else if (!c) n = TIMING_LINE_MAX;
+        else if (n < TIMING_LINE_MAX) line[n++] = (char)c;
+    }
+    if (n == 0 || n == TIMING_LINE_MAX || ferror(f)) return false;
+    line[n] = '\0';
+    return true;
+}
+
 size_t zcl_dev_proof_timing_ingest_test_log(const char *state_dir,
                                             const char *log_path)
 {
-    char dir[PATH_MAX], table_path[PATH_MAX];
-    if (!log_path || !timing_paths(state_dir, dir, table_path)) return 0;
-    FILE *f = fopen(log_path, "r");
+    if (!log_path) return 0;
+    FILE *f = fopen(log_path, "rb");
     if (!f) return 0;
-    struct timing_table *table =
-        zcl_calloc(1, sizeof(*table), "dev_proof_timing_table");
-    if (!table) {
+    struct timing_state *state = timing_begin(state_dir, true);
+    if (!state) {
         fclose(f);
         return 0;
     }
-    timing_load(table_path, table);
+    struct timing_table *table = &state->table;
     char line[TIMING_LINE_MAX];
     char group[PROOF_TIMING_KEY_MAX];
     size_t noted = 0;
     int64_t observed = 0;
-    while (fgets(line, sizeof(line), f)) {
+    while (timing_log_line(f, line)) {
         if (!zcl_dev_proof_timing_parse_group_line(line, group, sizeof(group),
                                                    &observed))
             continue;
-        if (!timing_key_ok(group)) continue;
-        struct timing_row *row = timing_find(table, group);
-        if (!row) {
-            if (table->count == TIMING_ROWS_MAX) continue;
-            row = &table->rows[table->count++];
-            memset(row, 0, sizeof(*row));
-            (void)snprintf(row->key, sizeof(row->key), "%s", group);
-        }
-        timing_row_append(row, observed);
-        noted++;
+        if (timing_add(table, group, observed)) noted++;
     }
-    fclose(f);
-    bool stored = noted && timing_store(dir, table_path, table);
-    free(table);
+    bool clean = !ferror(f);
+    if (fclose(f) != 0) clean = false;
+    bool stored = clean && noted && timing_store(state);
+    timing_close(state);
     return stored ? noted : 0;
 }
 
@@ -437,12 +570,8 @@ struct zcl_dev_proof_budget zcl_dev_proof_test_budget(const char *state_dir,
                                                       const char *groups_csv,
                                                       uint32_t groups)
 {
-    char dir[PATH_MAX], table_path[PATH_MAX];
-    struct timing_table *table = NULL;
-    if (timing_paths(state_dir, dir, table_path) &&
-        (table = zcl_calloc(1, sizeof(*table),
-                            "dev_proof_timing_table")) != NULL)
-        timing_load(table_path, table);
+    struct timing_state *state = timing_begin(state_dir, false);
+    struct timing_table *table = state ? &state->table : NULL;
     int64_t planned = 0;
     uint32_t counted = 0;
     if (groups_csv && *groups_csv) {
@@ -465,7 +594,7 @@ struct zcl_dev_proof_budget zcl_dev_proof_test_budget(const char *state_dir,
             scan = end + 1;
         }
     }
-    free(table);
+    timing_close(state);
     /* A selector we could not read is never a reason to shrink the budget. */
     if (counted < groups)
         planned = budget_add(planned, (int64_t)(groups - counted) * PROOF_TEST_GROUP_DEFAULT_MS);
@@ -538,7 +667,7 @@ static bool proof_step_prepare(struct zcl_dev_proof_step *step, const char *root
                                  const char *log_path, const char *const argv[],
                                  const struct zcl_dev_proof_budget *budget)
 {
-    if (!step || !root || !log_path || !argv || !budget) return false;
+    if (!step || !root || !log_path || !argv || !budget_valid(budget)) return false;
     memset(step, 0, sizeof(*step));
     if (zcl_devloop_process_cancel_requested()) {
         step->report.cause = ZCL_DEV_PROOF_KILL_CANCELLED;
@@ -868,12 +997,22 @@ static int proof_step_wait_owned(pid_t child, siginfo_t *info)
 }
 
 #if defined(__linux__) || defined(__APPLE__)
+static bool usage_us(int64_t sec, int64_t us, int64_t *out)
+{
+    if (sec < 0 || us < 0 || us >= 1000000 || sec > (INT64_MAX - us) / 1000000)
+        return false;
+    *out = sec * 1000000 + us;
+    return true;
+}
+
 static void proof_step_usage(struct zcl_dev_proof_step_report *report,
                              const struct rusage *usage)
 {
-    report->cpu_user_us = (int64_t)usage->ru_utime.tv_sec * 1000000 + usage->ru_utime.tv_usec;
-    report->cpu_system_us = (int64_t)usage->ru_stime.tv_sec * 1000000 + usage->ru_stime.tv_usec;
-    report->cpu_available = true;
+    int64_t user = 0, system = 0;
+    report->cpu_available = usage_us(usage->ru_utime.tv_sec, usage->ru_utime.tv_usec, &user) &&
+                            usage_us(usage->ru_stime.tv_sec, usage->ru_stime.tv_usec, &system);
+    report->cpu_user_us = report->cpu_available ? user : 0;
+    report->cpu_system_us = report->cpu_available ? system : 0;
 }
 
 #if defined(ZCL_TESTING)

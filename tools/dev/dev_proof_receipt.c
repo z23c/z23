@@ -89,6 +89,12 @@ static bool identity_canonical(
                        ZCL_DEV_PROOF_OID_MAX - base);
 }
 
+/* Producer clocks and downstream accounting use signed 64-bit values. */
+static bool receipt_times_valid(const struct zcl_dev_acceptance_receipt_v1 *r)
+{
+    return r->created_unix <= INT64_MAX && r->elapsed_ms <= INT64_MAX;
+}
+
 static bool dimension_complete(const struct zcl_dev_proof_dimension *dim)
 {
     if (!dim || dim->failed != 0 || dim->skipped != 0 ||
@@ -221,7 +227,8 @@ bool zcl_dev_proof_receipt_serialize(
     /* A record the parser would refuse is never written in the first
      * place: unsigned, or spelled in a way nothing reads back. */
     if (!receipt || !out || !receipt->has_signature ||
-        !identity_canonical(receipt) || !serialize_body(receipt, out))
+        !identity_canonical(receipt) || !receipt_times_valid(receipt) ||
+        !serialize_body(receipt, out))
         return false;
     uint8_t *p = out + ZCL_DEV_PROOF_UNSIGNED_WIRE_BYTES;
     put_bytes(&p, receipt->signer_pubkey, ZCL_DEV_PROOF_PUBKEY_BYTES);
@@ -303,7 +310,7 @@ bool zcl_dev_proof_receipt_parse(
         get_bytes(&p, parsed.signature, ZCL_DEV_PROOF_SIGNATURE_BYTES);
         parsed.has_signature = true;
     }
-    if ((size_t)(p - wire) != wire_len)
+    if ((size_t)(p - wire) != wire_len || !receipt_times_valid(&parsed))
         return false;
     *out = parsed;
     return true;
@@ -352,7 +359,7 @@ bool zcl_dev_proof_receipt_seal(struct zcl_dev_acceptance_receipt_v1 *receipt)
     memset(receipt->signer_pubkey, 0, sizeof(receipt->signer_pubkey));
     memset(receipt->signature, 0, sizeof(receipt->signature));
     /* A record that cannot be spelled canonically is never signed. */
-    if (!identity_canonical(receipt) ||
+    if (!identity_canonical(receipt) || !receipt_times_valid(receipt) ||
         !receipt_digest(receipt, receipt->seal) ||
         !receipt_sign_message(receipt, message))
         return false;
@@ -448,7 +455,7 @@ bool zcl_dev_proof_receipt_validate(
 {
     uint8_t local[ZCL_DEV_PROOF_OID_MAX], base[ZCL_DEV_PROOF_OID_MAX];
     uint8_t local_len = 0, base_len = 0;
-    if (!receipt || !identity_canonical(receipt) ||
+    if (!receipt || !identity_canonical(receipt) || !receipt_times_valid(receipt) ||
         !zcl_dev_proof_oid_decode(local_commit, local, &local_len) ||
         !zcl_dev_proof_oid_decode(remote_base, base, &base_len))
         return fail(why, why_len, "receipt_identity_invalid");
@@ -585,7 +592,9 @@ static bool proof_path_absent(const char *path)
 bool zcl_dev_proof_plain_paths(const char *root, const char *local, const char *base,
                                char *why, size_t why_len)
 {
-    if (!root || !local || !base)
+    uint8_t oid[ZCL_DEV_PROOF_OID_MAX], len;
+    if (!root || !*root || !zcl_dev_proof_oid_decode(local, oid, &len) ||
+        !zcl_dev_proof_oid_decode(base, oid, &len))
         return fail(why, why_len, "receipt_identity_invalid");
     /* Sidecars can veto plain admission, never waive a signed requirement. */
     char path[4096];
@@ -607,10 +616,18 @@ bool zcl_dev_proof_receipt_settle_local(
     if (!zcl_dev_proof_plain_paths(root, local, base, why, why_len)) return false;
     if (!receipt || receipt->coverage_required)
         return fail(why, why_len, "coverage_missing");
-    if (!receipt_current_signer(receipt, why, why_len)) return false;
+    if (!zcl_dev_proof_receipt_validate(receipt, local, base, why, why_len) ||
+        !receipt_current_signer(receipt, why, why_len)) return false;
     if (!zcl_dev_proof_receipt_signer_is_local(receipt))
         return fail(why, why_len, "coverage_missing");
     return true;
+}
+
+static bool child_valid(enum zcl_dev_proof_dimension_id id,
+                        const struct zcl_dev_proof_dimension *dimension)
+{
+    return id >= ZCL_DEV_PROOF_GENERATED && id <= ZCL_DEV_PROOF_TEST &&
+           dimension_complete(dimension) && dimension->selected != 0;
 }
 
 bool zcl_dev_proof_child_receipt_create(
@@ -618,9 +635,7 @@ bool zcl_dev_proof_child_receipt_create(
     struct zcl_dev_proof_dimension *dimension,
     uint8_t out[ZCL_DEV_PROOF_CHILD_WIRE_BYTES])
 {
-    if (!dimension || !out || id < ZCL_DEV_PROOF_GENERATED ||
-        id > ZCL_DEV_PROOF_TEST || dimension->selected == 0 ||
-        !root_nonzero(dimension->receipt_root))
+    if (!out || !child_valid(id, dimension))
         return false;
     uint8_t *p = out;
     put_bytes(&p, CHILD_MAGIC, PROOF_MAGIC_BYTES);
@@ -647,7 +662,7 @@ bool zcl_dev_proof_child_receipt_validate(
     enum zcl_dev_proof_dimension_id id,
     const struct zcl_dev_proof_dimension *dimension)
 {
-    if (!wire || !dimension || wire_len != ZCL_DEV_PROOF_CHILD_WIRE_BYTES ||
+    if (!wire || !child_valid(id, dimension) || wire_len != ZCL_DEV_PROOF_CHILD_WIRE_BYTES ||
         memcmp(wire, CHILD_MAGIC, PROOF_MAGIC_BYTES) != 0)
         return false;
     const uint8_t *p = wire + PROOF_MAGIC_BYTES;
