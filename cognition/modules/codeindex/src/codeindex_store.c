@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #endif
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,21 @@ void ci_store_lock(struct ci_store *s) { if (s) pthread_mutex_lock(&s->lock); }
 void ci_store_unlock(struct ci_store *s) { if (s) pthread_mutex_unlock(&s->lock); }
 
 /* ── open / schema ──────────────────────────────────────────────────── */
+
+/* A private cold database can keep a contiguous SQLite-owned image and
+ * lend that image to the publisher. The ordinary pager remains the
+ * fallback. Don't inherit the memdb VFS's smaller 1 GiB default. */
+static bool ci_memory_image(sqlite3 *db)
+{
+    /* The image must fit one SQLite allocation. Leave room for allocator
+     * overhead and align the bound down to a whole default page. */
+    const sqlite3_int64 maximum = INT32_MAX - 4095;
+    sqlite3_int64 limit = maximum;
+    return sqlite3_deserialize(db, "main", NULL, 0, 0,
+               SQLITE_DESERIALIZE_RESIZEABLE | SQLITE_DESERIALIZE_FREEONCLOSE) == SQLITE_OK &&
+           sqlite3_file_control(db, "main", SQLITE_FCNTL_SIZE_LIMIT, &limit) == SQLITE_OK &&
+           limit == maximum;
+}
 
 struct ci_store *ci_store_open_path(const char *dbpath)
 {
@@ -83,6 +99,14 @@ struct ci_store *ci_store_open_path(const char *dbpath)
         pthread_mutex_destroy(&s->lock);
         free(s);
         return NULL;
+    }
+    if (!strcmp(dbpath, ":memory:") && !ci_memory_image(s->db)) {
+        sqlite3_close(s->db);
+        s->db = NULL;
+        if (sqlite3_open(dbpath, &s->db) != SQLITE_OK) {
+            ci_store_close(s);
+            LOG_NULL("codeindex", "open staging fallback failed");
+        }
     }
     if (!ci_store_apply_pragmas(s->db) || !ci_store_ensure_schema(s->db)) {
         sqlite3_close(s->db);
@@ -363,6 +387,18 @@ static bool ci_write_image_bytes(int fd, const unsigned char *image,
 }
 #endif
 
+/* Call with the store locked until the last byte is written. A borrowed
+ * buffer stays valid until the next write or close of this connection. */
+static const unsigned char *ci_store_image(sqlite3 *db, sqlite3_int64 *size,
+                                            unsigned char **owned)
+{
+    const unsigned char *image = sqlite3_serialize(db, "main", size,
+                                                  SQLITE_SERIALIZE_NOCOPY);
+    if (image) return image;
+    *owned = sqlite3_serialize(db, "main", size, 0);
+    return *owned;
+}
+
 bool ci_store_write_image_fd(struct ci_store *s, int fd)
 {
     if (!s || fd < 0)
@@ -375,7 +411,8 @@ bool ci_store_write_image_fd(struct ci_store *s, int fd)
 #else
     pthread_mutex_lock(&s->lock);
     sqlite3_int64 image_size = 0;
-    unsigned char *image = sqlite3_serialize(s->db, "main", &image_size, 0);
+    unsigned char *owned = NULL;
+    const unsigned char *image = ci_store_image(s->db, &image_size, &owned);
     bool ok = image && image_size > 0 &&
               (sqlite3_int64)(off_t)image_size == image_size;
     int saved = ok ? 0 : EOVERFLOW;
@@ -383,7 +420,7 @@ bool ci_store_write_image_fd(struct ci_store *s, int fd)
     if (ok) ok = ci_set_fd_length(fd, 0, &saved);
     if (ok) ok = ci_write_image_bytes(fd, image, image_size, &saved);
     if (ok) ok = ci_set_fd_length(fd, (off_t)image_size, &saved);
-    if (image) sqlite3_free(image);
+    if (owned) sqlite3_free(owned);
     pthread_mutex_unlock(&s->lock);
 
     if (!ok)
@@ -553,7 +590,8 @@ bool ci_store_write_image_child(struct ci_store *s,
 
     pthread_mutex_lock(&s->lock);
     sqlite3_int64 image_size = 0;
-    unsigned char *image = sqlite3_serialize(s->db, "main", &image_size, 0);
+    unsigned char *owned = NULL;
+    const unsigned char *image = ci_store_image(s->db, &image_size, &owned);
     bool ok = image && image_size > 0 &&
               (uint64_t)image_size <= (uint64_t)SIZE_MAX &&
               platform_directory_child_truncate(child, 0);
@@ -569,7 +607,7 @@ bool ci_store_write_image_child(struct ci_store *s,
     if (ok)
         ok = platform_directory_child_truncate(child,
                                                 (uint64_t)image_size);
-    if (image) sqlite3_free(image);
+    if (owned) sqlite3_free(owned);
     pthread_mutex_unlock(&s->lock);
     if (!ok)
         LOG_FAIL("codeindex", "serialize staging image to retained child failed");
