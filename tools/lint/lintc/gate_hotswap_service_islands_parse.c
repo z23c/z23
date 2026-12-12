@@ -70,7 +70,7 @@ int hsi_decor(char *dst, size_t cap, const char *pre, const char *s,
 }
 
 /* Reads the whole file into buf (statically sized). 0 ok, 1 could not open,
- * 2 internal error or file exceeds capacity. */
+ * 2 internal error, embedded NUL or file exceeds capacity. */
 int hsi_slurp(const char *path, char *buf, size_t cap, size_t *outn)
 {
     *outn = 0;
@@ -85,6 +85,10 @@ int hsi_slurp(const char *path, char *buf, size_t cap, size_t *outn)
     if (bad) {
         fprintf(stderr, "%s: %s exceeds %zu bytes\n", k_hsi_gate, path,
                 cap - 1);
+        return 2;
+    }
+    if (memchr(buf, '\0', n)) {
+        fprintf(stderr, "%s: %s contains an embedded NUL\n", k_hsi_gate, path);
         return 2;
     }
     buf[n] = '\0';
@@ -107,16 +111,48 @@ int hsi_copy_line(char *dst, size_t cap, const char *line, size_t len,
     return 0;
 }
 
-/* Bounded substring test (no memmem: not relying on GNU extensions). */
-int hsi_line_has(const char *s, size_t n, const char *needle,
-                        size_t nl)
+/* A lookup never inserts. Callers add at most HSI_ROWS distinct keys to
+ * each table, so linear probing always encounters a free slot. */
+struct hsi_slot *hsi_slot_for(struct hsi_index *index, const char *key)
 {
-    if (nl == 0 || nl > n)
-        return 0;
-    for (size_t i = 0; i + nl <= n; i++)
-        if (memcmp(s + i, needle, nl) == 0)
-            return 1;
-    return 0;
+    size_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)key; *p; p++)
+        hash = (hash ^ *p) * 16777619u;
+    const size_t cap = sizeof index->slots / sizeof index->slots[0];
+    size_t i = hash % cap;
+    while (index->slots[i].key && strcmp(index->slots[i].key, key))
+        i = (i + 1) % cap;
+    return &index->slots[i];
+}
+
+/* Preserve the literal grep rule: count physical lines containing "leaf",
+ * anywhere, at most once per line. Only index requested leaves. */
+void hsi_count_probes(struct hsi_index *index, const struct hsi_row *rows,
+                      int count, const char *text)
+{
+    for (int i = 0; i < count; i++)
+        hsi_slot_for(index, rows[i].probe)->key = rows[i].probe;
+    const char *start = NULL;
+    int line = 1;
+    for (const char *p = text; *p; p++) {
+        if (*p == '\n') {
+            start = NULL;
+            line++;
+        }
+        if (*p != '"')
+            continue;
+        if (start && p[1] == ',' && (size_t)(p - start) < HSI_FLD) {
+            char key[HSI_FLD];
+            memcpy(key, start, (size_t)(p - start));
+            key[p - start] = '\0';
+            struct hsi_slot *slot = hsi_slot_for(index, key);
+            if (slot->key && slot->last_line != line) {
+                slot->last_line = line;
+                slot->hits++;
+            }
+        }
+        start = p + 1;
+    }
 }
 
 /* ---------- manifest / pair parsing ---------- */
@@ -155,10 +191,11 @@ static int hsi_close_paren(const char *b, size_t n, size_t open, size_t *end)
  * shell original joined them with tabs and re-split with IFS=tab read, which
  * collapses runs of tabs: an empty field vanishes and the later ones shift
  * left. Kept byte-for-byte, so empty strings are skipped, not stored. */
-static int hsi_fields(const char *s, size_t n, struct hsi_row *r)
+static int hsi_fields(char *s, size_t n, struct hsi_row *r)
 {
-    char *dst[10] = { r->id, r->source, r->headers, r->contract, r->imports,
-                      r->abi, r->schema, r->wire, r->kat, r->probe };
+    const char **dst[10] = { &r->id, &r->source, &r->headers, &r->contract,
+                             &r->imports, &r->abi, &r->schema, &r->wire,
+                             &r->kat, &r->probe };
     const size_t sizes[10] = { HSI_FLD, HSI_SRC, HSI_BIG, HSI_BIG, HSI_BIG,
                                HSI_FLD, HSI_FLD, HSI_FLD, HSI_FLD, HSI_FLD };
     int f = 0, q = 0;
@@ -181,20 +218,19 @@ static int hsi_fields(const char *s, size_t n, struct hsi_row *r)
                         k_hsi_gate, sizes[f] - 1);
                 return 2;
             }
-            memcpy(dst[f], st, len);
-            dst[f][len] = '\0';
-            f++;
+            s[k] = '\0';
+            *dst[f++] = st;
         } else {
             i++;
         }
     }
     for (; f < 10; f++)
-        dst[f][0] = '\0';
+        *dst[f] = "";
     return 0;
 }
 
 /* Extracts every line-start HOTSWAP_SERVICE(...) macro body into rows. */
-int hsi_parse_manifest(const char *b, size_t n, struct hsi_row *rows,
+int hsi_parse_manifest(char *b, size_t n, struct hsi_row *rows,
                               int cap, int *count)
 {
     static const char tok[] = "HOTSWAP_SERVICE(";
@@ -236,7 +272,7 @@ static int hsi_pair_over(size_t cap)
 
 /* Collects quoted fields of one line into the pending pair slots; 2 when a
  * field overflows its slot (never truncated silently). */
-static int hsi_pair_take(struct hsi_pair *cur, int *cnt, const char *s,
+static int hsi_pair_take(struct hsi_pair *cur, int *cnt, char *s,
                           size_t ll)
 {
     size_t j = 0;
@@ -254,13 +290,11 @@ static int hsi_pair_take(struct hsi_pair *cur, int *cnt, const char *s,
         if (*cnt == 0) {
             if (len >= HSI_SRC)
                 return hsi_pair_over(HSI_SRC);
-            memcpy(cur->a, s + j + 1, len);
-            cur->a[len] = '\0';
+            cur->a = s + j + 1;
         } else if (*cnt == 1) {
             if (len >= HSI_BIG)
                 return hsi_pair_over(HSI_BIG);
-            memcpy(cur->b, s + j + 1, len);
-            cur->b[len] = '\0';
+            cur->b = s + j + 1;
         }
         (*cnt)++;
         j = k + 1;
@@ -270,14 +304,14 @@ static int hsi_pair_take(struct hsi_pair *cur, int *cnt, const char *s,
 
 /* Handles one line of the marker stream; emits a pair once both fields are
  * seen (mirrors the awk pass). */
-static int hsi_pair_line(const char *s, size_t ll, const char *marker,
+static int hsi_pair_line(char *s, size_t ll, const char *marker,
                          size_t ml, struct hsi_pair *cur, int *act, int *cnt,
                          struct hsi_pair *out, int cap, int *count)
 {
     if (ll >= ml && strncmp(s, marker, ml) == 0) {
         *act = 1;
         *cnt = 0;
-        cur->a[0] = cur->b[0] = '\0';
+        cur->a = cur->b = NULL;
     }
     if (!*act)
         return 0;
@@ -297,15 +331,14 @@ static int hsi_pair_line(const char *s, size_t ll, const char *marker,
 
 /* Extracts MARKER(...) rows: the first two quoted strings collected from the
  * marker line onward, stopping once both are seen. */
-int hsi_parse_pairs(const char *b, size_t n, const char *marker,
+int hsi_parse_pairs(char *b, size_t n, const char *marker,
                            struct hsi_pair *out, int cap, int *count)
 {
     const size_t ml = strlen(marker);
     *count = 0;
     size_t i = 0;
     int act = 0, cnt = 0;
-    struct hsi_pair cur;
-    cur.a[0] = cur.b[0] = '\0';
+    struct hsi_pair cur = { 0 };
     while (i <= n) {
         size_t end = i;
         while (end < n && b[end] != '\n')

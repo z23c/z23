@@ -241,11 +241,9 @@ static int hsi_split_list(struct hsi_env *e, const char *list,
 static int hsi_stamps(struct hsi_env *e, const struct hsi_row *r,
                       char con[][HSI_SRC], int nc)
 {
-    static const struct { const char *label; size_t off; } stamps[] = {
-        { "abi", offsetof(struct hsi_row, abi) },
-        { "schema", offsetof(struct hsi_row, schema) },
-        { "wire", offsetof(struct hsi_row, wire) },
-        { "kat", offsetof(struct hsi_row, kat) },
+    const struct { const char *label, *value; } stamps[] = {
+        { "abi", r->abi }, { "schema", r->schema },
+        { "wire", r->wire }, { "kat", r->kat },
     };
     static char cbuf[HSI_CONTRACTS][HSI_CBUF];
     int have[HSI_CONTRACTS] = { 0 };
@@ -257,7 +255,7 @@ static int hsi_stamps(struct hsi_env *e, const struct hsi_row *r,
         have[i] = (sr == 0); /* unreadable counts as no match, like grep */
     }
     for (size_t s = 0; s < sizeof stamps / sizeof stamps[0]; s++) {
-        const char *val = (const char *)r + stamps[s].off;
+        const char *val = stamps[s].value;
         if (!val[0]) {
             HSI_V(e, "  %s (empty frozen %s fingerprint)\n", r->source,
                   stamps[s].label);
@@ -278,44 +276,37 @@ static int hsi_stamps(struct hsi_env *e, const struct hsi_row *r,
     return 0;
 }
 
-static int hsi_probe(struct hsi_env *e, const struct hsi_row *r,
-                     const char *probe_buf)
+static int hsi_probe(struct hsi_env *e, const struct hsi_row *r)
 {
     if (!r->probe[0]) {
         HSI_V(e, "  %s (empty resident-owned probe leaf)\n", r->source);
         return 0;
     }
-    char lit[HSI_FLD + 4];
-    if (hsi_decor(lit, sizeof lit, "\"", r->probe, "\","))
-        return 2;
-    size_t ll = strlen(lit);
-    int cnt = 0;
-    const char *q = probe_buf;
-    while (q && *q) {
-        const char *nl = strchr(q, '\n');
-        size_t ln = nl ? (size_t)(nl - q) : strlen(q);
-        if (hsi_line_has(q, ln, lit, ll))
-            cnt++;
-        q = nl ? nl + 1 : NULL;
-    }
+    int cnt = hsi_slot_for(&e->probes, r->probe)->hits;
     if (cnt != 1)
         HSI_V(e, "  %s (probe '%s' resolves to %d resident cases, expected "
               "exactly one)\n", r->source, r->probe, cnt);
     return 0;
 }
 
-/* Registers the row id and source; flags duplicates. 2 on overflow. */
-static int hsi_row_ident(struct hsi_env *e, const struct hsi_row *r,
-                         struct bln_set *ids, struct bln_set *sources)
+/* Retain the first key so duplicates are reported in manifest order. */
+static int hsi_duplicate(struct hsi_index *index, const char *key)
 {
-    if (!r->id[0] || bln_has(ids, r->id))
+    struct hsi_slot *slot = hsi_slot_for(index, key);
+    if (slot->key)
+        return 1;
+    slot->key = key;
+    return 0;
+}
+
+static int hsi_row_ident(struct hsi_env *e, const struct hsi_row *r)
+{
+    if (!r->id[0] || hsi_duplicate(&e->ids, r->id))
         HSI_V(e, "  %s (empty or duplicate service id)\n", r->id);
-    if (bln_add(ids, r->id))
-        return 2;
-    if (bln_has(sources, r->source))
+    if (hsi_duplicate(&e->sources, r->source))
         HSI_V(e, "  %s (translation unit belongs to two services)\n",
               r->source);
-    return bln_add(sources, r->source) ? 2 : 0;
+    return 0;
 }
 
 /* 0 scannable, 1 violation recorded instead, 2 internal error. */
@@ -336,14 +327,12 @@ static int hsi_row_room(struct hsi_env *e, const struct hsi_row *r)
     return 0;
 }
 
-static int hsi_check_row(struct hsi_env *e, const struct hsi_row *r,
-                         struct bln_set *ids, struct bln_set *sources,
-                         const char *probe_buf)
+static int hsi_check_row(struct hsi_env *e, const struct hsi_row *r)
 {
     static char sf[HSI_FILES][HSI_SRC], con[HSI_CONTRACTS][HSI_SRC];
     int ns = 0, nc = 0;
     e->scanned++;
-    if (hsi_row_ident(e, r, ids, sources))
+    if (hsi_row_ident(e, r))
         return 2;
     int room = hsi_row_room(e, r);
     if (room == 2)
@@ -360,7 +349,7 @@ static int hsi_check_row(struct hsi_env *e, const struct hsi_row *r,
     if (hsi_split_list(e, r->contract, r->source, con, HSI_CONTRACTS, &nc,
                        "service contract header"))
         return 2;
-    if (hsi_stamps(e, r, con, nc) || hsi_probe(e, r, probe_buf))
+    if (hsi_stamps(e, r, con, nc) || hsi_probe(e, r))
         return 2;
     return hsi_scan_row_files(e, sf, ns, r->source) ||
            hsi_project_calls(e, r) ? 2 : 0;
@@ -403,26 +392,22 @@ static int hsi_glob_any(const char *path, const char *const *pats, size_t np)
 }
 
 static int hsi_check_owners(struct hsi_env *e, const struct hsi_pair *ps,
-                            int np, struct bln_set *sources)
+                            int np)
 {
-    static struct bln_set owners;
-    memset(&owners, 0, sizeof owners);
     for (int i = 0; i < np; i++) {
         const struct hsi_pair *p = &ps[i];
         if (!p->a[0] || !p->b[0])
             continue;
         e->scanned++;
-        if (bln_has(&owners, p->a))
+        if (hsi_duplicate(&e->owners, p->a))
             HSI_V(e, "  %s (duplicate HOTSHADOW_OWNER)\n", p->a);
-        if (bln_add(&owners, p->a))
-            return 2;
         if (!hsi_glob_any(p->a, k_hsi_owner_pats,
                           sizeof k_hsi_owner_pats / sizeof k_hsi_owner_pats[0]))
             HSI_V(e, "  %s (shadow shell is outside admitted static-shell "
                   "roots)\n", p->a);
         if (access(p->a, F_OK) != 0)
             HSI_V(e, "  %s (missing static authority shell)\n", p->a);
-        if (!bln_has(sources, p->b))
+        if (!hsi_slot_for(&e->sources, p->b)->key)
             HSI_V(e, "  %s -> %s (target is not one pure service row)\n",
                   p->a, p->b);
         if (!strcmp(p->a, p->b))
@@ -448,14 +433,14 @@ static int hsi_member_scan(struct hsi_env *e, const char *m)
 }
 
 static int hsi_check_members(struct hsi_env *e, const struct hsi_pair *ps,
-                             int np, struct bln_set *sources)
+                             int np)
 {
     static char members[HSI_BIG];
     for (int i = 0; i < np; i++) {
         const struct hsi_pair *p = &ps[i];
         if (!p->a[0] || !p->b[0])
             continue;
-        if (!bln_has(sources, p->a))
+        if (!hsi_slot_for(&e->sources, p->a)->key)
             HSI_V(e, "  %s (HOTSHADOW_SERVICE_MEMBERS target is not a pure "
                   "service)\n", p->a);
         if (hsi_cpy(members, sizeof members, p->b))
@@ -513,17 +498,17 @@ static int hsi_load_inputs(const char *manifest, const char *probes,
                            const char *shadow, char *mbuf, size_t *mn,
                            char *pbuf, size_t *pn, char *sbuf, size_t *sn)
 {
-    if (hsi_slurp(manifest, mbuf, HSI_TEXT, mn)) {
+    if (hsi_slurp(manifest, mbuf, HSI_MANIFEST, mn)) {
         fprintf(stderr, "%s: FATAL — manifest '%s' missing\n", k_hsi_gate,
                 manifest);
         return 2;
     }
-    if (hsi_slurp(probes, pbuf, HSI_TEXT, pn)) {
+    if (hsi_slurp(probes, pbuf, HSI_PROBES, pn)) {
         fprintf(stderr, "%s: FATAL — probe cases '%s' missing\n", k_hsi_gate,
                 probes);
         return 2;
     }
-    if (hsi_slurp(shadow, sbuf, HSI_TEXT, sn)) {
+    if (hsi_slurp(shadow, sbuf, HSI_SHADOW, sn)) {
         fprintf(stderr, "%s: FATAL — manifest '%s' missing\n", k_hsi_gate,
                 shadow);
         return 2;
@@ -531,21 +516,30 @@ static int hsi_load_inputs(const char *manifest, const char *probes,
     return 0;
 }
 
-/* Parses and checks the shadow-owner and member mappings. */
-static int hsi_run_shadow(struct hsi_env *e, const char *sbuf, size_t sn,
-                          struct hsi_pair *owners, int *nown,
-                          struct hsi_pair *members, int *nmem,
-                          struct bln_set *sources)
+/* Both marker passes need the same original bytes. Terminate borrowed
+ * fields only after both parsers have located their closing quotes. */
+static void hsi_end_pairs(struct hsi_pair *pairs, int count)
 {
+    for (int i = 0; i < count; i++) {
+        pairs[i].a[strcspn(pairs[i].a, "\"")] = '\0';
+        pairs[i].b[strcspn(pairs[i].b, "\"")] = '\0';
+    }
+}
+
+static int hsi_run_shadow(struct hsi_env *e, char *sbuf, size_t sn)
+{
+    static struct hsi_pair owners[HSI_PAIRS], members[HSI_PAIRS];
+    int nown, nmem;
     if (hsi_parse_pairs(sbuf, sn, "HOTSHADOW_OWNER(", owners, HSI_PAIRS,
-                        nown))
+                        &nown) ||
+        hsi_parse_pairs(sbuf, sn, "HOTSHADOW_SERVICE_MEMBERS(", members,
+                        HSI_PAIRS, &nmem))
         return 2;
-    if (hsi_check_owners(e, owners, *nown, sources))
+    hsi_end_pairs(owners, nown);
+    hsi_end_pairs(members, nmem);
+    if (hsi_check_owners(e, owners, nown))
         return 2;
-    if (hsi_parse_pairs(sbuf, sn, "HOTSHADOW_SERVICE_MEMBERS(", members,
-                        HSI_PAIRS, nmem))
-        return 2;
-    return hsi_check_members(e, members, *nmem, sources);
+    return hsi_check_members(e, members, nmem);
 }
 
 int hsi_check(const char *manifest, const char *probes, const char *shadow,
@@ -553,11 +547,10 @@ int hsi_check(const char *manifest, const char *probes, const char *shadow,
 {
     fputs("══ LINT: pure hot-swap service islands ══\n", out);
     static struct hsi_row rows[HSI_ROWS];
-    static struct hsi_pair owners[HSI_PAIRS], members[HSI_PAIRS];
-    static char mbuf[HSI_TEXT], pbuf[HSI_TEXT], sbuf[HSI_TEXT];
+    static char mbuf[HSI_MANIFEST], pbuf[HSI_PROBES], sbuf[HSI_SHADOW];
     static struct hsi_env e;
     size_t mn, pn, sn;
-    int nrows = 0, nown = 0, nmem = 0;
+    int nrows = 0;
     if (hsi_load_inputs(manifest, probes, shadow, mbuf, &mn, pbuf, &pn, sbuf,
                         &sn))
         return 2;
@@ -568,15 +561,12 @@ int hsi_check(const char *manifest, const char *probes, const char *shadow,
         return 2;
     if (hsi_env_init(&e, fixture_mode))
         return 2;
-    struct bln_set ids, sources;
-    memset(&ids, 0, sizeof ids);
-    memset(&sources, 0, sizeof sources);
+    hsi_count_probes(&e.probes, rows, nrows, pbuf);
     int rc = 0;
     for (int i = 0; i < nrows && !rc; i++)
-        rc = hsi_check_row(&e, &rows[i], &ids, &sources, pbuf);
+        rc = hsi_check_row(&e, &rows[i]);
     if (!rc)
-        rc = hsi_run_shadow(&e, sbuf, sn, owners, &nown, members, &nmem,
-                            &sources);
+        rc = hsi_run_shadow(&e, sbuf, sn);
     regfree(&e.re_forb);
     regfree(&e.re_inc);
     regfree(&e.re_proj);

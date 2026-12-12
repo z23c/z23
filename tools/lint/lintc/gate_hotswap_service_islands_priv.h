@@ -14,22 +14,32 @@
 
 extern const char k_hsi_gate[];
 
-enum { HSI_ROWS = 128, HSI_PAIRS = 256, HSI_FILES = 64, HSI_CONTRACTS = 16,
+enum { HSI_ROWS = 4096, HSI_PAIRS = HSI_ROWS, HSI_FILES = 64, HSI_CONTRACTS = 16,
        HSI_CALLS = 64, HSI_LINE = 8192, HSI_FLD = 512, HSI_SRC = 1024,
+       HSI_MANIFEST = 1 << 22, HSI_PROBES = 1 << 21, HSI_SHADOW = 1 << 21,
        HSI_BIG = 4096, HSI_CBUF = 1 << 16, HSI_TEXT = 1 << 19, HSI_VBUF = 1 << 19 };
 
+/* Fields borrow the input buffers for the duration of one gate invocation. */
 struct hsi_row {
-    char id[HSI_FLD], source[HSI_SRC], headers[HSI_BIG], contract[HSI_BIG],
-        imports[HSI_BIG], abi[HSI_FLD], schema[HSI_FLD], wire[HSI_FLD],
-        kat[HSI_FLD], probe[HSI_FLD];
+    const char *id, *source, *headers, *contract, *imports, *abi, *schema,
+        *wire, *kat, *probe;
 };
 
-struct hsi_pair { char a[HSI_SRC]; char b[HSI_BIG]; };
+struct hsi_pair { char *a, *b; };
+
+struct hsi_slot {
+    const char *key;
+    int hits, last_line;
+};
+
+/* At most one distinct key per manifest row (or shadow pair) in each table. */
+struct hsi_index { struct hsi_slot slots[2 * HSI_ROWS]; };
 
 struct hsi_vio { char buf[HSI_VBUF]; size_t len; };
 
 struct hsi_env {
     struct hsi_vio v;
+    struct hsi_index ids, sources, probes, owners;
     regex_t re_forb, re_inc, re_proj, re_static, re_extern, re_life,
         re_brace, re_srvc, re_fixture;
     int fixture_mode;
@@ -56,10 +66,12 @@ int hsi_decor(char *dst, size_t cap, const char *pre, const char *s,
 int hsi_slurp(const char *path, char *buf, size_t cap, size_t *outn);
 int hsi_copy_line(char *dst, size_t cap, const char *line, size_t len,
                   const char *path, long ln);
-int hsi_line_has(const char *s, size_t n, const char *needle, size_t nl);
-int hsi_parse_manifest(const char *b, size_t n, struct hsi_row *rows,
+struct hsi_slot *hsi_slot_for(struct hsi_index *index, const char *key);
+void hsi_count_probes(struct hsi_index *index, const struct hsi_row *rows,
+                      int count, const char *text);
+int hsi_parse_manifest(char *b, size_t n, struct hsi_row *rows,
                        int cap, int *count);
-int hsi_parse_pairs(const char *b, size_t n, const char *marker,
+int hsi_parse_pairs(char *b, size_t n, const char *marker,
                     struct hsi_pair *out, int cap, int *count);
 
 #endif
