@@ -685,15 +685,15 @@ static int t_desktop_receive_install(void)
 #endif
 }
 
-/* Builds the receipt binary into the fixture the way Make does, from the
- * checkout sources, so the fixture needs no copy of those sources. */
+/* The realroot group requires both candidate tools. Copy them like the
+ * signal fixture does: the root check temporarily removes its own helper. */
 #define RECEIPT_FIXTURE_PREAMBLE \
     "set -euo pipefail; cd \"$2\"\n" \
-    "for tool in cc git bash mkfifo; do command -v \"$tool\" >/dev/null; done\n" \
+    "for tool in cc git bash mkfifo cp; do command -v \"$tool\" >/dev/null; done\n" \
     "mkdir -p build/bin receipts\n" \
-    "inc=(-I\"$1/platform/modules/sha3/include\" -I\"$1/core/modules/crypto/include\" -I\"$1/platform/modules/support/include\" -I\"$1/platform/modules/base/include\")\n" \
-    "cc -std=c23 -O2 -Wall -Wextra -Werror \"${inc[@]}\" -o build/bin/gate_receipt \"$1\"/tools/agent/gate_receipt.c \"$1\"/tools/agent/gate_receipt_proc.c \"$1\"/tools/agent/gate_receipt_text.c \"$1/platform/modules/sha3/src/sha3.c\" \"$1/platform/modules/base/src/safe_alloc.c\"\n" \
-    "cc -std=c23 -O2 -Wall -Wextra -Werror \"${inc[@]}\" -o build/bin/agent_sha3 \"$1/tools/agent/agent_sha3.c\" \"$1/platform/modules/sha3/src/sha3.c\"\n" \
+    "for tool in gate_receipt agent_sha3; do\n" \
+    "  test -x \"$1/build/bin/$tool\"; cp \"$1/build/bin/$tool\" build/bin/; chmod 0700 \"build/bin/$tool\"\n" \
+    "done\n" \
     "git init -q; git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm fixture --allow-empty\n" \
     "head=$(git rev-parse HEAD)\n"
 
@@ -735,6 +735,7 @@ static const char receipt_root_script[] =
     "mv build/bin/agent_sha3.saved build/bin/agent_sha3\n"
     /* A valid absolute root must produce evidence accepted by the actual
      * strict verifier, not just a writer-local PASS flag. */
+    "inc=(-I\"$1/platform/modules/sha3/include\" -I\"$1/core/modules/crypto/include\" -I\"$1/platform/modules/support/include\" -I\"$1/platform/modules/base/include\")\n"
     "cc -std=c23 -O2 -Wall -Wextra -Werror \"${inc[@]}\" -o build/bin/check_claims \"$1/tools/agent/check_claims.c\" \"$1/platform/modules/sha3/src/sha3.c\" \"$1/platform/modules/base/src/safe_alloc.c\"\n"
     "build/bin/gate_receipt \"$PWD\" --dir absolute-receipts --gate custom -- sh -c 'touch child-started; echo absolute-output' >absolute.out 2>absolute.err\n"
     "[ -e child-started ]; grep -qx absolute-output absolute.out\n"
