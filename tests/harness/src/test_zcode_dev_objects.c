@@ -30,6 +30,8 @@
 #include "services/build_fabric_async.h"
 #include "services/build_fabric_worker.h"
 #include "services/zcode_lane_service.h"
+#include "services/zcode_lane_view_service.h"
+#include "hotswap/hotswap_service.h"
 #include "util/safe_alloc.h"
 #include "util/spawn.h"
 #include "vcs/package_manifest.h"
@@ -1236,6 +1238,311 @@ static int test_zd_candidate_review(void)
         PASS();
     } _test_next:;
     return failures;
+}
+
+static bool zd_bad_view(uint8_t lane, struct zcode_lane_view_result_v1 *out)
+{
+    if (!zcode_lane_view_service_builtin()->render(lane, out)) return false;
+    memset(out->capability, 'x', sizeof(out->capability));
+    return true;
+}
+
+static int zd_lane_view_edges(void)
+{
+    int failures = 0;
+    TEST("zcode_dev: lane views reject incomplete and invalid results") {
+        struct zcode_lane_view_service_v1 bad = { .render = zd_bad_view };
+        char why[160];
+        ASSERT(!zcode_lane_view_service_contract()->frozen_kat(
+            &bad, why, sizeof(why)));
+        const struct zcode_lane_view_service_v1 *service =
+            zcode_lane_view_service_builtin();
+        struct zcode_lane_view_result_v1 view;
+        enum { samples = 60000 };
+        int64_t start = platform_time_monotonic_us();
+        for (int i = 0; i < samples; i++) {
+            uint8_t lane = (uint8_t)(VCS_ZCODE_LANE_FRONTIER + i % 3);
+            ASSERT(service->render(lane, &view) && view.valid);
+        }
+        int64_t elapsed = platform_time_monotonic_us() - start;
+        printf("G7 lane view %.4f us/op (%d)\n", (double)elapsed / samples, samples);
+        ASSERT(!service->render(UINT8_MAX, &view));
+        ASSERT(!zcl_bytes_any_set((const uint8_t *)&view, sizeof(view)));
+        struct zcode_accepted_work_status accepted;
+        memset(&accepted, 0xa5, sizeof(accepted));
+        ASSERT(!zcode_accepted_work_find(NULL, "", "bad", 1, false, &accepted).ok);
+        ASSERT(!zcl_bytes_any_set((const uint8_t *)&accepted, sizeof(accepted)));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#ifndef _WIN32
+static bool zd_lane_view_publish(const struct zcode_lane_view_service_v1 *view)
+{
+    const struct zcl_hotswap_service_contract *c = zcode_lane_view_service_contract();
+    struct zcl_hotswap_service_candidate publication = {
+        .service_id = c->service_id, .source_tu = c->source_tu,
+        .abi_version = c->abi_version, .vtable_size = sizeof(*view),
+        .abi_fingerprint = c->abi_fingerprint, .schema_fingerprint = c->schema_fingerprint,
+        .wire_fingerprint = c->wire_fingerprint, .kat_fingerprint = c->kat_fingerprint,
+        .vtable = view,
+    };
+    struct zcl_hotswap_service_report report = {0};
+    return zcl_hotswap_service_publish(c, &publication, true, &report);
+}
+
+static bool zd_retire_view(uint8_t lane, struct zcode_lane_view_result_v1 *out)
+{
+    /* The publication probe sees generation zero. Retire only on live use. */
+    if (zcl_hotswap_service_generation()) zcl_hotswap_service_reset();
+    return zcode_lane_view_service_builtin()->render(lane, out);
+}
+
+static bool zd_lane_generation(struct node_db *ndb, const char *workspace,
+                               const char *source)
+{
+    static const struct zcode_lane_view_service_v1 view = { .render = zd_retire_view };
+    struct zcode_lane_status status;
+    zcl_hotswap_service_reset();
+    if (!zd_lane_view_publish(&view)) return false;
+    struct zcl_result result = zcode_lane_find(ndb, workspace, source, &status);
+    zcl_hotswap_service_reset();
+    return !result.ok && strstr(result.message, "view-mismatch") &&
+        !zcl_bytes_any_set((const uint8_t *)&status, sizeof(status)) &&
+        zcl_hotswap_service_all_retired_quiesced();
+}
+
+static bool zd_receipt_object_path(const char *workspace,
+                                   const uint8_t root[32], char *path,
+                                   size_t cap);
+
+/* Even byte-identical signed evidence must be read beneath the workspace. */
+static bool zd_lane_link_refused(struct node_db *ndb, const char *workspace,
+                                 const struct zcode_lane_status *lane)
+{
+    uint8_t root[32];
+    char path[4608], saved[4624];
+    if (!zcl_hex_decode_lower(lane->receipt_root_sha3, root, 32) ||
+        !zd_receipt_object_path(workspace, root, path, sizeof(path)))
+        return false;
+    snprintf(saved, sizeof(saved), "%s.saved", path);
+    if (rename(path, saved) != 0) return false;
+    struct zcode_lane_status status = *lane;
+    bool linked = symlink(strrchr(saved, '/') + 1, path) == 0;
+    bool refused = linked &&
+        !zcode_lane_find(ndb, workspace, lane->source_root_sha3, &status).ok &&
+        !zcl_bytes_any_set((const uint8_t *)&status, sizeof(status));
+    if (linked && unlink(path) != 0) return false;
+    return rename(saved, path) == 0 && refused;
+}
+static int zd_lane_republish_after_insert(unsigned event, void *ctx,
+                                           void *stmt, void *elapsed)
+{
+    (void)event;
+    (void)elapsed;
+    bool *republished = ctx;
+    const char *sql = sqlite3_sql(stmt);
+    if (sql && strstr(sql, "INSERT INTO zcode_lane_receipts"))
+        *republished = zd_lane_view_publish(zcode_lane_view_service_builtin());
+    return 0;
+}
+
+static bool zd_lane_commit_generation(struct node_db *ndb, const char *workspace,
+    const char *source, const char *action, int64_t now,
+    const uint8_t secret[32], const uint8_t key[32])
+{
+    zcl_hotswap_service_reset();
+    if (!zd_lane_view_publish(zcode_lane_view_service_builtin())) return false;
+    uint32_t rendered_generation = zcl_hotswap_service_generation();
+    bool republished = false;
+    sqlite3_trace_v2(ndb->db, SQLITE_TRACE_PROFILE,
+                     zd_lane_republish_after_insert, &republished);
+    struct zcode_lane_status status;
+    memset(&status, 0xa5, sizeof(status));
+    struct zcl_result refused = zcode_lane_advance(ndb, workspace, action,
+        VCS_ZCODE_LANE_PROVEN, now, secret, key, &status);
+    sqlite3_trace_v2(ndb->db, 0, NULL, NULL);
+    bool advanced = zcl_hotswap_service_generation() > rendered_generation;
+    zcl_hotswap_service_reset();
+    return republished && advanced && !refused.ok &&
+        strstr(refused.message, "view-mismatch") &&
+        sqlite3_get_autocommit(ndb->db) &&
+        !zcl_bytes_any_set((const uint8_t *)&status, sizeof(status)) &&
+        zcode_lane_find(ndb, workspace, source, &status).ok &&
+        status.lane == VCS_ZCODE_LANE_CANDIDATE;
+}
+#endif
+
+struct zd_lane_replay_race {
+    struct node_db *writer;
+    const char *workspace;
+    const char *action;
+    int64_t now;
+    const uint8_t *secret;
+    const uint8_t *key;
+    struct zcode_lane_status *proven;
+    unsigned target_read;
+    unsigned seen;
+    bool fired;
+    bool advanced;
+};
+
+static int zd_lane_advance_after_latest(unsigned event, void *ctx,
+                                        void *stmt, void *elapsed)
+{
+    (void)event;
+    (void)elapsed;
+    struct zd_lane_replay_race *race = ctx;
+    const char *sql = sqlite3_sql(stmt);
+    if (!race->fired && sql && strstr(sql, "FROM zcode_lane_receipts") &&
+        strstr(sql, "ORDER BY lane DESC") && ++race->seen == race->target_read) {
+        race->fired = true;
+        race->advanced = zcode_lane_advance(race->writer, race->workspace,
+            race->action, VCS_ZCODE_LANE_PROVEN, race->now, race->secret,
+            race->key, race->proven).ok;
+    }
+    return 0;
+}
+
+static bool zd_lane_replay_race(struct node_db *ndb, const char *db_path,
+    const char *workspace, const char *action, int64_t now,
+    const uint8_t secret[32], const uint8_t key[32],
+    struct zcode_lane_status *proven)
+{
+    struct zcode_lane_status locked_replay = {0};
+    struct zcode_lane_status replay;
+    if (!zcode_lane_advance(ndb, workspace, action, VCS_ZCODE_LANE_CANDIDATE,
+                            now, secret, key, &replay).ok)
+        return false;
+    struct node_db writer;
+    if (!node_db_open(&writer, db_path)) return false;
+    sqlite3_busy_timeout(writer.db, 0);
+    struct zd_lane_replay_race locked = {
+        .writer = &writer, .workspace = workspace, .action = action,
+        .now = now, .secret = secret, .key = key, .proven = proven,
+        .target_read = 2,
+    };
+    sqlite3_trace_v2(ndb->db, SQLITE_TRACE_PROFILE,
+                     zd_lane_advance_after_latest, &locked);
+    struct zcl_result locked_ok = zcode_lane_advance(ndb, workspace, action,
+        VCS_ZCODE_LANE_CANDIDATE, now, secret, key, &locked_replay);
+    sqlite3_trace_v2(ndb->db, 0, NULL, NULL);
+    struct zd_lane_replay_race race = {
+        .writer = &writer, .workspace = workspace, .action = action,
+        .now = now, .secret = secret, .key = key, .proven = proven,
+        .target_read = 1,
+    };
+    /* The independent WAL writer commits after the optimistic latest read. */
+    sqlite3_trace_v2(ndb->db, SQLITE_TRACE_PROFILE,
+                     zd_lane_advance_after_latest, &race);
+    struct zcl_result refused = zcode_lane_advance(ndb, workspace, action,
+        VCS_ZCODE_LANE_CANDIDATE, now, secret, key, &replay);
+    sqlite3_trace_v2(ndb->db, 0, NULL, NULL);
+    node_db_close(&writer);
+    return locked.fired && !locked.advanced && locked_ok.ok &&
+        locked_replay.lane == VCS_ZCODE_LANE_CANDIDATE &&
+        race.advanced && !refused.ok && strstr(refused.message, "prior-changed") &&
+        sqlite3_get_autocommit(ndb->db) &&
+        !zcl_bytes_any_set((const uint8_t *)&replay, sizeof(replay));
+}
+
+struct zd_projection_race {
+    sqlite3_stmt *update;
+    unsigned reads;
+    int write_result;
+};
+
+static int zd_projection_change_after_count(unsigned event, void *ctx,
+                                             void *stmt, void *elapsed)
+{
+    (void)event;
+    (void)elapsed;
+    struct zd_projection_race *race = ctx;
+    const char *sql = sqlite3_sql(stmt);
+    if (sql && strstr(sql, "FROM zcode_lane_receipts WHERE receipt_id=?") &&
+        ++race->reads == 3)
+        race->write_result = sqlite3_step(race->update);
+    return 0;
+}
+
+static bool zd_projection_snapshot(struct node_db *ndb, const char *db_path,
+    const char *workspace, const struct zcode_lane_status *lane)
+{
+    sqlite3 *writer = NULL;
+    struct zd_projection_race race = {0};
+    if (sqlite3_open_v2(db_path, &writer, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(writer,
+            "UPDATE zcode_lane_receipts SET created_at=? WHERE receipt_id=?",
+            -1, &race.update, NULL) != SQLITE_OK) {
+        sqlite3_close(writer);
+        return false;
+    }
+    sqlite3_bind_int64(race.update, 1, lane->created_at + 1);
+    sqlite3_bind_text(race.update, 2, lane->receipt_root_sha3, -1, SQLITE_STATIC);
+    sqlite3_trace_v2(ndb->db, SQLITE_TRACE_PROFILE,
+                     zd_projection_change_after_count, &race);
+    struct zcode_accepted_work_status work;
+    struct zcl_result consistent = zcode_accepted_work_find(ndb, workspace,
+        lane->source_root_sha3, lane->created_at, false, &work);
+    sqlite3_trace_v2(ndb->db, 0, NULL, NULL);
+    bool released = sqlite3_get_autocommit(ndb->db) && !work.projection_rebuilt;
+    struct zcl_result current = zcode_accepted_work_find(ndb, workspace,
+        lane->source_root_sha3, lane->created_at, false, &work);
+    released = released && sqlite3_get_autocommit(ndb->db);
+    sqlite3_reset(race.update);
+    sqlite3_bind_int64(race.update, 1, lane->created_at);
+    bool restored = sqlite3_step(race.update) == SQLITE_DONE;
+    sqlite3_finalize(race.update);
+    sqlite3_close(writer);
+    return race.write_result == SQLITE_DONE && race.reads == 6 && restored &&
+        consistent.ok && released && !current.ok &&
+        strstr(current.message, "projection-cas-disagreement") &&
+        !zcl_bytes_any_set((const uint8_t *)&work, sizeof(work));
+}
+
+static bool zd_lane_rollback(struct node_db *ndb, const char *workspace,
+    const char *source, const char *action, int64_t now,
+    const uint8_t secret[32], const uint8_t key[32])
+{
+    struct zcode_lane_status status;
+    memset(&status, 0xa5, sizeof(status));
+    if (zcode_lane_find(ndb, workspace, "../bad", &status).ok ||
+        zcl_bytes_any_set((const uint8_t *)&status, sizeof(status)))
+        return false;
+    if (!node_db_exec(ndb, "CREATE TEMP TRIGGER zd_bad_readback AFTER INSERT "
+            "ON zcode_lane_receipts WHEN NEW.lane=3 BEGIN "
+            "UPDATE zcode_lane_receipts SET created_at=created_at+1 "
+            "WHERE receipt_id=NEW.receipt_id; END")) return false;
+    memset(&status, 0xa5, sizeof(status));
+    struct zcl_result refused = zcode_lane_advance(ndb, workspace, action,
+        VCS_ZCODE_LANE_PROVEN, now, secret, key, &status);
+    return node_db_exec(ndb, "DROP TRIGGER zd_bad_readback") &&
+        !refused.ok && strstr(refused.message, "projection-verify-failed") &&
+        !zcl_bytes_any_set((const uint8_t *)&status, sizeof(status)) &&
+        zcode_lane_find(ndb, workspace, source, &status).ok &&
+        status.lane == VCS_ZCODE_LANE_CANDIDATE;
+}
+
+static bool zd_lane_rebuild(struct node_db *ndb, const char *workspace,
+                            const struct zcode_lane_status *lane)
+{
+    struct zcode_accepted_work_status work;
+    struct zcode_lane_status status;
+    if (!node_db_exec(ndb, "DELETE FROM zcode_lane_receipts") ||
+        !node_db_exec(ndb, "CREATE TEMP TRIGGER zd_skip_second BEFORE INSERT "
+            "ON zcode_lane_receipts WHEN NEW.lane=2 BEGIN SELECT RAISE(IGNORE); END"))
+        return false;
+    struct zcl_result failed = zcode_accepted_work_find(ndb, workspace,
+        lane->source_root_sha3, lane->created_at, true, &work);
+    return node_db_exec(ndb, "DROP TRIGGER zd_skip_second") &&
+        !failed.ok && strstr(failed.message, "projection-cas-disagreement") &&
+        !zcl_bytes_any_set((const uint8_t *)&work, sizeof(work)) &&
+        !zcode_lane_find(ndb, workspace, lane->source_root_sha3, &status).ok &&
+        zcode_accepted_work_find(ndb, workspace, lane->source_root_sha3,
+            lane->created_at, true, &work).ok && work.projection_rebuilt &&
+        zcode_lane_find(ndb, workspace, lane->source_root_sha3, &status).ok &&
+        strcmp(status.receipt_root_sha3, lane->receipt_root_sha3) == 0;
 }
 
 static int test_zd_lane_receipt(void)
@@ -5290,6 +5597,10 @@ static int test_zd_improve_command(void)
         ASSERT_EQ(frontier_status.lane, VCS_ZCODE_LANE_FRONTIER);
         ASSERT_STR_EQ(frontier_status.lane_name, "FRONTIER");
         ASSERT_STR_EQ(frontier_status.receipt_root_sha3, frontier_receipt);
+#ifndef _WIN32
+        ASSERT(zd_lane_link_refused(&ndb, workspace, &frontier_status));
+        ASSERT(zd_lane_generation(&ndb, workspace, candidate_source_saved));
+#endif
         ASSERT(frontier_status.capability[0] != '\0');
         ASSERT_STR_EQ(
             frontier_status.next_action,
@@ -6888,10 +7199,22 @@ static int test_zd_improve_command(void)
         ASSERT(build_fabric_worker_identity_load(
             workspace, &proven_worker, proven_secret, proven_key).ok);
         struct zcode_lane_status proven_status;
-        ASSERT(zcode_lane_advance(
-            &ndb, workspace, action_id, VCS_ZCODE_LANE_PROVEN,
-            (int64_t)platform_time_wall_unix(), proven_secret, proven_key,
-            &proven_status).ok);
+        int64_t proven_now = (int64_t)platform_time_wall_unix();
+        ASSERT(zd_lane_rollback(&ndb, workspace, candidate_source_saved, action_id,
+            proven_now, proven_secret, proven_key));
+#ifndef _WIN32
+        ASSERT(zd_lane_commit_generation(&ndb, workspace, candidate_source_saved,
+            action_id, proven_now, proven_secret, proven_key));
+#endif
+        ASSERT(zd_lane_replay_race(&ndb, db_path, workspace, action_id,
+            proven_now, proven_secret, proven_key, &proven_status));
+        struct zcode_lane_status replay = proven_status;
+        ASSERT(!zcode_lane_advance(&ndb, workspace, action_id,
+            VCS_ZCODE_LANE_PROVEN, proven_status.created_at - 1,
+            proven_secret, proven_key, &replay).ok);
+        ASSERT(!zcl_bytes_any_set((const uint8_t *)&replay, sizeof(replay)));
+        ASSERT(zd_projection_snapshot(&ndb, db_path, workspace, &proven_status));
+        ASSERT(zd_lane_rebuild(&ndb, workspace, &proven_status));
         ASSERT(zd_publication_binding_readonly(&ndb, workspace, action_id, &proven_status,
                                       proven_secret, proven_key));
         uint8_t persisted_publication_root[32], persisted_attachment_root[32];
@@ -12110,6 +12433,7 @@ int test_zcode_dev_objects(void)
     failures += test_zd_policy_and_task();
     failures += test_zd_candidate_review();
     failures += test_zd_lane_receipt();
+    failures += zd_lane_view_edges();
     failures += test_zd_publication_intent();
     failures += test_zd_publication_pq();
     failures += test_zd_publication_attachment();

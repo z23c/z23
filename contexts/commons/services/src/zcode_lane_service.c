@@ -21,11 +21,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool lane_load_raw(const char *workspace, const char *hex,
+static bool lane_load_raw(const char *workspace, const char *hex, size_t limit,
                           uint8_t **wire, size_t *wire_len, uint8_t root[32])
 {
     return zcl_hex_decode_lower(hex, root, 32) &&
-           vcs_object_load_raw(workspace, root, wire, wire_len) == 0;
+           vcs_object_load_raw_readonly_bounded(
+               workspace, root, limit, wire, wire_len) == 0;
 }
 
 /* Every lane, PROVEN included, is judged by the task's acceptance tests. A
@@ -50,7 +51,7 @@ static struct zcl_result lane_load_context(
     struct vcs_zcode_proof_policy_v1 *policy)
 {
     uint8_t *wire = NULL, root[32], checked[32]; size_t wire_len = 0;
-    if (!lane_load_raw(workspace, action->task_root_sha3,
+    if (!lane_load_raw(workspace, action->task_root_sha3, VCS_ZCODE_TASK_WIRE_BYTES,
                        &wire, &wire_len, root) ||
         vcs_zcode_task_parse(wire, wire_len, task) != VCS_ZCODE_DEV_OK ||
         vcs_zcode_task_root(task, checked) != VCS_ZCODE_DEV_OK ||
@@ -59,6 +60,7 @@ static struct zcl_result lane_load_context(
     }
     free(wire); wire = NULL;
     if (!lane_load_raw(workspace, action->candidate_root_sha3,
+                       VCS_ZCODE_CANDIDATE_WIRE_BYTES,
                        &wire, &wire_len, root) ||
         vcs_zcode_candidate_parse(wire, wire_len, candidate) !=
             VCS_ZCODE_DEV_OK ||
@@ -68,6 +70,7 @@ static struct zcl_result lane_load_context(
     }
     free(wire); wire = NULL;
     if (!lane_load_raw(workspace, action->proof_policy_root_sha3,
+                       VCS_ZCODE_PROOF_POLICY_WIRE_BYTES,
                        &wire, &wire_len, root) ||
         vcs_zcode_proof_policy_parse(wire, wire_len, policy) !=
             VCS_ZCODE_DEV_OK ||
@@ -84,7 +87,8 @@ static bool lane_load_receipt(
     struct vcs_zcode_lane_receipt_v1 *receipt)
 {
     uint8_t root[32], checked[32], *wire = NULL; size_t wire_len = 0;
-    bool ok = lane_load_raw(workspace, receipt_hex, &wire, &wire_len, root) &&
+    bool ok = lane_load_raw(workspace, receipt_hex, VCS_ZCODE_LANE_WIRE_BYTES,
+                            &wire, &wire_len, root) &&
         vcs_zcode_lane_receipt_parse(wire, wire_len, receipt) ==
             VCS_ZCODE_DEV_OK &&
         vcs_zcode_lane_receipt_id(receipt, checked) == VCS_ZCODE_DEV_OK &&
@@ -95,21 +99,30 @@ static bool lane_load_receipt(
     return ok;
 }
 
+static bool lane_render(const struct zcode_lane_view_service_v1 *service,
+                        uint8_t lane, struct zcode_lane_view_result_v1 *view)
+{
+    memset(view, 0, sizeof(*view));
+    return service->render(lane, view) && view->valid &&
+        view->lane_name[0] && memchr(view->lane_name, 0, sizeof(view->lane_name)) &&
+        view->capability[0] && memchr(view->capability, 0, sizeof(view->capability)) &&
+        view->next_action[0] && memchr(view->next_action, 0, sizeof(view->next_action));
+}
+
 static bool lane_view_resolve(int lane, struct zcode_lane_view_result_v1 *view,
                               uint32_t *generation)
 {
     if (!view || !generation || lane < VCS_ZCODE_LANE_FRONTIER ||
         lane > VCS_ZCODE_LANE_PROVEN)
         return false;
+    *generation = zcl_hotswap_service_generation();
     struct zcl_hotswap_service_lease lease = {0};
     const struct zcode_lane_view_service_v1 *service =
         zcl_hotswap_service_acquire(ZCODE_LANE_VIEW_SERVICE_ID, &lease);
     if (!service) service = zcode_lane_view_service_builtin();
-    *generation = zcl_hotswap_service_generation();
-    bool rendered = service->render((uint8_t)lane, view) && view->valid &&
-        view->lane_name[0] && view->capability[0] && view->next_action[0];
+    bool rendered = lane_render(service, (uint8_t)lane, view);
     zcl_hotswap_service_release(&lease);
-    return rendered &&
+    return rendered && *generation == zcl_hotswap_service_generation() &&
         strcmp(view->lane_name, vcs_zcode_lane_name((uint8_t)lane)) == 0;
 }
 
@@ -184,6 +197,7 @@ struct zcl_result zcode_lane_find(
     struct node_db *ndb, const char *workspace,
     const char *source_root_sha3, struct zcode_lane_status *out)
 {
+    if (out) memset(out, 0, sizeof(*out));
     struct db_zcode_lane_receipt row;
     struct vcs_zcode_lane_receipt_v1 receipt;
     if (!ndb || !ndb->open || !workspace || !source_root_sha3 || !out ||
@@ -264,17 +278,9 @@ static bool accepted_projection_row(
         lane_row_matches_receipt(&stored, receipt);
 }
 
-static struct zcl_result accepted_projection_check(
-    struct node_db *ndb, const struct vcs_zcode_accepted_work_v1 *accepted,
-    bool rebuild, bool *rebuilt)
+static size_t accepted_projection_count(struct node_db *ndb,
+                                        const uint8_t *const roots[3])
 {
-    const struct vcs_zcode_lane_receipt_v1 *receipts[] = {
-        &accepted->frontier, &accepted->candidate_lane, &accepted->proven,
-    };
-    const uint8_t *roots[] = {
-        accepted->frontier_root, accepted->candidate_lane_root,
-        accepted->accepted_work_root,
-    };
     size_t present = 0;
     for (size_t i = 0; i < 3; i++) {
         char hex[65];
@@ -282,16 +288,83 @@ static struct zcl_result accepted_projection_check(
         zcl_hex_encode(roots[i], 32, hex);
         if (db_zcode_lane_receipt_find(ndb, hex, &row)) present++;
     }
-    if (present != 0 && present != 3)
-        return ZCL_ERR(-1, "accepted-lane-projection-partial");
-    if (present == 0 && !rebuild)
-        return ZCL_ERR(-1, "accepted-lane-projection-absent");
-    bool save = present == 0;
-    for (size_t i = 0; i < 3; i++)
+    return present;
+}
+
+static struct zcl_result accepted_projection_begin(
+    struct node_db *ndb, const uint8_t *const roots[3])
+{
+    if (!node_db_begin_immediate(ndb))
+        return ZCL_ERR(-1, "accepted-lane-projection-busy");
+    if (accepted_projection_count(ndb, roots) == 0) return ZCL_OK;
+    (void)node_db_rollback(ndb);
+    return ZCL_ERR(-1, "accepted-lane-projection-changed");
+}
+
+static bool accepted_projection_verify(
+    struct node_db *ndb, const struct vcs_zcode_accepted_work_v1 *accepted,
+    const uint8_t *const roots[3], bool save)
+{
+    const struct vcs_zcode_lane_receipt_v1 *receipts[] = {
+        &accepted->frontier, &accepted->candidate_lane, &accepted->proven,
+    };
+    for (size_t i = 0; i < 3; i++) {
         if (!accepted_projection_row(ndb, receipts[i], roots[i], save))
-            return ZCL_ERR(-1, "accepted-lane-projection-cas-disagreement");
+            return false; // raw-return-ok: caller rolls back and reports projection disagreement.
+    }
+    return true;
+}
+
+static struct zcl_result accepted_projection_check_snapshot(
+    struct node_db *ndb, const struct vcs_zcode_accepted_work_v1 *accepted,
+    bool rebuild, bool *rebuilt, bool own_snapshot)
+{
+    const uint8_t *roots[] = {
+        accepted->frontier_root, accepted->candidate_lane_root,
+        accepted->accepted_work_root,
+    };
+    if (own_snapshot && !node_db_begin(ndb))
+        return ZCL_ERR(-1, "accepted-lane-projection-busy");
+    size_t present = accepted_projection_count(ndb, roots);
+    bool save = present == 0 && rebuild;
+    if (present != 3) {
+        if (own_snapshot && !node_db_rollback(ndb))
+            return ZCL_ERR(-1, "accepted-lane-projection-rollback-failed");
+        if (present != 0)
+            return ZCL_ERR(-1, "accepted-lane-projection-partial");
+        if (!save)
+            return ZCL_ERR(-1, "accepted-lane-projection-absent");
+        if (!own_snapshot)
+            return ZCL_ERR(-1, "accepted-lane-projection-busy");
+        /* Recount under the write lock before rebuilding. */
+        ZCL_CHECK(accepted_projection_begin(ndb, roots));
+    }
+    if (!accepted_projection_verify(ndb, accepted, roots, save) ||
+        (own_snapshot && !node_db_commit(ndb))) {
+        if (own_snapshot) (void)node_db_rollback(ndb);
+        return ZCL_ERR(-1, "accepted-lane-projection-cas-disagreement");
+    }
     if (rebuilt) *rebuilt = save;
     return ZCL_OK;
+}
+
+static struct zcl_result accepted_projection_check(
+    struct node_db *ndb, const struct vcs_zcode_accepted_work_v1 *accepted,
+    bool rebuild, bool *rebuilt)
+{
+    sqlite3_mutex *conn = sqlite3_db_mutex(ndb->db);
+    sqlite3_mutex_enter(conn);
+    bool own_snapshot = sqlite3_get_autocommit(ndb->db) != 0;
+    struct node_db_tx_owner owner;
+    struct zcl_result result = ZCL_ERR(-1, "accepted-lane-projection-busy");
+    /* The caller's transaction already supplies a snapshot for readback.
+     * Leave its transaction boundary and pending writes to its owner. */
+    if (own_snapshot || (node_db_tx_owner_get(ndb, &owner) &&
+                         pthread_equal(owner.thread, pthread_self())))
+        result = accepted_projection_check_snapshot(
+            ndb, accepted, rebuild, rebuilt, own_snapshot);
+    sqlite3_mutex_leave(conn);
+    return result;
 }
 
 static struct zcl_result accepted_find_receipt(
@@ -322,6 +395,9 @@ static struct zcl_result accepted_find_receipt(
             : "accepted-work-not-human-accepted");
     return ZCL_OK;
 }
+
+static const char accepted_proof_mismatch[] =
+    "accepted-work-proof-set-or-policy-mismatch";
 
 static struct zcl_result accepted_find_action(
     struct node_db *ndb, const char *workspace, int64_t now,
@@ -357,9 +433,30 @@ static struct zcl_result accepted_find_action(
         }
     }
     if (!evaluated) {
-        return ZCL_ERR(-1, "accepted-work-proof-set-or-policy-mismatch");
+        return ZCL_ERR(-1, "%s", accepted_proof_mismatch);
     }
     return ZCL_OK;
+}
+
+static struct zcl_result accepted_find_qualified(
+    struct node_db *ndb, const char *workspace,
+    const char *source_root_sha3, const uint8_t source_root[32], int64_t now,
+    bool rebuild_projection, struct zcode_accepted_work_status *staged)
+{
+    struct vcs_zcode_task_index *index =
+        vcs_zcode_task_index_build(workspace, now);
+    if (!index) return ZCL_ERR(-1, "accepted-work-index-failed");
+    struct zcl_result result = accepted_find_receipt(
+        index, workspace, source_root_sha3, source_root, now, staged);
+    vcs_zcode_task_index_free(index);
+    if (!result.ok) return result;
+    result = accepted_find_action(ndb, workspace, now, staged);
+    if (!result.ok) return result;
+    if (!accepted_signer_current(ndb, staged->accepted.expected_signer,
+                                 now, staged->worker_id))
+        return ZCL_ERR(-1, "accepted-work-signer-unapproved-expired-or-revoked");
+    return accepted_projection_check(ndb, &staged->accepted,
+        rebuild_projection, &staged->projection_rebuilt);
 }
 
 struct zcl_result zcode_accepted_work_find(
@@ -367,32 +464,22 @@ struct zcl_result zcode_accepted_work_find(
     const char *source_root_sha3, int64_t now,
     bool rebuild_projection, struct zcode_accepted_work_status *out)
 {
+    if (out) memset(out, 0, sizeof(*out));
     uint8_t source_root[32];
     if (!ndb || !ndb->open || !workspace || !source_root_sha3 ||
         !zcl_hex_decode_lower(source_root_sha3, source_root, 32) ||
         now <= 0 || !out)
         return ZCL_ERR(-1, "accepted-work-input-invalid");
-    memset(out, 0, sizeof(*out));
-    struct vcs_zcode_task_index *index =
-        vcs_zcode_task_index_build(workspace, now);
-    if (!index) return ZCL_ERR(-1, "accepted-work-index-failed");
-    struct zcl_result result = accepted_find_receipt(
-        index, workspace, source_root_sha3, source_root, now, out);
-    if (result.ok) result = accepted_find_action(ndb, workspace, now, out);
-    if (!result.ok) {
-        vcs_zcode_task_index_free(index);
-        return result;
-    }
-    if (!accepted_signer_current(
-            ndb, out->accepted.expected_signer, now, out->worker_id)) {
-        vcs_zcode_task_index_free(index);
-        return ZCL_ERR(-1, "accepted-work-signer-unapproved-expired-or-revoked");
-    }
-    struct zcl_result projection = accepted_projection_check(
-        ndb, &out->accepted, rebuild_projection,
-        &out->projection_rebuilt);
-    vcs_zcode_task_index_free(index);
-    return projection;
+    struct zcode_accepted_work_status staged = {0};
+    struct zcl_result result = accepted_find_qualified(
+        ndb, workspace, source_root_sha3, source_root, now,
+        rebuild_projection, &staged);
+    if (result.ok) *out = staged;
+    /* A resolved receipt identifies the failed proof check. */
+    else if (strcmp(result.message, accepted_proof_mismatch) == 0)
+        memcpy(out->accepted.accepted_work_root, staged.accepted.accepted_work_root,
+               sizeof(out->accepted.accepted_work_root));
+    return result;
 }
 
 static bool accepted_exact_root(const uint8_t root[32], const char *hex)
@@ -419,7 +506,7 @@ static struct zcl_result accepted_exact_action(
     if (!result.ok) return result;
     if (!evaluation.policy_satisfied ||
         !accepted_exact_root(proof_root, evaluation.proof_set_root_sha3))
-        return ZCL_ERR(-1, "accepted-work-proof-set-or-policy-mismatch");
+        return ZCL_ERR(-1, "%s", accepted_proof_mismatch);
     return ZCL_OK;
 }
 
@@ -629,6 +716,48 @@ static struct zcl_result lane_advance_time_gate(
     return ZCL_OK;
 }
 
+static struct zcl_result lane_projection_finish(
+    struct node_db *ndb, struct zcl_result result, uint32_t view_generation)
+{
+    if (result.ok && view_generation != zcl_hotswap_service_generation())
+        result = ZCL_ERR(-1, "lane-view-mismatch");
+    if (result.ok) {
+        if (node_db_commit(ndb)) return ZCL_OK;
+        result = ZCL_ERR(-1, "lane-projection-commit-failed");
+    }
+    (void)node_db_rollback(ndb);
+    return result;
+}
+
+static struct zcl_result lane_advance_replay(
+    struct node_db *ndb, const char *workspace, int target_lane, int64_t now,
+    const struct db_zcode_lane_receipt *prior, const struct db_build_action *action,
+    const struct vcs_zcode_task_v1 *task,
+    const struct vcs_zcode_candidate_v1 *candidate,
+    const struct vcs_zcode_proof_policy_v1 *policy,
+    const uint8_t signer_pubkey[32],
+    const struct zcode_lane_view_result_v1 *view, uint32_t view_generation,
+    struct zcode_lane_status *out)
+{
+    /* A deferred read snapshot would hide an advance during validation.
+     * Hold the writer lock from the latest-row check to the commit. */
+    if (!node_db_begin_immediate(ndb))
+        return ZCL_ERR(-1, "lane-projection-busy");
+    struct db_zcode_lane_receipt latest;
+    struct zcl_result result = ZCL_ERR(-1, "lane-prior-changed");
+    if (db_zcode_lane_latest(ndb, prior->source_root_sha3, &latest) &&
+        strcmp(latest.receipt_id, prior->receipt_id) == 0) {
+        result = lane_advance_replay_context(target_lane, &latest, action);
+        if (result.ok) result = lane_advance_time_gate(true, &latest, now);
+        if (result.ok)
+            result = lane_prior_validate(
+                workspace, &latest, task, candidate, policy, signer_pubkey);
+    }
+    result = lane_projection_finish(ndb, result, view_generation);
+    if (result.ok) lane_status_from_row(&latest, view, view_generation, out);
+    return result;
+}
+
 static struct zcl_result lane_advance_proof_gate(
     int target_lane, const struct vcs_zcode_proof_policy_v1 *policy,
     const struct build_fabric_proof_evaluation *evaluation)
@@ -732,6 +861,12 @@ static struct zcl_result lane_projection_store_and_verify(
     const char *root_hex, const struct vcs_zcode_lane_receipt_v1 *receipt,
     struct db_zcode_lane_receipt *stored)
 {
+    struct db_zcode_lane_receipt latest;
+    bool found = db_zcode_lane_latest(ndb, row->source_root_sha3, &latest);
+    if (found != (row->lane != VCS_ZCODE_LANE_FRONTIER) ||
+        (found && (latest.lane != row->lane - 1 ||
+                   strcmp(latest.receipt_id, row->prior_receipt_root_sha3) != 0)))
+        return ZCL_ERR(-1, "lane-prior-changed");
     if (!db_zcode_lane_receipt_save(ndb, row))
         return ZCL_ERR(-1, "lane-receipt-projection-save-failed");
     if (!db_zcode_lane_receipt_find(ndb, root_hex, stored) ||
@@ -784,9 +919,11 @@ static struct zcl_result lane_advance_project(
     lane_advance_row_fill(target_lane, action, evaluation, prior, source_hex,
                           signer_pubkey, root_hex, &row);
     struct db_zcode_lane_receipt stored;
+    if (!node_db_begin_immediate(ndb))
+        return ZCL_ERR(-1, "lane-projection-busy");
     struct zcl_result projected = lane_projection_store_and_verify(
         ndb, &row, root_hex, receipt, &stored);
-    if (!projected.ok) return projected;
+    ZCL_CHECK(lane_projection_finish(ndb, projected, view_generation));
     lane_status_from_row(&stored, target_view, view_generation, out);
     return ZCL_OK;
 }
@@ -798,6 +935,7 @@ struct zcl_result zcode_lane_advance(
     int target_lane, int64_t now, const uint8_t signer_secret[32],
     const uint8_t signer_pubkey[32], struct zcode_lane_status *out)
 {
+    if (out) memset(out, 0, sizeof(*out));
     if (!lane_advance_inputs_valid(ndb, workspace, action_id, target_lane,
                                    now, signer_secret, signer_pubkey, out))
         return ZCL_ERR(-1, "lane-advance-input-invalid");
@@ -821,25 +959,17 @@ struct zcl_result zcode_lane_advance(
     zcl_hex_encode(candidate.candidate_source_root, 32, source_hex);
     struct db_zcode_lane_receipt prior;
     bool have_prior = db_zcode_lane_latest(ndb, source_hex, &prior);
-    if (have_prior && prior.lane >= target_lane) {
-        struct zcl_result replay_context =
-            lane_advance_replay_context(target_lane, &prior, &action);
-        if (!replay_context.ok)
-            return replay_context;
-        ZCL_CHECK(lane_prior_validate(
-            workspace, &prior, &task, &candidate, &policy, signer_pubkey));
-        lane_status_from_row(&prior, &target_view, view_generation, out);
-        return ZCL_OK;
-    }
+    ZCL_CHECK(lane_advance_time_gate(have_prior, &prior, now));
+    if (have_prior && prior.lane >= target_lane)
+        return lane_advance_replay(ndb, workspace, target_lane, now, &prior,
+            &action, &task, &candidate, &policy, signer_pubkey, &target_view,
+            view_generation, out);
     struct zcl_result sequence = lane_advance_sequence_gate(
         target_lane, have_prior, &prior);
     if (!sequence.ok) return sequence;
     if (have_prior)
         ZCL_CHECK(lane_prior_validate(
             workspace, &prior, &task, &candidate, &policy, signer_pubkey));
-    struct zcl_result timing = lane_advance_time_gate(
-        have_prior, &prior, now);
-    if (!timing.ok) return timing;
     struct build_fabric_proof_evaluation evaluation = {0};
     if (target_lane != VCS_ZCODE_LANE_FRONTIER)
         ZCL_CHECK(build_fabric_proof_evaluate(
@@ -884,7 +1014,7 @@ static bool lane_view_frozen_kat(const void *opaque, char *why,
         return false;
     }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        if (!service->render(cases[i].lane, &view) || !view.valid ||
+        if (!lane_render(service, cases[i].lane, &view) ||
             strcmp(view.lane_name, cases[i].name) != 0 ||
             strcmp(view.next_action, cases[i].next_action) != 0) {
             if (why && why_sz) (void)snprintf(

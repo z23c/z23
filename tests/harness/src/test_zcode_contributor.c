@@ -45,6 +45,9 @@
 #include "models/database.h"
 #include "models/znam.h"
 #include "services/zcode_pointer.h"
+#include "base/bytes.h"
+#include "base/hex.h"
+#include "platform/time_compat.h"
 #include "vcs/package_index.h"
 #include "vcs/package_publish.h"
 #include "vcs/package_recipe.h"
@@ -619,6 +622,68 @@ static bool zc4_resolve_binding_ok(const struct json_value *zi,
 }
 
 /* ── 3: package resolve + rejections ────────────────────────────────── */
+static bool zc4_pointer_cost(struct node_db *ndb, const char *pk)
+{
+    enum { samples = 256 };
+    struct zcode_pointer pointer;
+    uint8_t key[33];
+    char owner[64];
+    if (!zcl_hex_decode_lower(pk, key, sizeof(key))) return false;
+    int64_t start = platform_time_monotonic_us();
+    for (int i = 0; i < samples; i++)
+        if (!zcode_pointer_resolve(ndb, "ringbuffer", &pointer) ||
+            !pointer.bound) return false;
+    int64_t middle = platform_time_monotonic_us();
+    for (int i = 0; i < samples; i++)
+        if (!zcode_pointer_expected_owner(key, owner, sizeof(owner)) ||
+            strcmp(owner, pointer.owner_address) != 0) return false;
+    int64_t end = platform_time_monotonic_us();
+    printf("G7 pointer resolve %.3f us/op, owner validation %.3f us/op (%d)\n",
+           (double)(middle - start) / samples, (double)(end - middle) / samples,
+           samples);
+    memset(key, 0, sizeof(key));
+    return !zcode_pointer_expected_owner(key, owner, sizeof(owner)) && !owner[0];
+}
+
+static int zc4_pointer_edges(const char *dd, const char *owner, const char *pk)
+{
+    int failures = 0;
+    char path[512], upper[67];
+    snprintf(path, sizeof(path), "%s/node.db", dd);
+    memcpy(upper, pk, sizeof(upper));
+    for (size_t i = 0; i < 66; i++)
+        if (upper[i] >= 'a' && upper[i] <= 'f') upper[i] -= 'a' - 'A';
+    const char *bad[] = {"abc", "../ringbuffer",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, path)) return 1;
+    struct zcode_pointer p;
+    ZC4_CHECK("pointer binding baseline", zc4_pointer_cost(&ndb, pk));
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ZC4_CHECK("invalid target never binds",
+            zc4_seed(dd, "badroot", owner, ZNAM_TYPE_CONTENT, bad[i],
+                     ZCODE_POINTER_KIND_PACKAGE, pk, NULL, NULL) &&
+            zcode_pointer_resolve(&ndb, "badroot", &p) &&
+            !p.package_root_hex[0] && !p.bound);
+    }
+    ZC4_CHECK("noncanonical key cannot claim a profile",
+        zc4_seed(dd, "badkey", owner, ZNAM_TYPE_ONION, "test.onion",
+                 ZCODE_POINTER_KIND_PUBLISHER, upper, NULL, NULL) &&
+        zcode_pointer_resolve(&ndb, "badkey", &p) && !p.pubkey_claimed &&
+        !zcode_pointer_find_publisher_profiles(&ndb, upper, &p));
+    ZC4_CHECK("malformed profile clears partial result",
+        db_znam_text_save(&ndb, "badkey", ZCODE_POINTER_KEY_PROFILE, "abc") &&
+        !zcode_pointer_resolve(&ndb, "badkey", &p) &&
+        !zcl_bytes_any_set((const uint8_t *)&p, sizeof(p)));
+    memset(&p, 0xa5, sizeof(p));
+    ZC4_CHECK("invalid lookup clears stale pointer",
+        !zcode_pointer_resolve(&ndb, NULL, &p) &&
+        !zcl_bytes_any_set((const uint8_t *)&p, sizeof(p)));
+    node_db_close(&ndb);
+    return failures;
+}
+
 static int t_resolve(void)
 {
     int failures = 0;
@@ -640,6 +705,7 @@ static int t_resolve(void)
               zc4_seed(dd, "ringbuffer", owner_a, ZNAM_TYPE_CONTENT, root1,
                        ZCODE_POINTER_KIND_PACKAGE, pk_a, NULL,
                        "a ring buffer"));
+    failures += zc4_pointer_edges(dd, owner_a, pk_a);
 
     struct zc4_cmd c;
     zc4_resolve(&c, dd, "ringbuffer");
