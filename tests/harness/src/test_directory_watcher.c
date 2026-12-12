@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include "base/safe_alloc.h"
 #include <errno.h>
 #include <sys/wait.h>
 #endif
@@ -142,6 +143,45 @@ static int directory_watcher_access_replace(const char *root)
 #endif
 
 #if defined(__APPLE__)
+static bool watcher_changed(struct platform_directory_watcher *w)
+{
+    return platform_directory_watcher_wait(w, 2000, NULL, NULL) ==
+        PLATFORM_DIRECTORY_WATCH_CHANGED;
+}
+
+static bool watcher_recreate_subtree(struct platform_directory_watcher *w,
+                                     const char *dir, const char *file)
+{
+    return unlink(file) == 0 && rmdir(dir) == 0 && watcher_changed(w) &&
+        mkdir(dir, 0700) == 0 && watcher_write(file) && watcher_changed(w) &&
+        watcher_write(file) && watcher_changed(w);
+}
+
+static int directory_watcher_reuse(const char *root)
+{
+    char dir[1200], file[1200], swap[1200];
+    (void)snprintf(dir, sizeof(dir), "%s/live", root);
+    (void)snprintf(file, sizeof(file), "%s/live/source.c", root);
+    (void)snprintf(swap, sizeof(swap), "%s/live/swap", root);
+    struct platform_directory_watcher w;
+    platform_directory_watcher_init(&w);
+    bool ok = mkdir(dir, 0700) == 0 && watcher_write(file) &&
+        platform_directory_watcher_open(&w, root);
+    /* No save or subtree recreation below exceeds the initial live set.
+     * Fail the first attempted table growth, even if a rescan retries it. */
+    zcl_alloc_fault_fail_next("directory-watch-items");
+    for (int i = 0; ok && i < 16; i++) {
+        ok = watcher_write(swap) && rename(swap, file) == 0 &&
+            watcher_changed(&w) && watcher_write(file) && watcher_changed(&w);
+    }
+    ok = ok && watcher_recreate_subtree(&w, dir, file);
+    ok = ok && zcl_alloc_fault_armed_label() != NULL;
+    zcl_alloc_fault_clear();
+    platform_directory_watcher_close(&w);
+    watcher_observation("atomic saves and recreated subtree reuse watches", ok);
+    return ok ? 0 : 1;
+}
+
 /* The first watcher descriptor is its kqueue. Reserve its lowest-free number
  * and verify it vanished in the child before reusing it, without private ABI. */
 static int directory_watcher_child_reused_fd(
@@ -319,6 +359,9 @@ int test_directory_watcher(void)
     (void)test_rm_rf_recursive(dir);
 #endif
 #if defined(__APPLE__)
+    test_make_tmpdir(dir, sizeof(dir), "directory_watcher", "reuse");
+    failures += directory_watcher_reuse(dir);
+    (void)test_rm_rf_recursive(dir);
     test_make_tmpdir(dir, sizeof(dir), "directory_watcher", "fork");
     failures += directory_watcher_fork_reused_fd(dir);
     (void)test_rm_rf_recursive(dir);

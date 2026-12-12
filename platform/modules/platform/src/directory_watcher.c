@@ -492,12 +492,18 @@ static void watcher_close(struct platform_directory_watcher *w)
 #include <sys/time.h>
 #include <unistd.h>
 
-struct watch_item { int fd; char *path; bool directory; };
+struct watch_item {
+    char *path;
+    int fd;
+    uint32_t generation, next_free;
+    bool directory;
+};
 struct watcher_state {
     int kq;
     pid_t creator_pid;
     struct watch_item *items;
     size_t count;
+    uint32_t first_free; /* Slot zero is the permanent root. */
     platform_directory_watcher_descend descend;
     platform_directory_watcher_include_file include_file;
     void *filter_opaque;
@@ -510,21 +516,30 @@ static bool watch_path(struct watcher_state *s, const char *path,
     if (fd < 0 && errno == EINVAL) fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct kevent kev;
-    size_t idx = s->count;
+    size_t idx = s->first_free ? s->first_free : s->count;
+    if (idx > UINT32_MAX) { close(fd); return false; }
+    uint32_t generation = s->first_free ? s->items[idx].generation + 1u : 0;
+    /* A returned batch can still hold events for a retired subtree, even
+     * after both the slot and the descriptor number have been reused. */
+    uintptr_t token = ((uintptr_t)generation << 32) | idx;
     EV_SET(&kev, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
            NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK |
-           NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE, 0, (void *)idx);
+           NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE, 0, (void *)token);
     if (kevent(s->kq, &kev, 1, NULL, 0, NULL) < 0) { close(fd); return false; }
-    struct watch_item *items = zcl_realloc(
-        s->items, (idx + 1) * sizeof(*items), "directory-watch-items");
-    if (!items) { close(fd); return false; }
-    s->items = items;
-    s->items[idx].fd = -1;
-    s->items[idx].path = zcl_strdup(path, "directory-watch-path");
-    if (!s->items[idx].path) { close(fd); return false; }
-    s->items[idx].fd = fd;
-    s->items[idx].directory = directory;
-    s->count = idx + 1;
+    char *copy = zcl_strdup(path, "directory-watch-path");
+    if (!copy) { close(fd); return false; }
+    if (s->first_free) {
+        s->first_free = s->items[idx].next_free;
+    } else {
+        struct watch_item *items = zcl_realloc(
+            s->items, (idx + 1) * sizeof(*items), "directory-watch-items");
+        if (!items) { free(copy); close(fd); return false; }
+        s->items = items;
+        s->count++;
+    }
+    s->items[idx] = (struct watch_item){
+        .path = copy, .fd = fd, .generation = generation, .directory = directory
+    };
     return true;
 }
 
@@ -630,7 +645,7 @@ static void rescan_children(struct watcher_state *s, const char *path)
 static void invalidate_tree(struct watcher_state *s, const char *path)
 {
     size_t path_len = strlen(path);
-    for (size_t i = 0; i < s->count; i++) {
+    for (size_t i = 1; i < s->count; i++) {
         if (s->items[i].fd < 0 ||
             (strcmp(s->items[i].path, path) != 0 &&
              !(strncmp(s->items[i].path, path, path_len) == 0 &&
@@ -638,6 +653,10 @@ static void invalidate_tree(struct watcher_state *s, const char *path)
             continue;
         close(s->items[i].fd);
         s->items[i].fd = -1;
+        free(s->items[i].path);
+        s->items[i].path = NULL;
+        s->items[i].next_free = s->first_free;
+        s->first_free = (uint32_t)i;
     }
 }
 
@@ -651,11 +670,30 @@ static void rearm_replaced_path(struct watcher_state *s, size_t idx)
         return;
     char *slash = strrchr(parent, '/');
     if (slash) {
+        invalidate_tree(s, parent);
         *slash = '\0';
-        invalidate_tree(s, s->items[idx].path);
         rescan_children(s, parent);
     }
     free(parent);
+}
+
+static bool darwin_observe_events(
+    struct watcher_state *s, const struct kevent *evs, int n, bool *changed)
+{
+    for (int i = 0; i < n; i++) {
+        if (evs[i].flags & EV_ERROR) return false;
+        uintptr_t token = (uintptr_t)evs[i].udata;
+        uint32_t idx = (uint32_t)token;
+        if (idx >= s->count || s->items[idx].fd < 0 ||
+            s->items[idx].generation != token >> 32)
+            continue;
+        *changed = true;
+        if (idx && (evs[i].fflags & (NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE)))
+            rearm_replaced_path(s, idx);
+        else if ((evs[i].fflags & NOTE_WRITE) && s->items[idx].directory)
+            rescan_children(s, s->items[idx].path);
+    }
+    return true;
 }
 
 static bool drain_events(struct watcher_state *s, bool *changed)
@@ -668,17 +706,7 @@ static bool drain_events(struct watcher_state *s, bool *changed)
         while (n < 0 && errno == EINTR);
         if (n < 0) return false;
         if (n == 0) return true;
-        for (int i = 0; i < n; i++) {
-            if (evs[i].flags & EV_ERROR) return false;
-            *changed = true;
-            size_t idx = (size_t)evs[i].udata;
-            if (evs[i].fflags & (NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE))
-                rearm_replaced_path(s, idx);
-            if (evs[i].fflags & NOTE_WRITE) {
-                if (idx < s->count && s->items[idx].directory)
-                    rescan_children(s, s->items[idx].path);
-            }
-        }
+        if (!darwin_observe_events(s, evs, n, changed)) return false;
     }
 }
 
@@ -713,24 +741,6 @@ static struct watcher_state *darwin_watcher_live(
     /* kqueue is not inherited by fork; its copied number may already name
      * an unrelated descriptor in the child. Never poll that number. */
     return s->creator_pid == getpid() ? s : NULL;
-}
-
-static bool darwin_observe_events(
-    struct watcher_state *s, const struct kevent *evs, int n, bool *changed)
-{
-    for (int i = 0; i < n; i++) {
-        if (evs[i].flags & EV_ERROR) return false;
-        *changed = true;
-        size_t idx = (size_t)evs[i].udata;
-        if (evs[i].fflags &
-            (NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE))
-            rearm_replaced_path(s, idx);
-        if (evs[i].fflags & NOTE_WRITE) {
-            if (idx < s->count && s->items[idx].directory)
-                rescan_children(s, s->items[idx].path);
-        }
-    }
-    return true;
 }
 
 static enum platform_directory_watch_result watcher_wait(
