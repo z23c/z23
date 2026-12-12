@@ -28,6 +28,7 @@ struct mesh_dns_server {
     uint16_t bound_port;
     struct mesh_dns_config cfg;
     pthread_mutex_t table_mu;
+    bool table_valid;
     struct mesh_overlay_table table;
     _Atomic uint64_t queries_total;
     _Atomic uint64_t answered_total;
@@ -43,7 +44,6 @@ static platform_socket_t dns_bind_loopback(uint16_t port, uint16_t *bound)
         platform_socket_open(AF_INET, SOCK_DGRAM, 0, true, true);
     if (sock == PLATFORM_SOCKET_INVALID)
         return PLATFORM_SOCKET_INVALID;
-    (void)platform_socket_set_reuse_address(sock, true);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -83,6 +83,7 @@ static void dns_record_outcome(struct mesh_dns_server *srv,
     case MESH_DNS_OUTCOME_REFUSED:
         srv->refused_total++;
         break;
+    case MESH_DNS_OUTCOME_SERVFAIL:
     case MESH_DNS_OUTCOME_FORMERR:
     case MESH_DNS_OUTCOME_NOTIMP:
     case MESH_DNS_OUTCOME_DROP:
@@ -96,12 +97,15 @@ static void dns_refresh_table(struct mesh_dns_server *srv)
 {
     struct mesh_overlay_table table;
     mesh_overlay_table_init(&table);
+    bool valid = true;
     if (srv->cfg.static_table)
         table = *srv->cfg.static_table;
     else if (srv->cfg.table_fn)
-        (void)srv->cfg.table_fn(&table, srv->cfg.table_ctx);
+        valid = srv->cfg.table_fn(&table, srv->cfg.table_ctx);
     pthread_mutex_lock(&srv->table_mu);
-    srv->table = table;
+    srv->table_valid = valid;
+    if (valid)
+        srv->table = table;
     pthread_mutex_unlock(&srv->table_mu);
 }
 
@@ -146,6 +150,7 @@ struct mesh_dns_server *mesh_dns_start(const struct mesh_dns_config *cfg)
         goto fail;
     }
     mesh_overlay_table_init(&srv->table);
+    srv->table_valid = cfg->static_table || !cfg->table_fn;
     if (cfg->static_table)
         srv->table = *cfg->static_table;
     // thread-supervision-ok:DNS worker blocks on socket readiness and is woken and joined by mesh_dns_stop
@@ -185,12 +190,50 @@ void mesh_dns_stop(struct mesh_dns_server *srv)
     free(srv);
 }
 
-static void dns_receive_batch(struct mesh_dns_server *srv)
+bool mesh_dns_sender_allowed(uint32_t ipv4)
 {
+    return (ipv4 >> 24) == 127u;
+}
+
+static size_t dns_dispatch_datagram(struct mesh_dns_server *srv,
+                                    const struct sockaddr_in *peer, size_t from_len,
+                                    const uint8_t *req, size_t len,
+                                    uint8_t resp[MESH_DNS_UDP_MAX])
+{
+    srv->queries_total++;
+    if (from_len != sizeof(*peer) || peer->sin_family != AF_INET ||
+        !mesh_dns_sender_allowed(ntohl(peer->sin_addr.s_addr)) ||
+        !peer->sin_port || len > MESH_DNS_UDP_MAX) {
+        dns_record_outcome(srv, MESH_DNS_OUTCOME_DROP);
+        return 0;
+    }
+    enum mesh_dns_outcome outcome = MESH_DNS_OUTCOME_DROP;
     const struct mesh_overlay_ip *local_ip =
         srv->cfg.has_local_ip ? &srv->cfg.local_ip : NULL;
+    pthread_mutex_lock(&srv->table_mu);
+    size_t resp_len = mesh_dns_handle_query(
+        req, len, srv->table_valid ? &srv->table : NULL,
+        srv->table_valid ? local_ip : NULL, resp, MESH_DNS_UDP_MAX, &outcome);
+    pthread_mutex_unlock(&srv->table_mu);
+    dns_record_outcome(srv, outcome);
+    return resp_len;
+}
+
+#ifdef ZCL_TESTING
+size_t mesh_dns_test_inject_datagram(struct mesh_dns_server *srv,
+                                     const struct sockaddr_in *peer,
+                                     const uint8_t *req, size_t len)
+{
+    uint8_t resp[MESH_DNS_UDP_MAX];
+    return dns_dispatch_datagram(srv, peer, sizeof(*peer), req, len, resp);
+}
+#endif
+
+static void dns_receive_batch(struct mesh_dns_server *srv)
+{
     for (unsigned i = 0; i < DNS_PACKETS_PER_BATCH; i++) {
-        uint8_t req[MESH_DNS_UDP_MAX];
+        /* Detect datagrams truncated by recvfrom at the classic UDP limit. */
+        uint8_t req[MESH_DNS_UDP_MAX + 1u];
         uint8_t resp[MESH_DNS_UDP_MAX];
         struct sockaddr_storage from;
         size_t from_len = sizeof(from);
@@ -200,15 +243,9 @@ static void dns_receive_batch(struct mesh_dns_server *srv)
                                              &from_len);
         if (n < 0)
             break;
-        srv->queries_total++;
-        enum mesh_dns_outcome outcome = MESH_DNS_OUTCOME_DROP;
-        pthread_mutex_lock(&srv->table_mu);
-        size_t resp_len = mesh_dns_handle_query(req, (size_t)n, &srv->table,
-                                                local_ip, resp, sizeof(resp),
-                                                &outcome);
-        pthread_mutex_unlock(&srv->table_mu);
-        dns_record_outcome(srv, outcome);
-        if (resp_len > 0 && from_len > 0) {
+        size_t resp_len = dns_dispatch_datagram(
+            srv, (const struct sockaddr_in *)&from, from_len, req, (size_t)n, resp);
+        if (resp_len > 0) {
             (void)platform_socket_send_to(srv->sock, resp, resp_len,
                                           (const struct sockaddr *)&from,
                                           from_len);

@@ -29,6 +29,7 @@
 
 #define MESH_DNS_RCODE_NOERROR 0u
 #define MESH_DNS_RCODE_FORMERR 1u
+#define MESH_DNS_RCODE_SERVFAIL 2u
 #define MESH_DNS_RCODE_NXDOMAIN 3u
 #define MESH_DNS_RCODE_NOTIMP 4u
 #define MESH_DNS_RCODE_REFUSED 5u
@@ -41,9 +42,12 @@ enum mesh_dns_outcome {
     MESH_DNS_OUTCOME_FORMERR = 4,  /* malformed question or bad QDCOUNT */
     MESH_DNS_OUTCOME_NOTIMP = 5,   /* non-QUERY opcode */
     MESH_DNS_OUTCOME_REFUSED = 6,  /* unsupported QCLASS */
+    MESH_DNS_OUTCOME_SERVFAIL = 7, /* unavailable overlay snapshot */
 };
 
 /* Handle one RFC 1035 UDP DNS query packet against `table` and optional
+ * A NULL table indicates an unavailable snapshot. A supplied local address
+ * can still resolve self/local independently.
  * `local_ip` (for self.z23 / local.z23). Writes the encoded response into
  * `resp` (cap >= MESH_DNS_UDP_MAX recommended) and returns the response
  * length in bytes, or 0 when the packet must be silently dropped. */

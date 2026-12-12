@@ -21,6 +21,7 @@
 #include "config/boot_mesh_status.h"
 #include "config/boot_mesh_terminal.h"
 #include "config/mesh_distcc.h"
+#include "config/mesh_dns.h"
 #include "config/mesh_ping.h"
 #include "config/mesh_relay.h"
 #include "config/mesh_stream.h"
@@ -45,6 +46,7 @@
 #include "services/mesh_overlay_addr.h"
 #include "platform/clock.h"
 #include "platform/time_compat.h"
+#include "platform/socket_compat.h"
 #include "platform/rng.h"
 #include "services/mesh_overlay_packet.h"
 #include "util/file_io.h"
@@ -1853,6 +1855,259 @@ static bool vpn_test_names_match(const char *dir, const char *expected)
     bool match = len == expected_len && memcmp(readback, expected, len) == 0;
     free(readback);
     return match;
+}
+
+static int run_dns_edns_tests(void)
+{
+    int failures = 0;
+    TEST("mesh vpn DNS: mixed case, EDNS0, local zones and missing records") {
+        struct mesh_overlay_table table;
+        mesh_overlay_table_init(&table);
+        uint8_t id[32] = {1}, key[32] = {2};
+        ASSERT(mesh_overlay_table_add(&table, id, key, "mymac").ok);
+        const struct mesh_overlay_ip *ip = &table.entries[0].ip;
+        uint8_t a[] = {
+            0xab, 0xcd, 1, 0x20, 0, 1, 0, 0, 0, 0, 0, 1,
+            5, 'M','y','M','a','c', 3, 'Z','2','3', 0, 0, 1, 0, 1,
+            0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0
+        };
+        uint8_t v6[] = {
+            0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1,
+            5, 'M','y','M','a','c', 4, 'M','e','S','h', 0, 0, 28, 0, 1,
+            0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 0
+        };
+        uint8_t reply[MESH_DNS_UDP_MAX];
+        enum mesh_dns_outcome out;
+        size_t n = mesh_dns_handle_query(a, sizeof(a), &table, NULL, reply,
+                                          sizeof(reply), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT_EQ(n, 27u + 16u);
+        ASSERT_EQ(reply[11], 0);
+        ASSERT_EQ(reply[3], 0);
+        ASSERT_EQ(memcmp(reply + 12, a + 12, 15), 0);
+        ASSERT_EQ(memcmp(reply + n - 4, ip->ipv4, 4), 0);
+        n = mesh_dns_handle_query(v6, sizeof(v6), &table, NULL, reply,
+                                  sizeof(reply), &out);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_ANSWERED);
+        ASSERT_EQ(n, 28u + 28u);
+        ASSERT_EQ(memcmp(reply + 12, v6 + 12, 16), 0);
+        ASSERT_EQ(memcmp(reply + n - 16, ip->ipv6, 16), 0);
+        v6[sizeof(v6) - 3] = 3; /* padding exceeds OPT RDATA */
+        ASSERT_EQ(mesh_dns_handle_query(v6, sizeof(v6), &table, NULL, reply,
+                                         sizeof(reply), &out), MESH_DNS_HEADER_LEN);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_FORMERR);
+
+        a[24] = 15; /* MX */
+        ASSERT_EQ(mesh_dns_handle_query(a, sizeof(a), &table, NULL, reply,
+                                         sizeof(reply), &out), 27u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NODATA);
+        ASSERT_EQ(reply[3], 0);
+        ASSERT_EQ(reply[7], 0);
+        a[13] = 'X';
+        ASSERT_EQ(mesh_dns_handle_query(a, sizeof(a), &table, NULL, reply,
+                                         sizeof(reply), &out), 27u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NXDOMAIN);
+        ASSERT_EQ(reply[2] & 4u, 4u);
+        a[13] = 'M';
+        memcpy(a + 19, "com", 3);
+        ASSERT_EQ(mesh_dns_handle_query(a, sizeof(a), &table, NULL, reply,
+                                         sizeof(reply), &out), 27u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NXDOMAIN);
+        ASSERT_EQ(reply[2] & 4u, 0u);
+        ASSERT_EQ(reply[3], MESH_DNS_RCODE_NXDOMAIN);
+        memcpy(a + 19, "Z23", 3);
+        a[24] = 1;
+        const unsigned rounds = 200000;
+        size_t bytes = 0;
+        uint64_t start = platform_time_monotonic_ns();
+        for (unsigned i = 0; i < rounds; i++) {
+            a[1] = (uint8_t)i;
+            bytes += mesh_dns_handle_query(a, sizeof(a), &table, NULL, reply,
+                                           sizeof(reply), &out);
+        }
+        uint64_t elapsed = platform_time_monotonic_ns() - start;
+        ASSERT_EQ(bytes, rounds * 43u);
+        if (elapsed)
+            printf("mesh DNS EDNS0 A: %.2f ns/query, %.0f queries/sec\n",
+                   (double)elapsed / rounds, 1e9 * rounds / (double)elapsed);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool dns_snapshot_fixture(struct mesh_overlay_table *out, void *ctx)
+{
+    uint8_t id[32] = {1}, key[32] = {2};
+    /* A failed loader can leave a matching entry in the partial snapshot. */
+    return mesh_overlay_table_add(out, id, key, "alpha").ok && *(bool *)ctx;
+}
+
+static int dns_fixture_query(platform_socket_t client,
+                             const struct sockaddr_in *dst, const uint8_t *query,
+                             size_t len, uint8_t reply[MESH_DNS_UDP_MAX])
+{
+    if (platform_socket_send_to(client, query, len,
+                                (const struct sockaddr *)dst, sizeof(*dst)) !=
+            (int)len ||
+        platform_socket_wait_readable(client, 3000) <= 0)
+        return -1;
+    return platform_socket_receive_from(client, reply, MESH_DNS_UDP_MAX,
+                                        NULL, NULL);
+}
+
+static int run_dns_refresh_tests(void)
+{
+    int failures = 0;
+    bool available = true;
+    struct mesh_dns_config cfg = {
+        .table_fn = dns_snapshot_fixture, .table_ctx = &available,
+    };
+    struct mesh_dns_server *srv = NULL;
+    platform_socket_t client = PLATFORM_SOCKET_INVALID;
+    TEST("mesh vpn DNS: sender filter, oversized UDP drop and snapshot recovery") {
+        ASSERT(mesh_dns_sender_allowed(0x7f000001u));
+        ASSERT(!mesh_dns_sender_allowed(0xc0000201u));
+        ASSERT(!mesh_dns_sender_allowed(0x0100007fu));
+        srv = mesh_dns_start(&cfg);
+        ASSERT(srv != NULL);
+        mesh_dns_step(srv);
+        client = platform_socket_open(AF_INET, SOCK_DGRAM, 0, true, true);
+        ASSERT(client != PLATFORM_SOCKET_INVALID);
+        struct sockaddr_in dst = {0};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port = htons(mesh_dns_bound_port(srv));
+        uint8_t query[] = {
+            0xab, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+            5, 'a','l','p','h','a', 3, 'z','2','3', 0, 0, 1, 0, 1
+        };
+        /* Change only the sender of an answerable query. */
+        struct sockaddr_in peer = dst;
+        peer.sin_addr.s_addr = htonl(0xc0000209u); /* 192.0.2.9 */
+        ASSERT_EQ(mesh_dns_test_inject_datagram(srv, &peer, query, sizeof(query)), 0u);
+        struct mesh_dns_stats stats;
+        mesh_dns_get_stats(srv, &stats);
+        ASSERT_EQ(stats.queries_total, 1u);
+        ASSERT_EQ(stats.errors_total, 1u);
+        ASSERT_EQ(stats.answered_total, 0u);
+        ASSERT_EQ(stats.nxdomain_total, 0u);
+        ASSERT_EQ(stats.nodata_total, 0u);
+        ASSERT_EQ(stats.refused_total, 0u);
+
+        /* The first 512 bytes alone form a valid query with EDNS padding. */
+        uint8_t large[MESH_DNS_UDP_MAX + 1u] = {0};
+        uint8_t opt[] = {0, 0, 41, 2, 0, 0, 0, 0, 0, 1, 218, 0, 12, 1, 214};
+        memcpy(large, query, sizeof(query));
+        large[11] = 1;
+        memcpy(large + sizeof(query), opt, sizeof(opt));
+        ASSERT_EQ(platform_socket_send_to(client, large, sizeof(large),
+                                           (const struct sockaddr *)&dst,
+                                           sizeof(dst)), (int)sizeof(large));
+
+        /* The next response on this socket must belong to the second ID. */
+        uint8_t reply[MESH_DNS_UDP_MAX], addr[4];
+        query[1] = 2;
+        ASSERT_EQ(dns_fixture_query(client, &dst, query, sizeof(query), reply),
+                  (int)sizeof(query) + 16);
+        ASSERT_EQ(reply[1], 2);
+        ASSERT_EQ(reply[2], 0x85);
+        ASSERT_EQ(reply[3], MESH_DNS_RCODE_NOERROR);
+        ASSERT_EQ(reply[7], 1);
+        memcpy(addr, reply + sizeof(query) + 12, sizeof(addr));
+        ASSERT_EQ(platform_socket_wait_readable(client, 0), 0);
+
+        available = false;
+        mesh_dns_step(srv);
+        query[1] = 3;
+        ASSERT_EQ(dns_fixture_query(client, &dst, query, sizeof(query), reply),
+                  (int)sizeof(query));
+        ASSERT_EQ(reply[1], 3);
+        ASSERT_EQ(reply[2], 0x81);
+        ASSERT_EQ(reply[3], 2);
+        ASSERT_EQ(reply[6], 0);
+        ASSERT_EQ(reply[7], 0);
+        ASSERT_EQ(memcmp(reply + 12, query + 12, sizeof(query) - 12), 0);
+
+        available = true;
+        mesh_dns_step(srv);
+        query[1] = 4;
+        ASSERT_EQ(dns_fixture_query(client, &dst, query, sizeof(query), reply),
+                  (int)sizeof(query) + 16);
+        ASSERT_EQ(reply[1], 4);
+        ASSERT_EQ(reply[2], 0x85);
+        ASSERT_EQ(reply[3], MESH_DNS_RCODE_NOERROR);
+        ASSERT_EQ(memcmp(addr, reply + sizeof(query) + 12, sizeof(addr)), 0);
+        mesh_dns_get_stats(srv, &stats);
+        ASSERT_EQ(stats.queries_total, 5u);
+        ASSERT_EQ(stats.errors_total, 3u);
+        ASSERT_EQ(stats.nxdomain_total, 0u);
+        ASSERT_EQ(stats.answered_total, 2u);
+        PASS();
+    } _test_next:;
+    if (client != PLATFORM_SOCKET_INVALID)
+        (void)platform_socket_close(client);
+    mesh_dns_stop(srv);
+    return failures;
+}
+
+static int run_dns_frame_tests(void)
+{
+    int failures = 0;
+    TEST("mesh vpn DNS: bounded questions and malformed datagrams") {
+        const uint8_t valid[] = {
+            1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+            4, 's','e','l','f', 3, 'z','2','3', 0, 0, 1, 0, 1
+        };
+        uint8_t q[MESH_DNS_UDP_MAX + 1] = {0}, reply[MESH_DNS_UDP_MAX];
+        enum mesh_dns_outcome out;
+        const struct mesh_overlay_ip local = {.ipv4 = {100, 64, 1, 2}};
+        const struct { uint8_t pos, value; } bad[] = {
+            {5, 0}, {5, 2}, {7, 1}, {9, 1}, {11, 1}, {12, 64}, {12, 63},
+            {12, 0xc0}, {12, 0xff}, {13, 0}, {13, '.'}
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            memcpy(q, valid, sizeof(valid));
+            q[bad[i].pos] = bad[i].value;
+            if (q[12] == 0xc0)
+                q[13] = 12;
+            ASSERT_EQ(mesh_dns_handle_query(q, sizeof(valid), NULL, &local,
+                                             reply, sizeof(reply), &out), 12u);
+            ASSERT_EQ(out, MESH_DNS_OUTCOME_FORMERR);
+            ASSERT_EQ(reply[3], MESH_DNS_RCODE_FORMERR);
+        }
+        memcpy(q, valid, sizeof(valid));
+        for (size_t len = 0; len < sizeof(valid); len++) {
+            size_t n = mesh_dns_handle_query(q, len, NULL, &local, reply,
+                                              sizeof(reply), &out);
+            ASSERT_EQ(n, len < 12 ? 0u : 12u);
+        }
+        ASSERT_EQ(mesh_dns_handle_query(q, sizeof(q), NULL, &local, reply,
+                                         sizeof(reply), &out), 0u);
+        q[2] = 0x81;
+        ASSERT_EQ(mesh_dns_handle_query(q, sizeof(valid), NULL, &local, reply,
+                                         sizeof(reply), &out), 0u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_DROP);
+        q[2] = 1;
+        q[23] = 28;
+        ASSERT_EQ(mesh_dns_handle_query(q, sizeof(valid), NULL, &local, reply,
+                                         sizeof(reply), &out), sizeof(valid));
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NODATA);
+        memset(q + 12, 'a', 256);
+        q[12] = q[76] = q[140] = 63;
+        q[204] = 61;
+        memcpy(q + 266, valid + 21, 5);
+        ASSERT_EQ(mesh_dns_handle_query(q, 271, NULL, &local, reply,
+                                         sizeof(reply), &out), 271u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_NXDOMAIN);
+        q[204] = 62;
+        q[266] = 'a';
+        memcpy(q + 267, valid + 21, 5);
+        ASSERT_EQ(mesh_dns_handle_query(q, 272, NULL, &local, reply,
+                                         sizeof(reply), &out), 12u);
+        ASSERT_EQ(out, MESH_DNS_OUTCOME_FORMERR);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static bool vpn_test_dns_a(const char *label, const uint8_t *expected_ip)
@@ -4054,6 +4309,9 @@ int test_mesh_vpn(void)
     int failures = 0;
     failures += run_packet_tests();
     failures += mesh_vpn_socks5_cases();
+    failures += run_dns_edns_tests();
+    failures += run_dns_frame_tests();
+    failures += run_dns_refresh_tests();
     failures += run_stream_vpn_tests();
     failures += run_tun_config_tests();
     failures += run_tun_preconfigured_tests();

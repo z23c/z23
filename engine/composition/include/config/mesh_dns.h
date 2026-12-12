@@ -21,6 +21,7 @@
 #include "services/mesh_overlay_addr.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef bool (*mesh_dns_table_fn)(struct mesh_overlay_table *out, void *ctx);
@@ -57,6 +58,17 @@ struct mesh_dns_server *mesh_dns_start(const struct mesh_dns_config *cfg);
  * The caller must exclude concurrent use of the instance during stop.
  * Safe to pass NULL. */
 void mesh_dns_stop(struct mesh_dns_server *srv);
+
+/* Source IPv4 address in host byte order. */
+bool mesh_dns_sender_allowed(uint32_t ipv4);
+
+#ifdef ZCL_TESTING
+struct sockaddr_in;
+/* Return the reply length selected by the receiver without sending it. */
+size_t mesh_dns_test_inject_datagram(struct mesh_dns_server *srv,
+                                     const struct sockaddr_in *peer,
+                                     const uint8_t *req, size_t len);
+#endif
 
 /* Refresh the overlay snapshot on the calling thread. */
 void mesh_dns_step(struct mesh_dns_server *srv);
