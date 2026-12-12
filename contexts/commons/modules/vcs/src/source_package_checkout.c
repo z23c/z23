@@ -881,10 +881,7 @@ static enum vcs_source_package_checkout_result source_checkout_verify_import(
     struct source_checkout_loaded *loaded, const uint8_t source_root[32],
     const char *workspace, struct vcs_source_bundle_metrics *source_metrics)
 {
-    if (vcs_source_bundle_sharded_verify(
-            &loaded->source, source_root, source_metrics) !=
-            VCS_SOURCE_BUNDLE_OK)
-        return VCS_SOURCE_PACKAGE_CHECKOUT_SOURCE;
+    /* Import verifies the complete shard set before opening the CAS. */
     if (vcs_source_bundle_sharded_import(
             &loaded->source, source_root, workspace, source_metrics) !=
             VCS_SOURCE_BUNDLE_OK)

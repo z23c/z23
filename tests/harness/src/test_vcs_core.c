@@ -673,6 +673,90 @@ static int tsb_sharded_import(struct tsb_ctx *ctx)
     return failures;
 }
 
+/* The three paths in shard 11 straddle a path in shard 143. Use distinct
+ * existing blobs so a reversed chain or a skipped entry cannot verify. */
+static bool tsb_order_fixture(struct tsb_ctx *ctx, uint8_t root[32],
+                              struct vcs_source_bundle_sharded *bundle)
+{
+    static const char *const paths[] = {
+        "src/p006.c", "src/p007.c", "src/p017.c", "src/p088.c"
+    };
+    struct vcs_manifest source, ordered;
+    if (!vcs_tree_load(ctx->sharded_consumer, ctx->first_root, &source))
+        return false;
+    vcs_manifest_init(&ordered);
+    bool ok = source.count == sizeof(paths) / sizeof(paths[0]);
+    for (size_t i = 0; ok && i < source.count; ++i) {
+        const struct vcs_entry *entry = &source.entries[i];
+        ok = vcs_manifest_add(&ordered, paths[i], entry->mode,
+                              entry->size, entry->blob);
+    }
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    ok = ok && vcs_manifest_tree_hash(&ordered, root) &&
+         vcs_manifest_serialize(&ordered, &wire, &len) &&
+         vcs_object_put_addressed(ctx->sharded_consumer, root, wire, len) &&
+         vcs_source_bundle_sharded_create(ctx->sharded_consumer, root,
+             bundle) == VCS_SOURCE_BUNDLE_OK;
+    free(wire);
+    vcs_manifest_free(&ordered);
+    vcs_manifest_free(&source);
+    return ok;
+}
+
+static int tsb_order_refusals(struct vcs_source_bundle_sharded *bundle,
+                              const uint8_t root[32], const char *store)
+{
+    int failures = 0;
+    struct vcs_source_bundle_shard *last = &bundle->shards[1];
+    last->wire[last->wire_len - 1u] ^= 1u;
+    VC_CHECK("corrupt final shard refuses before admitting earlier blobs",
+        vcs_source_bundle_sharded_import(bundle, root, store, NULL) ==
+            VCS_SOURCE_BUNDLE_ERR_CODEC && !vcs_object_store_initialized(store));
+    last->wire[last->wire_len - 1u] ^= 1u;
+    zcl_alloc_fault_fail_next("vcs.source_shard.order");
+    enum vcs_source_bundle_result result =
+        vcs_source_bundle_sharded_import(bundle, root, store, NULL);
+    bool fired = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    VC_CHECK("shard order allocation failure refuses before opening the store",
+        fired && result == VCS_SOURCE_BUNDLE_ERR_ALLOC &&
+        !vcs_object_store_initialized(store));
+    return failures;
+}
+
+static int tsb_sharded_order(struct tsb_ctx *ctx)
+{
+    int failures = 0;
+    uint8_t root[32];
+    struct vcs_source_bundle_sharded bundle = {0};
+    bool ready = tsb_order_fixture(ctx, root, &bundle) &&
+        bundle.shard_count == 2 && bundle.shards[0].index == 11 &&
+        bundle.shards[1].index == 143 && bundle.shards[1].wire &&
+        bundle.shards[1].wire_len > VCS_SOURCE_BUNDLE_SHARD_HEADER_BYTES;
+    VC_CHECK("interleaved manifest paths share one shard", ready);
+    if (ready) {
+        char store[512];
+        test_make_tmpdir(store, sizeof(store), "vcs_core", "shard-order");
+        failures += tsb_order_refusals(&bundle, root, store);
+        struct vcs_source_bundle_shard swap = bundle.shards[0];
+        bundle.shards[0] = bundle.shards[1];
+        bundle.shards[1] = swap;
+        struct vcs_source_bundle_metrics metrics;
+        VC_CHECK("shuffled shards import blobs in canonical manifest order",
+            vcs_source_bundle_sharded_import(&bundle, root, store, &metrics) ==
+                VCS_SOURCE_BUNDLE_OK && metrics.new_blobs == 4 &&
+            metrics.new_bytes == ctx->created.source_bytes);
+        VC_CHECK("replaying a shuffled bundle reuses the exact tree",
+            vcs_source_bundle_sharded_import(&bundle, root, store, &metrics) ==
+                VCS_SOURCE_BUNDLE_OK && metrics.manifest_reused &&
+            metrics.reused_blobs == 4 && metrics.reused_bytes == ctx->created.source_bytes);
+        test_rm_rf_recursive(store);
+    }
+    vcs_source_bundle_sharded_free(&bundle);
+    return failures;
+}
+
 /* Builds ctx->lane_wire/lane_pubkey (a sealed PROVEN lane receipt over
  * ctx->first_root). No VC_CHECK of its own: later phases prove the receipt
  * is usable by using it. */
@@ -919,6 +1003,10 @@ static int tsb_checkout_success_and_refusals(
                  ctx->refused_destination, NULL) ==
                  VCS_SOURCE_PACKAGE_CHECKOUT_SHAPE);
     struct vcs_source_package_checkout_metrics checkout_metrics;
+    /* One full verification pass and one import pass. A separate checkout
+     * pre-verification would consume the armed third-pass allocation. */
+    zcl_alloc_fault_fail_nth("vcs.source_shard.inflate",
+        2u * (unsigned)ctx->transport.source.shard_count + 1u);
     VC_CHECK("source carrier reconstructs source and offline inputs without Git",
              vcs_source_package_checkout(
                  carrier_store, ctx->transport.package_root, ctx->first_root,
@@ -933,6 +1021,9 @@ static int tsb_checkout_success_and_refusals(
                              "vendor/.cache/openssl-3.0.16.tar.gz",
                              "openssl") &&
              access(ctx->marker, F_OK) != 0);
+    bool unused = zcl_alloc_fault_armed_label() != NULL;
+    zcl_alloc_fault_clear();
+    VC_CHECK("source checkout performs at most two inflates per shard", unused);
     uint8_t refused_root[32];
     memcpy(refused_root, ctx->first_root, sizeof(refused_root));
     refused_root[0] ^= 1u;
@@ -2184,6 +2275,7 @@ static int t_source_bundle(void)
     failures += tsb_bundle_create_and_verify(&ctx);
     failures += tsb_sharded_create_verify_and_tamper(&ctx);
     failures += tsb_sharded_import(&ctx);
+    failures += tsb_sharded_order(&ctx);
 
     tsb_seal_lane_receipt(&ctx);
     failures += tsb_unlicensed_and_forged_refusals(&ctx);
