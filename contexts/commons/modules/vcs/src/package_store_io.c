@@ -236,13 +236,9 @@ bool store_cas_contains(const struct vcs_package_store *store,
     return found;
 }
 
-bool store_cas_insert(struct vcs_package_store *store,
-                      const uint8_t hash[32])
+static bool store_cas_insert_at(struct vcs_package_store *store,
+                                const uint8_t hash[32], size_t at)
 {
-    bool found = false;
-    size_t at = store_cas_lower_bound(store, hash, &found);
-    if (found)
-        return true;
     if (store->cas_count == store->cas_cap) {
         if (store->cas_cap > SIZE_MAX / 2 / sizeof(*store->cas))
             LOG_FAIL(STORE_LOG, "CAS catalog capacity overflow");
@@ -254,11 +250,20 @@ bool store_cas_insert(struct vcs_package_store *store,
         store->cas = cas;
         store->cas_cap = cap;
     }
-    memmove(&store->cas[at + 1], &store->cas[at],
-            (store->cas_count - at) * sizeof(*store->cas));
+    if (at < store->cas_count)
+        memmove(&store->cas[at + 1], &store->cas[at],
+                (store->cas_count - at) * sizeof(*store->cas));
     memcpy(store->cas[at], hash, 32);
     store->cas_count++;
     return true;
+}
+
+bool store_cas_insert(struct vcs_package_store *store,
+                      const uint8_t hash[32])
+{
+    bool found = false;
+    size_t at = store_cas_lower_bound(store, hash, &found);
+    return found || store_cas_insert_at(store, hash, at);
 }
 
 void store_cas_remove(struct vcs_package_store *store,
@@ -962,8 +967,10 @@ static bool store_gc_cas_record(struct vcs_package_store *store,
     bool referenced = ref_count > 0 &&
         bsearch(hash, refs, ref_count, sizeof(*refs),
                 store_hash_cmp) != NULL;
+    /* Recovery consults refs alone. Append into the private catalog and
+     * restore sorted-set order once, before any completeness query. */
     if (referenced)
-        return store_cas_insert(store, hash);
+        return store_cas_insert_at(store, hash, store->cas_count);
     if (!*marked && !store_generation_advance(store))
         LOG_FAIL(STORE_LOG, "mark CAS recovery before orphan GC");
     *marked = true;
@@ -1094,6 +1101,23 @@ static enum store_gc_cas_shard store_gc_cas_posix_shard(
 }
 #endif
 
+static void store_gc_order_cas(struct vcs_package_store *store)
+{
+    uint8_t (*cas)[32] = store->cas;
+    size_t n = store->cas_count, sorted = 1;
+    while (sorted < n && memcmp(cas[sorted - 1], cas[sorted], 32) < 0)
+        sorted++;
+    if (sorted >= n) return;
+    qsort(cas, n, sizeof(*cas), store_hash_cmp);
+    size_t unique = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (memcmp(cas[unique - 1], cas[i], 32) == 0) continue;
+        if (unique != i) memcpy(cas[unique], cas[i], 32);
+        unique++;
+    }
+    store->cas_count = unique;
+}
+
 /* Delete CAS objects no loaded manifest references; build the CAS set. */
 static bool store_gc_cas(struct vcs_package_store *store)
 {
@@ -1179,6 +1203,7 @@ static bool store_gc_cas(struct vcs_package_store *store)
     closedir(d);
 #endif
     free(refs);
+    store_gc_order_cas(store);
     return true;
 }
 

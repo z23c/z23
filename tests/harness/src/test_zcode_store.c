@@ -65,6 +65,7 @@
 #include "controllers/diagnostics_internal.h"
 
 #include "base/hex.h"
+#include "base/safe_alloc.h"
 #include "chain/chainparams.h"
 #include "core/uint256.h"
 #include "crypto/ed25519.h"
@@ -1205,6 +1206,21 @@ static int t_store_refresh_staged_commit(void)
     return failures;
 }
 
+static bool zs_refresh_rebuild_failure(struct vcs_package_store *store,
+                                       const uint8_t first[32], const uint8_t second[32])
+{
+    zcl_alloc_fault_fail_next("store_cas");
+    bool refused = !vcs_package_store_refresh(store);
+    bool fired = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    struct vcs_package_store_status status;
+    return fired && refused &&
+        !vcs_package_store_package_status(store, second, &status) &&
+        vcs_package_store_package_status(store, first, &status) &&
+        status.complete && !status.pinned && status.replicas == 3 &&
+        status.class_ == VCS_PACKAGE_STORE_CLASS_HOT;
+}
+
 static int t_store_refresh_stale_catalog(void)
 {
     int failures = 0;
@@ -1232,6 +1248,8 @@ static int t_store_refresh_stale_catalog(void)
              stored && vcs_package_store_pin(b, first, true) ==
                            VCS_PACKAGE_STORE_OK);
     struct vcs_package_store_status status;
+    ZS_CHECK("refresh: failed CAS rebuild leaves the previous index intact",
+             zs_refresh_rebuild_failure(a, first, second));
     ZS_CHECK("refresh: offside catalog includes new blob",
              stored && vcs_package_store_refresh(a) &&
              vcs_package_store_package_status(a, second, &status) &&
