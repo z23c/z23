@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 
 #define HL_NUM 32
@@ -582,21 +583,25 @@ static int hl_st_env_set(struct hl_st_env *sv, const char *name,
     const char *e = getenv(name);
     sv->name = name;
     sv->was_set = e != NULL;
+#if defined(_WIN32)
+    if (e && !*e)
+        return die("z23-lint: cannot restore an empty %s\n", name);
+#endif
     if (e && ovf(snprintf(sv->old, sizeof sv->old, "%s", e), sizeof sv->old))
         return 2;
     if (!e)
         sv->old[0] = '\0';
-    return setenv(name, val, 1) != 0 ? die("z23-lint: setenv failed\n", "")
+    return lct_env_set(name, val, 1) != 0 ? die("z23-lint: setenv failed\n", "")
                                      : 0;
 }
 
 static int hl_st_env_restore(const struct hl_st_env *sv)
 {
     if (!sv->was_set) {
-        unsetenv(sv->name);
+        lct_env_unset(sv->name);
         return 0;
     }
-    return setenv(sv->name, sv->old, 1) != 0
+    return lct_env_set(sv->name, sv->old, 1) != 0
                ? die("z23-lint: setenv failed\n", "") : 0;
 }
 

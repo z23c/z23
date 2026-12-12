@@ -11,7 +11,6 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
-#include <dirent.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 
 /* ── check-route-command-parity ────────────────────────────────────────────
  * Byte-parity C23 port of the shell gate tools/lint/
@@ -305,7 +306,7 @@ static int rcp_leaf_path_line(const char *line, const char *macro,
 
 static int rcp_leaf_file(const char *path, struct rcp_list *leaves)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
         return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
@@ -336,14 +337,14 @@ static int rcp_leaf_dir(const char *root, struct rcp_list *leaves)
     if (rcp_path(dir, sizeof dir, root, k_rcp_cmd_dir))
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
-    for (int i = 0; i < n && rc == 0; i++) {
+    for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
         size_t nl = strlen(name);
-        if (name[0] != '.' && nl >= 4
+        if (!rc && name[0] != '.' && nl >= 4
             && memcmp(name + nl - 4, ".def", 4) == 0) {
             char full[4096];
             if (ovf(snprintf(full, sizeof full, "%s/%s", dir, name),

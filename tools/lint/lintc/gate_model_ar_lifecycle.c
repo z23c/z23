@@ -7,7 +7,6 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <regex.h>
@@ -17,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 
 enum { MAL_MAX = 4096, MAL_LINE = 8192, MAL_HIT = 256, MAL_FN = 256,
        MAL_NAME = 80, MAL_BODY = 16384, MAL_SAVE = 32 };
@@ -101,9 +102,14 @@ static int mal_collect(struct mal_set *s, const char (*rooms)[RS_PATH], int nr)
         int n, j;
         if (ovf(snprintf(src, sizeof src, "%s/src", rooms[i]), sizeof src))
             return 2;
-        n = scandir(src, &names, NULL, alphasort);
-        if (n < 0)
+        n = lint_scan_names(src, &names);
+        if (n < 0) {
+#if defined(_WIN32)
+            if (errno != ENOENT)
+                return die("z23-lint: cannot scan %s\n", src);
+#endif
             continue;
+        }
         for (j = 0; j < n; j++) {
             char path[4096];
             size_t kn = strlen(names[j]->d_name);
@@ -135,7 +141,7 @@ static int mal_is_cmt(const char *s)
 static int mal_direct(const char *path, const regex_t *call, const regex_t *ok,
                       char viol[][RS_PATH], int *nv)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     char buf[MAL_LINE];
     int lineno = 0;
     if (!f) {
@@ -159,8 +165,7 @@ static int mal_direct(const char *path, const regex_t *call, const regex_t *ok,
             (*nv)++;
         }
     }
-    fclose(f);
-    return 0;
+    return fin(f, NULL, path, 0);
 }
 
 static const char *mal_skip_ws(const char *p)
@@ -273,7 +278,7 @@ static int mal_finish(struct mal_help *h, struct mal_save *sv, const char *name,
 static int mal_parse_file(const char *path, struct mal_help *h,
                           struct mal_save *sv)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     char buf[MAL_LINE], name[MAL_NAME], body[MAL_BODY];
     int in_fn = 0, saw = 0, depth = 0, line = 0, fn_line = 0, rc = 0;
     h->c = 0;
@@ -308,7 +313,7 @@ static int mal_parse_file(const char *path, struct mal_help *h,
             }
         }
     }
-    fclose(f);
+    rc = fin(f, NULL, path, rc);
     if (rc == 0 && in_fn) {
         fprintf(stderr, "FATAL: unmatched function braces in %s at line %d\n",
                 path, fn_line);

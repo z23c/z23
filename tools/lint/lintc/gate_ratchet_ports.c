@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 
 enum { NBS_MAX = 512, NBS_PATH = RS_PATH };
@@ -304,22 +305,26 @@ static int nbs_st_excl(const char *path, int prod, int want)
     char saved[16];
     int had = 0;
     if (old) {
+#if defined(_WIN32)
+        if (!*old)
+            return die("z23-lint: cannot restore empty production scan setting\n", "");
+#endif
         if (ovf(snprintf(saved, sizeof saved, "%s", old), sizeof saved))
             return 1;
         had = 1;
     }
     int bad = 0;
     if (prod) {
-        if (setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0)
+        if (lct_env_set("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0)
             bad = 1;
-    } else if (unsetenv("ZCL_LINT_PRODUCTION_SCAN") != 0)
+    } else if (lct_env_unset("ZCL_LINT_PRODUCTION_SCAN") != 0)
         bad = 1;
     if (!bad)
         bad = lint_path_is_excluded(path) != want;
     if (had)
-        (void)setenv("ZCL_LINT_PRODUCTION_SCAN", saved, 1);
+        (void)lct_env_set("ZCL_LINT_PRODUCTION_SCAN", saved, 1);
     else
-        (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+        (void)lct_env_unset("ZCL_LINT_PRODUCTION_SCAN");
     return bad;
 }
 

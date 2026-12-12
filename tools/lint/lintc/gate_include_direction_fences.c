@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 
 enum { IDF_MAX = 4096, IDF_VMAX = 256, IDF_LINE = 8192, IDF_TOK = 256,
        IDF_MSG = RS_PATH + 128 };
@@ -124,18 +125,18 @@ static int idf_walk(const char *dir, struct idf_collect *c);
 static int idf_walk_entry(const char *dir, const char *nm, struct idf_collect *c)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     int k;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0 || strcmp(nm, "test") == 0)
         return 0;
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return idf_walk(path, c);
-    if (S_ISREG(st.st_mode) && idf_src(path, c->inc) && !idf_is_test(path)
+    if (kind == LINT_PATH_REGULAR && idf_src(path, c->inc) && !idf_is_test(path)
         && !lint_path_is_excluded(path))
         return idf_add(c->set, path);
     return 0;
@@ -144,7 +145,7 @@ static int idf_walk_entry(const char *dir, const char *nm, struct idf_collect *c
 static int idf_walk(const char *dir, struct idf_collect *c)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);

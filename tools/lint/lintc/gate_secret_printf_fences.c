@@ -23,6 +23,7 @@ ALLOWLIST_RE=(
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 
 enum { NSP_MAX = 8192, NSP_HIT = 256, NSP_LINE = 8192 };
 struct nsp_set { char p[NSP_MAX][RS_PATH]; int n; };
@@ -113,7 +114,7 @@ static int nsp_walk(const char *dir, struct nsp_set *s);
 static int nsp_walk_entry(const char *dir, const char *nm, struct nsp_set *s)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     int k;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0
         || strcmp(nm, "vendor") == 0)
@@ -121,11 +122,11 @@ static int nsp_walk_entry(const char *dir, const char *nm, struct nsp_set *s)
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode) && !nsp_skip(path))
+    if (kind == LINT_PATH_DIRECTORY && !nsp_skip(path))
         return nsp_walk(path, s);
-    if (S_ISREG(st.st_mode) && nsp_is_src(path) && !nsp_skip(path))
+    if (kind == LINT_PATH_REGULAR && nsp_is_src(path) && !nsp_skip(path))
         return nsp_add(s, path);
     return 0;
 }
@@ -133,7 +134,7 @@ static int nsp_walk_entry(const char *dir, const char *nm, struct nsp_set *s)
 static int nsp_walk(const char *dir, struct nsp_set *s)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);

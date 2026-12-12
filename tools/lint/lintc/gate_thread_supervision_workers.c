@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 
 static const char k_tsw_name[] = "check_thread_supervision";
@@ -56,6 +57,10 @@ static int tsw_snap_save(void)
 {
     for (int i = 0; i < TSW_NVARS; i++) {
         const char *e = getenv(k_tsw_vars[i]);
+#if defined(_WIN32)
+        if (e && !*e)
+            return die("z23-lint: cannot restore an empty %s\n", k_tsw_vars[i]);
+#endif
         g_tsw_snap[i].set = e != NULL;
         if (e && ovf(snprintf(g_tsw_snap[i].val, sizeof g_tsw_snap[i].val,
                               "%s", e), sizeof g_tsw_snap[i].val))
@@ -68,8 +73,8 @@ static int tsw_snap_restore(void)
 {
     for (int i = 0; i < TSW_NVARS; i++) {
         int rc = g_tsw_snap[i].set
-            ? setenv(k_tsw_vars[i], g_tsw_snap[i].val, 1)
-            : unsetenv(k_tsw_vars[i]);
+            ? lct_env_set(k_tsw_vars[i], g_tsw_snap[i].val, 1)
+            : lct_env_unset(k_tsw_vars[i]);
         if (rc != 0)
             return die("z23-lint: setenv failed\n", "");
     }
@@ -139,8 +144,9 @@ static int tsw_unreadable_case(void)
         rc = die("z23-lint: chmod failed: %s\n", rel);
     if (unlink(rel) != 0 && rc == 0)
         rc = die("z23-lint: unlink failed: %s\n", rel);
+    int restore = tsw_snap_restore();
     if (rc == 0)
-        rc = tsw_snap_restore();
+        rc = restore;
     if (rc != 0)
         return rc;
     if (code != 2 || !strstr(sink, "cannot be")) {
@@ -171,6 +177,8 @@ int check_thread_supervision_selftest(void)
         rc = 2;
     if (rc == 0)
         rc = tsw_snap_save();
+    if (rc != 0)
+        return rc;
     if (rc == 0)
         rc = tsw_cov_case(0, "the complete scan did not pass its coverage "
                              "expectation", case1);
@@ -180,8 +188,9 @@ int check_thread_supervision_selftest(void)
     if (rc == 0)
         rc = tsw_cov_case(1, "an allowance above the true shortfall was "
                              "silently tolerated", case3);
+    int restore = tsw_snap_restore();
     if (rc == 0)
-        rc = tsw_snap_restore();
+        rc = restore;
     if (rc == 0)
         rc = tsw_unreadable_case();
     if (rc == 0)

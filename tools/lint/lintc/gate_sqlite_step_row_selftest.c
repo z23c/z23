@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_sqlite_step_row_priv.h"
 
 static const char k_ssr_st[] = "check-sqlite-step-row";
@@ -169,12 +170,14 @@ static int ssr_st_baseline_guard(void)
          : ssr_st_fail("empty changed set refused narrowing", 0);
 }
 
-static int ssr_st_sandbox(const char *root, char cwd[4096], char repo[4096])
+static int ssr_st_sandbox(const char *root, char cwd[4096], int had_repo)
 {
+    char repo[4096];
     if (!getcwd(cwd, 4096) || cic_repo_root(repo, 4096) != 0 ||
         chdir(root) != 0)
         return 2;
-    if (setenv("ZCL_LINT_REPO_ROOT", repo, 1) == 0)
+    /* cic_repo_root already validated the inherited setting. Leave it intact. */
+    if (had_repo || lct_env_set("ZCL_LINT_REPO_ROOT", repo, 1) == 0)
         return 0;
     if (chdir(cwd) != 0)
         return 2;
@@ -183,24 +186,30 @@ static int ssr_st_sandbox(const char *root, char cwd[4096], char repo[4096])
 
 static int ssr_st_update_refusal(const char *root)
 {
-    char cwd[4096], repo[4096], saved[64];
+    char cwd[4096], saved[64];
     const char *old = getenv("ZCL_LINT_MODE");
+    int had_mode = old != NULL;
+#if defined(_WIN32)
+    if (old && !*old)
+        return die("z23-lint: cannot restore empty ZCL_LINT_MODE\n", "");
+#endif
+    if (old && ovf(snprintf(saved, sizeof saved, "%s", old), sizeof saved))
+        return 2;
     int had_repo = getenv("ZCL_LINT_REPO_ROOT") != NULL;
     int got = -1;
-    if ((old && ovf(snprintf(saved, sizeof saved, "%s", old), sizeof saved)) ||
-        ssr_st_sandbox(root, cwd, repo) != 0)
+    if (ssr_st_sandbox(root, cwd, had_repo) != 0)
         return 2;
-    if (setenv("ZCL_LINT_MODE", "UPDATE", 1) == 0 &&
+    if (lct_env_set("ZCL_LINT_MODE", "UPDATE", 1) == 0 &&
         csr_write("./changed.txt", "engine/x/src/good.c\n") == 0 &&
         csr_write("tools/lint/sqlite_step_row_baseline.txt", "") == 0) {
         char *args[] = { "--changed-files=changed.txt", NULL };
         got = check_sqlite_step_row_run(1, args);
     }
-    int rc = old ? setenv("ZCL_LINT_MODE", saved, 1)
-                 : unsetenv("ZCL_LINT_MODE");
+    int rc = had_mode ? lct_env_set("ZCL_LINT_MODE", saved, 1)
+                      : lct_env_unset("ZCL_LINT_MODE");
     if (chdir(cwd) != 0)
         rc = 2;
-    if (!had_repo && unsetenv("ZCL_LINT_REPO_ROOT") != 0)
+    if (!had_repo && lct_env_unset("ZCL_LINT_REPO_ROOT") != 0)
         rc = 2;
     if (rc)
         return 2;

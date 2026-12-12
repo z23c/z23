@@ -12,7 +12,11 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,6 +154,13 @@ static int bh_tbl_row(char *line, int kind)
         return 0; /* not a row (comment, blank, #define): keep reading */
     if (rc != 0)
         return rc;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* The byte matcher has no POSIX named classes or collation rules.
+     * Refuse ambiguous rows before selecting a less specific handoff. */
+    if (strchr(id, '*') && (strchr(id, '\\') || strstr(id, "[:") ||
+                             strstr(id, "[.") || strstr(id, "[=")))
+        return die("z23-lint: unsupported blocker glob: %s\n", id);
+#endif
     if (kind) {
         if (bh_ndecide >= BH_PAT)
             return 2;
@@ -332,6 +343,18 @@ static int bh_base_load(const char *path)
     return 0;
 }
 
+static bool bh_glob(const char *pattern, const char *id)
+{
+    if (!strchr(pattern, '*'))
+        return false;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    static_assert(BH_IDLEN - 1 <= PLATFORM_GLOB_INPUT_MAX);
+    return platform_glob_match(pattern, id, false);
+#else
+    return fnmatch(pattern, id, 0) == 0;
+#endif
+}
+
 static int bh_best_remedy(const char *id)
 {
     int best = -1;
@@ -340,7 +363,7 @@ static int bh_best_remedy(const char *id)
         const char *p = bh_remedy[i].id;
         if (strcmp(p, id) == 0)
             return i;
-        if (strchr(p, '*') && fnmatch(p, id, 0) == 0 && strlen(p) > bestlen) {
+        if (bh_glob(p, id) && strlen(p) > bestlen) {
             best = i;
             bestlen = strlen(p);
         }
@@ -356,7 +379,7 @@ static int bh_best_decide(const char *id)
         const char *p = bh_decide[i];
         if (strcmp(p, id) == 0)
             return i;
-        if (strchr(p, '*') && fnmatch(p, id, 0) == 0 && strlen(p) > bestlen) {
+        if (bh_glob(p, id) && strlen(p) > bestlen) {
             best = i;
             bestlen = strlen(p);
         }

@@ -7,15 +7,15 @@
 #include "codec/cursor.h"
 #include <stdint.h>
 #include <string.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <sys/wait.h>
 #endif
 
-#if !defined(_WIN32)
-static void codec_guarded_child(const char *source)
+static int codec_guarded_check(const char *source)
 {
-    alarm(5);
     uint8_t wire[2] = {0x5a, 0x5a};
     struct zcl_codec_writer w;
     const size_t lengths[2] = {(size_t)UINT16_MAX + 1u, SIZE_MAX};
@@ -23,16 +23,15 @@ static void codec_guarded_child(const char *source)
         zcl_codec_writer_init(&w, wire, sizeof(wire));
         if (zcl_codec_write_u16_string(&w, source, lengths[i]) ||
             w.error != ZCL_CODEC_LENGTH || w.position != 0 ||
-            wire[0] != 0x5a || wire[1] != 0x5a) _exit(1);
+            wire[0] != 0x5a || wire[1] != 0x5a) return 1;
     }
     w.error = ZCL_CODEC_BOUNDS;
     if (zcl_codec_write_u16_string(&w, source, 2) ||
         w.error != ZCL_CODEC_BOUNDS || w.position != 0 ||
-        wire[0] != 0x5a || wire[1] != 0x5a) _exit(2);
-    if (zcl_codec_write_u16_string(NULL, source, 2)) _exit(3);
-    _exit(0);
+        wire[0] != 0x5a || wire[1] != 0x5a) return 2;
+    if (zcl_codec_write_u16_string(NULL, source, 2)) return 3;
+    return 0;
 }
-#endif
 
 static bool codec_guarded_refusals(void)
 {
@@ -49,7 +48,10 @@ static bool codec_guarded_refusals(void)
     }
     mapping[page - 1] = 'x';
     pid_t child = fork();
-    if (child == 0) codec_guarded_child(mapping + page - 1);
+    if (child == 0) {
+        alarm(5);
+        _exit(codec_guarded_check(mapping + page - 1));
+    }
     int status = 0;
     pid_t waited = -1;
     if (child > 0) {
@@ -60,8 +62,20 @@ static bool codec_guarded_refusals(void)
     return unmapped && child > 0 && waited == child &&
            WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #else
-    /* This required protected-page witness cannot pass without execution. */
-    return false;
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    size_t page = info.dwPageSize;
+    if (!page || page > SIZE_MAX / 2u) return false;
+    char *mapping = VirtualAlloc(NULL, 2u * page, MEM_RESERVE | MEM_COMMIT,
+                                 PAGE_READWRITE);
+    if (!mapping) return false;
+    DWORD old;
+    bool ok = VirtualProtect(mapping + page, page, PAGE_NOACCESS, &old) != 0;
+    if (ok) {
+        mapping[page - 1] = 'x';
+        ok = codec_guarded_check(mapping + page - 1) == 0;
+    }
+    return VirtualFree(mapping, 0, MEM_RELEASE) != 0 && ok;
 #endif
 }
 

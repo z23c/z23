@@ -33,12 +33,22 @@ void zcl_command_reply_fail(struct zcl_command_reply *reply,
     (void)snprintf(reply->error.message, sizeof(reply->error.message), "%s", message);
 }
 
-static bool wc_format_root(char *out, size_t cap)
+/* Other test groups may already own a non-private test-tmp. Give each
+ * invocation its own private parent and refuse an occupied name. */
+static bool wc_format_parent(char *out, size_t cap)
 {
     char cwd[1024];
     if (!getcwd(cwd, sizeof(cwd))) return false;
-    int n = snprintf(out, cap, "%s/test-tmp/claim_windows_%lu_fixture", cwd,
+    int n = snprintf(out, cap, "%s/claim_windows_%lu_fixture", cwd,
                      (unsigned long)GetCurrentProcessId());
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool wc_format_root(char *out, size_t cap)
+{
+    char parent[1024];
+    if (!wc_format_parent(parent, sizeof(parent))) return false;
+    int n = snprintf(out, cap, "%s/work", parent);
     return n > 0 && (size_t)n < cap;
 }
 #define WC_CHECK(x) do { if (!(x)) { \
@@ -139,10 +149,7 @@ static bool wc_remove_fixture(const char *root)
     char expected[1024], parent[1024];
     wchar_t wide[2048], parent_wide[2048], root_final[2048], parent_final[2048];
     if (!wc_format_root(expected, sizeof(expected)) || strcmp(root, expected) != 0 ||
-        !getcwd(parent, sizeof(parent))) return false;
-    size_t n = strlen(parent);
-    if (n + sizeof("/test-tmp") > sizeof(parent)) return false;
-    memcpy(parent + n, "/test-tmp", sizeof("/test-tmp"));
+        !wc_format_parent(parent, sizeof(parent))) return false;
     if (!wc_wide(root, wide, 2048) || !wc_wide(parent, parent_wide, 2048) ||
         !wc_final_directory(wide, root_final) ||
         !wc_final_directory(parent_wide, parent_final)) return false;
@@ -302,17 +309,16 @@ cleanup:
 }
 static bool wc_fixture(void)
 {
-    bool ok = false, root_created = false;
+    bool ok = false, parent_created = false, root_created = false;
     char root[1024] = {0}, repo[1200], other[1200], nested[1400], file[1400], ledger[1400];
     const char *configured = getenv("ZCL_DEV_GIT_EXE");
     char *saved = configured ? strdup(configured) : NULL;
     WC_CHECK(configured && saved && configured[0] && configured[1] == ':' &&
              (configured[2] == '/' || configured[2] == '\\'));
     char parent[1024];
-    WC_CHECK(getcwd(parent, sizeof(parent)) != NULL);
-    size_t parent_len = strlen(parent);
-    WC_CHECK(parent_len + sizeof("/test-tmp") <= sizeof(parent));
-    memcpy(parent + parent_len, "/test-tmp", sizeof("/test-tmp"));
+    WC_CHECK(wc_format_parent(parent, sizeof(parent)));
+    WC_CHECK(platform_private_directory_create(parent));
+    parent_created = true;
     WC_CHECK(platform_private_directory_ensure(parent));
     WC_CHECK(wc_format_root(root, sizeof(root)));
     WC_CHECK(platform_private_directory_create(root));
@@ -337,6 +343,10 @@ cleanup:
     free(saved);
     if (root_created && !wc_remove_fixture(root)) {
         fprintf(stderr, "claim Windows fixture cleanup failed: %s\n", root);
+        ok = false;
+    }
+    if (parent_created && !platform_private_directory_remove_empty(parent)) {
+        fprintf(stderr, "claim Windows parent cleanup failed: %s\n", parent);
         ok = false;
     }
     return ok;

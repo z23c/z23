@@ -44,8 +44,8 @@
  *   truly prefixes the collected path; a trailing-slash scan root never
  *   matches (find prints no doubled slash), so the prefix stays —
  *   exactly like ${file#"$SCAN_ROOT"/}.
- * - is_test_path: the six bash case patterns via fnmatch without
- *   FNM_PATHNAME ('*' crosses '/', as in bash case).
+ * - is_test_path: the six bash case patterns use only literal bytes
+ *   and '*' (which crosses '/', as in bash case).
  * - The per-file `grep -nE <ere> "$file" || true` piped through the sed
  *   extraction `s@^[0-9]+:<the same ERE with the path captured>@\1@p` is
  *   ONE capture-group ERE per line (cphs_scan_lines): every grep-matched
@@ -87,13 +87,14 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
-#include <fnmatch.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
+#include "lintc_text.h"
 #include "lint_narrow_hook.h"
 
 /* CPHS_MAXF bounds every tracked .c and .h path, not a subset: the tree
@@ -155,6 +156,7 @@ static int cphs_index_add(const char *path, int stage, void *ctx)
     return 0;
 }
 
+#if !defined(_WIN32)
 /* find's own diagnostic, byte-for-byte (the C-locale quoting); the walk
  * continues, exactly like the shell's unmasked find inside the pipeline
  * (whose rc never reached mapfile, even under pipefail). */
@@ -162,36 +164,65 @@ static void cphs_walk_diag(const char *path, int errnum)
 {
     fprintf(stderr, "find: '%s': %s\n", path, strerror(errnum));
 }
+#endif
 
-static int cphs_walk(const char *root);
+static int cphs_walk(const char *root, int *private_count);
 
-static int cphs_walk_entry(const char *root, const char *nm)
+static int cphs_walk_entry(const char *root, const char *nm, int *private_count)
 {
     size_t rl = strlen(root);
     char path[4096];
     int k = snprintf(path, sizeof path, "%s%s%s", root,
-                     rl > 0 && root[rl - 1] == '/' ? "" : "/", nm);
+                     !private_count && rl && root[rl - 1] == '/' ? "" : "/", nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", root);
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        cphs_walk_diag(path, errno);
+    enum lint_path_kind kind;
+    int classified = lint_path_classify(path, &kind);
+#if defined(_WIN32)
+    if (classified || kind == LINT_PATH_LINK)
+        return die("z23-lint: cannot classify: %s\n", path);
+#else
+    if (classified) {
+        if (!private_count)
+            cphs_walk_diag(path, errno);
         return 0;
     }
-    if (S_ISDIR(st.st_mode))
-        return cphs_walk(path);
+#endif
+    if (private_count) {
+        if (kind == LINT_PATH_REGULAR)
+            *private_count += lct_glob_star(nm, "*_internal.h")
+                              || lct_glob_star(nm, "*_private.h");
+        return 0;
+    }
+    if (kind == LINT_PATH_DIRECTORY)
+        return cphs_walk(path, NULL);
     size_t nl = strlen(nm);
-    if (S_ISREG(st.st_mode) && nl >= 2 && nm[nl - 2] == '.'
+    if (kind == LINT_PATH_REGULAR && nl >= 2 && nm[nl - 2] == '.'
         && (nm[nl - 1] == 'c' || nm[nl - 1] == 'h'))
         return cphs_file_add(path);
     return 0;
 }
 
-/* find <root> -type f \( -name '*.c' -o -name '*.h' \): readdir order,
- * depth-first; a directory that cannot be opened is find's diagnostic and
- * the walk continues with the next entry. */
-static int cphs_walk(const char *root)
+/* Depth-first C/H walk or one-level private-header count. */
+static int cphs_walk(const char *root, int *private_count)
 {
+#if defined(_WIN32)
+    /* Hold a no-follow directory handle through enumeration. Neither a
+     * partial name list nor a lossy code-page conversion is a clean scan. */
+    struct dirent **names;
+    int n = lint_scan_names(root, &names);
+    if (n < 0)
+        return die("z23-lint: cannot list: %s\n", root);
+    int rc = 0;
+    for (int i = 0; i < n; ++i) {
+        const char *name = names[i]->d_name;
+        if (!rc && strcmp(name, ".") && strcmp(name, ".."))
+            rc = cphs_walk_entry(root, name, private_count);
+        free(names[i]);
+    }
+    free(names);
+    return rc;
+#else
     DIR *d = opendir(root);
     if (!d) {
         cphs_walk_diag(root, errno);
@@ -202,13 +233,14 @@ static int cphs_walk(const char *root)
     struct dirent *de;
     while (rc == 0 && (de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0)
-            rc = cphs_walk_entry(root, de->d_name);
+            rc = cphs_walk_entry(root, de->d_name, private_count);
         errno = 0;
     }
     if (errno != 0)
         cphs_walk_diag(root, errno);
     closedir(d);
     return rc;
+#endif
 }
 
 /* The mandatory index extension the reader last refused on ("" when the
@@ -281,10 +313,15 @@ int cphs_collect(const char *root)
     g_cphs_fused = 0;
     if (strcmp(root, ".") == 0)
         return cphs_collect_index(lint_git_index_foreach);
-    struct stat st;
-    if (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode))
+    enum lint_path_kind kind;
+    if (lint_path_classify(root, &kind) != 0 || kind != LINT_PATH_DIRECTORY) {
+#if defined(_WIN32)
+        return die("z23-lint: invalid scan root: %s\n", root);
+#else
         return 0;
-    int rc = cphs_walk(root);
+#endif
+    }
+    int rc = cphs_walk(root, NULL);
     if (rc == 0)
         qsort(g_cphs_files, (size_t)g_cphs_nfiles, sizeof g_cphs_files[0],
               lintc_strcmp_ptr);
@@ -354,8 +391,7 @@ static const char *cphs_display(const char *file, const char *root)
     return file;
 }
 
-/* is_test_path: the six bash case patterns; fnmatch without FNM_PATHNAME
- * lets '*' cross '/', like bash's case. */
+/* Only '*' is special in these fixed patterns. It also matches '/'. */
 static int cphs_is_test(const char *path)
 {
     static const char *const pats[] = {
@@ -363,7 +399,7 @@ static int cphs_is_test(const char *path)
         "*/test_*.c", "*/test_*.h",
     };
     for (size_t i = 0; i < sizeof pats / sizeof pats[0]; i++)
-        if (fnmatch(pats[i], path, 0) == 0)
+        if (lct_glob_star(path, pats[i]))
             return 1;
     return 0;
 }
@@ -404,10 +440,9 @@ static int cphs_base(const char *path, char *out, size_t cap)
  * owner_*). */
 static int cphs_exempt(const char *path, const char *base, const char *owner)
 {
-    if (fnmatch("*_internal", base, 0) == 0
-        || fnmatch("*_private", base, 0) == 0)
+    if (lct_glob_star(base, "*_internal") || lct_glob_star(base, "*_private"))
         return 1;
-    if (fnmatch("*/controllers/src/*", path, 0) != 0)
+    if (!lct_glob_star(path, "*/controllers/src/*"))
         return 0;
     size_t bl = strlen(base), ol = strlen(owner);
     if (bl == ol && memcmp(base, owner, ol) == 0)
@@ -508,11 +543,16 @@ static int cphs_scan_file(const char *file, const char *root)
     const char *path = cphs_display(file, root);
     if (cphs_is_test(path))
         return 0;
-    FILE *f = fopen(file, "r");
+    FILE *f = lintc_read_regular(file);
+#if defined(_WIN32)
+    if (!f)
+        return die("z23-lint: cannot open: %s\n", file);
+#else
     if (!f) {
         fprintf(stderr, "grep: %s: %s\n", file, strerror(errno));
         return 0;
     }
+#endif
     if (cphs_lacks_controllers(f)) {
         (void)fclose(f);
         return 0;
@@ -592,47 +632,13 @@ const char *const *cphs_edges(int *out_n)
 
 /* ── the private-header presence check ─────────────────────────────────── */
 
-/* find "$HEADER_ROOT" -maxdepth 1 -type f \( -name '*_internal.h' -o
- * -name '*_private.h' \) -print, counted by lines: a one-level readdir
- * count (only the count is used); an unreadable root reproduces find's
- * diagnostic and counts 0. */
-static int cphs_priv_via_dir(const char *hroot, int *out)
-{
-    DIR *d = opendir(hroot);
-    if (!d) {
-        cphs_walk_diag(hroot, errno);
-        *out = 0;
-        return 0;
-    }
-    int n = 0;
-    errno = 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-            continue;
-        char path[4096];
-        int k = snprintf(path, sizeof path, "%s/%s", hroot, de->d_name);
-        if (k < 0 || (size_t)k >= sizeof path) {
-            closedir(d);
-            return die("z23-lint: path too long: %s\n", hroot);
-        }
-        struct stat st;
-        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
-            n += fnmatch("*_internal.h", de->d_name, 0) == 0
-                 || fnmatch("*_private.h", de->d_name, 0) == 0;
-        errno = 0;
-    }
-    if (errno != 0)
-        cphs_walk_diag(hroot, errno);
-    closedir(d);
-    *out = n;
-    return 0;
-}
-
+/* Count matching regular files immediately beneath HEADER_ROOT. */
 int cphs_count_private(const char *hroot, int *out)
 {
-    if (hroot[0])
-        return cphs_priv_via_dir(hroot, out);
+    if (hroot[0]) {
+        *out = 0;
+        return cphs_walk(hroot, out);
+    }
     int n = 0;
     for (int i = 0; i < g_cphs_nfiles; i++)
         n += regexec(&g_cphs_priv, g_cphs_files[i], 0, NULL, 0) == 0;

@@ -2,12 +2,13 @@
 
 ZCL_SHA3_KECCAK_SRCS := $(addprefix platform/modules/sha3/src/,sha3.c keccak_p1600_dispatch.c keccak_p1600_x86.c keccak_p1600_arm.c)
 
-ZCL_SUBSYSTEMS := gamelink encoding base json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat varint hmac crc32c
+ZCL_SUBSYSTEMS := gamelink encoding base json json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat varint hmac crc32c
 ZCL_SUB_GROUPS_gamelink := test_directlink_addr test_directlink_policy \
 	test_directlink_offer test_directlink_punch test_directlink_channel \
 	test_directlink_channel_wire test_directlink_net test_directlink_route
 ZCL_SUB_GROUPS_encoding := test_hex_codec test_bech32m test_test_str_money_codecs
 ZCL_SUB_GROUPS_base := test_base_foundation
+ZCL_SUB_GROUPS_json := test_json
 ZCL_SUB_GROUPS_json_pointer := test_json_pointer
 ZCL_SUB_GROUPS_sha3 := test_sha3_stream
 ZCL_SUB_GROUPS_blobmerkle := test_blobmerkle
@@ -15,7 +16,7 @@ ZCL_SUB_GROUPS_slhdsa := test_slhdsa
 ZCL_SUB_GROUPS_factoryproof := test_factoryproof
 ZCL_SUB_GROUPS_fdt := test_test_fdt
 ZCL_SUB_GROUPS_astro := test_astro
-ZCL_SUB_GROUPS_codec := test_codec_cursor
+ZCL_SUB_GROUPS_codec := test_codec_cursor test_byte_order_codec
 ZCL_SUB_GROUPS_support := test_log_throttle
 ZCL_SUB_GROUPS_rvemu := test_rvemu
 ZCL_SUB_GROUPS_rvplat := test_rvplat
@@ -27,6 +28,8 @@ ZCL_SUB_GROUPS_hmac := test_hmac_sha512_kat_rfc4231_jefe \
 ZCL_SUB_GROUPS_crc32c := test_crc32c
 
 ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
+	engine/composition/src/boot_mesh_buffer_budget.c engine/services/src/mesh_buffer_budget.c \
+	platform/modules/base/src/result.c platform/modules/platform/src/socket_batch.c \
 	$(addprefix core/modules/crypto/src/,chacha20poly1305.c hkdf_sha3.c hmac_sha3.c simd_dispatch.c) \
 	platform/modules/codec/src/cursor.c platform/modules/sha3/src/sha3.c platform/modules/sha3/src/shake_wrap.c \
 	platform/modules/platform/src/clock.c \
@@ -36,6 +39,13 @@ ZCL_SUB_SRCS_encoding := platform/modules/encoding/src/utilstrencodings.c \
 	platform/modules/encoding/src/utilmoneystr.c platform/modules/util/src/bech32m.c
 ZCL_SUB_SRCS_base := platform/modules/base/src/cleanse.c \
 	tests/harness/src/base_foundation_cleanse_probe.c
+ZCL_SUB_SRCS_json := tools/command/native_devagent_codex_goal.c \
+	tools/command/native_devagent_codex_observation.c platform/modules/json/src/json.c \
+	platform/modules/base/src/safe_alloc.c platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/log_level.c core/modules/crypto/src/sha256.c \
+	contexts/commons/packages/zutf8/src/zutf8.c
+ZCL_SUB_TEST_SRCS_json := $(addprefix tests/harness/src/,test_json.c \
+	json_failure_retirement_observer.c json_codex_goal.c json_codex_observation.c json_codex_passive.c)
 ZCL_SUB_SRCS_json_pointer := platform/modules/util/src/json_pointer.c \
 	platform/modules/json/src/json.c platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/cleanse.c
@@ -57,7 +67,7 @@ ZCL_SUB_SRCS_astro := $(wildcard platform/modules/astro/src/*.c)
 ZCL_SUB_SRCS_codec := platform/modules/codec/src/cursor.c
 ZCL_SUB_SRCS_support := $(filter-out platform/modules/support/src/pagelocker.c,$(wildcard platform/modules/support/src/*.c))
 ZCL_SUB_SRCS_rvemu := $(wildcard platform/modules/rvemu/src/*.c) \
-	core/modules/crypto/src/sha256.c
+	core/modules/crypto/src/sha256.c platform/modules/base/src/log_level.c
 ZCL_SUB_TEST_SRCS_rvemu := tests/harness/src/test_rvemu.c \
 	tests/harness/src/test_rvemu_translate.c tests/harness/src/test_rvemu_sys.c \
 	tests/harness/src/test_rvemu_vm.c
@@ -75,10 +85,14 @@ ZCL_SUB_EXTRA_INPUTS_rvemu := $(sort $(wildcard tests/fixtures/riscv-tests/MANIF
 ZCL_SUB_INCLUDES := -Itests/harness/include -Ivendor/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,base platform util))
 ZCL_SUB_INCLUDES_gamelink := -Iengine/modules/gamelink/include \
-	-Iengine/modules/fleetledger/include -Icore/modules/crypto/include \
+	-Iengine/modules/fleetledger/include -Iengine/composition/include \
+	-Iengine/services/include -Icontexts/commons/modules/vcs/include \
+	-Icore/modules/crypto/include \
 	-Icore/modules/net/include \
 	$(addprefix -Iplatform/modules/,$(addsuffix /include,codec sha3 support))
 ZCL_SUB_INCLUDES_encoding := -Iplatform/modules/encoding/include -Icore/modules/core/include
+ZCL_SUB_INCLUDES_json := -Itools -Iplatform/modules/json/include \
+	-Icore/modules/crypto/include -Icontexts/commons/packages/zutf8/include
 ZCL_SUB_INCLUDES_json_pointer := -Iplatform/modules/json/include
 ZCL_SUB_INCLUDES_sha3 := -Icore/modules/crypto/include -Iplatform/modules/sha3/include
 ZCL_SUB_INCLUDES_blobmerkle := $(addprefix -Iplatform/modules/,$(addsuffix /include,base blobmerkle codec sha3))
@@ -86,7 +100,7 @@ ZCL_SUB_INCLUDES_slhdsa := $(addprefix -Iplatform/modules/,$(addsuffix /include,
 ZCL_SUB_INCLUDES_factoryproof := $(addprefix -Iplatform/modules/,$(addsuffix /include,factoryproof slhdsa codec sha3))
 ZCL_SUB_INCLUDES_fdt := -Iplatform/modules/fdt/include
 ZCL_SUB_INCLUDES_astro := -Iplatform/modules/astro/include
-ZCL_SUB_INCLUDES_codec := -Iplatform/modules/codec/include
+ZCL_SUB_INCLUDES_codec := -Iplatform/modules/codec/include -Icore/modules/crypto/include
 ZCL_SUB_INCLUDES_support := -Iplatform/modules/support/include
 ZCL_SUB_INCLUDES_rvemu := -Iplatform/modules/rvemu/include -Icore/modules/crypto/include
 ZCL_SUB_INCLUDES_rvplat := -Iplatform/modules/rvplat/include
@@ -107,10 +121,15 @@ ZCL_SUB_LIBS_crc32c =
 # Software table only. The hardware path pulls pthread and CPU intrinsics.
 # ZCL_SUB_BUILD_CFLAGS_<sub> is what the compile line and the build-id digest
 # both expand, so a flag that changes code cannot stay out of the digest.
-ZCL_SUB_CFLAGS_gamelink := -DZCL_SUB_NETBASE_STUB
+# MinGW resolves external symbols before discarding dead PE sections. Drop
+# the unused swarm hook in the shared boot budget before that link step.
+ZCL_SUB_CFLAGS_gamelink := -DZCL_SUB_NETBASE_STUB $(if $(ZCL_HOST_WINDOWS),-flto)
 ZCL_SUB_CFLAGS_crc32c := -DZCL_CRC32C_PORTABLE_ONLY
 ZCL_SUB_COMMA := ,
 ZCL_SUB_LDFLAGS = $(if $(filter Darwin,$(ZCL_HOST_OS)),-Wl$(ZCL_SUB_COMMA)-dead_strip,-Wl$(ZCL_SUB_COMMA)--gc-sections)
+ifneq ($(ZCL_HOST_WINDOWS),)
+ZCL_SUB_LDFLAGS += -Wl,--no-insert-timestamp
+endif
 ZCL_SUB_EXEEXT = $(if $(ZCL_HOST_WINDOWS),.exe)
 
 .PHONY: t-sub t-sub-list

@@ -38,6 +38,7 @@
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "platform/file_stream.h"
 #include "sha3/sha3.h"
 #include "test/semantic_consumer_fixture.h"
 #include "test/semantic_facts_fixture.h"
@@ -263,14 +264,19 @@ static bool ssi_probe_add(struct ssi_probes *p, const char *src)
 static bool ssi_first_c(const char *dir, char *out, size_t cap)
 {
     DIR *d = opendir(dir);
-    char best[NAME_MAX + 1] = "";
+    char best[PATH_MAX] = "";
     if (d == NULL)
         return false;
     for (struct dirent *e = readdir(d); e != NULL; e = readdir(d)) {
         size_t n = strlen(e->d_name);
         if (n > 2 && strcmp(e->d_name + n - 2, ".c") == 0 &&
-            (best[0] == '\0' || strcmp(e->d_name, best) < 0))
-            (void)snprintf(best, sizeof(best), "%s", e->d_name);
+            (best[0] == '\0' || strcmp(e->d_name, best) < 0)) {
+            if (n >= sizeof(best)) {
+                (void)closedir(d);
+                return false;
+            }
+            memcpy(best, e->d_name, n + 1);
+        }
     }
     (void)closedir(d);
     return best[0] != '\0' &&
@@ -386,30 +392,67 @@ static bool ssi_database(const char *dir, const char *db)
     return rc == 0 && !timed_out;
 }
 
+/* A make database can contain very long recipe lines. Keep only the
+ * unfinished record across reads, and never grade a partial scan. */
+static bool ssi_db_pass(FILE *fp, struct ssi_probes *p, bool echoes)
+{
+    char pattern[PATH_MAX] = "";
+    char *line = NULL;
+    size_t used = 0, cap = 0;
+    bool ok = false;
+    while (true) {
+        if (used + 1 >= cap) {
+            if (cap > SIZE_MAX / 2)
+                break;
+            size_t next = cap ? cap * 2 : 16384;
+            char *grown = zcl_realloc(line, next, "ssi.db_line");
+            if (!grown)
+                break;
+            line = grown;
+            cap = next;
+        }
+        size_t n = fread(line + used, 1, cap - used - 1, fp);
+        if (ferror(fp) || (!n && !feof(fp)) || memchr(line + used, 0, n))
+            break;
+        size_t start = 0, end = used + n;
+        for (size_t i = used; i <= end; i++) {
+            if (i == end ? (!feof(fp) || start == end) : line[i] != '\n')
+                continue;
+            size_t stop = i;
+            if (i < end && stop > start && line[stop - 1] == '\r')
+                stop--;
+            line[stop] = '\0';
+            if ((strncmp(line + start, "echo SSI_", 9) == 0) == echoes)
+                ssi_db_line(p, line + start, pattern, sizeof(pattern));
+            start = i + 1;
+        }
+        if (feof(fp)) {
+            ok = true;
+            break;
+        }
+        used = end - start;
+        if (start && used)
+            memmove(line, line + start, used);
+    }
+    free(line);
+    return ok;
+}
+
 /* The probe set: one TU of every directory and every object the Makefile
  * gives its own DEV_COMPILE_CFLAGS or CC, plus the ordinary samples. */
 static bool ssi_derive(const char *dir, struct ssi_probes *p)
 {
-    char db[PATH_MAX], pattern[PATH_MAX] = "";
-    char *line = NULL;
-    size_t lcap = 0;
-    ssize_t got;
+    char db[PATH_MAX];
     FILE *fp;
     (void)snprintf(db, sizeof(db), "%s/db.txt", dir);
-    if (!ssi_database(dir, db) || (fp = fopen(db, "r")) == NULL)
+    if (!ssi_database(dir, db) || (fp = platform_file_stream_open_read(db)) == NULL)
         return false;
     /* Pass 0 reads the echoes (DEV_OBJ_DIR, the hot list), pass 1 the
      * overrides, wherever make printed its database relative to them. */
-    for (int pass = 0; pass < 2 && fseek(fp, 0, SEEK_SET) == 0; pass++) {
-        while ((got = getline(&line, &lcap, fp)) > 0) {
-            if (line[got - 1] == '\n')
-                line[got - 1] = '\0';
-            if ((strncmp(line, "echo SSI_", 9) == 0) == (pass == 0))
-                ssi_db_line(p, line, pattern, sizeof(pattern));
-        }
-    }
-    free(line);
-    (void)fclose(fp);
+    bool ok = ssi_db_pass(fp, p, true) && fseek(fp, 0, SEEK_SET) == 0 &&
+              ssi_db_pass(fp, p, false);
+    if (fclose(fp) != 0 || !ok)
+        return false;
     for (const char *h = p->hot; *h != '\0'; h += strspn(h, " ")) {
         h += strcspn(h, " ");
         p->hot_dirs++;

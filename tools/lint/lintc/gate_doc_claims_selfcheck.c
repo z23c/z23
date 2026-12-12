@@ -22,12 +22,10 @@
 #include <stdint.h>
 #include "platform/clock.h"
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_doc_claims_priv.h"
 
 enum { ST_PATH = DC_PATH, ST_TEXT = 8192 };
-
-static char g_st_old_vdir[ST_PATH];
-static int g_st_had_vdir = 0;
 
 static int dc_st_tmpdir(char *out, size_t cap)
 {
@@ -251,13 +249,13 @@ static int dc_st_rc_write(const char *vr, const char *gate, const char *val)
     return csr_write(p, val);
 }
 
-static void dc_st_arm(const char *vr)
+static int dc_st_arm(const char *vr)
 {
-    dc_table_override = 1;
     if (ovf(snprintf(dc_table_path, sizeof dc_table_path, "%s/"
                      "fake_gate_commands.def", vr), sizeof dc_table_path))
-        dc_table_path[0] = '\0';
-    setenv("ZCL_LINT_GATES_DIR_X", vr, 1);
+        return 2;
+    dc_table_override = 1;
+    return lct_env_set("ZCL_LINT_GATES_DIR_X", vr, 1) ? 2 : 0;
 }
 
 static int dc_st_case_reuse(const char *vr, int *fail)
@@ -267,7 +265,8 @@ static int dc_st_case_reuse(const char *vr, int *fail)
         return 2;
     if (dc_st_rc_write(vr, "check-zzz-verdict-reuse-gate", "7\n"))
         return 2;
-    dc_st_arm(vr);
+    if (dc_st_arm(vr))
+        return 2;
     dc_memo_forget("check-zzz-verdict-reuse-gate");
     got = dc_gate_rc("check-zzz-verdict-reuse-gate");
     if (got == 7)
@@ -442,7 +441,8 @@ static int dc_st_case_memo(const char *vr, int *fail)
         return 2;
     if (csr_write(p, md))
         return 2;
-    unsetenv("ZCL_LINT_GATES_DIR_X");
+    if (lct_env_unset("ZCL_LINT_GATES_DIR_X"))
+        return 2;
     dc_memo_forget("check-zzz-doc-claims-memo");
     dc_state_reset();
     int rc = dc_scan_claim_file(p, "memo.md"); // error-doc-ref-ok: selftest fixture name
@@ -564,12 +564,15 @@ static int dc_st_verdict(const char *vr, int *fail)
 
 int dc_selfcheck(void)
 {
+    char saved[ST_PATH];
     const char *ov = getenv("ZCL_LINT_GATES_DIR_X");
-    g_st_had_vdir = ov && *ov;
-    if (g_st_had_vdir && strlen(ov) >= sizeof g_st_old_vdir)
-        g_st_had_vdir = 0;
-    if (g_st_had_vdir)
-        strcpy(g_st_old_vdir, ov);
+    int had_vdir = ov != NULL;
+#if defined(_WIN32)
+    if (ov && !*ov)
+        return die("z23-lint: cannot restore empty ZCL_LINT_GATES_DIR_X\n", "");
+#endif
+    if (ov && ovf(snprintf(saved, sizeof saved, "%s", ov), sizeof saved))
+        return 2;
     char tmp[ST_PATH], vr[ST_PATH];
     if (dc_st_tmpdir(tmp, sizeof tmp))
         return 2;
@@ -584,16 +587,18 @@ int dc_selfcheck(void)
     const char *gg = orc == 0 ? "gate-passes" : "gate-fails";
     const char *bg = orc == 0 ? "gate-fails" : "gate-passes";
     int rc = dc_st_claims(tmp, gg, bg);
-    if (rc)
+    if (rc) {
+        rap_rm_rf(tmp);
         return rc;
+    }
     if (dc_st_reliance(tmp))
         st_fail = 2;
     dc_state_reset();
-    if (dc_st_tmpdir(vr, sizeof vr))
+    if (dc_st_tmpdir(vr, sizeof vr)) {
+        rap_rm_rf(tmp);
         return 2;
+    }
     rc = dc_st_verdict(vr, &st_fail);
-    if (rc)
-        return rc;
     dc_memo_forget("check-zzz-doc-claims-unlisted");
     dc_memo_forget("check-zzz-doc-claims-memo");
     dc_memo_forget("check-zzz-doc-claims-split");
@@ -602,13 +607,11 @@ int dc_selfcheck(void)
     dc_memo_forget("check-zzz-verdict-absent-gate");
     dc_memo_forget("check-zzz-verdict-other-gate");
     dc_table_override = 0;
-    if (g_st_had_vdir)
-        setenv("ZCL_LINT_GATES_DIR_X", g_st_old_vdir, 1);
-    else
-        unsetenv("ZCL_LINT_GATES_DIR_X");
+    int restore = had_vdir ? lct_env_set("ZCL_LINT_GATES_DIR_X", saved, 1)
+                           : lct_env_unset("ZCL_LINT_GATES_DIR_X");
     rap_rm_rf(vr);
     rap_rm_rf(tmp);
     dc_state_reset();
     dc_claim_part = DC_PART_ALL;
-    return st_fail;
+    return restore ? 2 : (rc ? rc : st_fail);
 }

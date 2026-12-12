@@ -121,7 +121,10 @@ static int ptr_st_save_env(int *had_d, char *oldd, size_t oldd_sz, int *had_b,
     char *oldb, size_t oldb_sz)
 {
     const char *ed = getenv("ZCL_PRIV_RECEIPT_DEF_DIR");
-    const char *eb = getenv("ZCL_PRIV_RECEIPT_BASELINE");
+#if defined(_WIN32)
+    if (ed && !*ed)
+        return die("z23-lint: cannot restore empty receipt settings\n", "");
+#endif
     int bad = 0;
     *had_d = 0;
     *had_b = 0;
@@ -131,6 +134,11 @@ static int ptr_st_save_env(int *had_d, char *oldd, size_t oldd_sz, int *had_b,
         else
             *had_d = 1;
     }
+    const char *eb = getenv("ZCL_PRIV_RECEIPT_BASELINE");
+#if defined(_WIN32)
+    if (eb && !*eb)
+        return die("z23-lint: cannot restore empty receipt settings\n", "");
+#endif
     if (eb) {
         if (ovf(snprintf(oldb, oldb_sz, "%s", eb), oldb_sz))
             bad = 1;
@@ -281,7 +289,12 @@ int check_privileged_transition_receipt_selftest(void)
     }
     char oldd[4096], oldb[4096];
     int had_d = 0, had_b = 0, bad = 0;
-    bad |= ptr_st_save_env(&had_d, oldd, sizeof oldd, &had_b, oldb, sizeof oldb);
+    if (ptr_st_save_env(&had_d, oldd, sizeof oldd, &had_b, oldb, sizeof oldb)) {
+        fclose(out);
+        fclose(err);
+        (void)rap_rm_rf(root);
+        return 2;
+    }
 
     char defs[4096], empty[4096], base[4096], handler[4096], defa[4096];
     static const char k_def[] =

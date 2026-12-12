@@ -5,7 +5,9 @@
 #endif
 /* Portable local Unix/WebSocket JSON-RPC bridge. Trial tool, no worker
  * scheduler. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -13,10 +15,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* The including test loads the Windows AF_UNIX types before interception. */
+#if !defined(_WIN32)
 #include <sys/socket.h>
+#include <sys/un.h>
+#endif
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/un.h>
 #include <unistd.h>
 #include <setjmp.h>
 #include "command/native_devagent_codex_observation_decode.h"

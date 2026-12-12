@@ -49,6 +49,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 static const char k_svc_name[] = "check_service_result_convergence";
 static const char k_svc_scan_default[] = "engine/services/src";
@@ -522,11 +523,19 @@ struct svc_env_snap { char val[256]; int set; };
 static int svc_snap_save(struct svc_env_snap *sd, struct svc_env_snap *sb)
 {
     const char *d = getenv("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR");
-    const char *b = getenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE");
+#if defined(_WIN32)
+    if (d && !*d)
+        return die("z23-lint: cannot restore empty service settings\n", "");
+#endif
     sd->set = d != NULL;
-    sb->set = b != NULL;
     if (d && ovf(snprintf(sd->val, sizeof sd->val, "%s", d), sizeof sd->val))
         return 2;
+    const char *b = getenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE");
+#if defined(_WIN32)
+    if (b && !*b)
+        return die("z23-lint: cannot restore empty service settings\n", "");
+#endif
+    sb->set = b != NULL;
     if (b && ovf(snprintf(sb->val, sizeof sb->val, "%s", b), sizeof sb->val))
         return 2;
     return 0;
@@ -535,13 +544,13 @@ static int svc_snap_save(struct svc_env_snap *sd, struct svc_env_snap *sb)
 static int svc_snap_restore(const struct svc_env_snap *sd,
                             const struct svc_env_snap *sb)
 {
-    int rc = sd->set ? setenv("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR",
+    int rc = sd->set ? lct_env_set("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR",
                               sd->val, 1)
-        : unsetenv("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR");
+        : lct_env_unset("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR");
     if (rc == 0)
-        rc = sb->set ? setenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE",
+        rc = sb->set ? lct_env_set("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE",
                               sb->val, 1)
-            : unsetenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE");
+            : lct_env_unset("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE");
     return rc == 0 ? 0 : die("z23-lint: setenv failed\n", "");
 }
 
@@ -558,8 +567,8 @@ static int svc_run_fixture(const char *tag, char *ob, size_t obcap,
                         "test-tmp/svc_st_%s/baseline.txt", tag),
                sizeof baseline))
         return 2;
-    if (setenv("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR", scan_dir, 1) != 0
-        || setenv("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE", baseline, 1)
+    if (lct_env_set("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR", scan_dir, 1) != 0
+        || lct_env_set("ZCL_SERVICE_RESULT_CONVERGENCE_BASELINE", baseline, 1)
             != 0)
         return die("z23-lint: setenv failed\n", "");
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
@@ -681,12 +690,13 @@ int check_service_result_convergence_selftest(void)
     struct svc_env_snap sd = { .set = 0 }, sb = { .set = 0 };
     if (rc == 0)
         rc = svc_snap_save(&sd, &sb);
+    int saved = rc == 0;
     for (size_t i = 0; rc == 0
              && i < sizeof k_svc_cases / sizeof k_svc_cases[0]; i++)
         rc = svc_run_case(&k_svc_cases[i]);
     if (g_svc_re_ok)
         svc_regex_drop();
-    int rrc = svc_snap_restore(&sd, &sb);
+    int rrc = saved ? svc_snap_restore(&sd, &sb) : 0;
     if (rc == 0)
         rc = rrc;
     if (rc != 0)

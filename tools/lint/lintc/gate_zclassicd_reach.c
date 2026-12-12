@@ -11,7 +11,6 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
-#include <dirent.h>
 #include <locale.h>
 #include <regex.h>
 #include <stdio.h>
@@ -20,6 +19,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 
 /* ── check-zclassicd-reach-allowlist ─────────────────────────────────────
  * Byte-parity C23 port of the shell RATCHET gate
@@ -194,20 +195,30 @@ static int zra_line_reach(const char *line, const regex_t *hit)
     return 0;
 }
 
-/* grep -El: 1 when any line matches. Scan errors are silent, exactly as
- * under the shell gate's `find ... -exec grep -El ... + 2>/dev/null`. */
+/* grep -El: 1 when any line matches. POSIX retains the shell's silent
+ * read errors. On Windows do not grade an incomplete scan. */
 static int zra_reaches(const char *full, const regex_t *hit)
 {
-    FILE *f = fopen(full, "r");
-    if (!f)
+    FILE *f = lintc_read_regular(full);
+    if (!f) {
+#if defined(_WIN32)
+        return -1;
+#else
         return 0;
+#endif
+    }
     char *line = NULL;
     size_t cap = 0;
     int found = 0;
     while (!found && getline(&line, &cap, f) >= 0)
         found = zra_line_reach(line, hit);
+#if defined(_WIN32)
+    if (fin(f, line, full, 0))
+        return -1;
+#else
     free(line);
     (void)fclose(f);
+#endif
     return found;
 }
 
@@ -220,33 +231,51 @@ static int zra_suffix(const char *name)
     return n >= 4 && memcmp(name + n - 4, ".def", 4) == 0;
 }
 
-/* find <top> -type f \( -name '*.c' -o -name '*.h' -o -name '*.def' \):
- * lstat (symlinks are never followed), silent on unreadable dirs/files. */
+static int zra_walk(const char *dir, const char *rel, struct zra_acc *a);
+
+/* find -type f: classify once, never descend into a link. */
+static int zra_entry(const char *dir, const char *rel, const char *name,
+                     struct zra_acc *a)
+{
+    char full[4096], sub[4096];
+    enum lint_path_kind kind;
+    if (ovf(snprintf(full, sizeof full, "%s/%s", dir, name), sizeof full)
+        || ovf(snprintf(sub, sizeof sub, "%s/%s", rel, name), sizeof sub))
+        return 2;
+    if (lint_path_classify(full, &kind)) {
+#if defined(_WIN32)
+        return die("z23-lint: cannot classify %s\n", full);
+#else
+        return 0;
+#endif
+    }
+    if (kind == LINT_PATH_DIRECTORY)
+        return zra_walk(full, sub, a);
+    if (kind != LINT_PATH_REGULAR || !zra_suffix(name)
+        || regexec(a->excl, sub, 0, NULL, 0) == 0)
+        return 0;
+    int found = zra_reaches(full, a->hit);
+    if (found < 0)
+        return die("z23-lint: cannot read %s\n", full);
+    return found ? zra_push(&a->cur, sub) : 0;
+}
+
 static int zra_walk(const char *dir, const char *rel, struct zra_acc *a)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
-    if (n < 0)
+    int n = lint_scan_names(dir, &names);
+    if (n < 0) {
+#if defined(_WIN32)
+        return die("z23-lint: cannot scan %s\n", dir);
+#else
         return 0;
+#endif
+    }
     int rc = 0;
-    for (int i = 0; i < n && rc == 0; i++) {
+    for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
-        if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
-            char full[4096], sub[4096];
-            struct stat st;
-            if (ovf(snprintf(full, sizeof full, "%s/%s", dir, name),
-                    sizeof full)
-                || ovf(snprintf(sub, sizeof sub, "%s/%s", rel, name),
-                       sizeof sub))
-                rc = 2;
-            else if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode))
-                rc = zra_walk(full, sub, a);
-            else if (lstat(full, &st) == 0 && S_ISREG(st.st_mode)
-                     && zra_suffix(name)
-                     && regexec(a->excl, sub, 0, NULL, 0) != 0
-                     && zra_reaches(full, a->hit))
-                rc = zra_push(&a->cur, sub);
-        }
+        if (!rc && strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+            rc = zra_entry(dir, rel, name, a);
         free(names[i]);
     }
     free(names);
@@ -303,7 +332,7 @@ static int zra_show_reach(const char *root, const char *path,
         : snprintf(full, sizeof full, "%s/%s", root, path);
     if (ovf(k, sizeof full))
         return 2;
-    FILE *f = fopen(full, "r");
+    FILE *f = lintc_read_regular(full);
     if (!f)
         return 0;
     char *line = NULL;

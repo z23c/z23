@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 #include "gate_shell_host_assumptions_priv.h"
 
 enum {
@@ -191,12 +192,12 @@ static int shl_walk_entry(const char *base, const char *dir, const char *rel,
             sizeof relpath)
         || ovf(snprintf(abspath, sizeof abspath, "%s/%s", dir, nm), sizeof abspath))
         return 2;
-    struct stat st;
-    if (lstat(abspath, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(abspath, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", abspath);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return shl_walk(base, relpath, fs, apply_skip, prefix_report, skip_self);
-    if (S_ISREG(st.st_mode))
+    if (kind == LINT_PATH_REGULAR)
         return shl_walk_add_if_match(base, relpath, abspath, fs, prefix_report, skip_self);
     return 0;
 }
@@ -208,7 +209,7 @@ static int shl_walk(const char *base, const char *rel, struct shl_files *fs,
     if (ovf(snprintf(dir, sizeof dir, "%s%s%s", base, rel[0] ? "/" : "", rel), sizeof dir))
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;

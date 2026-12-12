@@ -134,6 +134,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 #include "lintc_text.h"
 
 /* IFS-split helper shared with the supervisor-domain family. */
@@ -242,8 +243,8 @@ static int ts_dropped(const char *path)
     return lint_path_is_excluded(path);
 }
 
-/* find <root> -type f -name '*.c' 2>/dev/null: diagnostics dropped, so a
- * missing or unreadable entry is skipped, never fatal; symlinks are not
+/* POSIX mirrors find with diagnostics dropped. Windows permits absent roots
+ * but refuses incomplete directory reads. In both cases symlinks are not
  * followed; a root that is itself a *.c regular file counts. The pipeline's
  * trailing sort makes traversal order irrelevant, so the walk keeps the
  * supervisor-domain family's scandir shape. */
@@ -262,26 +263,36 @@ static int ts_walk_entry(const char *root, const char *nm)
 
 static int ts_walk(const char *root)
 {
-    struct stat st;
-    if (lstat(root, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(root, &kind) != 0) {
+#if defined(_WIN32)
+        return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", root);
+#else
         return 0;
-    if (S_ISREG(st.st_mode)) {
+#endif
+    }
+    if (kind == LINT_PATH_REGULAR) {
         size_t nl = strlen(root);
         if (nl >= 2 && root[nl - 2] == '.' && root[nl - 1] == 'c'
             && !ts_dropped(root))
             return ts_pool_add(root);
         return 0;
     }
-    if (!S_ISDIR(st.st_mode))
+    if (kind != LINT_PATH_DIRECTORY)
         return 0;
     struct dirent **names = NULL;
-    int n = scandir(root, &names, NULL, alphasort);
-    if (n < 0)
+    int n = lint_scan_names(root, &names);
+    if (n < 0) {
+#if defined(_WIN32)
+        return die("z23-lint: cannot scan %s\n", root);
+#else
         return 0;
+#endif
+    }
     int rc = 0;
-    for (int i = 0; i < n && rc == 0; i++) {
+    for (int i = 0; i < n; i++) {
         const char *nm = names[i]->d_name;
-        if (strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0)
+        if (rc == 0 && strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0)
             rc = ts_walk_entry(root, nm);
         free(names[i]);
     }

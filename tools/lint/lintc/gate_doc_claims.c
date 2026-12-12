@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_path.h"
 #include "lintc_text.h"
 #include "gate_doc_claims_priv.h"
 
@@ -281,12 +282,10 @@ static int dc_add_external(const char *p0)
 
 static int dc_trackable(const char *p)
 {
-    struct stat st, lst;
-    if (stat(p, &st) != 0 || !S_ISREG(st.st_mode))
-        return 0;
-    if (lstat(p, &lst) == 0 && S_ISLNK(lst.st_mode))
-        return 0;
-    return 1;
+    enum lint_path_kind kind;
+    if (lint_path_classify(p, &kind) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return kind == LINT_PATH_REGULAR;
 }
 
 static int dc_git_scan_set(void)
@@ -305,7 +304,10 @@ static int dc_git_scan_set(void)
         char *nl = strchr(p, '\n');
         if (nl)
             *nl = 0;
-        if (*p && dc_trackable(p) && dc_add_scan(p))
+        int track = *p ? dc_trackable(p) : 0;
+        if (track < 0)
+            return die("z23-lint: cannot stat %s\n", p);
+        if (track && dc_add_scan(p))
             return 2;
         if (!nl)
             break;

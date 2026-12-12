@@ -14,6 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gate_split_preserved_priv.h"
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 #define SPS_LIC "/* Copyright 2026 Rhett Creighton - Apache License 2.0 */\n"
 #define SPS_LICX "/* Copyright 2026 Rhett Creightom - Apache License 2.0 */\n"
@@ -194,22 +199,87 @@ static const struct sps_case k_sps_cases[] = {
     { "a changed licence line", SPS_LIC SPS_G1, SPS_LICX SPS_G1, 0, 1, "t.c:1: licence line changed" },
 };
 
+/* The selftest creates no files. On UCRT, bound the diagnostic in a
+ * nonblocking pipe. A full pipe must fail the case instead of waiting
+ * for a reader on this same thread, even for a case expecting rc 2. */
+struct sps_capture {
+    char *buf;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    int reader;
+#else
+    size_t len;
+#endif
+};
+
+enum { SPS_REPORT = 8192 };
+
+static FILE *sps_open(struct sps_capture *cap)
+{
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    int fd[2];
+    if (_pipe(fd, SPS_REPORT, _O_BINARY | _O_NOINHERIT) != 0)
+        return NULL;
+    DWORD mode = PIPE_NOWAIT;
+    if (SetNamedPipeHandleState((HANDLE)_get_osfhandle(fd[1]), &mode, NULL, NULL)) {
+        FILE *out = _fdopen(fd[1], "wb");
+        if (out) {
+            cap->reader = fd[0];
+            return out;
+        }
+    }
+    _close(fd[1]);
+    _close(fd[0]);
+    return NULL;
+#else
+    return open_memstream(&cap->buf, &cap->len);
+#endif
+}
+
+static int sps_close(struct sps_capture *cap, FILE *out)
+{
+    if (!out)
+        return 0;
+    int ok = !ferror(out) && fflush(out) == 0;
+    if (fclose(out) != 0)
+        ok = 0;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (ok) {
+        cap->buf = malloc(SPS_REPORT + 1); // raw-alloc-ok:lint-runtime
+        ok = cap->buf != NULL;
+    }
+    unsigned used = 0;
+    while (ok) {
+        int n = _read(cap->reader, cap->buf + used, SPS_REPORT + 1 - used);
+        if (n == 0)
+            break;
+        if (n < 0 || (unsigned)n > SPS_REPORT - used) {
+            ok = 0;
+            break;
+        }
+        used += (unsigned)n;
+    }
+    if (cap->buf)
+        cap->buf[used] = '\0';
+    if (_close(cap->reader) != 0)
+        ok = 0;
+#endif
+    return ok && cap->buf;
+}
+
 static int sps_run_case(const struct sps_case *c)
 {
-    char *buf = NULL;
-    size_t blen = 0;
-    FILE *out = open_memstream(&buf, &blen);
+    struct sps_capture cap = {0};
+    FILE *out = sps_open(&cap);
     int rc = out ? sp_compare("t.c", c->base, strlen(c->base), c->cur, strlen(c->cur),
                               c->dedup, sps_exists, out)
                  : 2;
-    if (out)
-        fclose(out);
-    const char *got = buf ? buf : "";
-    int ok = rc == c->want_rc && (!c->want || strstr(got, c->want));
+    int captured = sps_close(&cap, out);
+    const char *got = captured ? cap.buf : "diagnostic capture failed";
+    int ok = captured && rc == c->want_rc && (!c->want || strstr(got, c->want));
     if (!ok)
         fprintf(stderr, "check_split_preserved: SELFTEST FAILED — %s\n  rc %d (want %d), output:\n%s\n",
                 c->what, rc, c->want_rc, got);
-    free(buf);
+    free(cap.buf);
     return ok;
 }
 
@@ -270,22 +340,20 @@ static const struct spm_case k_spm_cases[] = {
 static int spm_run_case(const struct spm_case *c)
 {
     struct sp_mfile f[4];
-    char *buf = NULL;
-    size_t blen = 0;
-    FILE *out = open_memstream(&buf, &blen);
+    struct sps_capture cap = {0};
+    FILE *out = sps_open(&cap);
     int rc = 2, ok;
     for (size_t i = 0; i < c->n; i++)
         f[i] = (struct sp_mfile){ c->path[i], c->base[i], c->base[i] ? strlen(c->base[i]) : 0,
                                   c->cur[i], strlen(c->cur[i]) };
     if (out)
         rc = sp_compare_move(f, c->n, out);
-    if (out)
-        fclose(out);
-    ok = rc == c->want_rc && (!c->want || (buf && strstr(buf, c->want)));
+    int captured = sps_close(&cap, out);
+    ok = captured && rc == c->want_rc && (!c->want || strstr(cap.buf, c->want));
     if (!ok)
         fprintf(stderr, "check_split_preserved: SELFTEST FAILED (move) — %s\n  rc %d (want %d), output:\n%s\n",
-                c->what, rc, c->want_rc, buf ? buf : "");
-    free(buf);
+                c->what, rc, c->want_rc, captured ? cap.buf : "diagnostic capture failed");
+    free(cap.buf);
     return ok;
 }
 

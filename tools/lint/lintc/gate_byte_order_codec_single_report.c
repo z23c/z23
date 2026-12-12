@@ -10,7 +10,11 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,13 +36,27 @@ struct bo_oracle_ctx {
 static int bo_root_glob_match(const char *root, const char *path)
 {
     char pat[RS_PATH + 8];
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* A matcher refusal cannot silently remove a file from the oracle. */
+    static_assert(sizeof pat - 1 <= PLATFORM_GLOB_INPUT_MAX);
+    if (strlen(path) > PLATFORM_GLOB_INPUT_MAX || strchr(root, '\\') ||
+        strstr(root, "[:") || strstr(root, "[.") || strstr(root, "[="))
+        return -2;
+#endif
     if (ovf(snprintf(pat, sizeof pat, "%s/*.c", root), sizeof pat))
         return -2;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    if (platform_glob_match(pat, path, false))
+        return 1;
+    pat[strlen(pat) - 1] = 'h';
+    return platform_glob_match(pat, path, false);
+#else
     if (fnmatch(pat, path, 0) == 0)
         return 1;
     if (ovf(snprintf(pat, sizeof pat, "%s/*.h", root), sizeof pat))
         return -2;
     return fnmatch(pat, path, 0) == 0 ? 1 : 0;
+#endif
 }
 
 static int bo_covered_default(const char (*roots)[RS_PATH], int nroots,

@@ -21,6 +21,9 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/time_compat.h"
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#endif
 #include "zid/zid.h"
 #include "zid/zid_hybrid.h"
 
@@ -88,17 +91,9 @@ static bool rt_signer_init(struct rt_signer *s, uint8_t ed_fill,
 
 static bool rt_init(struct rt_fx *fx)
 {
-    char cwd[PATH_MAX], rm[PATH_MAX + 16];
     memset(fx, 0, sizeof(*fx));
-    if (!getcwd(cwd, sizeof(cwd)))
-        return false;
-    snprintf(fx->dir, sizeof(fx->dir), "%s/test-tmp/%d_rth", cwd,
-             (int)getpid());
-    snprintf(rm, sizeof(rm), "rm -rf '%s'", fx->dir);
-    TEST_DISCARD(system(rm));
-    mkdir("./test-tmp", 0755);
     memset(fx->root, 0xAB, sizeof(fx->root));
-    bool ok = mkdir(fx->dir, 0755) == 0;
+    bool ok = true;
     for (int i = 0; ok && i < RT_SIGNERS; i++) {
         uint8_t ed = (uint8_t)(i < 4 ? 0x41 + i * 0x10 : 0x90 + i);
         uint8_t pq = (uint8_t)(i < 4 ? 0xA0 + i * 0x20 : 0x10 + i * 3);
@@ -111,7 +106,29 @@ static bool rt_init(struct rt_fx *fx)
         }
         ok = rt_signer_init(&fx->s[i], ed, pq);
     }
-    return ok;
+    return ok && test_mkdtemp(fx->dir, sizeof(fx->dir), "rth") != NULL;
+}
+
+/* All three readers must see the same live pipe. Windows names it outside
+ * the filesystem, so resolve that one fixture before joining the root. */
+static bool rt_path_part(const struct rt_fx *fx, const char *name, size_t len,
+                         char *out, size_t cap)
+{
+    if (len > INT_MAX || !cap)
+        return false;
+    int n;
+#if defined(_WIN32)
+    if (len == strlen("fifo.zid") && !memcmp(name, "fifo.zid", len))
+        n = snprintf(out, cap, "\\\\.\\pipe\\z23-rth-%lu", GetCurrentProcessId());
+    else
+#endif
+        n = snprintf(out, cap, "%s/%.*s", fx->dir, (int)len, name);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool rt_path(const struct rt_fx *fx, const char *name, char *out, size_t cap)
+{
+    return rt_path_part(fx, name, strlen(name), out, cap);
 }
 
 /* Write signer i's v2 doc over (name, version, root) to <dir>/<file>. */
@@ -136,8 +153,7 @@ static bool rt_doc(const struct rt_fx *fx, int i, const char *name,
     if (n == 0)
         return false;
     HexStr(wire, n, false, hex, sizeof(hex));
-    snprintf(path, sizeof(path), "%s/%s", fx->dir, file);
-    return rt_write(path, hex);
+    return rt_path(fx, file, path, sizeof(path)) && rt_write(path, hex);
 }
 
 /* A v1 (Ed25519-only) doc by signer i, for the mixed-version row. */
@@ -157,8 +173,7 @@ static bool rt_doc_v1(const struct rt_fx *fx, int i, const char *file)
         return false;
     size_t n = zid_doc_encode(wire, sizeof(wire), &doc);
     HexStr(wire, n, false, hex, sizeof(hex));
-    snprintf(path, sizeof(path), "%s/%s", fx->dir, file);
-    return n > 0 && rt_write(path, hex);
+    return n > 0 && rt_path(fx, file, path, sizeof(path)) && rt_write(path, hex);
 }
 
 /* Pin file <dir>/<file> with the pair lines of the listed signers (a -1
@@ -172,8 +187,7 @@ static bool rt_pins(const struct rt_fx *fx, const char *file, const int *who,
         strcat(text, "\n");
     }
     strcat(text, extra);
-    snprintf(path, sizeof(path), "%s/%s", fx->dir, file);
-    return rt_write(path, text);
+    return rt_path(fx, file, path, sizeof(path)) && rt_write(path, text);
 }
 
 /* Run the shared gate: primary doc `primary`, pin file `pins`, cosigners
@@ -187,17 +201,19 @@ static bool rt_gate(const struct rt_fx *fx, const char *primary,
     struct zcl_command_reply reply;
     struct release_pin_doc d;
     struct zid_release rel;
-    char path[PATH_MAX], pinp[PATH_MAX], cosp[PATH_MAX * 3] = "";
+    char path[PATH_MAX], pinp[PATH_MAX], cosp[PATH_MAX * RELEASE_PIN_MAX_DOCS] = "";
     const char *rc = NULL;
-    snprintf(path, sizeof(path), "%s/%s", fx->dir, primary);
-    snprintf(pinp, sizeof(pinp), "%s/%s", fx->dir, pins);
+    if (!rt_path(fx, primary, path, sizeof(path)) ||
+        !rt_path(fx, pins, pinp, sizeof(pinp)))
+        return false;
     for (const char *p = cos; p && *p;) {
         const char *comma = strchr(p, ',');
         size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        if (cosp[0])
-            strcat(cosp, ",");
-        snprintf(cosp + strlen(cosp), sizeof(cosp) - strlen(cosp), "%s/%.*s",
-                 fx->dir, (int)len, p);
+        size_t used = strlen(cosp);
+        if (used)
+            cosp[used++] = ',';
+        if (!rt_path_part(fx, p, len, cosp + used, sizeof(cosp) - used))
+            return false;
         p = comma ? comma + 1 : p + len;
     }
     memset(&rel, 0, sizeof(rel));
@@ -350,7 +366,8 @@ static bool rt_doc_bad_pq(const struct rt_fx *fx, int i, const char *file)
     char path[PATH_MAX];
     if (!rt_doc(fx, i, "z23", "1.0", fx->root, file))
         return false;
-    snprintf(path, sizeof(path), "%s/%s", fx->dir, file);
+    if (!rt_path(fx, file, path, sizeof(path)))
+        return false;
     FILE *fp = fopen(path, "rb+");
     if (!fp)
         return false;
@@ -424,9 +441,10 @@ static int rt_verify(const struct rt_fx *fx)
         struct zcl_command_request req;
         struct zcl_command_reply reply;
         char a[PATH_MAX], b[PATH_MAX], pins[PATH_MAX];
-        snprintf(a, sizeof(a), "%s/a.zid", fx->dir);
-        snprintf(b, sizeof(b), "%s/b.zid", fx->dir);
-        snprintf(pins, sizeof(pins), "%s/p_ab_k2", fx->dir);
+        if (!rt_path(fx, "a.zid", a, sizeof(a)) ||
+            !rt_path(fx, "b.zid", b, sizeof(b)) ||
+            !rt_path(fx, "p_ab_k2", pins, sizeof(pins)))
+            return failures + rt_check(false, "release verify fixture paths");
         json_init(&in);
         json_set_object(&in);
         json_push_kv_str(&in, "file", a);
@@ -462,7 +480,8 @@ static int rt_bad_cosigs(const struct rt_fx *fx)
     struct zcl_command_request req;
     struct zcl_command_reply reply;
     char a[PATH_MAX];
-    snprintf(a, sizeof(a), "%s/a.zid", fx->dir);
+    if (!rt_path(fx, "a.zid", a, sizeof(a)))
+        return rt_check(false, "release cosigner fixture path");
     json_init(&in);
     json_set_object(&in);
     json_push_kv_str(&in, "file", a);
@@ -480,6 +499,31 @@ static int rt_bad_cosigs(const struct rt_fx *fx)
     return failures;
 }
 
+#if defined(_WIN32)
+static bool rt_symlink(const char *target, const char *link)
+{
+    wchar_t src[32768], dst[32768];
+    if (!platform_windows_wide_path(target, src) || !platform_windows_wide_path(link, dst))
+        return false;
+    if (CreateSymbolicLinkW(dst, src, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return true;
+    fprintf(stderr, "release_threshold: file symlink required (Windows error %lu)\n",
+            GetLastError());
+    return false;
+}
+
+static HANDLE rt_pipe(const char *name)
+{
+    /* An outbound pipe with no data would block an unguarded reader. */
+    wchar_t wide[128];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide, 128))
+        return INVALID_HANDLE_VALUE;
+    return CreateNamedPipeW(wide, PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                            1, 4096, 0, 0, NULL);
+}
+#endif
+
 /* Readers refuse anything but a regular file: a symlink (not followed) and a
  * FIFO (never blocks) are DOC_UNREADABLE / PIN_FILE_UNREADABLE. */
 static int rt_io(const struct rt_fx *fx)
@@ -489,15 +533,30 @@ static int rt_io(const struct rt_fx *fx)
     char pins[PATH_MAX];
     struct release_pin_doc d;
     const char *code = NULL;
-    snprintf(a, sizeof(a), "%s/a.zid", fx->dir);
-    snprintf(pins, sizeof(pins), "%s/p_ab_k2", fx->dir);
-    snprintf(link_doc, sizeof(link_doc), "%s/link.zid", fx->dir);
-    snprintf(link_pins, sizeof(link_pins), "%s/link_pins", fx->dir);
-    snprintf(fifo, sizeof(fifo), "%s/fifo.zid", fx->dir);
+    if (!rt_path(fx, "a.zid", a, sizeof(a)) ||
+        !rt_path(fx, "p_ab_k2", pins, sizeof(pins)) ||
+        !rt_path(fx, "link.zid", link_doc, sizeof(link_doc)) ||
+        !rt_path(fx, "link_pins", link_pins, sizeof(link_pins)) ||
+        !rt_path(fx, "fifo.zid", fifo, sizeof(fifo)))
+        return rt_check(false, "symlink and FIFO paths");
+#if defined(_WIN32)
+    HANDLE pipe_handle = rt_pipe(fifo);
+    bool linked_doc = rt_symlink(a, link_doc);
+    bool linked_pins = rt_symlink(pins, link_pins);
+    failures += rt_check(linked_doc && linked_pins && pipe_handle != INVALID_HANDLE_VALUE,
+                         "symlink and FIFO fixtures");
+    if (failures) {
+        /* Missing fixture paths must never earn a passing refusal. */
+        if (pipe_handle != INVALID_HANDLE_VALUE)
+            failures += rt_check(CloseHandle(pipe_handle) != 0, "named pipe closed");
+        return failures;
+    }
+#else
     failures += rt_check(symlink(a, link_doc) == 0 &&
                              symlink(pins, link_pins) == 0 &&
                              mkfifo(fifo, 0600) == 0,
                          "symlink and FIFO fixtures");
+#endif
     failures += rt_check(!release_pin_read_any(link_doc, &d, &code) &&
                              strcmp(code, "DOC_UNREADABLE") == 0,
                          "a symlinked release doc is DOC_UNREADABLE");
@@ -514,6 +573,9 @@ static int rt_io(const struct rt_fx *fx)
     failures += rt_expect(fx, "a FIFO pin file is PIN_FILE_UNREADABLE",
                           "a.zid", "fifo.zid", "b.zid",
                           "PIN_FILE_UNREADABLE");
+#if defined(_WIN32)
+    failures += rt_check(CloseHandle(pipe_handle) != 0, "named pipe closed");
+#endif
     return failures;
 }
 
@@ -532,9 +594,9 @@ int release_threshold_suite(void)
     failures += rt_io(&fx);
     failures += rt_verify(&fx);
     failures += rt_bad_cosigs(&fx);
-    char rm[PATH_MAX + 16];
-    snprintf(rm, sizeof(rm), "rm -rf '%s'", fx.dir);
-    TEST_DISCARD(system(rm));
+    test_cleanup_tmpdir(fx.dir);
+    failures += rt_check(platform_file_shape_read(fx.dir) == PLATFORM_FILE_SHAPE_MISSING,
+                         "release threshold fixture cleanup");
     printf("=== RELEASE_THRESHOLD: %d failure(s) ===\n", failures);
     return failures;
 }

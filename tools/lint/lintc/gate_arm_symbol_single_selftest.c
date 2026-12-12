@@ -20,6 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_arm_symbol_single_priv.h"
 
 static const char k_gate[] = "check_arm_symbol_single";
@@ -213,27 +214,37 @@ static int asy_expect_clean(const char *sandbox, const char *msg,
 
 /* ── (6): coverage re-checks under a perturbed environment ─────────────── */
 
-struct asy_envsave { const char *key; char *old; int was_set; };
+struct asy_envsave { const char *key; char old[4096]; int was_set; };
 
 static int asy_cov_case(int want_rc, const char *msg, const char *const *keys,
                         const char *const *vals, int nvars)
 {
     struct asy_envsave save[4];
+    if (nvars < 0 || (size_t)nvars > sizeof save / sizeof save[0])
+        return 2;
     for (int i = 0; i < nvars; i++) {
         const char *cur = getenv(keys[i]);
         save[i].key = keys[i];
         save[i].was_set = cur != NULL;
-        save[i].old = cur ? strdup(cur) : NULL;
-        setenv(keys[i], vals[i], 1);
+#if defined(_WIN32)
+        if (cur && !*cur)
+            return die("z23-lint: cannot restore an empty %s\n", keys[i]);
+#endif
+        if (cur && ovf(snprintf(save[i].old, sizeof save[i].old, "%s", cur),
+                       sizeof save[i].old))
+            return 2;
     }
     int rc = 0;
-    int quiet_rc = asy_quiet(asy_run, want_rc, &rc);
+    int quiet_rc = 0;
+    for (int i = 0; i < nvars && !quiet_rc; i++)
+        quiet_rc = lct_env_set(keys[i], vals[i], 1);
+    if (!quiet_rc)
+        quiet_rc = asy_quiet(asy_run, want_rc, &rc);
     for (int i = 0; i < nvars; i++) {
         if (save[i].was_set)
-            setenv(save[i].key, save[i].old, 1);
+            quiet_rc |= lct_env_set(save[i].key, save[i].old, 1);
         else
-            unsetenv(save[i].key);
-        free(save[i].old);
+            quiet_rc |= lct_env_unset(save[i].key);
     }
     if (quiet_rc) return 2;
     if (rc != want_rc) {

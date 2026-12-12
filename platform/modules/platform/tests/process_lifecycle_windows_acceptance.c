@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "../src/process_lifecycle_internal.h"
 
 static bool utf8(const wchar_t *wide, char *out, size_t out_size)
 {
@@ -935,6 +936,75 @@ static bool child_mode_job_checks(struct child_mode_session *s)
     return immediate && tree;
 }
 
+static bool attribute_case(HANDLE *stream, HANDLE *job, SECURITY_CAPABILITIES *security,
+                           enum platform_process_windows_attributes_result expected)
+{
+    LPPROC_THREAD_ATTRIBUTE_LIST list = NULL;
+    enum platform_process_windows_attributes_result result =
+        platform_process_windows_appcontainer_attributes(&list, stream, job, security);
+    bool ok = result == expected &&
+              (list != NULL) == (expected == PLATFORM_PROCESS_ATTRIBUTES_READY);
+    if (list) {
+        DeleteProcThreadAttributeList(list);
+        free(list);
+    }
+    return ok;
+}
+
+/* Synthetic SID only. No profile, privileges, grants or child process. */
+static bool appcontainer_cases(HANDLE *stream, HANDLE *job, PSID sid)
+{
+    const enum platform_process_windows_attributes_result refused =
+        PLATFORM_PROCESS_ATTRIBUTES_APPCONTAINER_FAILED;
+    SECURITY_CAPABILITIES empty = {.AppContainerSid = sid};
+    SID_AND_ATTRIBUTES entry = {0};
+    SID invalid = {0};
+    SECURITY_CAPABILITIES bad[] = {
+        {0}, {.AppContainerSid = &invalid},
+        {.AppContainerSid = sid, .Reserved = 1},
+        {.AppContainerSid = sid, .Capabilities = &entry},
+        {.AppContainerSid = sid, .CapabilityCount = 1},
+        {.AppContainerSid = sid, .Capabilities = &entry, .CapabilityCount = 1}
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        if (!attribute_case(stream, job, &bad[i], refused)) return false;
+    if (!attribute_case(stream, job, NULL, refused) ||
+        !attribute_case(NULL, job, &empty, PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED) ||
+        !attribute_case(job, job, &empty, PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED) ||
+        !attribute_case(stream, NULL, &empty, PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED) ||
+        !attribute_case(stream, stream, &empty, PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED) ||
+        !attribute_case(stream, job, &empty, PLATFORM_PROCESS_ATTRIBUTES_READY))
+        return false;
+    *GetSidSubAuthority(sid, 0) = SECURITY_CAPABILITY_BASE_RID;
+    if (!attribute_case(stream, job, &empty, refused)) return false;
+    *GetSidSubAuthority(sid, 0) = SECURITY_APP_PACKAGE_BASE_RID;
+    *GetSidSubAuthorityCount(sid) = SECURITY_BUILTIN_APP_PACKAGE_RID_COUNT;
+    if (!attribute_case(stream, job, &empty, refused)) return false;
+    *GetSidSubAuthorityCount(sid) = SECURITY_PARENT_PACKAGE_RID_COUNT;
+    *GetSidIdentifierAuthority(sid) =
+        (SID_IDENTIFIER_AUTHORITY){.Value = SECURITY_NT_AUTHORITY};
+    return attribute_case(stream, job, &empty, refused);
+}
+
+static bool appcontainer_attributes_check(void)
+{
+    SID_IDENTIFIER_AUTHORITY authority = {.Value = SECURITY_APP_PACKAGE_AUTHORITY};
+    PSID sid = NULL;
+    if (!AllocateAndInitializeSid(&authority, SECURITY_PARENT_PACKAGE_RID_COUNT,
+                                  SECURITY_APP_PACKAGE_BASE_RID, 1, 2, 3, 4, 5, 6, 7, &sid))
+        return false;
+    SECURITY_ATTRIBUTES inheritable = {.nLength = sizeof(inheritable), .bInheritHandle = TRUE};
+    HANDLE stream = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
+                                OPEN_EXISTING, 0, NULL);
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    bool ok = stream != INVALID_HANDLE_VALUE && job && appcontainer_cases(&stream, &job, sid);
+    if (job && !CloseHandle(job)) ok = false;
+    if (stream != INVALID_HANDLE_VALUE && !CloseHandle(stream)) ok = false;
+    if (FreeSid(sid)) ok = false;
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) return fixture_mode(argc, argv);
@@ -945,13 +1015,15 @@ int main(int argc, char **argv)
     child_mode_run_hidden(&s);
     DWORD before = 0, after = 0;
     bool counted_before = GetProcessHandleCount(GetCurrentProcess(), &before) != 0;
+    bool attributes_ok = appcontainer_attributes_check();
     child_mode_run_checks(&s);
     bool job_checks = child_mode_job_checks(&s);
     bool cleaned = child_mode_cleanup(&s);
     bool counted = GetProcessHandleCount(GetCurrentProcess(), &after) && counted_before;
     long long delta = (long long)after - before;
     printf("process lifecycle handle delta=%lld, temp leftovers=%u\n", delta, !cleaned);
-    if (!(s.ok && job_checks && cleaned && counted && delta == 0)) {
+    printf("zero-capability AppContainer attributes: %s\n", attributes_ok ? "PASS" : "FAIL");
+    if (!(s.ok && job_checks && attributes_ok && cleaned && counted && delta == 0)) {
         if (runtime_is_wine() && s.code == 22) {
             fputs("process-lifecycle-acceptance: REFUSE: Wine cannot prove "
                   "PROC_THREAD_ATTRIBUTE_HANDLE_LIST isolation\n", stderr);

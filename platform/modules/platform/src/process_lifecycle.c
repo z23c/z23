@@ -249,18 +249,18 @@ static bool process_inherited_handles(HANDLE *handles,
     return ok;
 }
 
-enum platform_process_windows_attributes_result
-platform_process_windows_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out,
-                                    HANDLE *handles, size_t handle_count,
-                                    HANDLE *job)
+static enum platform_process_windows_attributes_result
+process_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out, HANDLE *handles,
+                   size_t handle_count, HANDLE *job, SECURITY_CAPABILITIES *security)
 {
     SIZE_T size = 0;
+    DWORD count = security ? 3 : 2;
     *out = NULL;
-    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &size);
+    (void)InitializeProcThreadAttributeList(NULL, count, 0, &size);
     if (!size) return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = zcl_malloc(size, "process-attribute-list");
     if (!attrs) return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
-    if (!InitializeProcThreadAttributeList(attrs, 2, 0, &size)) {
+    if (!InitializeProcThreadAttributeList(attrs, count, 0, &size)) {
         free(attrs);
         return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
     }
@@ -268,16 +268,59 @@ platform_process_windows_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out,
         PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
     if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                   handles, handle_count * sizeof(*handles), NULL, NULL)) {
+        result = PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED;
         if (UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
                                       job, sizeof(*job), NULL, NULL)) {
-            *out = attrs;
-            return PLATFORM_PROCESS_ATTRIBUTES_READY;
+            result = PLATFORM_PROCESS_ATTRIBUTES_APPCONTAINER_FAILED;
+            if (!security || UpdateProcThreadAttribute(
+                    attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    security, sizeof(*security), NULL, NULL)) {
+                *out = attrs;
+                return PLATFORM_PROCESS_ATTRIBUTES_READY;
+            }
         }
-        result = PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED;
     }
     DeleteProcThreadAttributeList(attrs);
     free(attrs);
     return result;
+}
+
+enum platform_process_windows_attributes_result
+platform_process_windows_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out,
+                                    HANDLE *handles, size_t handle_count,
+                                    HANDLE *job)
+{
+    return process_attributes(out, handles, handle_count, job, NULL);
+}
+
+/* Allow only S-1-15-2-<seven RIDs>. Group, capability and child SIDs are
+ * not parent package identities. The caller owns the identity binding. */
+static bool process_parent_package_sid(PSID sid)
+{
+    const SID_IDENTIFIER_AUTHORITY package = {.Value = SECURITY_APP_PACKAGE_AUTHORITY};
+    return sid && IsValidSid(sid) &&
+           *GetSidSubAuthorityCount(sid) == SECURITY_PARENT_PACKAGE_RID_COUNT &&
+           memcmp(GetSidIdentifierAuthority(sid), &package, sizeof package) == 0 &&
+           *GetSidSubAuthority(sid, 0) == SECURITY_APP_PACKAGE_BASE_RID;
+}
+
+enum platform_process_windows_attributes_result
+platform_process_windows_appcontainer_attributes(
+    LPPROC_THREAD_ATTRIBUTE_LIST *out, HANDLE *stdio_handle, HANDLE *job,
+    SECURITY_CAPABILITIES *security)
+{
+    DWORD flags;
+    if (!out) return PLATFORM_PROCESS_ATTRIBUTES_APPCONTAINER_FAILED;
+    *out = NULL;
+    if (!security || security->Capabilities || security->CapabilityCount ||
+        security->Reserved || !process_parent_package_sid(security->AppContainerSid))
+        return PLATFORM_PROCESS_ATTRIBUTES_APPCONTAINER_FAILED;
+    if (!stdio_handle || !GetHandleInformation(*stdio_handle, &flags) ||
+        !(flags & HANDLE_FLAG_INHERIT))
+        return PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED;
+    if (!job || !GetHandleInformation(*job, &flags) || (flags & HANDLE_FLAG_INHERIT))
+        return PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED;
+    return process_attributes(out, stdio_handle, 1, job, security);
 }
 
 static bool process_job_configure(HANDLE job)

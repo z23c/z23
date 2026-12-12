@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 
 enum { LF_LIMIT = 500, LF_MAX = 4096, LF_HIT = 512, LF_KEY = 384,
        LF_LINE = 8192 };
@@ -108,18 +110,18 @@ static int lf_visit(const char *dir, const char *nm, int depth1,
                     struct lf_set *s)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     int k;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
         return 0;
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode) && !depth1)
+    if (kind == LINT_PATH_DIRECTORY && !depth1)
         return lf_walk(path, 0, s);
-    if (S_ISREG(st.st_mode) && lf_is_c(path) && !lf_skip_warn(path))
+    if (kind == LINT_PATH_REGULAR && lf_is_c(path) && !lf_skip_warn(path))
         return lf_add(s, path);
     return 0;
 }
@@ -127,7 +129,7 @@ static int lf_visit(const char *dir, const char *nm, int depth1,
 static int lf_walk(const char *dir, int depth1, struct lf_set *s)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
@@ -704,37 +706,37 @@ static int lf_st_want(int got, int want, const char *msg)
 static int lf_st_cov(void)
 {
     int rc;
-    if (setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0
-        || setenv("ZCL_LONGFN_COVERAGE_ONLY", "1", 1) != 0)
+    if (lct_env_set("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0
+        || lct_env_set("ZCL_LONGFN_COVERAGE_ONLY", "1", 1) != 0)
         return 2;
     rc = lf_st_want(lf_quiet_run(), 0,
                     "the complete scan did not pass its coverage expectation");
     if (rc)
         return rc;
-    if (setenv("ZCL_LONGFN_ENFORCED_ROOTS",
+    if (lct_env_set("ZCL_LONGFN_ENFORCED_ROOTS",
                "engine/controllers/src engine/services/src", 1) != 0)
         return 2;
     rc = lf_st_want(lf_quiet_run(), 2,
                     "an ENFORCED scan missing a whole declared root was not "
                     "UNPROVEN");
-    unsetenv("ZCL_LONGFN_ENFORCED_ROOTS");
+    lct_env_unset("ZCL_LONGFN_ENFORCED_ROOTS");
     if (rc)
         return rc;
-    if (setenv("ZCL_LONGFN_LIB_ROOTS", "platform/modules/util", 1) != 0)
+    if (lct_env_set("ZCL_LONGFN_LIB_ROOTS", "platform/modules/util", 1) != 0)
         return 2;
     rc = lf_st_want(lf_quiet_run(), 2,
                     "a WARN-tier scan narrowed below lib/ was not UNPROVEN");
-    unsetenv("ZCL_LONGFN_LIB_ROOTS");
+    lct_env_unset("ZCL_LONGFN_LIB_ROOTS");
     if (rc)
         return rc;
-    if (setenv("ZCL_LONGFN_COVERAGE_ALLOWANCE", "1", 1) != 0)
+    if (lct_env_set("ZCL_LONGFN_COVERAGE_ALLOWANCE", "1", 1) != 0)
         return 2;
     rc = lf_st_want(lf_quiet_run(), 1,
                     "an allowance above the true shortfall was silently "
                     "tolerated");
-    unsetenv("ZCL_LONGFN_COVERAGE_ALLOWANCE");
-    unsetenv("ZCL_LONGFN_COVERAGE_ONLY");
-    unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    lct_env_unset("ZCL_LONGFN_COVERAGE_ALLOWANCE");
+    lct_env_unset("ZCL_LONGFN_COVERAGE_ONLY");
+    lct_env_unset("ZCL_LINT_PRODUCTION_SCAN");
     return rc;
 }
 

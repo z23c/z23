@@ -26,6 +26,8 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lint_narrow_hook.h"
 
 int hcs_under_roots(const char *path, char roots[][RS_PATH], int nroots,
                     const char *repo);
@@ -42,7 +44,7 @@ static int hcs_st_root_c(const char *root, const char *repo)
     int had_repo = getenv("ZCL_LINT_REPO_ROOT") != NULL;
     if (!getcwd(cwd, sizeof cwd) || chdir(root) != 0)
         return 1;
-    if (setenv("ZCL_LINT_REPO_ROOT", repo, 1) != 0) {
+    if (!had_repo && lct_env_set("ZCL_LINT_REPO_ROOT", repo, 1) != 0) {
         if (chdir(cwd) != 0)
             return 2;
         return 1;
@@ -53,7 +55,7 @@ static int hcs_st_root_c(const char *root, const char *repo)
         rc = 0;
     int restore = chdir(cwd);
     if (!had_repo)
-        restore |= unsetenv("ZCL_LINT_REPO_ROOT");
+        restore |= lct_env_unset("ZCL_LINT_REPO_ROOT");
     if (restore != 0)
         return 1;
     if (rc != 0)
@@ -76,10 +78,10 @@ static int hcs_st_run_sandbox(const char *root)
     if (ovf(snprintf(roots_env, sizeof roots_env, "%s/engine", root),
             sizeof roots_env))
         return 2;
-    if (setenv("ZCL_HEX_CODEC_SCAN_ROOTS", roots_env, 1) != 0
-        || setenv("ZCL_HEX_CODEC_COVERAGE", "0", 1) != 0
-        || setenv("ZCL_HEX_CODEC_FILE_FLOOR", "1", 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0)
+    if (lct_env_set("ZCL_HEX_CODEC_SCAN_ROOTS", roots_env, 1) != 0
+        || lct_env_set("ZCL_HEX_CODEC_COVERAGE", "0", 1) != 0
+        || lct_env_set("ZCL_HEX_CODEC_FILE_FLOOR", "1", 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     char base_env[4096];
     if (ovf(snprintf(base_env, sizeof base_env, "%s/empty_baseline.txt", root),
@@ -88,7 +90,7 @@ static int hcs_st_run_sandbox(const char *root)
     rc = csr_write(base_env, "");
     if (rc)
         return rc;
-    if (setenv("ZCL_HEX_CODEC_BASELINE", base_env, 1) != 0)
+    if (lct_env_set("ZCL_HEX_CODEC_BASELINE", base_env, 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     return cic_invoke(k_hcs_cli, 1, sink, sizeof sink, &code) ? 2 : code;
 }
@@ -118,12 +120,12 @@ static int hcs_cov_case(int want, const char *msg, const char *const *assigns)
 {
     static char sink[262144];
     int code = 0, rc;
-    unsetenv("ZCL_HEX_CODEC_SCAN_ROOTS");
-    unsetenv("ZCL_HEX_CODEC_COVERAGE_ALLOWANCE");
-    if (setenv("ZCL_HEX_CODEC_COVERAGE", "1", 1) != 0
-        || setenv("ZCL_HEX_CODEC_FILE_FLOOR", "800", 1) != 0
-        || setenv("ZCL_LINT_MODE", "FAIL", 1) != 0
-        || unsetenv("ZCL_HEX_CODEC_BASELINE") != 0)
+    if (lct_env_unset("ZCL_HEX_CODEC_SCAN_ROOTS") != 0
+        || lct_env_unset("ZCL_HEX_CODEC_COVERAGE_ALLOWANCE") != 0
+        || lct_env_set("ZCL_HEX_CODEC_COVERAGE", "1", 1) != 0
+        || lct_env_set("ZCL_HEX_CODEC_FILE_FLOOR", "800", 1) != 0
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0
+        || lct_env_unset("ZCL_HEX_CODEC_BASELINE") != 0)
         return die("z23-lint: setenv failed\n", "");
     for (; *assigns; assigns++) {
         char buf[4096];
@@ -133,7 +135,7 @@ static int hcs_cov_case(int want, const char *msg, const char *const *assigns)
         if (!eq)
             return die("z23-lint: setenv failed\n", "");
         *eq = '\0';
-        if (setenv(buf, eq + 1, 1) != 0)
+        if (lct_env_set(buf, eq + 1, 1) != 0)
             return die("z23-lint: setenv failed\n", "");
     }
     rc = cic_invoke(k_hcs_cli, 1, sink, sizeof sink, &code);
@@ -187,10 +189,10 @@ static int hcs_st_update(char *args[], const char *fixture,
         hcs_st_narrow_call(args, 1, "baseline edit full scan") != 0)
         return 1;
     if (hcs_st_write_list(changed, fixture) ||
-        setenv("ZCL_LINT_MODE", "UPDATE", 1) != 0)
+        lct_env_set("ZCL_LINT_MODE", "UPDATE", 1) != 0)
         return 1;
     return hcs_st_narrow_call(args, 2, "changed UPDATE refusal") != 0 ||
-           setenv("ZCL_LINT_MODE", "FAIL", 1) != 0;
+           lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0;
 }
 
 static int hcs_st_narrow_setup(const char *root, char roots_env[4096],
@@ -203,11 +205,11 @@ static int hcs_st_narrow_setup(const char *root, char roots_env[4096],
               4096) ||
         ovf(snprintf(changed, 4096, "%s/changed.txt", root), 4096))
         return 2;
-    return setenv("ZCL_HEX_CODEC_SCAN_ROOTS", roots_env, 1) != 0 ||
-           setenv("ZCL_HEX_CODEC_COVERAGE", "0", 1) != 0 ||
-           setenv("ZCL_HEX_CODEC_FILE_FLOOR", "1", 1) != 0 ||
-           setenv("ZCL_HEX_CODEC_BASELINE", base_env, 1) != 0 ||
-           setenv("ZCL_LINT_MODE", "FAIL", 1) != 0 ||
+    return lct_env_set("ZCL_HEX_CODEC_SCAN_ROOTS", roots_env, 1) != 0 ||
+           lct_env_set("ZCL_HEX_CODEC_COVERAGE", "0", 1) != 0 ||
+           lct_env_set("ZCL_HEX_CODEC_FILE_FLOOR", "1", 1) != 0 ||
+           lct_env_set("ZCL_HEX_CODEC_BASELINE", base_env, 1) != 0 ||
+           lct_env_set("ZCL_LINT_MODE", "FAIL", 1) != 0 ||
            csr_write(base_env, "other.c\n") || csr_write(fixture, canonical) ||
            hcs_st_write_list(changed, fixture);
 }
@@ -258,6 +260,28 @@ static int hcs_st_narrowed(const char *root)
     return hcs_st_path_guards(roots_env);
 }
 
+static const char *const hcs_env[] = {
+    "ZCL_HEX_CODEC_SCAN_ROOTS", "ZCL_HEX_CODEC_COVERAGE",
+    "ZCL_HEX_CODEC_FILE_FLOOR", "ZCL_HEX_CODEC_BASELINE",
+    "ZCL_HEX_CODEC_COVERAGE_ALLOWANCE", "ZCL_LINT_MODE",
+    "ZCL_LINT_REPO_ROOT", NULL
+};
+enum { HCS_ENV_N = sizeof hcs_env / sizeof hcs_env[0] - 1 };
+
+static int hcs_st_save(char *saved[HCS_ENV_N])
+{
+    for (int i = 0; i < HCS_ENV_N; i++) {
+        const char *value = getenv(hcs_env[i]);
+        if (value && strnlen(value, 4096) == 4096)
+            return die("z23-lint: setting too long: %s\n", hcs_env[i]);
+#if defined(_WIN32)
+        if (value && !*value)
+            return die("z23-lint: cannot restore empty %s\n", hcs_env[i]);
+#endif
+    }
+    return lint_narrow_env_save(hcs_env, saved, HCS_ENV_N);
+}
+
 int check_hex_codec_single_selftest(void)
 {
     const char *td = env_or("TMPDIR", "test-tmp");
@@ -268,6 +292,11 @@ int check_hex_codec_single_selftest(void)
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdtemp failed: %s\n", tmpl);
+    char *saved[HCS_ENV_N];
+    if (hcs_st_save(saved)) {
+        (void)rap_rm_rf(root);
+        return 2;
+    }
     int rc = 0;
 
     rc = hcs_st_expect(root, 1,
@@ -332,14 +361,11 @@ int check_hex_codec_single_selftest(void)
                           "silently tolerated", c3);
     }
 
-    unsetenv("ZCL_HEX_CODEC_SCAN_ROOTS");
-    unsetenv("ZCL_HEX_CODEC_COVERAGE");
-    unsetenv("ZCL_HEX_CODEC_FILE_FLOOR");
-    unsetenv("ZCL_HEX_CODEC_BASELINE");
-    unsetenv("ZCL_HEX_CODEC_COVERAGE_ALLOWANCE");
-    unsetenv("ZCL_LINT_MODE");
+    if (lint_narrow_env_restore(hcs_env, saved, HCS_ENV_N))
+        rc = 2;
+    int clean = rap_rm_rf(root);
     if (rc == 0)
-        rc = rap_rm_rf(root);
+        rc = clean;
     if (rc)
         return rc;
     printf("[%s] SELFTEST PASS (private encoder, nibble ladder and %%2x "

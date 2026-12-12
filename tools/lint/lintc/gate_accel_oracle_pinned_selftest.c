@@ -28,6 +28,7 @@
 #include "gate_accel_oracle_pinned_priv.h"
 #include "lintc.h"
 #include "lintc_sig.h"
+#include "lintc_denied_fixture.h"
 
 enum { AOPS_PATH = 4096, AOPS_OUT = 16384 };
 
@@ -255,10 +256,24 @@ static int aops_expect(const char *name, int want_rc, const char *needle)
     return 0;
 }
 
-/* Swaps the file at path for an empty directory (opens, then read fails). */
+/* Release the denial even when the witness or diagnostic failed. */
+static int aops_unreadable(const char *path, const char *name, const char *needle)
+{
+    lint_denial held;
+    if (lint_fixture_deny(path, 0, &held) != 0)
+        return aops_fail(name, "cannot deny file reads");
+    int bad = lint_fixture_denied(path, 0)
+        ? aops_expect(name, 2, needle)
+        : aops_fail(name, "regular file EACCES prerequisite not observed");
+    if (lint_fixture_restore(held) != 0)
+        return aops_fail(name, "cannot restore file access");
+    return bad;
+}
+
+/* Swap a file for a directory. UCRT refuses the open itself. */
 static int aops_swap_dir(const char *path)
 {
-    return unlink(path) != 0 ? -1 : mkdir(path, 0755);
+    return unlink(path) != 0 ? -1 : lint_fixture_mkdir(path);
 }
 
 static int aops_restore_dir(const char *path)
@@ -272,17 +287,17 @@ static int aops_restore_dir(const char *path)
 static int aops_header_cases(void)
 {
     int bad = 0;
-    if (csr_write(AOPS_SHA, k_aops_sha_late) != 0 || mkdir(AOPS_LATE, 0755) != 0)
+    if (csr_write(AOPS_SHA, k_aops_sha_late) != 0 || lint_fixture_mkdir(AOPS_LATE) != 0)
         return aops_fail("header that is a directory", "cannot build the fixture");
     bad |= aops_expect("a scanned header that is a directory", 2,
                        AOPS_LATE " exists but is not a regular file");
     if (rmdir(AOPS_LATE) != 0)
         return aops_fail("header that is a directory", "cannot restore the fixture");
-    if (geteuid() != 0) {
-        if (csr_write(AOPS_LATE, "int late;\n") != 0 || chmod(AOPS_LATE, 0) != 0)
+    if (!lint_fixture_root()) {
+        if (csr_write(AOPS_LATE, "int late;\n") != 0)
             return aops_fail("unreadable header", "cannot build the fixture");
-        bad |= aops_expect("an unreadable scanned header (chmod 000)", 2,
-                           "FATAL — grep failed (exit 2) for: " AOPS_LATE);
+        bad |= aops_unreadable(AOPS_LATE, "an unreadable scanned header",
+                               "FATAL — grep failed (exit 2) for: " AOPS_LATE);
         if (unlink(AOPS_LATE) != 0)
             return aops_fail("unreadable header", "cannot remove the fixture");
     } else {
@@ -300,21 +315,17 @@ static int aops_glob_case(void)
 {
     const char *dir = "engine/modules/glob_probe/src";
     int bad = 0;
-    if (mkdir(dir, 0755) != 0)
+    if (lint_fixture_mkdir(dir) != 0)
         return aops_fail("glob traversal", "cannot create src directory");
-    if (geteuid() == 0) {
+    if (lint_fixture_root()) {
         fprintf(stderr, "check_accel_oracle_pinned: glob EACCES case "
                 "cannot run as root\n");
         bad = aops_fail("glob traversal", "EACCES witness unqualified");
     } else {
-        if (chmod(dir, 0) != 0)
+        lint_denial held;
+        if (lint_fixture_deny(dir, 1, &held) != 0)
             return aops_fail("glob traversal", "cannot deny directory access");
-        errno = 0;
-        DIR *probe = opendir(dir);
-        int denied = !probe && errno == EACCES;
-        if (probe)
-            closedir(probe);
-        if (!denied) {
+        if (!lint_fixture_denied(dir, 1)) {
             bad = aops_fail("glob traversal", "EACCES prerequisite not observed");
         } else {
             char out[AOPS_OUT];
@@ -323,8 +334,8 @@ static int aops_glob_case(void)
                 bad = aops_fail("glob traversal", "expected fatal without OK");
         }
         /* Restore before any return, including prerequisite/assertion failure. */
-        if (chmod(dir, 0755) != 0)
-            return aops_fail("glob traversal", "cannot restore directory mode");
+        if (lint_fixture_restore(held) != 0)
+            return aops_fail("glob traversal", "cannot restore directory access");
     }
     if (!lsc_pending())
         bad |= aops_expect("restored empty src and absent header-only src", 0,
@@ -340,21 +351,33 @@ static int aops_fs_cases(void)
 {
     static const char orc[] = "tests/sha_oracle.c";
     int bad = 0;
-    if (geteuid() == 0) {
+    if (lint_fixture_root()) {
         fprintf(stderr, "check_accel_oracle_pinned: SKIP permission-denied "
                 "case: running as root, chmod 000 does not deny the read\n");
     } else {
-        if (chmod(orc, 0) != 0)
-            return aops_fail("unreadable oracle", "cannot chmod the fixture");
-        bad |= aops_expect("an unreadable oracle (chmod 000)", 2,
-                           "tests/sha_oracle.c: Permission denied");
-        if (chmod(orc, 0644) != 0)
-            return aops_fail("unreadable oracle", "cannot restore the mode");
+        bad |= aops_unreadable(orc, "an unreadable oracle",
+                               "tests/sha_oracle.c: Permission denied");
     }
+#if defined(_WIN32)
+    lint_denial held;
+    if (lint_fixture_read_fails(orc, &held) != 0)
+        return aops_fail("read-failing oracle", "read error prerequisite not observed");
+    bad |= aops_expect("an oracle that opens but fails to read", 2,
+                       "tests/sha_oracle.c: Permission denied");
+    if (lint_fixture_restore(held) != 0)
+        return aops_fail("read-failing oracle", "cannot release the fixture");
+#endif
     if (aops_swap_dir(orc) != 0)
         return aops_fail("oracle that fails to read", "cannot swap in a directory");
+#if defined(_WIN32)
+    if (!lintc_is_dir(orc))
+        bad |= aops_fail("directory oracle", "directory prerequisite not observed");
+    bad |= aops_expect("an oracle directory refused at open", 2,
+                       "tests/sha_oracle.c: Permission denied");
+#else
     bad |= aops_expect("an oracle that opens but fails to read", 2,
                        "tests/sha_oracle.c: Is a directory");
+#endif
     if (aops_restore_dir(orc) != 0)
         return aops_fail("oracle that fails to read", "cannot restore the fixture");
     return bad | aops_header_cases();
@@ -369,19 +392,15 @@ static int aops_reader_cases(void)
     int bad = 0;
     if (aops_put_base(AOPS_SHA) != 0)
         return aops_fail("unreadable seed source", "cannot build the fixture");
-    if (geteuid() != 0) {
-        if (chmod(AOPS_SHA, 0) != 0)
-            return aops_fail("unreadable seed source", "cannot chmod the fixture");
-        bad |= aops_expect("an unreadable seed source (chmod 000)", 2,
-                           "cannot read " AOPS_SHA);
-        if (chmod(AOPS_SHA, 0644) != 0)
-            return aops_fail("unreadable seed source", "cannot restore the fixture");
+    if (!lint_fixture_root()) {
+        bad |= aops_unreadable(AOPS_SHA, "an unreadable seed source",
+                               "cannot read " AOPS_SHA);
     } else {
         fprintf(stderr, "check_accel_oracle_pinned: seed EACCES case "
                 "cannot run as root\n");
         bad = aops_fail("unreadable seed source", "EACCES witness unqualified");
     }
-    if (mkdir(k_dir_impl, 0755) != 0)
+    if (lint_fixture_mkdir(k_dir_impl) != 0)
         return aops_fail("directory impl", "cannot build the fixture");
     bad |= aops_expect("an implementation source that is a directory", 2,
                        "exists but is not a regular file");

@@ -15,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "util/parse_num.h"
 
@@ -475,7 +476,7 @@ int lct_apply_env(const char *const *assigns)
         if (!eq)
             return die("z23-lint: setenv failed\n", "");
         *eq = '\0';
-        if (setenv(buf, eq + 1, 1) != 0)
+        if (lct_env_set(buf, eq + 1, 1) != 0)
             return die("z23-lint: setenv failed\n", "");
     }
     return 0;

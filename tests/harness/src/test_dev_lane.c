@@ -35,6 +35,7 @@
 bool zcl_test_lane_exclude_absolute(const char *path);
 bool zcl_test_lane_dependencies(const char *root, const char *lane);
 
+#if !defined(_WIN32)
 static bool dln_git(const char *dir, const char *const *args)
 {
     const char *argv[32];
@@ -53,6 +54,7 @@ static bool dln_git(const char *dir, const char *const *args)
     argv[n] = NULL;
     return zcl_spawn_capture(argv, out, sizeof(out), 30000) == 0;
 }
+#endif
 
 static bool dln_write(const char *path, const char *text)
 {
@@ -66,6 +68,7 @@ static bool dln_write(const char *path, const char *text)
     return fclose(f) == 0 && wrote;
 }
 
+#if !defined(_WIN32)
 static char dln_saved_home[PATH_MAX];
 
 /* Point HOME at a fixture home with an .ssh folder; dln_restore_home undoes
@@ -82,6 +85,7 @@ static void dln_restore_home(void)
 {
     (void)setenv("HOME", dln_saved_home, 1);
 }
+#endif
 
 static bool dln_mkdir_p(const char *path)
 {
@@ -115,6 +119,7 @@ static bool dln_write_dep(const char *root, const char *rel, const char *body)
     return dln_mkdir_p(dir) && dln_write(path, body);
 }
 
+#if !defined(_WIN32)
 static bool dln_commit(const char *dir, const char *message)
 {
     const char *add[] = { "add", "-A", NULL };
@@ -124,6 +129,7 @@ static bool dln_commit(const char *dir, const char *message)
                              "commit", "-q", "-m", message, NULL };
     return dln_git(dir, add) && dln_git(dir, commit);
 }
+#endif
 
 static const char *const dln_check_rels[] = {
     "vendor/sqlite3.c",
@@ -162,6 +168,7 @@ static bool dln_plant_deps(const char *root)
     return true;
 }
 
+#if !defined(_WIN32)
 static bool dln_fixture(const char *root)
 {
     const char *init[] = { "-c", "init.defaultBranch=main", "init", "-q",
@@ -245,7 +252,6 @@ static void dln_call(const char *root, struct json_value *input,
          TEST_DISCARD(chdir("/"));
 }
 
-#if !defined(_WIN32)
 static int test_dev_lane_table(void)
 {
     int failures = 0;
@@ -895,9 +901,9 @@ int test_dev_lane(void)
         PASS();
     }
     failures += test_dev_lane_table();
-#endif
 
 _test_next:;
+#endif
     if (failures == 0)
         printf("test_dev_lane: all passed\n");
     else

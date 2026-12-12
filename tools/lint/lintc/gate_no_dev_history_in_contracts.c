@@ -24,6 +24,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 enum { NI_MAX = 4096, NI_PATH = 512, NI_VMAX = 256, NI_VLINE = 1024 };
 static const char k_ndh[] = "check-no-dev-history-in-contracts";
@@ -106,20 +108,20 @@ static int ndh_entry(const char *phys, const char *rel, const char *nm)
     if (ndh_join(p2, sizeof p2, phys, nm) || ndh_join(r2, sizeof r2, rel, nm))
         return 2;
     if (ni_prod_skip(r2)) return 0;
-    struct stat st;
+    enum lint_path_kind kind;
     /* A file another gate deletes mid-walk (10-25: a .cache/lint-tu temp)
      * is gone, not unreadable; scandir above treats ENOENT the same way. */
-    if (lstat(p2, &st) != 0)
+    if (lint_path_classify(p2, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", p2);
-    if (S_ISDIR(st.st_mode)) return ndh_walk(p2, r2);
-    if (!S_ISREG(st.st_mode)) return 0;
+    if (kind == LINT_PATH_DIRECTORY) return ndh_walk(p2, r2);
+    if (kind != LINT_PATH_REGULAR) return 0;
     if (lint_path_is_excluded(r2) || ni_allow(r2)) return 0;
     return (ni_is_h(r2) || ni_is_def(r2)) ? ndh_add(r2) : 0;
 }
 static int ndh_walk(const char *phys, const char *rel)
 {
     struct dirent **names = NULL;
-    int n = scandir(phys, &names, NULL, alphasort);
+    int n = lint_scan_names(phys, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", phys);
     int rc = 0;
@@ -337,6 +339,11 @@ static int ni_snap_save(struct ni_snap *s)
 {
     for (int i = 0; i < NDH_NVARS; i++) {
         const char *e = getenv(k_ndh_vars[i]);
+#if defined(_WIN32)
+        /* UCRT cannot restore an inherited empty setting after mutation. */
+        if (e && !*e)
+            return die("z23-lint: cannot restore an empty %s\n", k_ndh_vars[i]);
+#endif
         s[i].set = e != NULL;
         if (e && ovf(snprintf(s[i].val, sizeof s[i].val, "%s", e), sizeof s[i].val))
             return 2;
@@ -346,7 +353,7 @@ static int ni_snap_save(struct ni_snap *s)
 static int ni_snap_restore(struct ni_snap *s)
 {
     for (int i = 0; i < NDH_NVARS; i++) {
-        int rc = s[i].set ? setenv(k_ndh_vars[i], s[i].val, 1) : unsetenv(k_ndh_vars[i]);
+        int rc = s[i].set ? lct_env_set(k_ndh_vars[i], s[i].val, 1) : lct_env_unset(k_ndh_vars[i]);
         if (rc != 0) return die("z23-lint: setenv failed\n", "");
     }
     return 0;
@@ -381,9 +388,10 @@ static int ndh_cov_selftest(void)
     };
     struct ni_snap snap[NDH_NVARS];
     int rc = ni_snap_save(snap);
-    if (rc == 0)
-        rc = ndh_cov_case(0, "the complete scan did not pass its coverage expectation",
-                          c1, snap);
+    if (rc)
+        return rc;
+    rc = ndh_cov_case(0, "the complete scan did not pass its coverage expectation",
+                      c1, snap);
     if (rc == 0)
         rc = ndh_cov_case(2, "a scan narrowed to one subtree was not UNPROVEN", c2, snap);
     if (rc == 0)
@@ -409,7 +417,9 @@ static int ndh_st_one(const char *root, const char *body, int want)
     const char *as2[] = { "ZCL_NDH_COVERAGE=0", "ZCL_LINT_PRODUCTION_SCAN=0", scan, NULL };
     struct ni_snap snap[NDH_NVARS];
     rc = ni_snap_save(snap);
-    if (rc == 0) rc = lct_apply_env(as2);
+    if (rc)
+        return rc;
+    rc = lct_apply_env(as2);
     int code = 0;
     if (rc == 0) rc = lct_quiet_run(ndh_scan_body, &code);
     int rest = ni_snap_restore(snap);

@@ -19,14 +19,26 @@ enum platform_process_windows_attributes_result {
     PLATFORM_PROCESS_ATTRIBUTES_READY,
     PLATFORM_PROCESS_ATTRIBUTES_HANDLES_FAILED,
     PLATFORM_PROCESS_ATTRIBUTES_JOB_FAILED,
+    PLATFORM_PROCESS_ATTRIBUTES_APPCONTAINER_FAILED,
 };
 
-/* The attribute list borrows the two handle arrays through CreateProcess.
- * On success the caller must DeleteProcThreadAttributeList and free it. */
+/* Keep both borrowed handle arrays and their handles valid and unchanged
+ * until DeleteProcThreadAttributeList returns. On success the caller must
+ * delete the list that way, then free it. */
 enum platform_process_windows_attributes_result
 platform_process_windows_attributes(LPPROC_THREAD_ATTRIBUTE_LIST *out,
                                     HANDLE *handles, size_t handle_count,
                                     HANDLE *job);
+
+/* Construction only. Requires a parent package SID with zero capabilities.
+ * Keep the stdio and job handle storage, handles, security structure and
+ * SID valid and unchanged until DeleteProcThreadAttributeList returns.
+ * Same list ownership as above. */
+enum platform_process_windows_attributes_result
+platform_process_windows_appcontainer_attributes(
+    LPPROC_THREAD_ATTRIBUTE_LIST *out, HANDLE *stdio_handle, HANDLE *job,
+    SECURITY_CAPABILITIES *security);
+
 bool platform_process_windows_drain_job(
     HANDLE job, DWORD exit_code, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION *accounting);
 

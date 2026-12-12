@@ -72,7 +72,8 @@ static int rvt_read_manifest(struct rvt_row *rows, unsigned *count, unsigned *ex
 static long rvt_read_image(const char *name)
 {
     char path[RVT_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s.bin", RVT_FIXTURE_DIR, name);
+    int written = snprintf(path, sizeof(path), "%s/%s.bin", RVT_FIXTURE_DIR, name);
+    if (written < 0 || (size_t)written >= sizeof(path)) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     size_t n = fread(rvt_image, 1, sizeof(rvt_image), f);

@@ -39,6 +39,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 
 enum {
     HSW2_PATH = 320,
@@ -547,14 +548,19 @@ static int hsw2_st_fixture(const char *work, const struct hsw2_re *re)
      * tree only; hsw2_st_real below runs with the environment restored and
      * still exercises it. */
     const char *prod = getenv("ZCL_LINT_PRODUCTION_SCAN");
-    char saved[8] = {0};
+    char saved[4096];
     int had = prod != NULL;
-    if (had)
-        snprintf(saved, sizeof saved, "%s", prod);
-    unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+#if defined(_WIN32)
+    if (had && !*prod)
+        return die("z23-lint: cannot restore empty production scan setting\n", "");
+#endif
+    if (had && ovf(snprintf(saved, sizeof saved, "%s", prod), sizeof saved))
+        return 2;
+    if (lct_env_unset("ZCL_LINT_PRODUCTION_SCAN") != 0)
+        return 2;
     rc = hsw2_scan_roots(re, roots, 1, &nfiles, &ndecl, &v);
-    if (had)
-        setenv("ZCL_LINT_PRODUCTION_SCAN", saved, 1);
+    if (had && lct_env_set("ZCL_LINT_PRODUCTION_SCAN", saved, 1) != 0)
+        return 2;
     if (rc)
         return rc;
     int bad = strstr(v.buf, "violating.c:9: memcmp()/bcmp() compares") == NULL

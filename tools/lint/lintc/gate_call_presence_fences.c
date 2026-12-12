@@ -29,7 +29,6 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <dirent.h>
 #include <errno.h>
 #include <regex.h>
 #include <stdio.h>
@@ -38,6 +37,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 
 enum { MV_OK = 0, MV_MISSING = 1, MV_UNTAGGED = 2 };
 enum { MV_MAX = 512, MV_PATH = 768, MV_LINE = 8192 };
@@ -134,7 +135,7 @@ static int mv_classify_text(const char *text, struct mv_re re, int *kind)
 
 static int mv_classify_file(const char *path, struct mv_re re, int *kind)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
         return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
@@ -192,7 +193,7 @@ static int mv_scan_dir(const char *dir, struct mv_re re,
                        int *scanned)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0) {
         if (errno == ENOENT) {
             *scanned = 0;

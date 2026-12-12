@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "run_priv.h"
+#include "lintc_env.h"
 
 static struct lr_run g_run;     /* ~1 MB of gate commands: not for the stack */
 
@@ -249,7 +250,7 @@ int lr_execute_with_prerequisite(const struct lr_opts *o, char *const *gates, in
     r->n = n;
     if (resolve_all(r, gates) != 0 || check_poles(o) != 0 || lr_make_dirs(r) != 0)
         return 2;
-    (void)setenv("ZCL_LINT_GATES_DIR_X", r->gates_dir, 1);
+    (void)lct_env_set("ZCL_LINT_GATES_DIR_X", r->gates_dir, 1);
     start = lr_now_ms();
     int first;
     rc = run_prerequisite(r, prerequisite, &first);

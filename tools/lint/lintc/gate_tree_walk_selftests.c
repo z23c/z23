@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "gate_tree_walk_priv.h"
 
 /* Proves scan_hs_out's comment-stripping: a doc comment merely mentioning
@@ -136,15 +137,23 @@ static int cbf_st_save_env(char *oldr, size_t rcap, int *had_root,
                            char *oldp, size_t pcap, int *had_prod)
 {
     const char *old_root = getenv("ZCL_COIN_BACKFILL_ROOT_FOR_TEST");
-    const char *old_prod = getenv("ZCL_LINT_PRODUCTION_SCAN");
     *had_root = 0;
     *had_prod = 0;
     if (old_root) {
+#if defined(_WIN32)
+        if (!*old_root)
+            return 1;
+#endif
         if (ovf(snprintf(oldr, rcap, "%s", old_root), rcap))
             return 1;
         *had_root = 1;
     }
+    const char *old_prod = getenv("ZCL_LINT_PRODUCTION_SCAN");
     if (old_prod) {
+#if defined(_WIN32)
+        if (!*old_prod)
+            return 1;
+#endif
         if (ovf(snprintf(oldp, pcap, "%s", old_prod), pcap))
             return 1;
         *had_prod = 1;
@@ -152,17 +161,14 @@ static int cbf_st_save_env(char *oldr, size_t rcap, int *had_root,
     return 0;
 }
 
-static void cbf_st_restore_env(int had_root, const char *oldr, int had_prod,
-                               const char *oldp)
+static int cbf_st_restore_env(int had_root, const char *oldr, int had_prod,
+                              const char *oldp)
 {
-    if (had_root)
-        (void)setenv("ZCL_COIN_BACKFILL_ROOT_FOR_TEST", oldr, 1);
-    else
-        (void)unsetenv("ZCL_COIN_BACKFILL_ROOT_FOR_TEST");
-    if (had_prod)
-        (void)setenv("ZCL_LINT_PRODUCTION_SCAN", oldp, 1);
-    else
-        (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    int root = had_root ? lct_env_set("ZCL_COIN_BACKFILL_ROOT_FOR_TEST", oldr, 1)
+                        : lct_env_unset("ZCL_COIN_BACKFILL_ROOT_FOR_TEST");
+    int prod = had_prod ? lct_env_set("ZCL_LINT_PRODUCTION_SCAN", oldp, 1)
+                        : lct_env_unset("ZCL_LINT_PRODUCTION_SCAN");
+    return root || prod;
 }
 
 static int cbf_st_expect(FILE *cap, char *ob, size_t obcap, int *rc, int want,
@@ -194,7 +200,7 @@ static int cbf_st_plant_clean(const char *root, const char *sym, char *defp,
         || csr_write(defp, body)
         || ovf(snprintf(body, bcap, "void f(void) { %s); }\n", sym), bcap)
         || csr_write(allp, body)
-        || setenv("ZCL_COIN_BACKFILL_ROOT_FOR_TEST", root, 1) != 0)
+        || lct_env_set("ZCL_COIN_BACKFILL_ROOT_FOR_TEST", root, 1) != 0)
         return 1;
     return 0;
 }
@@ -227,13 +233,17 @@ static int cbf_st_plant_fx(const char *defp, const char *fx, const char *sym,
         || csr_write(defp, body)
         || ovf(snprintf(body, bcap, "void x(void) { %s); }\n", sym), bcap)
         || csr_write(fx, body)
-        || setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0)
+        || lct_env_set("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0)
         return 1;
     return 0;
 }
 
 int check_no_new_coin_backfill_caller_selftest(void)
 {
+    char oldr[4096], oldp[64];
+    int had_root = 0, had_prod = 0, bad = 0, rc = 0;
+    if (cbf_st_save_env(oldr, sizeof oldr, &had_root, oldp, sizeof oldp, &had_prod))
+        return die("z23-lint: cannot save coin backfill settings\n", "");
     char tmpl[4096];
     char *root = tmpl;
     if (lint_mkdtemp(tmpl, sizeof tmpl, "cbf"))
@@ -243,16 +253,14 @@ int check_no_new_coin_backfill_caller_selftest(void)
         (void)rap_rm_rf(root);
         return die("z23-lint: tmpfile failed\n", "");
     }
-    char oldr[4096], oldp[64];
-    int had_root = 0, had_prod = 0, bad = 0, rc = 0;
-    if (cbf_st_save_env(oldr, sizeof oldr, &had_root, oldp, sizeof oldp, &had_prod))
-        bad = 1;
     char sym[64], defp[4096], allp[4096], probep[4096], fx[4096], body[256], ob[8192];
     cbf_sym(sym, sizeof sym);
     if (cbf_st_plant_clean(root, sym, defp, sizeof defp, allp, sizeof allp,
                            probep, sizeof probep, fx, sizeof fx, body,
-                           sizeof body))
+                           sizeof body)) {
         bad = 1;
+        goto cleanup;
+    }
 
     if (!bad)
         bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 0,
@@ -282,14 +290,18 @@ int check_no_new_coin_backfill_caller_selftest(void)
         bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 0,
                             "check_no_new_coin_backfill_caller: clean — one allowed production caller",
                             NULL);
-    (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    if (lct_env_unset("ZCL_LINT_PRODUCTION_SCAN"))
+        bad = 1;
     if (!bad)
         bad = cbf_st_expect(cap, ob, sizeof ob, &rc, 1,
                             "NEW production caller(s)", "engine/_xfixture.c:1");
 
+cleanup:
     fclose(cap);
-    cbf_st_restore_env(had_root, oldr, had_prod, oldp);
+    int restore = cbf_st_restore_env(had_root, oldr, had_prod, oldp);
     (void)rap_rm_rf(root);
+    if (restore)
+        return die("z23-lint: cannot restore coin backfill settings\n", "");
     if (bad)
         fputs("FAIL: check_no_new_coin_backfill_caller selftest\n", stderr);
     return st_ok(bad, "check_no_new_coin_backfill_caller selftest: OK\n");

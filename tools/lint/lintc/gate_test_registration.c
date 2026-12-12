@@ -8,7 +8,6 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +15,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 
 enum { TR_MAX = 4096, TR_NAME = 96, TR_LINE = 8192, TR_ORPH = 64 };
 
@@ -78,7 +79,7 @@ static int tr_macro_line(char *buf, const char *mac, size_t ml,
 
 static int tr_parse_macro(const char *path, const char *mac, struct tr_set *s)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     char buf[TR_LINE];
     int rc = 0, dups = 0;
     size_t ml;
@@ -142,7 +143,7 @@ static int tr_need(const char *path)
 
 static int tr_serial(struct tr_set *s)
 {
-    FILE *f = fopen(k_tr_ser, "r");
+    FILE *f = lintc_read_regular(k_tr_ser);
     char buf[TR_LINE];
     int rc = 0;
     if (!f) {
@@ -174,7 +175,7 @@ static int tr_serial(struct tr_set *s)
 
 static int tr_is_entry(const char *path, const char *name)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     char buf[TR_LINE], want[128];
     int hit = 0;
     if (!f) {
@@ -188,8 +189,11 @@ static int tr_is_entry(const char *path, const char *name)
     }
     while (fgets(buf, (int)sizeof buf, f)) {
         size_t n = strlen(buf);
-        if (n && buf[n - 1] == '\n')
+        if (n && buf[n - 1] == '\n') {
             buf[--n] = '\0';
+            if (n && buf[n - 1] == '\r')
+                buf[n - 1] = '\0';
+        }
         if (strcmp(buf, want) == 0) {
             hit = 1;
             break;
@@ -263,6 +267,10 @@ static int tr_on_test(const char *path, int stage, void *ctx)
     {
         char nm[TR_NAME];
         size_t n = strlen(base);
+        if (n - 2 >= sizeof nm) {
+            c->rc = die("z23-lint: test filename too long: %s\n", path);
+            return c->rc;
+        }
         memcpy(nm, base, n - 2);
         nm[n - 2] = '\0';
         hit = tr_is_entry(path, nm + 5);
@@ -279,7 +287,9 @@ static int tr_on_test(const char *path, int stage, void *ctx)
 
 static int tr_index_file(struct tr_map *m, const char *path)
 {
-    FILE *f = fopen(path, "r");
+    if (strlen(path) >= sizeof m->f[0])
+        return die("z23-lint: test path too long: %s\n", path);
+    FILE *f = lintc_read_regular(path);
     char buf[TR_LINE];
     if (!f) {
         fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
@@ -296,7 +306,7 @@ static int tr_index_file(struct tr_map *m, const char *path)
                && (isalnum((unsigned char)*p) || *p == '_'))
             name[k++] = *p++;
         name[k] = '\0';
-        if (strcmp(p, "(void)\n") != 0 && strcmp(p, "(void)") != 0)
+        if (strcmp(p, "(void)\n") && strcmp(p, "(void)\r\n") && strcmp(p, "(void)"))
             continue;
         if (m->c >= TR_MAX) {
             fclose(f);
@@ -318,7 +328,7 @@ static int tr_index_file(struct tr_map *m, const char *path)
 static int tr_index_defs(struct tr_map *m)
 {
     struct dirent **names = NULL;
-    int n = scandir(k_tr_dir, &names, NULL, alphasort);
+    int n = lint_scan_names(k_tr_dir, &names);
     int rc = 0, i;
     m->c = 0;
     if (n < 0)
@@ -362,7 +372,7 @@ static int tr_union(struct tr_set *runs, const struct tr_set *cat,
 static int tr_walk_src(struct tr_ep_ctx *ep)
 {
     struct dirent **names = NULL;
-    int n = scandir(k_tr_dir, &names, NULL, alphasort);
+    int n = lint_scan_names(k_tr_dir, &names);
     int rc = 0, i;
     if (n < 0)
         return die("z23-lint: cannot scan %s\n", k_tr_dir);
@@ -640,7 +650,9 @@ static void tr_blank_directives(char *b, size_t n)
             s++;
         dir = s < n && b[s] == '#';
         while (i < n && !(b[i] == '\n' && !esc)) {
-            esc = dir && b[i] == '\\';
+            /* Binary readers keep both bytes of a CRLF continuation. */
+            esc = dir && (b[i] == '\\' ||
+                          (esc && b[i] == '\r' && i + 1 < n && b[i + 1] == '\n'));
             if (dir && b[i] != '\n')
                 b[i] = ' ';
             i++;
@@ -970,12 +982,13 @@ static int tr_leaf_text(size_t n, struct tr_sc *sc)
 
 static int tr_load(const char *path, size_t *n)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
         return 1;
     *n = fread(tr_buf, 1, TR_BUF - 1, f);
-    int bad = ferror(f) || fgetc(f) != EOF;
-    fclose(f);
+    int bad = fgetc(f) != EOF || ferror(f);
+    if (fclose(f) != 0)
+        bad = 1;
     tr_buf[*n] = '\0';
     return bad;
 }

@@ -28,6 +28,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "util/str_suffix.h"
 
@@ -325,18 +327,18 @@ static int nup_walk_entry(const char *dir, const char *nm,
                           char out[][NUP_PATH], int max, int *n)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     int k;
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0 || nup_skip_dir(nm))
         return 0;
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return nup_walk(path, out, max, n);
-    if (S_ISREG(st.st_mode)) {
+    if (kind == LINT_PATH_REGULAR) {
         const char *rel = (path[0] == '.' && path[1] == '/') ? path + 2 : path;
         return nup_add_scoped(out, max, n, rel);
     }
@@ -346,7 +348,7 @@ static int nup_walk_entry(const char *dir, const char *nm,
 static int nup_walk(const char *dir, char out[][NUP_PATH], int max, int *n)
 {
     struct dirent **names = NULL;
-    int cnt = scandir(dir, &names, NULL, alphasort);
+    int cnt = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (cnt < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
@@ -499,7 +501,7 @@ static int nup_st_case(int want, const char *label, const char *file)
     static char sink[65536];
     int code = 0;
     int rc;
-    if (setenv("ZCL_UNATTENDED_PUBLISH_SCAN_FILES", file, 1) != 0)
+    if (lct_env_set("ZCL_UNATTENDED_PUBLISH_SCAN_FILES", file, 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     rc = cic_invoke(k_nup_gate, 1, sink, sizeof sink, &code);
     if (rc)
@@ -533,10 +535,10 @@ static int nup_st_grep_error_case(const char *root, char *p, int *fails)
     int rc = nup_plant(root, "grep_error.sh", "#!/bin/sh\necho clean\n", p, 4096);
     if (rc)
         return rc;
-    if (setenv("ZCL_UNATTENDED_PUBLISH_TEST_REGEX", "[", 1) != 0)
+    if (lct_env_set("ZCL_UNATTENDED_PUBLISH_TEST_REGEX", "[", 1) != 0)
         return die("z23-lint: setenv failed\n", "");
     *fails |= nup_st_case(2, "a scan error fails loud", p);
-    unsetenv("ZCL_UNATTENDED_PUBLISH_TEST_REGEX");
+    lct_env_unset("ZCL_UNATTENDED_PUBLISH_TEST_REGEX");
     return 0;
 }
 
@@ -618,7 +620,7 @@ int check_no_unattended_publish_selftest(void)
     root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdtemp failed: %s\n", tmpl);
-    unsetenv("ZCL_UNATTENDED_PUBLISH_TEST_REGEX");
+    lct_env_unset("ZCL_UNATTENDED_PUBLISH_TEST_REGEX");
 
     rc = nup_st_shell_cases(root, p, &fails);
     if (rc == 0)

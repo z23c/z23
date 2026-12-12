@@ -7,9 +7,14 @@
 #include "json/json.h"
 #include <errno.h>
 #include <fcntl.h>
+#if defined(_WIN32)
+#include "platform/socket_compat.h"
+#include <afunix.h>
+#else
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <sys/un.h>
+#endif
+#include <sys/time.h>
 #include <unistd.h>
 #include <time.h>
 static enum cga_result cgot_p3_local_fake(const struct cgo_passive_caller_request *, struct cgo_passive_owned **, char *, size_t);
@@ -630,6 +635,7 @@ struct cgot_caller_fake {
 static enum cga_result cgot_caller_reply(const void *bytes, size_t length,
     char **reply, size_t *reply_length)
 {
+    if (length == SIZE_MAX) return CGA_LIMIT;
     *reply = zcl_malloc(length + 1, "cgot.passive.reply");
     if (!*reply) return CGA_LIMIT;
     memcpy(*reply, bytes, length);
@@ -991,6 +997,7 @@ static int cgot_p3_clock(clockid_t id, struct timespec *ts)
 }
 static ssize_t cgot_p3_read(int fd, void *p, size_t n)
 {
+    if (n > (size_t)PTRDIFF_MAX) { errno = EINVAL; return -1; }
     if (fd == 103) { memset(p, 0, n); return (ssize_t)n; }
     if (fd != 100) { cgot_p3.bad = 1; return -1; }
     size_t left = cgot_p3.used - cgot_p3.cursor;

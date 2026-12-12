@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
 #include "lintc_text.h"
 #include "gate_build_config_priv.h"
 
@@ -836,8 +837,8 @@ int check_privileged_transition_receipt_run(int argc, char **argv)
 
 int ptr_st_env(const char *defdir, const char *baseline)
 {
-    if (setenv("ZCL_PRIV_RECEIPT_DEF_DIR", defdir, 1) != 0
-        || setenv("ZCL_PRIV_RECEIPT_BASELINE", baseline, 1) != 0)
+    if (lct_env_set("ZCL_PRIV_RECEIPT_DEF_DIR", defdir, 1) != 0
+        || lct_env_set("ZCL_PRIV_RECEIPT_BASELINE", baseline, 1) != 0)
         return 1;
     return 0;
 }
@@ -845,13 +846,13 @@ int ptr_st_env(const char *defdir, const char *baseline)
 int ptr_st_clear_env(int had_d, const char *oldd, int had_b, const char *oldb)
 {
     if (had_d)
-        (void)setenv("ZCL_PRIV_RECEIPT_DEF_DIR", oldd, 1);
+        (void)lct_env_set("ZCL_PRIV_RECEIPT_DEF_DIR", oldd, 1);
     else
-        (void)unsetenv("ZCL_PRIV_RECEIPT_DEF_DIR");
+        (void)lct_env_unset("ZCL_PRIV_RECEIPT_DEF_DIR");
     if (had_b)
-        (void)setenv("ZCL_PRIV_RECEIPT_BASELINE", oldb, 1);
+        (void)lct_env_set("ZCL_PRIV_RECEIPT_BASELINE", oldb, 1);
     else
-        (void)unsetenv("ZCL_PRIV_RECEIPT_BASELINE");
+        (void)lct_env_unset("ZCL_PRIV_RECEIPT_BASELINE");
     return 0;
 }
 

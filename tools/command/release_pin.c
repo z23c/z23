@@ -13,6 +13,10 @@
 #include "crypto/sha256.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#if defined(_WIN32)
+#include "platform/directory_transaction.h"
+#include "platform/path_compat.h"
+#endif
 #include "zid/zid.h"
 
 #include <fcntl.h>
@@ -223,17 +227,21 @@ static bool rp_pin_line(struct release_pin_set *set, char *line, size_t lineno,
     return rp_add(set, key, reply, path);
 }
 
-/* Open `path` for reading only if it is a regular file: no symlink is
- * followed (O_NOFOLLOW), a FIFO or device cannot block the open
- * (O_NONBLOCK) and is then refused by the fstat. NULL on any refusal.
- * Windows has no symlink or FIFO open flags; it falls back to fopen. */
+/* Open the final component without following a link and check the same
+ * descriptor the reader will use. Never wait for a FIFO writer. */
 static FILE *rp_fopen_regular(const char *path)
 {
-#ifdef _WIN32
-    return fopen(path, "rb");
-#else
     struct stat sb;
+#if defined(_WIN32)
+    /* Refuse UNC and device namespaces, including named pipes, before
+     * opening. A long-path prefix is valid only for a local drive path. */
+    if (!path || (platform_path_separator(path[0]) && platform_path_separator(path[1]) &&
+                  (strncmp(path, "\\\\?\\", 4) || !platform_path_drive_absolute(path + 4))))
+        return NULL;
+    int fd = platform_directory_transaction_read_fd(path, false);
+#else
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+#endif
     if (fd < 0)
         return NULL;
     FILE *fp = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode))
@@ -241,7 +249,6 @@ static FILE *rp_fopen_regular(const char *path)
     if (!fp)
         close(fd);
     return fp;
-#endif
 }
 
 static bool rp_load_file(struct release_pin_set *set, const char *path,

@@ -24,6 +24,8 @@ static int fail(const char *message)
 
 struct ws_ctx {
     wchar_t root[MAX_PATH], spoof[MAX_PATH], link[MAX_PATH];
+    HANDLE spoof_handle;
+    bool residue_created;
     char root_utf8[MAX_PATH * 3];
     struct platform_watcher_store owner, observer;
     struct platform_watcher_record_identity starting, ready;
@@ -86,17 +88,17 @@ static bool ws_atomic_update_ok(struct ws_ctx *c)
                PLATFORM_WATCHER_STORE_REFUSED;
 }
 
-static bool ws_spoof_fixture_create(const struct ws_ctx *c)
+static bool ws_spoof_fixture_create(struct ws_ctx *c)
 {
-    HANDLE bad = CreateFileW(c->spoof, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
-    if (bad == INVALID_HANDLE_VALUE ||
-        WriteFile(bad, ws_first, sizeof(ws_first) - 1, &(DWORD){0}, NULL) == 0) {
-        if (bad != INVALID_HANDLE_VALUE) CloseHandle(bad);
-        return false;
-    }
-    CloseHandle(bad);
-    return true;
+    /* Allow the store's normal open. Retain this exact file for removal:
+     * its deliberately inherited ACL must fail the private unlink check. */
+    c->spoof_handle = CreateFileW(c->spoof, GENERIC_WRITE | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD written = 0;
+    return c->spoof_handle != INVALID_HANDLE_VALUE &&
+           WriteFile(c->spoof_handle, ws_first, sizeof(ws_first) - 1, &written, NULL) &&
+           written == sizeof(ws_first) - 1;
 }
 
 static bool ws_spoof_refused(struct ws_ctx *c)
@@ -118,9 +120,7 @@ static bool ws_reparse_refused(struct ws_ctx *c)
             platform_watcher_store_read_while_busy(
                 &c->observer, "watch.lock", "link.record", c->body,
                 sizeof(c->body), &c->length, NULL);
-        if (linked != PLATFORM_WATCHER_STORE_REFUSED)
-            return false;
-        DeleteFileW(c->link);
+        return DeleteFileW(c->link) && linked == PLATFORM_WATCHER_STORE_REFUSED;
     }
     return true;
 }
@@ -133,6 +133,7 @@ static bool ws_residue_fixture_create(struct ws_ctx *c)
                                           ".watcher-crash.tmp", &residue))
         return false;
     platform_directory_child_close(&residue);
+    c->residue_created = true;
     return true;
 }
 
@@ -159,22 +160,38 @@ static bool ws_idle_after_release(struct ws_ctx *c)
            PLATFORM_WATCHER_STORE_IDLE;
 }
 
-static void ws_cleanup(struct ws_ctx *c)
+static bool ws_cleanup(struct ws_ctx *c)
 {
-    (void)platform_directory_child_unlink(&c->owner.directory,
-                                          ".watcher-crash.tmp", true);
-    (void)platform_directory_child_unlink(&c->owner.directory, "spoof.record",
-                                          true);
-    (void)platform_directory_child_unlink(&c->owner.directory, "watch.lock",
-                                          true);
+    bool ok = true;
+    if (c->spoof_handle != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+        if (!SetFileInformationByHandle(c->spoof_handle, FileDispositionInfo,
+                                        &disposition, sizeof(disposition)))
+            ok = false;
+        if (!CloseHandle(c->spoof_handle)) ok = false;
+    }
+    bool had_lock = c->owner.owns || c->starting.size != 0;
+    if (c->owner.owns) {
+        const struct platform_watcher_record_identity *record =
+            c->ready.size ? &c->ready : &c->starting;
+        if (record->size && platform_watcher_store_retire_exact(
+                &c->owner, "watch.record", record) != PLATFORM_WATCHER_STORE_OK)
+            ok = false;
+        platform_watcher_store_release(&c->owner);
+    }
+    if (c->residue_created && !platform_directory_child_unlink(
+            &c->owner.directory, ".watcher-crash.tmp", false))
+        ok = false;
+    if (had_lock && !platform_directory_child_unlink(&c->owner.directory, "watch.lock", false))
+        ok = false;
     platform_watcher_store_close(&c->observer);
     platform_watcher_store_close(&c->owner);
-    RemoveDirectoryW(c->root);
+    return platform_private_directory_remove_empty(c->root_utf8) && ok;
 }
 
 int main(void)
 {
-    struct ws_ctx c = {0};
+    struct ws_ctx c = {.spoof_handle = INVALID_HANDLE_VALUE};
     if (!ws_fixture_paths(&c))
         return fail("fixture path failed");
     if (!ws_private_root_create(&c)) {
@@ -188,32 +205,31 @@ int main(void)
 
     platform_watcher_store_init(&c.owner);
     platform_watcher_store_init(&c.observer);
+    const char *error = NULL;
     if (!ws_exclusive_busy_ok(&c))
-        return fail("exclusive busy ownership failed");
-
-    if (platform_watcher_store_publish(&c.owner, "watch.record", ws_first,
+        error = "exclusive busy ownership failed";
+    else if (platform_watcher_store_publish(&c.owner, "watch.record", ws_first,
             sizeof(ws_first) - 1, NULL, &c.starting) != PLATFORM_WATCHER_STORE_OK)
-        return fail("initial publication failed");
-    if (!ws_stable_busy_read_ok(&c))
-        return fail("stable busy read failed");
-    if (!ws_atomic_update_ok(&c))
-        return fail("atomic update/stale identity refusal failed");
-
-    if (!ws_spoof_fixture_create(&c))
-        return fail("spoof fixture failed");
-    if (!ws_spoof_refused(&c))
-        return fail("inherited/spoof ACL accepted");
-    if (!ws_reparse_refused(&c))
-        return fail("record reparse point accepted");
-
-    if (!ws_residue_fixture_create(&c))
-        return fail("crash residue fixture failed");
-    if (!ws_residue_isolated_and_retired(&c))
-        return fail("residue isolation/exact retirement failed");
-
-    if (!ws_idle_after_release(&c))
-        return fail("idle classification failed");
-    ws_cleanup(&c);
+        error = "initial publication failed";
+    else if (!ws_stable_busy_read_ok(&c))
+        error = "stable busy read failed";
+    else if (!ws_atomic_update_ok(&c))
+        error = "atomic update/stale identity refusal failed";
+    else if (!ws_spoof_fixture_create(&c))
+        error = "spoof fixture failed";
+    else if (!ws_spoof_refused(&c))
+        error = "inherited/spoof ACL accepted";
+    else if (!ws_reparse_refused(&c))
+        error = "record reparse refusal or link cleanup failed";
+    else if (!ws_residue_fixture_create(&c))
+        error = "crash residue fixture failed";
+    else if (!ws_residue_isolated_and_retired(&c))
+        error = "residue isolation/exact retirement failed";
+    else if (!ws_idle_after_release(&c))
+        error = "idle classification failed";
+    bool cleaned = ws_cleanup(&c);
+    if (error) return fail(error);
+    if (!cleaned) return fail("fixture cleanup failed");
     puts("watcher_store_acceptance: PASS");
     return 0;
 }
