@@ -27,6 +27,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lint_narrow_hook.h"
+#if defined(_WIN32)
+#include "platform/windows_path.h"
+#endif
 
 
 static int cic_digits(const char *s)
@@ -263,12 +268,12 @@ static int cic_cov_collect(char *cmd, size_t cmd_cap, char *ceiling,
     int rc = cic_cov_require(bin, baseline, ceiling, ceil_cap);
     if (rc)
         return rc;
-    if (setenv("ZCL_DEV_SOURCE_ROOT", source_root, 1) != 0)
-        return die("z23-lint: setenv failed\n", "");
     if (sh_single_quote(bin, qbin, sizeof qbin)
         || ovf(snprintf(cmd, cmd_cap, "%s code coverage 2>&1", qbin),
                cmd_cap))
         return 2;
+    if (lct_env_set("ZCL_DEV_SOURCE_ROOT", source_root, 1))
+        return die("z23-lint: setenv failed\n", "");
     return 0;
 }
 
@@ -347,11 +352,16 @@ int check_codeindex_coverage_run(int argc, char **argv)
     char ceiling[64], cmd[8192];
     static char captured[256 * 1024];
     char summary[512];
+    static const char *const names[] = { "ZCL_DEV_SOURCE_ROOT", NULL };
+    char *saved[1];
+    if (lint_narrow_env_save(names, saved, 1))
+        return die("z23-lint: cannot save source root\n", "");
     int rc = cic_cov_collect(cmd, sizeof cmd, ceiling, sizeof ceiling);
-    if (rc)
-        return rc;
-    rc = cic_cov_check(cmd, captured, sizeof captured, ceiling, summary,
-                       sizeof summary);
+    if (!rc)
+        rc = cic_cov_check(cmd, captured, sizeof captured, ceiling, summary,
+                           sizeof summary);
+    if (lint_narrow_env_restore(names, saved, 1))
+        return die("z23-lint: cannot restore source root\n", "");
     if (rc)
         return rc;
     if (printf("check-codeindex-coverage: PASS — %s; shrink-only ceiling=%s\n",
@@ -378,6 +388,19 @@ struct cic_st {
     size_t logcap;
 };
 
+static int cic_st_link(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide) ||
+        !CreateSymbolicLinkW(wide, L"a.c", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return die("z23-lint: cannot create required fixture symlink: %s\n", path);
+    return 0;
+#else
+    return symlink("a.c", path);
+#endif
+}
+
 static int cic_st_mk_fixture(struct cic_st *st)
 {
     const char *td = env_or("TMPDIR", "/tmp");
@@ -400,7 +423,7 @@ static int cic_st_mk_fixture(struct cic_st *st)
         || ovf(snprintf(st->basep, sizeof st->basep, "%s/baseline", tmp),
                sizeof st->basep)
         || csr_write(ac, "int coverage_fixture(void) { return 23; }\n")
-        || symlink("a.c", linkc) != 0
+        || cic_st_link(linkc) != 0
         || csr_write(st->basep, "0\n")) {
         (void)rap_rm_rf(tmp);
         return 2;
@@ -428,8 +451,8 @@ static int cic_st_git_init(struct cic_st *st)
         (void)rap_rm_rf(tmp);
         return die("z23-lint: command failed (%s)\n", "git");
     }
-    if (setenv("ZCL_CODEINDEX_COVERAGE_ROOT", fixture, 1) != 0
-        || setenv("ZCL_CODEINDEX_COVERAGE_BASELINE", st->basep, 1) != 0) {
+    if (lct_env_set("ZCL_CODEINDEX_COVERAGE_ROOT", fixture, 1)
+        || lct_env_set("ZCL_CODEINDEX_COVERAGE_BASELINE", st->basep, 1)) {
         (void)rap_rm_rf(tmp);
         return die("z23-lint: setenv failed\n", "");
     }
@@ -626,22 +649,22 @@ int check_codeindex_coverage_selftest(void)
     memset(&st, 0, sizeof st);
     st.logb = logb;
     st.logcap = sizeof logb;
+    static const char *const names[] = {
+        "ZCL_CODEINDEX_COVERAGE_ROOT", "ZCL_CODEINDEX_COVERAGE_BASELINE", NULL
+    };
+    char *saved[2];
+    if (lint_narrow_env_save(names, saved, 2))
+        return die("z23-lint: cannot save coverage settings\n", "");
     int rc = cic_st_mk_fixture(&st);
+    if (!rc) rc = cic_st_git_init(&st);
+    if (!rc) rc = cic_st_clean_green(&st);
+    if (!rc) rc = cic_st_planted_red(&st);
+    if (!rc) rc = cic_st_restore_green(&st);
+    if (!rc) (void)rap_rm_rf(st.tmpl);
+    if (lint_narrow_env_restore(names, saved, 2))
+        return die("z23-lint: cannot restore coverage settings\n", "");
     if (rc)
         return rc;
-    rc = cic_st_git_init(&st);
-    if (rc)
-        return rc;
-    rc = cic_st_clean_green(&st);
-    if (rc)
-        return rc;
-    rc = cic_st_planted_red(&st);
-    if (rc)
-        return rc;
-    rc = cic_st_restore_green(&st);
-    if (rc)
-        return rc;
-    (void)rap_rm_rf(st.tmpl);
     if (fputs("check-codeindex-coverage: SELFTEST PASS — clean and restored manifests are GREEN; tracked symlinks are excluded; one tracked missing regular file is RED\n",
               stdout) < 0)
         return die("z23-lint: write failed\n", "");

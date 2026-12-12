@@ -28,6 +28,15 @@
 #include <unistd.h>
 #include "lintc.h"
 #include "lintc_text.h"
+#include "lintc_read_regular.h"
+#if defined(_WIN32)
+#include "base/safe_alloc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_sig.h"
+#include "platform/path_compat.h"
+#include "platform/positioned_file.h"
+#include "platform/process_lifecycle.h"
+#endif
 
 /* Every static name carries the fv_ prefix: the code index links test
  * closures by symbol name. */
@@ -205,12 +214,24 @@ static void fv_close_row(const char *buf, struct fv_row *r)
             = r->why[0] = '\0';
 }
 
+static int fv_line(char *line, ssize_t n)
+{
+#if defined(_WIN32)
+    /* Binary mode must not hide a suffix after Ctrl-Z or a NUL. */
+    if (memchr(line, '\0', (size_t)n)) return -1;
+    if (n >= 2 && line[n - 2] == '\r' && line[n - 1] == '\n')
+        line[n - 2] = '\0';
+#endif
+    if (n > 0 && line[n - 1] == '\n') line[n - 1] = '\0';
+    return 0;
+}
+
 /* Parse the catalog. Returns 0 ok, >0 die rc, -1 missing, -2 unreadable.
  * A row still open at EOF is dropped silently, and a new FLEET_VITAL(
  * restarts the buffer — both exactly as the awk collected. */
 static int fv_parse(const char *path, struct fv_row *rows, int cap, int *rn)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     static char buf[FV_LINEBUF];
     char *line = NULL;
     size_t lcap = 0;
@@ -221,7 +242,10 @@ static int fv_parse(const char *path, struct fv_row *rows, int cap, int *rn)
     if (!f) return errno == EACCES ? -2 : -1;
     while (rc == 0 && (n = getline(&line, &lcap, f)) >= 0) {
         size_t ll;
-        if (n > 0 && line[n - 1] == '\n') line[--n] = '\0';
+        if (fv_line(line, n)) {
+            rc = die("z23-lint: embedded NUL in %s\n", path);
+            break;
+        }
         if (fv_row_starts(line)) {
             collecting = 1;
             buflen = 0;
@@ -244,11 +268,7 @@ static int fv_parse(const char *path, struct fv_row *rows, int cap, int *rn)
         }
         fv_close_row(buf, &rows[(*rn)++]);
     }
-    n = ferror(f) ? 1 : 0;
-    free(line);
-    fclose(f);
-    if (rc) return rc;
-    return n ? die("z23-lint: read failed: %s\n", path) : 0;
+    return fin(f, line, path, rc);
 }
 
 static int fv_append_fault(char *out, size_t cap, size_t *used,
@@ -360,41 +380,45 @@ static bool fv_doc_id(const char *line, char *id, size_t cap)
 
 static int fv_doc_ids(const char *path, struct fv_ids *ids)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     char *line = NULL;
     size_t lcap = 0;
     ssize_t n;
+    int rc = 0;
     ids->n = 0;
     if (!f) return errno == EACCES ? -2 : -1;
     while ((n = getline(&line, &lcap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n') line[n - 1] = '\0';
+        if (fv_line(line, n)) {
+            rc = die("z23-lint: embedded NUL in %s\n", path);
+            break;
+        }
         if (ids->n >= FV_IDS) {
-            free(line);
-            fclose(f);
-            return die("z23-lint: fleet-vitals doc table too large\n", "");
+            rc = die("z23-lint: fleet-vitals doc table too large\n", "");
+            break;
         }
         if (fv_doc_id(line, ids->v[ids->n], FV_IDBUF))
             ids->n++;
     }
-    n = ferror(f) ? 1 : 0;
-    free(line);
-    fclose(f);
-    return n ? die("z23-lint: read failed: %s\n", path) : 0;
+    return fin(f, line, path, rc);
 }
 
 /* ── the drift report: the real diff, capped at 40 lines like head -40 ───
  *
  * The script's report WAS `diff <(def_ids) <(rendered) | head -40`. GNU
  * diff's exact hunk addresses are part of the output this gate promised,
- * so the port runs diff(1) itself through capture_cmd (the same seam
- * rap_rm_rf uses) on two temp id lists, and prints at most the first 40
+ * so the port runs diff(1) itself on two temp id lists (capture_cmd on
+ * POSIX, an explicit trusted DIFF on Windows), and prints the first 40
  * lines. An empty list still writes one empty line — the artifact of the
  * script's printf '%s\n' "$var" over an empty string — because the awk
  * comparison saw exactly that. */
 
 static int fv_write_ids(const char *path, char const *const *ids, int n)
 {
+#if defined(_WIN32)
+    FILE *f = lint_fixture_output(path, false);
+#else
     FILE *f = fopen(path, "w");
+#endif
     if (!f)
         return -1;
     if (n == 0) {
@@ -403,7 +427,8 @@ static int fv_write_ids(const char *path, char const *const *ids, int n)
         for (int i = 0; i < n; i++)
             fprintf(f, "%s\n", ids[i]);
     }
-    return fclose(f) == 0 ? 0 : -1;
+    int bad = ferror(f);
+    return fclose(f) == 0 && !bad ? 0 : -1;
 }
 
 /* Prints at most 40 lines of a captured diff; returns 0 on success. The
@@ -426,9 +451,82 @@ static int fv_print_capped(const char *text)
             break;
         p = nl + 1;
     }
+#if defined(_WIN32)
+    if (ferror(g_fv_out) || fflush(g_fv_out))
+        return die("z23-lint: fleet-vitals cannot write report\n", "");
+#endif
     return 0;
 }
 
+#if defined(_WIN32)
+/* The operator supplies the absolute path to GNU diff. Run the pinned
+ * image in the private directory, with no shell or PATH resolution. */
+static int fv_diff_run(const char *dir, const char *pa, const char *pb)
+{
+    wchar_t wide[FV_PATH];
+    char image[FV_PATH];
+    DWORD n = GetEnvironmentVariableW(L"DIFF", wide, FV_PATH);
+    struct platform_directory_path_pin pin = {0};
+    if (!n || n >= FV_PATH || !platform_windows_copy_utf8(wide, image, sizeof image)
+        || !platform_path_drive_absolute(image) || !lint_path_spelling_ok(image)
+        || strpbrk(image + 2, ":\"\r\n")
+        || !platform_directory_path_pin_observe_file(image, &pin))
+        return die("z23-lint: set DIFF to an absolute trusted GNU diff executable\n", "");
+    FILE *lock = lintc_read_regular(image);
+    FILE *a = lintc_read_regular(pa), *b = lintc_read_regular(pb);
+    struct platform_positioned_file exe;
+    platform_positioned_file_init(&exe);
+    bool ok = lock && a && b && platform_positioned_file_open(&exe, image)
+              && platform_positioned_file_is_executable(&exe);
+    platform_positioned_file_close(&exe);
+    const char *const args[] = { image, "--", "def-ids", "doc-ids", NULL };
+    const char *const env[] = { "LANG=C", "LC_ALL=C", "MSYS=noglob", NULL };
+    struct platform_process_options opt = {
+        .image = image, .argv = args, .cwd = dir, .env = env
+    };
+    struct platform_process_capture_result r = {0};
+    struct platform_process_evidence e = {0};
+    /* One line per id plus hunk addresses and separators. Always drain
+     * the full report before emitting its first 40 lines. */
+    enum { cap = (FV_ROWS + FV_IDS) * (FV_IDBUF + 64) + 1 };
+    char *buf = ok ? zcl_malloc(cap, "fleet-vitals-diff") : NULL;
+    ok = buf && platform_process_capture_evidence(&opt, buf, cap, 30000, &r, &e);
+    if (a && fclose(a)) ok = false;
+    if (b && fclose(b)) ok = false;
+    if (lock && fclose(lock)) ok = false;
+    platform_directory_path_pin_close(&pin);
+    /* The lists already differ. GNU diff must report status 1. */
+    int rc;
+    if (!ok || r.exit_code != 1 || !r.job.valid || r.timed_out || r.output_truncated
+        || !e.stdout_complete || !e.stderr_complete || e.stderr_observed
+        || !e.stdout_observed || e.stdout_observed >= cap
+        || buf[e.stdout_observed - 1] != '\n' || memchr(buf, '\0', (size_t)e.stdout_observed)) {
+        rc = die("z23-lint: fleet-vitals GNU diff report failed or incomplete\n", "");
+    } else {
+        buf[e.stdout_observed] = '\0';
+        rc = fv_print_capped(buf);
+    }
+    free(buf);
+    return rc;
+}
+
+static int fv_diff_lists(char const *const *a, int na,
+                         char const *const *b, int nb)
+{
+    lint_fixture_dir owned;
+    char dir[4096], pa[FV_PATH], pb[FV_PATH];
+    if (lint_fixture_private_root(&owned, "test-tmp", "fv-diff-", dir, sizeof dir))
+        return 2;
+    int rc;
+    if (ovf(snprintf(pa, sizeof pa, "%s/def-ids", dir), sizeof pa)
+        || ovf(snprintf(pb, sizeof pb, "%s/doc-ids", dir), sizeof pb)
+        || fv_write_ids(pa, a, na) || fv_write_ids(pb, b, nb))
+        rc = die("z23-lint: fleet-vitals diff fixture failed\n", "");
+    else
+        rc = fv_diff_run(dir, pa, pb);
+    return lint_fixture_cleanup(&owned, dir) ? 2 : rc;
+}
+#else
 static int fv_diff_lists(char const *const *a, int na,
                          char const *const *b, int nb)
 {
@@ -463,6 +561,7 @@ static int fv_diff_lists(char const *const *a, int na,
     unlink(pb);
     return rc;
 }
+#endif
 
 /* ── the scan ──────────────────────────────────────────────────────────── */
 
@@ -501,15 +600,25 @@ static int fv_compare_doc(const struct fv_ids *doc, char def_ids[][FV_IDBUF],
     return 1;
 }
 
+static bool fv_input_exists(const char *path)
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return !lint_path_classify(path, &kind) && kind == LINT_PATH_REGULAR;
+#else
+    return access(path, F_OK) == 0;
+#endif
+}
+
 /* Both inputs must exist: a hollow scan must never read as clean. */
 static int fv_paths_ok(const char *def_path, const char *doc_path)
 {
-    if (access(def_path, F_OK) != 0) {
+    if (!fv_input_exists(def_path)) {
         fv_err_line("[%s] FATAL \xE2\x80\x94 %s is missing; refusing to "
                     "report a clean scan", k_fv_gate, def_path);
         return 2;
     }
-    if (access(doc_path, F_OK) != 0) {
+    if (!fv_input_exists(doc_path)) {
         fv_err_line("[%s] FATAL \xE2\x80\x94 %s is missing; the rendered "
                     "table cannot be checked", k_fv_gate, doc_path);
         return 2;
@@ -545,8 +654,8 @@ static int fv_check(const char *root, const char *def_rel,
         || ovf(snprintf(doc_path, sizeof doc_path, "%s/%s", root, doc_rel),
                sizeof doc_path))
         return die("z23-lint: fleet-vitals path too long\n", "");
-    if (access(def_path, F_OK) != 0 || access(doc_path, F_OK) != 0)
-        return fv_paths_ok(def_path, doc_path);
+    rc = fv_paths_ok(def_path, doc_path);
+    if (rc) return rc;
     rc = fv_parse(def_path, rows, FV_ROWS, &n);
     if (rc > 0) return rc;
     if (rc < 0) {
@@ -586,8 +695,36 @@ static int fv_check(const char *root, const char *def_rel,
 
 /* ── self-test ─────────────────────────────────────────────────────────── */
 
-static volatile sig_atomic_t g_fv_signal;
 static char g_fv_tmp[4096];
+#if defined(_WIN32)
+static lint_fixture_dir g_fv_owned;
+
+static int fv_pending(void)
+{
+    return lsc_pending();
+}
+
+static int fv_cleanup_and_raise(void)
+{
+    lsc_block();
+    int rc = g_fv_tmp[0] ? lint_fixture_cleanup(&g_fv_owned, g_fv_tmp) : 0;
+    g_fv_tmp[0] = '\0';
+    lsc_unblock();
+    int sig = lsc_pending();
+    if (sig) {
+        lsc_finish(sig);
+        _exit(128 + sig);
+    }
+    lsc_reset_in_child();
+    return rc;
+}
+#else
+static volatile sig_atomic_t g_fv_signal;
+
+static int fv_pending(void)
+{
+    return (int)g_fv_signal;
+}
 
 static void fv_on_signal(int sig)
 {
@@ -597,7 +734,7 @@ static void fv_on_signal(int sig)
 /* Cleanup with the recorded signal delivered afterwards: the handler only
  * records, removal runs with signals blocked, then the disposition is
  * restored and the signal re-raised, as the EXIT trap's cleanup did. */
-static void fv_cleanup_and_raise(void)
+static int fv_cleanup_and_raise(void)
 {
     int sig = (int)g_fv_signal;
     sigset_t all, old;
@@ -614,19 +751,24 @@ static void fv_cleanup_and_raise(void)
         _exit(128 + sig);
     }
     sigprocmask(SIG_SETMASK, &old, NULL);
+    return 0;
 }
+#endif
 
 static int fv_write(const char *rel, const char *text)
 {
     char path[4096];
-    FILE *f;
-    if (snprintf(path, sizeof path, "%s/%s", g_fv_tmp, rel)
-        >= (int)sizeof path)
+    if (ovf(snprintf(path, sizeof path, "%s/%s", g_fv_tmp, rel), sizeof path))
         return -1;
+#if defined(_WIN32)
+    return lint_fixture_write(path, text);
+#else
+    FILE *f;
     f = fopen(path, "w");
     if (!f) return -1;
     fputs(text, f);
     return fclose(f) == 0 ? 0 : -1;
+#endif
 }
 
 /* The stub run: the script re-invoked itself with env overrides; the gate
@@ -654,7 +796,11 @@ static int fv_mkdirs(void)
         if (snprintf(sub, sizeof sub, "%s/%s", g_fv_tmp, k_dirs[i])
             >= (int)sizeof sub)
             return -1;
+#if defined(_WIN32)
+        if (!platform_private_directory_create(sub))
+#else
         if (mkdir(sub, 0755) != 0 && errno != EEXIST)
+#endif
             return -1;
     }
     return 0;
@@ -662,6 +808,18 @@ static int fv_mkdirs(void)
 
 static int fv_selftest_setup(void)
 {
+#if defined(_WIN32)
+    if (lsc_install()) return -1;
+    int rc = lint_fixture_private_root(&g_fv_owned, "test-tmp", "fv-",
+                                       g_fv_tmp, sizeof g_fv_tmp);
+    if (rc) g_fv_tmp[0] = '\0';
+    lsc_unblock();
+    if (rc || fv_mkdirs()) {
+        fv_cleanup_and_raise();
+        return -1;
+    }
+    return 0;
+#else
     struct sigaction sa;
     sigset_t block, old;
     char template[4096];
@@ -694,6 +852,7 @@ static int fv_selftest_setup(void)
     snprintf(g_fv_tmp, sizeof g_fv_tmp, "%s", dir);
     sigprocmask(SIG_SETMASK, &old, NULL);
     return fv_mkdirs();
+#endif
 }
 
 /* ── selftest: the bounded append and the widest row join ────────────── */
@@ -783,18 +942,23 @@ static int fv_hardening_selftest(void)
     return bad;
 }
 
-/* One expecting-failure case: writes def+doc, requires a nonzero rc. */
+/* Require the violation itself. A failed diff report is not evidence. */
 static int fv_case_reject(const char *def, const char *doc,
                           const char *ok, const char *fail)
 {
-    if (fv_write("engine/composition/fleet_vitals.def", def) == 0
-        && fv_write("docs/agent/FLEET_LEDGER.md", doc) == 0
-        && fv_stub("engine/composition/fleet_vitals.def",
-                   "docs/agent/FLEET_LEDGER.md", 1) != 0) {
+    if (fv_write("engine/composition/fleet_vitals.def", def)
+        || fv_write("docs/agent/FLEET_LEDGER.md", doc))
+        return die("z23-lint: failed to write fleet-vitals case: %s\n", ok);
+    int rc = fv_stub("engine/composition/fleet_vitals.def",
+                     "docs/agent/FLEET_LEDGER.md", 1);
+    if (rc == 1) {
         fv_out_line("  selftest ok: %s", ok);
         return 0;
     }
-    fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 %s", k_fv_gate, fail);
+    if (rc)
+        fv_err_line("%s: SELFTEST FAILED: %s returned %d instead of 1", k_fv_gate, ok, rc);
+    else
+        fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 %s", k_fv_gate, fail);
     return 1;
 }
 
@@ -847,20 +1011,20 @@ int check_fleet_vitals_selftest(void)
                     "fixture tree", k_fv_gate);
         return 1;
     }
-    if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    if (fv_pending()) { fv_cleanup_and_raise(); return 1; }
     fails += fv_hardening_selftest();
 
     fails += fv_sound_case(good_def, good_doc);
-    if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    if (fv_pending()) { fv_cleanup_and_raise(); return 1; }
     fails += fv_case_reject(dup_def, dup_doc, "a duplicate id",
                             "a duplicate id passed");
-    if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    if (fv_pending()) { fv_cleanup_and_raise(); return 1; }
     fails += fv_case_reject(unit_def, good_doc, "an empty unit",
                             "an empty unit passed");
-    if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    if (fv_pending()) { fv_cleanup_and_raise(); return 1; }
     fails += fv_case_reject(agg_def, good_doc, "an agg outside the enum",
                             "an agg outside the enum passed");
-    if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    if (fv_pending()) { fv_cleanup_and_raise(); return 1; }
     fails += fv_case_reject(good_def, drift_doc,
                             "a doc table that names a different id",
                             "a drifted doc table passed");
@@ -872,7 +1036,7 @@ int check_fleet_vitals_selftest(void)
                     "not exit 2 (rc=%d)", k_fv_gate, rc);
         fails++;
     }
-    fv_cleanup_and_raise();
+    if (fv_cleanup_and_raise()) return 1;
     if (fails) return 1;
     fv_out_line("[%s] SELFTEST PASS (duplicate id, empty unit, unknown agg "
                 "and a drifted doc table all fail; a sound catalog passes; "
@@ -880,6 +1044,22 @@ int check_fleet_vitals_selftest(void)
     return 0;
     }
 }
+
+#if defined(_WIN32)
+/* A lossy CRT conversion must not select a different catalog or render. */
+static bool fv_path_exact(const wchar_t *name, const char *value)
+{
+    wchar_t wide[FV_PATH];
+    char path[FV_PATH];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(name, wide, FV_PATH);
+    if (!n)
+        return (!value || !*value) &&
+               (GetLastError() == ERROR_ENVVAR_NOT_FOUND || GetLastError() == ERROR_SUCCESS);
+    return value && n < FV_PATH && platform_windows_copy_utf8(wide, path, sizeof path)
+           && !strcmp(path, value);
+}
+#endif
 
 int check_fleet_vitals_run(int argc, char **argv)
 {
@@ -889,9 +1069,16 @@ int check_fleet_vitals_run(int argc, char **argv)
     g_fv_err = stderr;
     if (argc >= 1 && strcmp(argv[0], "--selftest") == 0)
         return check_fleet_vitals_selftest();
-    if (ov && ov[0])
-        snprintf(root, sizeof root, "%s", ov);
-    else if (cic_repo_root(root, sizeof root))
+#if defined(_WIN32)
+    if (!fv_path_exact(L"ZCL_FLEET_VITALS_ROOT", ov)
+        || !fv_path_exact(L"ZCL_FLEET_VITALS_DEF", getenv("ZCL_FLEET_VITALS_DEF"))
+        || !fv_path_exact(L"ZCL_FLEET_VITALS_DOC", getenv("ZCL_FLEET_VITALS_DOC")))
+        return die("z23-lint: ambiguous fleet-vitals path override\n", "");
+#endif
+    if (ov && ov[0]) {
+        if (ovf(snprintf(root, sizeof root, "%s", ov), sizeof root))
+            return die("z23-lint: fleet-vitals root too long\n", "");
+    } else if (cic_repo_root(root, sizeof root))
         return die("z23-lint: cannot find the repo root\n", "");
     return fv_check(root, fv_def_rel(), fv_doc_rel(), fv_floor());
 }

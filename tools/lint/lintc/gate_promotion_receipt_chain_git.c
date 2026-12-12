@@ -21,15 +21,76 @@
 #include "lintc.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
+#include "lintc_read_regular.h"
+#if defined(_WIN32)
+#include "lintc_denied_fixture.h"
+#include "lintc_text.h"
+#include "platform/path_compat.h"
+#endif
+
+/* Gate inputs are relative to the repository entered by prc_gate. Pin
+ * every component until the binary, no-follow stream owns the file. */
+static FILE *prc_input(const char *path)
+{
+#if defined(_WIN32)
+    char full[PRC_ROOT_CAP];
+    struct platform_directory_path_pin pin = {0};
+    if (!platform_directory_canonical_real(".", full, sizeof full))
+        return NULL;
+    size_t n = strlen(full);
+    int len = snprintf(full + n, sizeof full - n, "/%s", path);
+    if (len < 0 || (size_t)len >= sizeof full - n ||
+        !platform_directory_path_pin_observe_file(full, &pin))
+        return NULL;
+    FILE *f = lintc_read_regular(full);
+    platform_directory_path_pin_close(&pin);
+    return f;
+#else
+    return lintc_read_regular(path);
+#endif
+}
+
+static int prc_readable(struct prc_run *g, const char *path)
+{
+#if defined(_WIN32)
+    FILE *f = prc_input(path);
+    if (f && fclose(f) == 0)
+        return 1;
+    prc_say("FAIL: %s is missing or not a readable regular file", path);
+    g->fail = 1;
+    return 0;
+#else
+    (void)g;
+    return access(path, R_OK) == 0;
+#endif
+}
+
+/* UCRT st_ino is zero even for unrelated directories on the same drive. */
+static int prc_same_root(struct prc_run *g, const char *top)
+{
+#if defined(_WIN32)
+    char a[PRC_ROOT_CAP], b[PRC_ROOT_CAP];
+    if (platform_path_drive_absolute(top) && lint_path_spelling_ok(top) &&
+        platform_directory_canonical_real(top, a, sizeof a) &&
+        platform_directory_canonical_real(".", b, sizeof b))
+        return strcmp(a, b) == 0;
+    prc_say("FAIL: cannot verify the git toplevel");
+    g->rc = 2;
+    return 0;
+#else
+    struct stat a, b;
+    (void)g;
+    return stat(top, &a) == 0 && stat(".", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+#endif
+}
 
 static int prc_toplevel_is_here(struct prc_run *g)
 {
     char *const argv[] = { (char *)"git", (char *)"rev-parse", (char *)"--show-toplevel", NULL };
     char *top = NULL;
-    struct stat a, b;
     int here = 0;
     if (prc_git(g, argv, LCP_OUT, &top) == 0 && top && top[0])
-        here = stat(top, &a) == 0 && stat(".", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+        here = prc_same_root(g, top);
     free(top);
     return here;
 }
@@ -38,7 +99,7 @@ static int prc_toplevel_is_here(struct prc_run *g)
  * way `$(head -n N file)` yields them. */
 static char *prc_head(const char *path, long n)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = prc_input(path);
     char *buf = NULL;
     size_t len = 0, cap = 0;
     int c;
@@ -48,9 +109,8 @@ static char *prc_head(const char *path, long n)
         if (len + 2 > cap) {
             char *p = realloc(buf, cap = cap ? cap * 2 : 4096); // raw-alloc-ok:lint-runtime
             if (!p) {
-                free(buf);
                 fclose(f);
-                return NULL;
+                goto fail;
             }
             buf = p;
         }
@@ -58,7 +118,9 @@ static char *prc_head(const char *path, long n)
         if (c != '\0')
             buf[len++] = (char)c;
     }
-    fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) || failed)
+        goto fail;
     while (len && buf[len - 1] == '\n')
         len--;
     if (!buf)
@@ -66,6 +128,9 @@ static char *prc_head(const char *path, long n)
     if (buf)
         buf[len] = '\0';
     return buf;
+fail:
+    free(buf);
+    return NULL;
 }
 
 static long prc_count_text(const char *text)
@@ -126,7 +191,7 @@ void prc_check_append_only(struct prc_run *g)
     }
     char *const exists[] = { (char *)"git", (char *)"cat-file", (char *)"-e", spec, NULL };
     char *const show[] = { (char *)"git", (char *)"show", spec, NULL };
-    if (!(access(c->ledger, R_OK) == 0 && prc_toplevel_is_here(g))) {
+    if (!(prc_readable(g, c->ledger) && prc_toplevel_is_here(g))) {
         if (!lsc_pending() && !g->rc)
             prc_say("  note: not at a git toplevel here — append-only-vs-HEAD and tracked-file checks skipped");
         goto done;
@@ -147,6 +212,7 @@ done:
     free(spec);
 }
 
+#if !defined(_WIN32)
 static int prc_rm_tree(const char *path)
 {
     struct stat st;
@@ -171,6 +237,17 @@ static int prc_rm_tree(const char *path)
 
 /* The POSIX default scratch parent when TMPDIR is unset or empty. */
 static const char k_prc_default_tmp[] = { '/', 't', 'm', 'p', '\0' };
+#endif
+
+static int prc_ledger_absent(const char *path)
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return lint_path_classify(path, &kind) != 0 && errno == ENOENT;
+#else
+    return access(path, F_OK) != 0;
+#endif
+}
 
 static void prc_no_key_verdict(struct prc_run *g, const char *got, const char *ledger_path)
 {
@@ -183,7 +260,7 @@ static void prc_no_key_verdict(struct prc_run *g, const char *got, const char *l
         prc_say("      default. If you reworded the refusal on purpose, update BOTH this gate and");
         prc_say("      the writer's self-test — that two files must agree is the point.");
         g->fail = 1;
-    } else if (access(ledger_path, F_OK) == 0) {
+    } else if (!prc_ledger_absent(ledger_path)) {
         prc_say("FAIL: %s init refused but still created a ledger at the target path", c->tool);
         g->fail = 1;
     } else {
@@ -213,6 +290,15 @@ static void prc_refuse_run(struct prc_run *g, char *dir)
 
 static void prc_refuse_prong(struct prc_run *g)
 {
+#if defined(_WIN32)
+    char base[PRC_PATH], dir[PRC_PATH];
+    lint_fixture_dir owned;
+    if (lct_scratch_base(base, sizeof base) ||
+        lint_fixture_private_root(&owned, base, "receipt-", dir, sizeof dir)) {
+        g->rc = 2;
+        return;
+    }
+#else
     const char *tmp = env_or("TMPDIR", k_prc_default_tmp);
     char *dir = prc_fmt("%s/zcl_receipt_gate.XXXXXX", tmp);
     if (!dir || !mkdtemp(dir)) {
@@ -221,17 +307,23 @@ static void prc_refuse_prong(struct prc_run *g)
         free(dir);
         return;
     }
+#endif
     prc_refuse_run(g, dir);
     lsc_block();
+#if defined(_WIN32)
+    if (lint_fixture_cleanup(&owned, dir))
+        g->rc = 2;
+#else
     prc_rm_tree(dir);
     free(dir);
+#endif
 }
 
 static void prc_fallback_prong(struct prc_run *g)
 {
     const struct prc_cfg *c = g->cfg;
     regex_t re;
-    FILE *f = fopen(c->tool, "r");
+    FILE *f = prc_input(c->tool);
     char *line = NULL;
     size_t cap = 0;
     long no = 0, hits = 0;
@@ -243,7 +335,13 @@ static void prc_fallback_prong(struct prc_run *g)
             fclose(f);
         return;
     }
-    while (getline(&line, &cap, f) >= 0) {
+    ssize_t bytes;
+    while ((bytes = getline(&line, &cap, f)) >= 0) {
+        if (memchr(line, 0, (size_t)bytes)) {
+            fprintf(stderr, "check_promotion_receipt_chain: NUL in %s\n", c->tool);
+            g->rc = 2;
+            break;
+        }
         size_t n = strcspn(line, "\n");
         line[n] = '\0';
         no++;
@@ -255,7 +353,12 @@ static void prc_fallback_prong(struct prc_run *g)
     }
     regfree(&re);
     free(line);
-    fclose(f);
+    if (ferror(f))
+        g->rc = 2;
+    if (fclose(f) || g->rc) {
+        g->rc = 2;
+        return;
+    }
     if (hits) {
         prc_say("      There must be no default signing key. A login/push key as the evidence");
         prc_say("      authority means anyone who can push can mint receipts, and rotating it for");
@@ -268,7 +371,7 @@ static void prc_fallback_prong(struct prc_run *g)
 
 void prc_check_no_key(struct prc_run *g)
 {
-    if (access(g->cfg->tool, R_OK) != 0)
+    if (!prc_readable(g, g->cfg->tool))
         return;
     prc_refuse_prong(g);
     if (!lsc_pending() && !g->rc)
@@ -295,25 +398,39 @@ static int prc_calls_append(const char *line)
 
 static int prc_file_calls_append(const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = prc_input(path);
     char *line = NULL;
     size_t cap = 0;
     int hit = 0;
-    while (f && !hit && getline(&line, &cap, f) >= 0)
+    ssize_t bytes;
+    while (f && !hit && (bytes = getline(&line, &cap, f)) >= 0) {
+        if (memchr(line, 0, (size_t)bytes))
+            break;
         hit = prc_calls_append(line);
+    }
     free(line);
-    if (f)
-        fclose(f);
+    if (f) {
+        int failed = ferror(f);
+        if (fclose(f) || failed)
+            return 0;
+    }
     return hit;
 }
 
 void prc_check_ship(struct prc_run *g)
 {
     const struct prc_cfg *c = g->cfg;
+#if defined(_WIN32)
+    if (!prc_readable(g, c->ship))
+        return;
+#else
     if (access(c->ship, R_OK) != 0) {
         prc_say("FAIL: %s is missing", c->ship);
         g->fail = 1;
-    } else if (!prc_file_calls_append(c->ship)) {
+        return;
+    }
+#endif
+    if (!prc_file_calls_append(c->ship)) {
         prc_say("FAIL: %s no longer calls 'promotion_receipt.sh append' — a promotion would", c->ship);
         prc_say("      again leave nothing behind that survives this machine. Wire the call back");
         prc_say("      in after the remote health check confirms the running daemon reports the");

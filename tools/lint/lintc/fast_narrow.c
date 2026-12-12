@@ -941,13 +941,25 @@ int lint_narrow_relevant(const struct lint_changed *ch,
     return 0;
 }
 
-static int lint_narrow_env_supported(const char *value)
+static int lint_narrow_env_supported(const char *name, const char *value)
 {
 #if defined(_WIN32)
-    /* UCRT deletes a variable on an empty assignment. Reject that state
-     * before the caller clears anything, and never restore it as absent. */
-    return !value || value[0];
+    /* UCRT deletes empty assignments and its narrow environment can be
+     * stale or lossy. Require the saved bytes to reconstruct the exact
+     * native value before a caller can clear or overwrite it. */
+    wchar_t key[256], native[32768], decoded[32768];
+    if (!MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, name, -1, key, 256))
+        return 0;
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(key, native, 32768);
+    if (!n)
+        return !value && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    return n < 32768 && value &&
+           MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, value, -1,
+                               decoded, 32768) == (int)n + 1 &&
+           !wcscmp(native, decoded);
 #else
+    (void)name;
     (void)value;
     return 1;
 #endif
@@ -956,9 +968,10 @@ static int lint_narrow_env_supported(const char *value)
 int lint_narrow_env_save(const char *const *names, char *values[], int n)
 {
     memset(values, 0, (size_t)n * sizeof values[0]);
-    for (int i = 0; names[i] && i < n; i++) {
+    for (int i = 0; i < n && names[i]; i++) {
         const char *value = getenv(names[i]);
-        if (!lint_narrow_env_supported(value) || (value && !(values[i] = strdup(value)))) {
+        if (!lint_narrow_env_supported(names[i], value) ||
+            (value && !(values[i] = strdup(value)))) {
             for (int j = 0; j < i; j++) {
                 free(values[j]);
                 values[j] = NULL;
@@ -981,22 +994,30 @@ static int lint_narrow_unset(const char *name)
 int lint_narrow_env_clear(const char *const *names, int n)
 {
     int bad = 0;
-    for (int i = 0; names[i] && i < n; i++)
+    for (int i = 0; i < n && names[i]; i++)
         bad |= lint_narrow_unset(names[i]) != 0;
     return bad;
+}
+
+static int lint_narrow_env_restore_one(const char *name, const char *saved)
+{
+#if defined(_WIN32)
+    const char *current = getenv(name);
+    if (!lint_narrow_env_supported(name, current) || (saved && !*saved))
+        return 1;
+    if (current == saved || (current && saved && !strcmp(current, saved)))
+        return 0;
+#endif
+    int rc = saved ? platform_environment_set(name, saved, 1) : lint_narrow_unset(name);
+    return rc != 0 || !lint_narrow_env_supported(name, saved);
 }
 
 int lint_narrow_env_restore(const char *const *names,
                             char *const values[], int n)
 {
     int bad = 0;
-    for (int i = 0; names[i] && i < n; i++) {
-        if (!lint_narrow_env_supported(values[i]))
-            bad = 1;
-        else if (values[i])
-            bad |= platform_environment_set(names[i], values[i], 1) != 0;
-        else
-            bad |= lint_narrow_unset(names[i]) != 0;
+    for (int i = 0; i < n && names[i]; i++) {
+        bad |= lint_narrow_env_restore_one(names[i], values[i]);
         free(values[i]);
     }
     return bad;

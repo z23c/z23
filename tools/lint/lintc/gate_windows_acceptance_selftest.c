@@ -24,12 +24,50 @@
 #include <unistd.h>
 #include "lintc_text.h"
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_scan.h"
+#include "lintc_stream.h"
 #include "gate_windows_acceptance_priv.h"
 
 static char waf_out[WA_TEXT];
+static char waf_root[WA_PATH];
 
 static int waf_mkdirs(const char *dir)
 {
+#if defined(_WIN32)
+    /* Catalog paths are inputs. Resolve each leaf beneath a retained
+     * private directory, rejecting aliases and reparse points. */
+    size_t n = strlen(waf_root);
+    lint_fixture_dir parent;
+    platform_directory_transaction_init(&parent);
+    if (!n || strncmp(dir, waf_root, n) || dir[n] != '/' ||
+        !platform_directory_transaction_open_confined(&parent, waf_root))
+        return 1;
+    const char *p = dir + n + 1;
+    int bad = 1;
+    for (;;) {
+        char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1];
+        size_t size = strcspn(p, "/");
+        if (!size || size >= sizeof leaf)
+            break;
+        memcpy(leaf, p, size);
+        leaf[size] = '\0';
+        lint_fixture_dir child;
+        platform_directory_transaction_init(&child);
+        if (platform_directory_transaction_open_child(&parent, leaf, true,
+                &child) != PLATFORM_DIRECTORY_OK)
+            break;
+        platform_directory_transaction_close(&parent);
+        parent = child;
+        if (!p[size]) {
+            bad = 0;
+            break;
+        }
+        p += size + 1;
+    }
+    platform_directory_transaction_close(&parent);
+    return bad;
+#else
     static char tmp[WA_PATH * 2];
     size_t n = strlen(dir);
     if (n >= sizeof tmp)
@@ -43,6 +81,7 @@ static int waf_mkdirs(const char *dir)
         }
     mkdir(tmp, 0755);
     return 0;
+#endif
 }
 
 static int waf_write(const char *path, const char *text)
@@ -56,11 +95,7 @@ static int waf_write(const char *path, const char *text)
         if (waf_mkdirs(dir))
             return 1;
     }
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return 1;
-    fputs(text, f);
-    return fclose(f) != 0;
+    return lint_fixture_write(path, text) != 0;
 }
 
 static int waf_copy(const char *src, const char *dst)
@@ -77,7 +112,7 @@ static int waf_copy(const char *src, const char *dst)
     FILE *a = fopen(src, "rb");
     if (!a)
         return 1;
-    FILE *b = fopen(dst, "wb");
+    FILE *b = lint_fixture_output(dst, false);
     if (!b) {
         fclose(a);
         return 1;
@@ -90,10 +125,11 @@ static int waf_copy(const char *src, const char *dst)
             return 1;
         }
     int bad = ferror(a) != 0;
-    fclose(a);
+    bad |= fclose(a) != 0;
     return fclose(b) != 0 || bad;
 }
 
+#if !defined(_WIN32)
 static int waf_read_file(const char *path, char *buf, size_t cap)
 {
     FILE *f = fopen(path, "rb");
@@ -104,6 +140,7 @@ static int waf_read_file(const char *path, char *buf, size_t cap)
     fclose(f);
     return 0;
 }
+#endif
 
 static int waf_keeps(const char *p)
 {
@@ -132,6 +169,11 @@ static int waf_copy_rel(const char *root, const char *d, const char *rel)
 static int waf_touch_rel(const char *d, const char *rel)
 {
     char dp[WA_PATH * 2];
+#if defined(_WIN32)
+    const char *slash = strrchr(rel, '/');
+    if (!platform_directory_valid_leaf(slash ? slash + 1 : rel))
+        return 1;
+#endif
     if (ovf(snprintf(dp, sizeof dp, "%s/%s", d, rel), sizeof dp))
         return 1;
     return waf_write(dp, "");
@@ -163,14 +205,14 @@ static int waf_make_fixture(const char *d)
 
 static int waf_reconcile(const char *root, char *out, size_t cap)
 {
+    out[0] = '\0';
     FILE *f = lintc_tmpfile();
     if (!f)
         return -1;
     int rc = wa_reconcile_root(root, f);
-    rewind(f);
-    size_t got = fread(out, 1, cap - 1, f);
-    out[got] = '\0';
-    fclose(f);
+    size_t got;
+    if (lintc_close_report(f, out, cap, &got) || memchr(out, '\0', got))
+        return -1;
     return rc;
 }
 
@@ -192,6 +234,8 @@ static int waf_expect_red(const char *label, const char *needle,
                           const char *root)
 {
     int rc = waf_reconcile(root, waf_out, sizeof waf_out);
+    if (rc < 0)
+        return 0;
     if (rc == 0) {
         printf("SELF-TEST FAIL: %s — expected a RED, got a PASS.\n", label);
         waf_show(waf_out, NULL, "    ", 2000);
@@ -221,6 +265,7 @@ static int waf_expect_green(const char *label, const char *root)
     return 1;
 }
 
+#if !defined(_WIN32)
 struct waf_env {
     char path[8192], mf[256], hj[64], cc[WA_PATH], rc[64];
     int p, m, h, c, r;
@@ -289,6 +334,7 @@ static int waf_stub(const char *stub, int with_rc)
         return 1;
     return chmod(mk, 0755) != 0;
 }
+#endif
 
 static int waf_cases_1_to_5(const char *fx)
 {
@@ -310,14 +356,16 @@ static int waf_cases_1_to_5(const char *fx)
         return 0;
     bad |= !waf_expect_red(
         "2. a planted UNDECLARED program is caught and named", planted, d);
-    unlink(p);
+    if (lint_fixture_unlink(p, false))
+        return 0;
     bad |= !waf_expect_green(
         "3. removing the planted program restores the pass", d);
     if (waf_write(p, "int test_directory_watcher(void) { return 0; }\n"))
         return 0;
     bad |= !waf_expect_green(
         "4. the same file passes once it defines a registered group entry", d);
-    unlink(p);
+    if (lint_fixture_unlink(p, false))
+        return 0;
     if (ovf(snprintf(p, sizeof p, "%s/%s", d, planted2), sizeof p))
         return 0;
     if (waf_write(p, "int main(void) { return 0; }\n"))
@@ -325,7 +373,8 @@ static int waf_cases_1_to_5(const char *fx)
     bad |= !waf_expect_red(
         "5. an undeclared *_acceptance.c under tests/harness/src is caught",
         planted2, d);
-    unlink(p);
+    if (lint_fixture_unlink(p, false))
+        return 0;
     return !bad;
 }
 
@@ -339,27 +388,29 @@ static int waf_is_test_c(const char *p)
  * recursive over the whole fixture, not just the catalog's program dirs. */
 static int waf_mut_empty_walk(const char *dir, int depth)
 {
-    static char p[16][WA_PATH * 2];
-    struct dirent *e;
-    struct stat st;
-    DIR *dp = opendir(dir);
-    if (!dp || depth >= 16)
+    char p[WA_PATH * 2];
+    struct dirent **names = NULL;
+    if (depth >= 16)
         return 1;
-    while ((e = readdir(dp))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-            continue;
-        if (ovf(snprintf(p[depth], sizeof p[depth], "%s/%s", dir, e->d_name),
-                sizeof p[depth]) ||
-            lstat(p[depth], &st) != 0)
-            break;
-        if (S_ISDIR(st.st_mode) && waf_mut_empty_walk(p[depth], depth + 1))
-            break;
-        if (S_ISREG(st.st_mode) && waf_is_test_c(p[depth]) &&
-            remove(p[depth]) != 0)
-            break;
+    int n = lint_scan_names(dir, &names);
+    int failed = n < 0;
+    for (int i = 0; i < n; ++i) {
+        const char *name = names[i]->d_name;
+        if (!failed && strcmp(name, ".") && strcmp(name, "..")) {
+            enum lint_path_kind kind;
+            if (ovf(snprintf(p, sizeof p, "%s/%s", dir, name), sizeof p) ||
+                lint_path_classify(p, &kind))
+                failed = 1;
+            else if (kind == LINT_PATH_DIRECTORY)
+                failed = waf_mut_empty_walk(p, depth + 1);
+            else if (kind == LINT_PATH_REGULAR)
+                failed = waf_is_test_c(p) && lint_fixture_unlink(p, false);
+            else
+                failed = 1;
+        }
+        free(names[i]);
     }
-    int failed = e != NULL;
-    closedir(dp);
+    free(names);
     return failed;
 }
 
@@ -398,7 +449,8 @@ static int waf_rewrite_cat(const char *d, int drop_rng, int add_missing)
         return 1;
     size_t pos = 0, ow = 0;
     char line[WA_LINE];
-    while (wa_next_line(buf, &pos, line, sizeof line) == 1) {
+    int next;
+    while ((next = wa_next_line(buf, &pos, line, sizeof line)) == 1) {
         size_t l = strlen(line);
         if (drop_rng && waf_is_rng_row(line))
             continue;
@@ -415,6 +467,8 @@ static int waf_rewrite_cat(const char *d, int drop_rng, int add_missing)
             ow += sizeof extra - 1;
         }
     }
+    if (next < 0)
+        return 1;
     out[ow] = '\0';
     if (ovf(snprintf(p, sizeof p, "%s/%s", d, WA_CATALOG_REL), sizeof p))
         return 1;
@@ -443,6 +497,7 @@ static int waf_case_red(const char *fx, const char *name, const char *label,
     return waf_expect_red(label, needle, d);
 }
 
+#if !defined(_WIN32)
 static int waf_case_10(const char *fx)
 {
     static char stub[WA_PATH * 2], avp[WA_PATH * 2], seen[WA_LINE];
@@ -569,10 +624,21 @@ static int waf_case_13(const char *fx)
     return 0;
 }
 
+#endif
+
 int check_windows_acceptance_selftest(void)
 {
-    static char fx[WA_PATH];
-    int rc0 = lint_mkdtemp(fx, sizeof fx, "windows-acceptance-selftest");
+    char *fx = waf_root;
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    char base[4096];
+    int rc0 = lct_scratch_base(base, sizeof base);
+    if (!rc0)
+        rc0 = lint_fixture_private_root(&owned, base, "windows-acceptance-", fx,
+                                        sizeof waf_root);
+#else
+    int rc0 = lint_mkdtemp(fx, sizeof waf_root, "windows-acceptance-selftest");
+#endif
     if (rc0)
         return rc0;
     printf("══ check-windows-acceptance self-test ══\n");
@@ -591,11 +657,18 @@ int check_windows_acceptance_selftest(void)
                          "9. an active ID without _SOURCES is caught",
                          "active acceptance IDs and _SOURCES IDs differ",
                          waf_mut_missing);
+#if defined(_WIN32)
+    /* No native recorder for the Make child yet. Reconciliation alone
+     * cannot prove the compile, row selection or plan checks. */
+    bad |= die("z23-lint: Windows make recorder unavailable for cases 10-13\n", "");
+#else
     bad |= !waf_case_10(fx);
     bad |= !waf_case_11(fx);
     bad |= !waf_case_12(fx);
     bad |= !waf_case_13(fx);
-    rap_rm_rf(fx);
+#endif
+    if (lint_fixture_cleanup(&owned, fx))
+        return 2;
     if (!bad)
         printf("══ self-test: PASS (13/13) — this gate is proven able to go red ══\n");
     else

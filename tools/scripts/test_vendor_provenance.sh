@@ -17,23 +17,22 @@ trap 'rm -rf "$tmp"' EXIT
 lib="$tmp/lib"
 mkdir -p "$lib"
 
-# Generic build tools must never receive compiler-only probes.  A historical
-# bug called `perl -dumpmachine`, which starts Perl's interactive debugger and
-# stalls unattended builds.  The fake tool fails if any argument other than
-# --version reaches it, while the fake compiler requires -dumpmachine.
+# Only compilers may see -dumpmachine. On Perl it starts the debugger.
 tool_log="$tmp/tool.log"
 fake_tool="$tmp/fake-tool"
+fake_compiler="$tmp/fake-compiler"
 cat >"$fake_tool" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$VP_TEST_TOOL_LOG"
-if [[ "$1" == "--version" ]]; then
-    printf '\n'
-    printf 'fake-tool 1.0\n'
-    exit 0
-fi
-exit 97
+case "${0##*/}:$1" in
+    fake-tool:--version) printf '\nfake-tool 1.0\n' ;;
+    fake-compiler:--version) printf 'fake-cc 1.0\n' ;;
+    fake-compiler:-dumpmachine) printf 'fake-target-linux-gnu\n' ;;
+    *) exit 97 ;;
+esac
 EOF
-chmod +x "$fake_tool"
+cp "$fake_tool" "$fake_compiler"
+chmod +x "$fake_tool" "$fake_compiler"
 tool_identity="$(VP_TEST_TOOL_LOG="$tool_log" \
     vp_tool_identity_sha "$fake_tool")" || die "generic tool identity failed"
 [[ "$(cat "$tool_log")" == "--version" ]] ||
@@ -43,40 +42,24 @@ version=fake-tool 1.0
 executable_sha256=$(vp_sha256_file "$fake_tool")")" ]] ||
     die "generic tool identity did not capture the first non-empty version line"
 
-: >"$tool_log"
-fake_compiler="$tmp/fake-compiler"
-cat >"$fake_compiler" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$VP_TEST_TOOL_LOG"
-case "$1" in
-    --version) printf 'fake-cc 1.0\n' ;;
-    -dumpmachine) printf 'fake-target-linux-gnu\n' ;;
-    *) exit 97 ;;
-esac
-EOF
-chmod +x "$fake_compiler"
-compiler_identity="$(VP_TEST_TOOL_LOG="$tool_log" \
-    vp_compiler_identity_sha "$fake_compiler")" ||
-    die "compiler identity failed"
-[[ "$(cat "$tool_log")" == $'--version\n-dumpmachine' ]] ||
-    die "compiler identity did not bind version and target"
-
-# A compiler wrapper can change injected CPU/sysroot flags without changing
-# --version or -dumpmachine. Its bytes are therefore part of the identity.
+# A wrapper can change CPU/sysroot flags without changing either probe.
+compiler_probe() {
+    : >"$tool_log" || die "could not reset compiler log"
+    VP_TEST_TOOL_LOG="$tool_log" vp_compiler_identity_sha "$fake_compiler" ||
+        die "$1 identity failed"
+    [[ "$(cat "$tool_log")" == $'--version\n-dumpmachine' ]] ||
+        die "$1 received unexpected probes"
+}
+compiler_identity="$(compiler_probe compiler)"
 printf '%s\n' '# same probes, different injected flags' >>"$fake_compiler"
-: >"$tool_log"
-changed_compiler_identity="$(VP_TEST_TOOL_LOG="$tool_log" \
-    vp_compiler_identity_sha "$fake_compiler")" ||
-    die "changed compiler-wrapper identity failed"
+changed_compiler_identity="$(compiler_probe "changed compiler wrapper")"
 [[ "$changed_compiler_identity" != "$compiler_identity" ]] ||
     die "compiler wrapper byte change did not invalidate toolchain identity"
-[[ "$(cat "$tool_log")" == $'--version\n-dumpmachine' ]] ||
-    die "changed compiler wrapper received unexpected probes"
 
-descriptor_a="schema=$VP_SCHEMA
-archive=libfixture.a
-component=fixture
-version=1.0
+fixture_descriptor() {
+    printf 'schema=%s\narchive=lib%s.a\ncomponent=%s\nversion=%s' "$VP_SCHEMA" "$1" "$1" "$2"
+}
+descriptor_a="$(fixture_descriptor fixture 1.0)
 source_url=https://example.invalid/fixture-1.0.tar.gz
 source_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 recipe_revision=fixture-r1
@@ -110,27 +93,21 @@ fi
 
 # Dependency invalidation: a parent descriptor binds the complete dependency
 # stamp hash. Rebuilding the dependency changes that hash and stales the parent.
-printf 'dep-v1' >"$lib/libdep.a"
-vp_write_stamp "$lib" libdep.a "schema=$VP_SCHEMA
-archive=libdep.a
-component=dep
-version=1" || die "could not stamp dependency"
+stamp_dependency() {
+    printf 'dep-v%s' "$1" >"$lib/libdep.a"
+    vp_write_stamp "$lib" libdep.a "$(fixture_descriptor dep "$1")" ||
+        die "could not stamp dependency version $1"
+}
+stamp_dependency 1
 dep_sha="$(vp_stamp_sha256 "$lib" libdep.a)"
-parent_descriptor="schema=$VP_SCHEMA
-archive=libparent.a
-component=parent
-version=1
+parent_descriptor="$(fixture_descriptor parent 1)
 dependencies_sha256=$dep_sha"
 printf 'parent-v1' >"$lib/libparent.a"
 vp_write_stamp "$lib" libparent.a "$parent_descriptor" ||
     die "could not stamp parent"
 vp_verify_stamp "$lib" libparent.a "$parent_descriptor" ||
     die "fresh dependency-bound parent did not verify"
-printf 'dep-v2' >"$lib/libdep.a"
-vp_write_stamp "$lib" libdep.a "schema=$VP_SCHEMA
-archive=libdep.a
-component=dep
-version=2" || die "could not restamp dependency"
+stamp_dependency 2
 new_dep_sha="$(vp_stamp_sha256 "$lib" libdep.a)"
 new_parent_descriptor="${parent_descriptor/dependencies_sha256=$dep_sha/dependencies_sha256=$new_dep_sha}"
 if vp_verify_stamp "$lib" libparent.a "$new_parent_descriptor"; then
@@ -156,9 +133,6 @@ if vp_verify_locked_manifest "$lib/libsecp256k1.a" "$manifest" \
     die "tampered committed archive passed its manifest"
 fi
 
-# The default presentation translation unit must not depend on optional X11
-# extension development packages, nor retain their runtime loader sonames.
-# RGFW supports these features, but zclassic23 deliberately compiles them out.
 repo_root="$(cd "$SCRIPT_DIR/../.." && pwd)"
 vendor_builder="$repo_root/tools/scripts/build_vendor.sh"
 
@@ -267,30 +241,24 @@ VENDOR_FORCE=1 vp_cache_enabled && die "vendor cache ignored VENDOR_FORCE=1"
 VENDOR_NO_CACHE=1 vp_cache_enabled && die "vendor cache ignored VENDOR_NO_CACHE=1"
 unset VENDOR_ARCHIVE_CACHE
 
-presentation_src="$repo_root/contexts/explorer/modules/presentation/src/presentation.c"
-presentation_pages_src="$repo_root/contexts/explorer/modules/presentation/src/presentation_pages.c"
-presentation_bitmap_src="$repo_root/contexts/explorer/modules/presentation/src/presentation_bitmap.c"
-presentation_include="$repo_root/contexts/explorer/modules/presentation/include"
-presentation_base_include="$repo_root/platform/modules/base/include"
-presentation_platform_include="$repo_root/platform/modules/platform/include"
-presentation_util_include="$repo_root/platform/modules/util/include"
-presentation_x11_include="$repo_root/vendor/x11/include"
-presentation_deps="$tmp/presentation.d"
-presentation_pp="$tmp/presentation.i"
-cc -std=c23 -I"$presentation_include" -I"$presentation_base_include" \
-    -I"$presentation_util_include" -I"$presentation_platform_include" \
-    -I"$presentation_x11_include" \
-    -MM "$presentation_src" "$presentation_pages_src" "$presentation_bitmap_src" \
-    >"$presentation_deps" || die "could not derive presentation dependencies"
-if grep -Eq 'X11/extensions/(Xrandr|XInput2)\.h' "$presentation_deps"; then
+# The default RGFW build excludes optional X11 headers and loader sonames.
+presentation="$repo_root/contexts/explorer/modules/presentation"
+modules="$repo_root/platform/modules"
+presentation_cc() {
+    mode=$1
+    shift
+    cc -std=c23 -I"$presentation/include" -I"$modules/base/include" \
+        -I"$modules/util/include" -I"$modules/platform/include" \
+        -I"$repo_root/vendor/x11/include" "$mode" "$presentation/src/presentation.c" \
+        "$presentation/src/presentation_pages.c" "$@"
+}
+presentation_cc -MM "$presentation/src/presentation_bitmap.c" >"$tmp/presentation.d" ||
+    die "could not derive presentation dependencies"
+if grep -Eq 'X11/extensions/(Xrandr|XInput2)\.h' "$tmp/presentation.d"; then
     die "optional X11 extension header entered the presentation compile closure"
 fi
-cc -std=c23 -I"$presentation_include" -I"$presentation_base_include" \
-    -I"$presentation_util_include" -I"$presentation_platform_include" \
-    -I"$presentation_x11_include" \
-    -E "$presentation_src" "$presentation_pages_src" \
-    >"$presentation_pp" || die "could not preprocess presentation source"
-if grep -Eq 'libXrandr|libXi\.so' "$presentation_pp"; then
+presentation_cc -E >"$tmp/presentation.i" || die "could not preprocess presentation source"
+if grep -Eq 'libXrandr|libXi\.so' "$tmp/presentation.i"; then
     die "optional X11 extension loader entered the presentation object source"
 fi
 

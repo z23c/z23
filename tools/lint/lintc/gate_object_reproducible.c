@@ -186,20 +186,32 @@ int64_t or_now_ms(void)
     return platform_time_monotonic_ms();
 }
 
+#if !defined(_WIN32)
 /* Async-signal-safe: the handler only stores the signal number. */
 static void or_on_signal(int sig)
 {
     g_or_sig = sig;
 }
+#endif
 
-static bool or_signals_install(void)
+/* Explicit --unsupported-host has already produced its named skip. A
+ * direct call must refuse before probing PATH or creating scratch roots. */
+static bool or_prepare_run(void)
 {
+#if defined(_WIN32)
+    fprintf(stderr, "check-object-reproducible: REFUSED RUNNER: %s\n", OR_WINDOWS_REFUSAL);
+    return false;
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = or_on_signal;
     sigemptyset(&sa.sa_mask);
-    return sigaction(SIGINT, &sa, NULL) == 0
-           && sigaction(SIGTERM, &sa, NULL) == 0;
+    if (sigaction(SIGINT, &sa, NULL) == 0 && sigaction(SIGTERM, &sa, NULL) == 0)
+        return true;
+    fprintf(stderr, "check-object-reproducible: REFUSED SIGNALS: cannot "
+            "install the SIGINT and SIGTERM handlers\n");
+    return false;
+#endif
 }
 
 /* NULL while the run may continue, else why it must stop. */
@@ -745,7 +757,6 @@ enum { OR_CHILD_TEXT = 1500 };
  * failure, diag ends with one bracketed line naming how the child ended. */
 bool or_run_compiler(const struct or_cmd *c, char *diag, int *timeout_ms)
 {
-    struct zcl_spawn_binary_observation ob = { 0 };
     int budget = or_budget_ms();
     diag[0] = '\0';
     *timeout_ms = 0;
@@ -755,6 +766,13 @@ bool or_run_compiler(const struct or_cmd *c, char *diag, int *timeout_ms)
                        why ? why : "no time left");
         return false;
     }
+#if defined(_WIN32)
+    /* Also shared by the riscv64-universal gate. */
+    (void)c;
+    (void)snprintf(diag, OR_DIAG, "[child not run: %s]", OR_WINDOWS_REFUSAL);
+    return false;
+#else
+    struct zcl_spawn_binary_observation ob = { 0 };
     g_or_runs++;
     struct zcl_result r = zcl_spawn_capture_binary_merged(
         c->argv, diag, OR_DIAG - 1, budget, &ob);
@@ -769,6 +787,7 @@ bool or_run_compiler(const struct or_cmd *c, char *diag, int *timeout_ms)
     if (!ok)
         or_append_cause(diag, n, &ob, budget);
     return ok;
+#endif
 }
 
 /* The shipped Clang LTO intermediate is LLVM bitcode. Preserve its original
@@ -793,6 +812,13 @@ static unsigned char *or_take_object(struct or_cmd *cmd, bool shipped, size_t *l
 unsigned char *or_compile_run(struct or_cmd *c, bool shipped, char *diag,
                               size_t *len, const char **why, int *timeout_ms)
 {
+#if defined(_WIN32)
+    /* Refuse before touching an existing output in the caller's directory. */
+    *why = OR_WINDOWS_REFUSAL;
+    *timeout_ms = 0;
+    (void)snprintf(diag, OR_DIAG, "[child not run: %s]", *why);
+    return NULL;
+#endif
     if (unlink("out.o") != 0 && errno != ENOENT) {
         *why = "cannot delete the previous object";
         return NULL;
@@ -1414,11 +1440,8 @@ static int or_run_all(const struct or_cfg *cfg)
     g_or_deadline_ms = t0 + (int64_t)OR_DEADLINE_S * 1000;
     g_or_runs = 0;
     or_skips_reset();
-    if (!or_signals_install()) {
-        fprintf(stderr, "check-object-reproducible: REFUSED SIGNALS: cannot "
-                "install the SIGINT and SIGTERM handlers\n");
+    if (!or_prepare_run())
         return OR_REFUSED;
-    }
     for (int i = 0; i < OR_NCASES && !g_or_sig; i++) {
         if (or_now_ms() >= g_or_deadline_ms) {
             printf("check-object-reproducible: REFUSED DEADLINE_EXCEEDED: "

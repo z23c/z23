@@ -19,7 +19,6 @@
 #include "storage/census_read.h"
 #include "util/blocker.h"
 #include "platform/socket_compat.h"
-#include <netinet/in.h>
 #include <pthread.h>
 #include <unistd.h>
 #include "test/test_connman_addnode_fallback_priv.h"

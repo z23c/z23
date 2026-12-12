@@ -9,6 +9,8 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <time.h>
+#include "lintc_denied_fixture.h"
 
 enum { CCD_PATH = 4096, CCD_ERR = CCD_PATH + 256, CCD_NM_BATCH = 512,
        CCD_NM_BYTES = 96 * 1024, CCD_GRACE_MS = 5000 };
@@ -142,7 +144,11 @@ int ccg_macros_load(const struct ccg_cfg *cfg, const char *root, struct ccg_macr
 char *ccg_compiled_out(const struct ccg_macros *m, const char *root, const char *path);
 
 /* Fixture helpers of the data-layer selftest, shared with the gate selftest. */
-struct ccs_fx { char base[1024]; };
+struct ccs_fx { char base[1024]; lint_fixture_dir owned; };
+int ccs_mkdirs(const struct ccs_fx *fx, char *path);
+int ccs_time(const char *path, time_t seconds, int dir);
+int ccs_symlink(const char *target, const char *path);
+int ccs_unlink_symlink(const char *path);
 int ccs_say(int ok, const char *name);
 int ccs_scratch(struct ccs_fx *fx);
 void ccs_path(const struct ccs_fx *fx, const char *rel, char *out);

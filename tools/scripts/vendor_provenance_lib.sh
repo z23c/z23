@@ -17,11 +17,7 @@ vp_sha256_file() {
 }
 
 vp_sha256_text() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s' "$1" | sha256sum | awk '{print $1}'
-    else
-        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
-    fi
+    printf '%s' "$1" | vp_sha256_file -
 }
 
 # Version text and target triples do not identify a compiler wrapper: its
@@ -41,37 +37,25 @@ vp_executable_identity_sha() {
 # Hash a tool's stable identity without assuming it implements compiler-only
 # options.  In particular, `perl -dumpmachine` means "start the debugger for
 # umpmachine" and can wedge an unattended vendor build at a DB<1> prompt.
-vp_tool_identity_sha() {
-    local command_name="$1" version executable_sha
+vp_command_identity_sha() {
+    local command_name="$1" version executable_sha target=""
     local -a command_argv
     read -r -a command_argv <<<"$command_name"
     [[ ${#command_argv[@]} -gt 0 ]] || return 1
     version="$("${command_argv[@]}" --version 2>/dev/null |
         sed -n '/[^[:space:]]/{p;q;}' || true)"
-    executable_sha="$(vp_executable_identity_sha "${command_argv[0]}")"
+    if [[ "$2" == compiler ]]; then
+        target="
+machine=$("${command_argv[@]}" -dumpmachine 2>/dev/null | sed -n '1p' || true)"
+    fi
+    executable_sha="$(vp_executable_identity_sha "${command_argv[0]}")" || return 1
     vp_sha256_text "command=$command_name
-version=$version
+version=$version$target
 executable_sha256=$executable_sha"
 }
 
-# Compiler identity additionally binds the target triple.  Keep this separate
-# from vp_tool_identity_sha so generic build tools are never probed with
-# compiler flags.
-vp_compiler_identity_sha() {
-    local command_name="$1" version machine executable_sha
-    local -a command_argv
-    read -r -a command_argv <<<"$command_name"
-    [[ ${#command_argv[@]} -gt 0 ]] || return 1
-    version="$("${command_argv[@]}" --version 2>/dev/null |
-        sed -n '/[^[:space:]]/{p;q;}' || true)"
-    machine="$("${command_argv[@]}" -dumpmachine 2>/dev/null |
-        sed -n '1p' || true)"
-    executable_sha="$(vp_executable_identity_sha "${command_argv[0]}")"
-    vp_sha256_text "command=$command_name
-version=$version
-machine=$machine
-executable_sha256=$executable_sha"
-}
+vp_tool_identity_sha()     { vp_command_identity_sha "$1" tool; }
+vp_compiler_identity_sha() { vp_command_identity_sha "$1" compiler; }
 
 vp_stamp_path() {
     local lib_dir="$1" archive="$2"
@@ -99,18 +83,11 @@ vp_write_stamp() {
 
 vp_verify_stamp() {
     local lib_dir="$1" archive="$2" descriptor="$3"
-    local archive_path="$lib_dir/$archive" stamp expected
-    archive_path="$lib_dir/$archive"
+    local archive_path="$lib_dir/$archive" stamp
     stamp="$(vp_stamp_path "$lib_dir" "$archive")"
     [[ -f "$archive_path" && -f "$stamp" ]] || return 1
-    expected="${stamp}.verify.$$"
-    vp_render_stamp "$archive_path" "$descriptor" >"$expected"
-    if cmp -s "$expected" "$stamp"; then
-        rm -f "$expected"
-        return 0
-    fi
-    rm -f "$expected"
-    return 1
+    # Verification must also work in a read-only vendor tree.
+    vp_render_stamp "$archive_path" "$descriptor" | cmp -s - "$stamp"
 }
 
 vp_stamp_sha256() {

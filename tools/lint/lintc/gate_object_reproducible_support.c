@@ -27,6 +27,9 @@
 #include "gate_object_reproducible_priv.h"
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
+#if defined(_WIN32)
+#include "platform/directory_transaction.h"
+#endif
 
 /* ---- SHA-256 (FIPS 180-4) ------------------------------------------- */
 
@@ -231,10 +234,14 @@ bool or_copy_tree(const char *src, const char *dst, int depth)
     return ok;
 }
 
-/* Checked, non-shell recursive remove. Symlinks are unlinked, never followed.
- * A path that is already gone counts as removed. */
+/* POSIX unlinks symlinks without following them. Windows delegates the
+ * entire operation to retained directory transactions, with no path walk
+ * fallback on a refused namespace. */
 bool or_rm_rf(const char *path, int depth)
 {
+#if defined(_WIN32)
+    return depth == 0 && platform_directory_transaction_remove_tree(path);
+#else
     struct stat st;
     if (lstat(path, &st) != 0)
         return errno == ENOENT;
@@ -255,6 +262,7 @@ bool or_rm_rf(const char *path, int depth)
     }
     (void)closedir(d);
     return rmdir(path) == 0 && ok;
+#endif
 }
 
 /* NULL when `name` is a usable clang driver name: a bare name or an absolute
@@ -806,6 +814,12 @@ bool or_validate_lto(struct or_cmd *c, const unsigned char *b, size_t len,
 {
     if (!or_bitcode_signature(b, len) || !or_lto_enabled(c->argv, c->n))
         return false;
+#if defined(_WIN32)
+    /* A disassembly requires the same compiler authority as a build. */
+    *timeout_ms = 0;
+    (void)snprintf(diag, OR_DIAG, "[child not run: %s]", OR_WINDOWS_REFUSAL);
+    return false;
+#else
     if (unlink("verified.ll") != 0 && errno != ENOENT)
         return false;
     c->n = 1; /* keep the resolved, hashed compiler as argv[0] */
@@ -816,8 +830,10 @@ bool or_validate_lto(struct or_cmd *c, const unsigned char *b, size_t len,
     bool ok = or_seal(c, true) && or_run_compiler(c, diag, timeout_ms)
               && stat("verified.ll", &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
     return (unlink("verified.ll") == 0 || errno == ENOENT) && ok;
+#endif
 }
 
+#if !defined(_WIN32)
 /* Build a one-compiler command and run it through the real compile runner in
  * the current directory; 1 object accepted, 0 refused, -1 setup failure. */
 static int or_rt_run(const char *const *words, int nw, bool stale)
@@ -872,6 +888,7 @@ static int or_selftest_cause(const char *false_path)
     free(diag);
     return bad;
 }
+#endif
 
 /* The cause line for an output overflow and for a clean exit whose output
  * never closed: the observation is built directly, no child runs. */
@@ -899,6 +916,7 @@ static int or_selftest_cause_rows(void)
     return bad;
 }
 
+#if !defined(_WIN32)
 /* t: the paths of false, true, cp and find. */
 static int or_selftest_runner_checks(const char *const *t)
 {
@@ -984,6 +1002,7 @@ static int or_selftest_runner(void)
         rc = or_fail("cannot remove the selftest scratch directory");
     return rc;
 }
+#endif
 
 /* The summary line: one skip makes the word PASS_WITH_SKIPS and names it; none
  * says skipped=none. */
@@ -1032,9 +1051,18 @@ int check_object_reproducible_selftest(void)
     if (or_selftest_lto() != 0 || or_selftest_elf() != 0 || or_selftest_elf_bounds() != 0
         || or_selftest_xlink_elf() != 0
         || or_selftest_args() != 0 || or_selftest_contains() != 0
-        || or_selftest_excuse() != 0 || or_selftest_runner() != 0
+        || or_selftest_excuse() != 0
+#if defined(_WIN32)
+        || or_selftest_cause_rows() != 0
+#else
+        || or_selftest_runner() != 0
+#endif
         || or_selftest_summary() != 0)
         return 1;
+#if defined(_WIN32)
+    /* Pure checks cannot substitute for the runner's positive control. */
+    return or_fail(OR_WINDOWS_REFUSAL);
+#else
     printf("check_object_reproducible selftest: ok (sha256 KATs, ELF section "
            "differ and bounds, argument refusals, report-only excuses only a "
            "mismatch, the compile runner refuses a failing compiler, one that "
@@ -1046,4 +1074,5 @@ int check_object_reproducible_selftest(void)
            "riscv64-link "
            "(link level); shipped-recipe has none\n");
     return 0;
+#endif
 }

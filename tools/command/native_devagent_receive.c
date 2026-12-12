@@ -254,6 +254,10 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/directory_compat.h"
+#if defined(_WIN32)
+#include "platform/directory_transaction.h"
+#include "platform/file_stream.h"
+#endif
 #include "platform/directory_watcher.h"
 #include "platform/file_metadata.h"
 #include "platform/file_sync.h"
@@ -792,16 +796,74 @@ static bool rcv_copy(char *out, size_t cap, const char *s)
     return n > 0 && (size_t)n < cap;
 }
 
+#if defined(_WIN32)
+static bool rcv_ws_flag_ok(const char *s);
+
+/* Git writes UTF-8 pathnames. Observe one regular file, from size through
+ * the last byte, without reopening its path or following a reparse leaf. */
+static unsigned char *rcv_git_read(const char *path, size_t limit, size_t *n)
+{
+    struct platform_positioned_file f;
+    struct platform_positioned_file_snapshot a, b;
+    struct platform_directory_path_pin pin = {0};
+    *n = 0;
+    if (!platform_directory_path_pin_observe_file(path, &pin))
+        return NULL;
+    platform_positioned_file_init(&f);
+    unsigned char *buf = NULL;
+    if (platform_positioned_file_open(&f, path) &&
+        platform_positioned_file_snapshot(&f, &a) && a.size && a.size <= limit)
+        buf = zcl_malloc((size_t)a.size, "devagent_receive.git_metadata");
+    bool ok = buf && platform_positioned_file_read(&f, buf, (size_t)a.size, 0) == (int64_t)a.size &&
+              platform_positioned_file_snapshot(&f, &b) &&
+              platform_positioned_file_snapshot_equal(&a, &b);
+    platform_positioned_file_close(&f);
+    platform_directory_path_pin_close(&pin);
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    *n = (size_t)a.size;
+    return buf;
+}
+
+static bool rcv_git_admin(const char *base, const char *value, char *out, size_t cap)
+{
+    char joined[RCV_PATH_MAX + 64];
+    if (platform_path_drive_absolute(value))
+        return rcv_ws_flag_ok(value) && platform_directory_canonical_real(value, out, cap);
+    /* Git's commondir commonly contains "../..". Resolve it against the
+     * worktree admin directory, never against the process drive or cwd. */
+    return !platform_path_separator(value[0]) && !strchr(value, ':') &&
+           zcl_path_join(joined, sizeof(joined), base, value) &&
+           platform_directory_canonical_real(joined, out, cap);
+}
+#endif
+
 /* The first line of a small text file, trailing blanks and CR/LF trimmed.
  * False when the file is absent, unreadable, or empty. */
 static bool rcv_first_line(const char *path, char *out, size_t cap)
 {
-    FILE *f;
     size_t n;
     if (!path || !out || cap < 2 || cap > (size_t)INT_MAX)
         return false;
     out[0] = '\0';
-    f = fopen(path, "rb");
+#if defined(_WIN32)
+    unsigned char *text = rcv_git_read(path, cap - 1, &n);
+    if (!text)
+        return false;
+    if (n && text[n - 1] == '\n') --n;
+    if (n && text[n - 1] == '\r') --n;
+    bool ok = n && !memchr(text, 0, n) && !memchr(text, '\n', n) &&
+              !memchr(text, '\r', n) && text[n - 1] != ' ' && text[n - 1] != '\t';
+    if (ok) {
+        memcpy(out, text, n);
+        out[n] = '\0';
+    }
+    free(text);
+    return ok;
+#else
+    FILE *f = fopen(path, "rb");
     if (!f)
         return false;
     if (!fgets(out, (int)cap, f)) {
@@ -815,6 +877,7 @@ static bool rcv_first_line(const char *path, char *out, size_t cap)
                      out[n - 1] == ' ' || out[n - 1] == '\t'))
         out[--n] = '\0';
     return out[0] != '\0';
+#endif
 }
 
 /* `want` lowercase hex digits at s. Uppercase is deliberately NOT accepted:
@@ -845,16 +908,31 @@ static bool rcv_git_dir(const char *ws, char *out, size_t cap)
 {
     char dot[RCV_PATH_MAX + 8];
     char line[RCV_PATH_MAX + 16];
+#if defined(_WIN32)
+    char root[RCV_PATH_MAX];
+    if (!platform_directory_canonical_real(ws, root, sizeof(root)))
+        return false;
+    ws = root;
+#endif
     if (!zcl_path_join(dot, sizeof(dot), ws, ".git"))
         return false;
+#if defined(_WIN32)
+    if (platform_directory_canonical_real(dot, out, cap))
+        return true;
+#else
     if (zcl_path_is_dir(dot))
         return rcv_copy(out, cap, dot);
+#endif
     if (!rcv_first_line(dot, line, sizeof(line)) ||
         strncmp(line, "gitdir: ", 8) != 0 || !line[8])
         return false;
+#if defined(_WIN32)
+    return rcv_git_admin(ws, line + 8, out, cap);
+#else
     if (line[8] == '/')
         return rcv_copy(out, cap, line + 8);
     return zcl_path_join(out, cap, ws, line + 8);
+#endif
 }
 
 /* A linked worktree keeps its own HEAD in its admin directory and shares the
@@ -864,12 +942,20 @@ static bool rcv_common_dir(const char *gitdir, char *out, size_t cap)
 {
     char path[RCV_PATH_MAX + 32];
     char line[RCV_PATH_MAX + 16];
+#if defined(_WIN32)
+    if (!zcl_path_join(path, sizeof(path), gitdir, "commondir"))
+        return false;
+    if (platform_file_shape_read(path) == PLATFORM_FILE_SHAPE_MISSING)
+        return rcv_copy(out, cap, gitdir);
+    return rcv_first_line(path, line, sizeof(line)) && rcv_git_admin(gitdir, line, out, cap);
+#else
     if (!zcl_path_join(path, sizeof(path), gitdir, "commondir") ||
         !rcv_first_line(path, line, sizeof(line)))
         return rcv_copy(out, cap, gitdir);
     if (line[0] == '/')
         return rcv_copy(out, cap, line);
     return zcl_path_join(out, cap, gitdir, line);
+#endif
 }
 
 /* "<40 hex> <refname>" rows. A peeled "^<hex>" row names a tag's target,
@@ -883,11 +969,26 @@ static bool rcv_packed_head(const char *common, const char *ref, char *out,
     bool found = false;
     if (!zcl_path_join(path, sizeof(path), common, "packed-refs"))
         return false;
+#if defined(_WIN32)
+    struct platform_directory_path_pin pin = {0};
+    if (!platform_directory_path_pin_observe_file(path, &pin))
+        return false;
+    f = platform_file_stream_open_read(path);
+    if (!f) {
+        platform_directory_path_pin_close(&pin);
+        return false;
+    }
+#else
     f = fopen(path, "rb");
     if (!f)
         return false;
+#endif
     while (!found && fgets(line, sizeof(line), f)) {
         char *nl = strchr(line, '\n');
+#if defined(_WIN32)
+        if (!nl) break;
+        if (nl > line && nl[-1] == '\r') --nl;
+#endif
         if (nl)
             *nl = '\0';
         if (!rcv_hex_n(line, 40) || line[40] != ' ')
@@ -897,8 +998,15 @@ static bool rcv_packed_head(const char *common, const char *ref, char *out,
         line[40] = '\0';
         found = rcv_copy(out, cap, line);
     }
+#if defined(_WIN32)
+    bool failed = ferror(f) != 0;
+    failed |= fclose(f) != 0;
+    platform_directory_path_pin_close(&pin);
+    return found && !failed;
+#else
     (void)fclose(f);
     return found;
+#endif
 }
 
 /* One ref, from the worktree's own git dir first (a per-worktree ref lives
@@ -908,12 +1016,26 @@ static bool rcv_ref_head(const char *gitdir, const char *common,
 {
     char path[RCV_PATH_MAX + 256];
     char line[256];
+#if defined(_WIN32)
+    /* Never turn an unreadable loose ref into a stale packed HEAD. */
+    const char *dirs[] = {gitdir, common};
+    if (strncmp(ref, "refs/", 5) || strchr(ref, '\\'))
+        return false;
+    for (size_t i = 0; i < 2; i++) {
+        if (!zcl_path_join(path, sizeof(path), dirs[i], ref) || !rcv_ws_flag_ok(path))
+            return false;
+        if (platform_file_shape_read(path) != PLATFORM_FILE_SHAPE_MISSING)
+            return rcv_first_line(path, line, sizeof(line)) &&
+                   rcv_hex40(line) && rcv_copy(out, cap, line);
+    }
+#else
     if (zcl_path_join(path, sizeof(path), gitdir, ref) &&
         rcv_first_line(path, line, sizeof(line)) && rcv_hex40(line))
         return rcv_copy(out, cap, line);
     if (zcl_path_join(path, sizeof(path), common, ref) &&
         rcv_first_line(path, line, sizeof(line)) && rcv_hex40(line))
         return rcv_copy(out, cap, line);
+#endif
     return rcv_packed_head(common, ref, out, cap);
 }
 
@@ -1101,6 +1223,9 @@ static bool rcv_idx_walk(const unsigned char *buf, size_t n, uint32_t ver,
  * short file list, which here would mean calling a dirty tree clean. */
 static unsigned char *rcv_idx_load(const char *path, size_t *out_n)
 {
+#if defined(_WIN32)
+    return rcv_git_read(path, RCV_INDEX_BYTES_MAX, out_n);
+#else
     unsigned char *buf;
     struct stat st;
     FILE *f;
@@ -1119,6 +1244,7 @@ static unsigned char *rcv_idx_load(const char *path, size_t *out_n)
     *out_n = fread(buf, 1, (size_t)st.st_size, f);
     (void)fclose(f);
     return buf;
+#endif
 }
 
 static void rcv_idx_scan(const char *gitdir, const char *ws,
@@ -1146,7 +1272,11 @@ bool zcl_devagent_workspace_observe(const char *dir, bool scan_tracked,
                                     struct rcv_workspace *out)
 {
     char gitdir[RCV_PATH_MAX + 64];
+#if defined(_WIN32)
+    char real[RCV_PATH_MAX];
+#else
     char real[PATH_MAX];
+#endif
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -3045,13 +3175,39 @@ const char *zcl_devagent_receive_resident_observe(const char *path, char *receiv
  * is one segment of its own and stays legal. */
 static bool rcv_ws_flag_ok(const char *s)
 {
-    size_t i, n;
     if (!s || !s[0])
         return true;
-    n = strlen(s);
-    if (s[0] != '/' || n >= ZCL_DEVAGENT_WS_PATH_MAX || s[n - 1] == '/')
+    size_t n = strlen(s);
+    if (n >= ZCL_DEVAGENT_WS_PATH_MAX)
         return false;
-    for (i = 0; i + 1 < n; i++) {
+#if defined(_WIN32)
+    /* Only the operator supplies the local drive. The wire selector, sender
+     * checks and subsequent canonical workspace observation stay separate. */
+    if (!platform_path_drive_absolute(s) || !zutf8_validate_n(s, n))
+        return false;
+    const char *part = s + 3;
+    for (;;) {
+        char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1];
+        size_t len = strcspn(part, "/\\");
+        if (!len || len >= sizeof(leaf))
+            return false;
+        for (size_t i = 0; i < len; ++i) {
+            unsigned char c = (unsigned char)part[i];
+            if (c < 32 || c == 127 || strchr("<>\"|?*", c))
+                return false;
+        }
+        memcpy(leaf, part, len);
+        leaf[len] = '\0';
+        if (!platform_directory_valid_leaf(leaf))
+            return false;
+        if (!part[len])
+            return true;
+        part += len + 1;
+    }
+#else
+    if (s[0] != '/' || s[n - 1] == '/')
+        return false;
+    for (size_t i = 0; i + 1 < n; i++) {
         if (s[i] != '.' || s[i + 1] != '.')
             continue;
         if ((i == 0 || s[i - 1] == '/') &&
@@ -3059,6 +3215,7 @@ static bool rcv_ws_flag_ok(const char *s)
             return false;
     }
     return true;
+#endif
 }
 
 long long zcl_devagent_receive_drive(const struct rcv_drive_opts *opts,

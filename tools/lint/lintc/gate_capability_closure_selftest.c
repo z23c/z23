@@ -18,6 +18,7 @@
 #include "lintc.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
+#include "lintc_text.h"
 
 static const char k_own[] = "contexts/commons/modules/vcs/src/owned.c";
 static const char k_arm[] = "platform/modules/platform/src/os_sandbox_linux.c";
@@ -92,10 +93,15 @@ static int ccs_case_parse(void)
 
 int ccs_scratch(struct ccs_fx *fx)
 {
-    const char *tmp = getenv("TMPDIR");
-    char parent[512];
     if (ccd_c_locale() != 0)
         return -1;
+#if defined(_WIN32)
+    char parent[CCD_PATH];
+    return lct_scratch_base(parent, sizeof parent) ||
+        lint_fixture_private_root(&fx->owned, parent, "capclosure-", fx->base, sizeof fx->base);
+#else
+    const char *tmp = getenv("TMPDIR");
+    char parent[512];
     if (tmp && tmp[0] == '/')
         snprintf(parent, sizeof parent, "%s", tmp);
     else if (cic_repo_root(parent, 400) != 0 || !strcat(parent, "/test-tmp") || csr_mkdirs(parent) != 0)
@@ -103,6 +109,86 @@ int ccs_scratch(struct ccs_fx *fx)
     if (snprintf(fx->base, sizeof fx->base, "%s/capclosure-selftest.XXXXXX", parent) >= (int)sizeof fx->base)
         return -1;
     return mkdtemp(fx->base) ? 0 : -1;
+#endif
+}
+
+int ccs_mkdirs(const struct ccs_fx *fx, char *path)
+{
+#if defined(_WIN32)
+    size_t n = strlen(fx->base);
+    if (strncmp(path, fx->base, n) != 0 || (path[n] && path[n] != '/'))
+        return -1;
+    if (!path[n])
+        return 0;
+    for (char *p = path + n + 1; ; p++) {
+        if (*p && *p != '/')
+            continue;
+        char saved = *p;
+        *p = '\0';
+        int ok = platform_private_directory_ensure(path);
+        *p = saved;
+        if (!ok || !saved)
+            return ok ? 0 : -1;
+    }
+#else
+    (void)fx;
+    return csr_mkdirs(path);
+#endif
+}
+
+/* Only private fixture leaves. Never set times through a reparse point or
+ * a multiply linked file. Preserve access time for the stale-object cases. */
+int ccs_time(const char *path, time_t seconds, int dir)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (seconds < 0 || (uint64_t)seconds > UINT64_MAX / 10000000 - 11644473600 ||
+        !platform_windows_wide_path(path, wide))
+        return -1;
+    HANDLE h = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return -1;
+    ULARGE_INTEGER ticks = { .QuadPart = ((uint64_t)seconds + 11644473600) * 10000000 };
+    FILETIME ft = { ticks.LowPart, ticks.HighPart };
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info)
+        && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        && !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == dir
+        && (dir || info.nNumberOfLinks == 1) && SetFileTime(h, NULL, dir ? &ft : NULL, &ft);
+    return CloseHandle(h) && ok ? 0 : -1;
+#else
+    const struct timespec ts[2] = {{dir ? seconds : 0, dir ? 0 : UTIME_OMIT}, {seconds, 0}};
+    return utimensat(AT_FDCWD, path, ts, 0);
+#endif
+}
+
+int ccs_symlink(const char *target, const char *path)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768], leaf[256];
+    if (platform_windows_wide_path(path, wide) &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, target, -1, leaf, 256) &&
+        CreateSymbolicLinkW(wide, leaf, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return 0;
+    fprintf(stderr, "capability closure: cannot create fixture symlink (Windows error %lu)\n", GetLastError());
+    return -1;
+#else
+    return symlink(target, path);
+#endif
+}
+
+int ccs_unlink_symlink(const char *path)
+{
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    enum lint_path_kind kind;
+    return !lint_path_classify(path, &kind) && kind == LINT_PATH_LINK &&
+        platform_windows_wide_path(path, wide) && DeleteFileW(wide) ? 0 : -1;
+#else
+    return unlink(path);
+#endif
 }
 
 void ccs_path(const struct ccs_fx *fx, const char *rel, char *out)
@@ -114,7 +200,14 @@ int ccs_put(const struct ccs_fx *fx, const char *rel, const char *text)
 {
     char path[CCD_PATH];
     ccs_path(fx, rel, path);
-    return csr_write(path, text);
+#if defined(_WIN32)
+    char *end = strrchr(path, '/');
+    *end = '\0';
+    if (ccs_mkdirs(fx, path))
+        return -1;
+    *end = '/';
+#endif
+    return lint_fixture_write(path, text);
 }
 
 static int ccs_cc(const struct ccs_fx *fx, const char *src, const char *obj)
@@ -478,10 +571,9 @@ static int ccs_case_coverage(void)
 static int ccs_epoch_dir(const struct ccs_fx *fx, const char *name, long age)
 {
     char dir[CCD_PATH], file[CCD_PATH];
-    struct timespec ts[2] = { { 1700000000 + age, 0 }, { 1700000000 + age, 0 } };
     snprintf(file, sizeof file, "e/build/dev-obj/epochs/%s/x", name);
     snprintf(dir, sizeof dir, "%s/e/build/dev-obj/epochs/%s", fx->base, name);
-    return ccs_put(fx, file, "x") == 0 && utimensat(AT_FDCWD, dir, ts, 0) == 0;
+    return ccs_put(fx, file, "x") == 0 && ccs_time(dir, 1700000000 + age, 1) == 0;
 }
 
 static int ccs_case_epoch(const struct ccs_fx *fx)
@@ -507,17 +599,17 @@ static int ccs_case_epoch_refusal(struct ccs_fx *fx)
      * epoch census must refuse, never silently freeze on the older
      * epoch and grade it as newest. */
     ccs_path(fx, "r/build/dev-obj/epochs/fresh", linkp);
-    if (symlink("no-such-target", linkp) != 0)
+    if (ccs_symlink("no-such-target", linkp) != 0)
         return ccs_say(0, "epoch refusal: fixture symlink");
     int rc = ccd_find_epoch(root, out, sizeof out);
-    return ccs_say(rc == -2,
+    return ccs_say(ccs_unlink_symlink(linkp) == 0 && rc == -2,
                    "epoch: an unstatable newest entry refuses (-2), never silently freezes on an older epoch");
 }
 
 static int ccs_case_epoch_unreadable(struct ccs_fx *fx)
 {
     char root[CCD_PATH], out[CCD_PATH], dir[CCD_PATH];
-    if (geteuid() == 0) {
+    if (lint_fixture_root()) {
         printf("  SKIP epoch: unreadable epochs directory: running as root, chmod 0000 does not deny the read\n");
         return 0;
     }
@@ -525,11 +617,13 @@ static int ccs_case_epoch_unreadable(struct ccs_fx *fx)
     if (ccs_put(fx, "u/build/dev-obj/epochs/sub/x", "x") != 0)
         return ccs_say(0, "epoch unreadable: fixture setup");
     ccs_path(fx, "u/build/dev-obj/epochs", dir);
-    if (chmod(dir, 0000) != 0)
-        return ccs_say(0, "epoch unreadable: fixture chmod");
+    lint_denial held;
+    if (lint_fixture_deny(dir, 1, &held))
+        return ccs_say(0, "epoch unreadable: fixture denial");
+    int denied = lint_fixture_denied(dir, 1);
     int rc = ccd_find_epoch(root, out, sizeof out);
-    chmod(dir, 0755);
-    return ccs_say(rc == -2, "epoch: an unreadable epochs directory refuses (-2), never reads as none");
+    return ccs_say(!lint_fixture_restore(held) && denied && rc == -2,
+                   "epoch: an unreadable epochs directory refuses (-2), never reads as none");
 }
 
 /* Feature-conditional rows: parse and conservative union at load, selection
@@ -745,7 +839,7 @@ int capability_closure_data_selftest(void)
               + ccs_case_scan(&fx) + ccs_case_sidecar(&fx) + ccs_case_expression(&fx) + ccs_case_long_class(&fx) + ccs_case_sets() + ccs_case_coverage() + ccs_case_epoch(&fx)
               + ccs_case_epoch_refusal(&fx) + ccs_case_epoch_unreadable(&fx) + ccs_case_when(&fx);
     lsc_unblock();
-    rap_rm_rf(fx.base);
+    fails += lint_fixture_cleanup(&fx.owned, fx.base) != 0;
     puts(fails == 0 ? "== selftest: PASS ==" : "== selftest: FAIL ==");
     return fails == 0 ? 0 : 1;
 }

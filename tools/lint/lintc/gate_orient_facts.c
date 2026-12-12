@@ -28,11 +28,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include "gate_orient_facts_priv.h"
 #include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_text.h"
 
 enum { OF_KEY_MAX = 48, OF_CLAIM_MAX = 160, OF_ANCHOR_MAX = 80, OF_FIELDS = 5 };
 
@@ -54,12 +58,26 @@ static void *of_grow(void *p, size_t n)
     return q;
 }
 
+/* As getline, with -2 for an invalid text record. Anchor targets are binary. */
 static ssize_t of_getline(FILE *f, char **line, size_t *cap)
 {
     ssize_t n = getline(line, cap, f);
+#if defined(_WIN32)
+    if (n > 0 && memchr(*line, 0, (size_t)n))
+        return -2;
+#endif
     if (n > 0 && (*line)[n - 1] == '\n')
         (*line)[--n] = '\0';
     return n;
+}
+
+static FILE *of_open_facts(const char *path)
+{
+#if !defined(_WIN32)
+    if (access(path, R_OK) != 0)
+        return NULL;
+#endif
+    return lintc_read_regular(path);
 }
 
 static size_t of_chars(const char *s)
@@ -109,6 +127,8 @@ static void of_index_add(struct of_index *ix, const char *name)
             continue;
         ix->files = of_grow(ix->files, (ix->nfiles + 1) * sizeof *ix->files);
         ix->files[ix->nfiles] = strndup(s, (size_t)(p - s));
+        if (!ix->files[ix->nfiles])
+            exit(die("z23-lint: out of memory\n", ""));
         ix->nfiles++;
     }
 }
@@ -135,15 +155,16 @@ void of_index_free(struct of_index *ix)
 
 void of_index_load(struct of_index *ix, const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = of_open_facts(path);
     char *line = NULL, *q;
     size_t cap = 0;
+    ssize_t n;
     memset(ix, 0, sizeof *ix);
     if (!f)
         return;
     ix->topics = of_grow(NULL, 1);
     ix->topics[0] = '\0';
-    while (of_getline(f, &line, &cap) >= 0) {
+    while ((n = of_getline(f, &line, &cap)) >= 0) {
         if ((q = of_quoted_after(line, "#include \"")) != NULL)
             of_index_add(ix, q);
         else if ((q = of_quoted_after(line, "ZCL_FACT_TOPIC(\"")) != NULL)
@@ -151,7 +172,9 @@ void of_index_load(struct of_index *ix, const char *path)
         free(q);
     }
     free(line);
-    fclose(f);
+    int bad = n != -1 || ferror(f);
+    if (fclose(f) || bad)
+        of_index_free(ix);
 }
 
 /* Fields split the way `IFS='|' read -r` splits them: the first four at
@@ -177,25 +200,33 @@ void of_split_fields(char *line, char *f[OF_FIELDS])
         *last = '\0';
 }
 
-static int of_contains(const char *hay, size_t hn, const char *needle)
-{
-    size_t nn = strlen(needle);
-    const char *p = hay, *end = hay + hn;
-    if (nn == 0)
-        return 1;
-    while (nn <= (size_t)(end - p)) {
-        p = memchr(p, (unsigned char)needle[0], (size_t)(end - p) - nn + 1);
-        if (!p)
-            return 0;
-        if (memcmp(p, needle, nn) == 0)
-            return 1;
-        p++;
-    }
-    return 0;
-}
-
 int of_anchor_found(const char *path, const char *anchor)
 {
+#if defined(_WIN32)
+    /* Keep the final regular file open through the search. Retain exactly
+     * the suffix that can be part of a match across a read boundary. */
+    enum { chunk = 32768 };
+    size_t len = strlen(anchor), keep = 0, got;
+    if (len > SIZE_MAX - chunk)
+        return 0;
+    FILE *f = lintc_read_regular(path);
+    if (!f)
+        return 0;
+    char *buf = of_grow(NULL, chunk + len);
+    int found = 0;
+    while ((got = fread(buf + keep, 1, chunk, f)) > 0) {
+        size_t n = keep + got;
+        if (lct_bytes_contains(buf, n, anchor, len)) {
+            found = 1;
+            break;
+        }
+        keep = n < len ? n : len - 1;
+        memmove(buf, buf + n - keep, keep);
+    }
+    free(buf);
+    int bad = ferror(f);
+    return !fclose(f) && !bad && found;
+#else
     int fd = open(path, O_RDONLY);
     struct stat st;
     int found = 0;
@@ -204,12 +235,13 @@ int of_anchor_found(const char *path, const char *anchor)
     if (fstat(fd, &st) == 0 && st.st_size > 0) {
         void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (m != MAP_FAILED) {
-            found = of_contains(m, (size_t)st.st_size, anchor);
+            found = lct_bytes_contains(m, (size_t)st.st_size, anchor, strlen(anchor));
             munmap(m, (size_t)st.st_size);
         }
     }
     close(fd);
     return found;
+#endif
 }
 
 static int of_topic_declared(const struct of_run *r, const char *topic)
@@ -238,7 +270,6 @@ static void of_check_limits(struct of_run *r, const char *id, char *const f[])
 static void of_check_row(struct of_run *r, const char *rel, char *line)
 {
     char *f[OF_FIELDS];
-    struct stat st;
     of_split_fields(line, f);
     r->rows++;
     size_t n = strlen(f[0]) + strlen(f[1]) + 2;
@@ -252,7 +283,13 @@ static void of_check_row(struct of_run *r, const char *rel, char *line)
     if (!of_topic_declared(r, f[0]))
         of_fail(r, "%s: topic not declared in %s", id, r->index);
     of_check_limits(r, id, f);
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(f[3], &kind) || kind != LINT_PATH_REGULAR)
+#else
+    struct stat st;
     if (stat(f[3], &st) != 0 || !S_ISREG(st.st_mode))
+#endif
         of_fail(r, "%s: %s missing", id, f[3]);
     else if (!of_anchor_found(f[3], f[4]))
         of_fail(r, "%s: anchor \"%s\" not found in %s", id, f[4], f[3]);
@@ -272,6 +309,8 @@ static char *of_record_line(const char *rec)
         return out;
     }
     char *copy = strdup(rec), *save = copy, *o = out;
+    if (!copy)
+        exit(die("z23-lint: out of memory\n", ""));
     for (int i = 0; i < 11; i++) {
         char *q = strchr(copy, '"');
         if (q)
@@ -288,9 +327,18 @@ static void of_scan_rows(struct of_run *r, const char *rel, FILE *f)
 {
     char *line = NULL, *rec = NULL;
     size_t cap = 0, rlen = 0, rcap = 0;
-    int open = 0;
-    while (of_getline(f, &line, &cap) >= 0) {
+    int open = 0, tab = 0;
+    ssize_t n;
+    while ((n = of_getline(f, &line, &cap)) >= 0) {
+        if (!tab && memchr(line, '\t', (size_t)n)) {
+            of_fail(r, "FAIL: %s contains a tab; replace tabs with spaces in this topic file", rel);
+            tab = 1;
+        }
         if (strncmp(line, "ZCL_FACT(", 9) == 0) {
+#if defined(_WIN32)
+            if (open)
+                of_fail(r, "%s: incomplete ZCL_FACT row", rel);
+#endif
             rlen = 0;
             open = 1;
         }
@@ -308,21 +356,14 @@ static void of_scan_rows(struct of_run *r, const char *rel, FILE *f)
         of_check_row(r, rel, joined);
         free(joined);
     }
+    if (n != -1)
+        of_fail(r, "FAIL: invalid text in %s", rel);
+#if defined(_WIN32)
+    if (open)
+        of_fail(r, "%s: incomplete ZCL_FACT row", rel);
+#endif
     free(line);
     free(rec);
-}
-
-static int of_has_tab(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    char buf[4096];
-    size_t n;
-    int tab = 0;
-    while (f && !tab && (n = fread(buf, 1, sizeof buf, f)) > 0)
-        tab = memchr(buf, '\t', n) != NULL;
-    if (f)
-        fclose(f);
-    return tab;
 }
 
 static int of_cmp(const void *a, const void *b)
@@ -389,18 +430,19 @@ static void of_scan_topic_file(struct of_run *r, const char *rel)
     size_t n = strlen(r->dir) + strlen(rel) + 2;
     char *path = of_grow(NULL, n);
     snprintf(path, n, "%s/%s", r->dir, rel);
-    FILE *f = access(path, R_OK) == 0 ? fopen(path, "r") : NULL;
+    FILE *f = of_open_facts(path);
     if (!f) {
         of_fail(r, "FAIL: %s includes unreadable %s; check the include path and file read permissions", r->index, rel);
         free(path);
         return;
     }
-    if (of_has_tab(path))
-        of_fail(r, "FAIL: %s contains a tab; replace tabs with spaces in this topic file", rel);
     of_scan_rows(r, rel, f);
-    rewind(f);
-    of_scan_dups(r, rel, f);
-    fclose(f);
+    int bad = ferror(f) || fseek(f, 0, SEEK_SET);
+    if (!bad)
+        of_scan_dups(r, rel, f);
+    bad |= ferror(f);
+    if (fclose(f) || bad)
+        of_fail(r, "FAIL: cannot read %s", path);
     free(path);
 }
 
@@ -423,14 +465,11 @@ int of_scan(const char *dir, FILE *out, FILE *err)
     size_t n = strlen(dir) + sizeof "/index.def";
     r.index = of_grow(NULL, n);
     snprintf(r.index, n, "%s/index.def", dir);
-    if (access(r.index, R_OK) != 0) {
-        fprintf(err, "FAIL: no readable %s; restore the index file or check its read permissions\n", r.index);
-        free(r.index);
-        return 1;
-    }
     of_index_load(&ix, r.index);
     int rc = 1;
-    if (!ix.any_include)
+    if (!ix.topics)
+        fprintf(err, "FAIL: no readable %s; restore the index file or check its read permissions\n", r.index);
+    else if (!ix.any_include)
         fprintf(err, "FAIL: %s includes no topic file; add an include for a facts topic file\n", r.index);
     else if (ix.ntopic_rows == 0)
         rc = 1;
@@ -455,7 +494,13 @@ int check_orient_facts_run(int argc, char **argv)
     char root[4096];
     (void)argc;
     (void)argv;
+#if defined(_WIN32)
+    wchar_t wide[32768];
+    if (cic_repo_root(root, sizeof root) || !platform_windows_wide_path(root, wide) ||
+        _wchdir(wide) != 0)
+#else
     if (cic_repo_root(root, sizeof root) || chdir(root) != 0)
+#endif
         return die("z23-lint: cannot enter the repository root\n", "");
     const char *dir = getenv("ZCL_ORIENT_FACTS_DIR");
     return of_scan(dir && dir[0] ? dir : "engine/composition/facts", stdout, stderr);

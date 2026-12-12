@@ -15,6 +15,10 @@
 #include <stdint.h>
 #include "util/spawn.h"
 
+#if defined(_WIN32)
+#define OR_WINDOWS_REFUSAL "no qualified Windows confinement for the ELF compiler and runner controls"
+#endif
+
 enum {
     OR_PATH = 1024,
     OR_MAXTOK = 512,

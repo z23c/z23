@@ -24,6 +24,15 @@
 #include "base/hex.h"
 #include "zsha256/zsha256.h"
 #include "gate_windows_cross_syntax_priv.h"
+#if defined(_WIN32)
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
+#include "platform/directory_compat.h"
+#include "platform/path_compat.h"
+enum { DG_PATH = WCS_PATH };
+#else
+enum { DG_PATH = PATH_MAX };
+#endif
 
 /* ── sha256 ─────────────────────────────────────────────────────────── */
 
@@ -53,13 +62,62 @@ void wcs_sha_str(const char *d, size_t n, char out[WCS_SHA])
     sha_final(&s, out);
 }
 
+#if defined(_WIN32)
+/* Keep the supplied root spelling in the digest, with native separators
+ * normalized. Refuse drive-relative, device, stream and parent aliases. */
+static int dg_windows_path(const char *path, char out[WCS_PATH])
+{
+    if (!lint_path_spelling_ok(path) || !zcl_windows_path_utf8_valid(path) ||
+        platform_path_separator(path[0]) || wcs_copy(out, WCS_PATH, path))
+        return -1;
+    for (char *p = out; *p; p++)
+        if (*p == '\\') *p = '/';
+    const char *part = out + (platform_path_drive_absolute(out) ? 3 : 0);
+    if (!*part || strchr(part, ':')) return -1;
+    while (*part) {
+        size_t n = strcspn(part, "/");
+        if (!n || (n == 2 && part[0] == '.' && part[1] == '.')) return -1;
+        part += n;
+        if (*part) part++;
+    }
+    return 0;
+}
+
+/* Recheck ancestors before each read. A junction or refused component
+ * disables reuse, even if the final file appears to be regular. */
+static FILE *dg_windows_read(const char *path, int *missing)
+{
+    char name[WCS_PATH];
+    *missing = 0;
+    if (dg_windows_path(path, name)) return NULL;
+    char *part = name + (platform_path_drive_absolute(name) ? 3 : 0);
+    enum lint_path_kind kind;
+    for (char *end; (end = strchr(part, '/')) != NULL; part = end + 1) {
+        *end = '\0';
+        int rc = lint_path_classify(name, &kind);
+        *end = '/';
+        if (rc || kind != LINT_PATH_DIRECTORY) {
+            *missing = rc && errno == ENOENT;
+            return NULL;
+        }
+    }
+    FILE *f = lintc_read_regular(name);
+    if (!f) *missing = lint_path_classify(name, &kind) && errno == ENOENT;
+    return f;
+}
+#endif
+
 /* -1 real error; 0 ok. A vanished path is the only tolerated omission. */
 static int sha_file_ex(const char *path, char out[WCS_SHA], int *enoent)
 {
     static char buf[65536];
-    struct stat st;
     *enoent = 0;
     strcpy(out, "absent");
+#if defined(_WIN32)
+    FILE *f = dg_windows_read(path, enoent);
+    if (!f) return *enoent ? 0 : -1;
+#else
+    struct stat st;
     if (stat(path, &st) != 0) {
         *enoent = (errno == ENOENT);
         return *enoent ? 0 : -1;
@@ -67,6 +125,7 @@ static int sha_file_ex(const char *path, char out[WCS_SHA], int *enoent)
     if (!S_ISREG(st.st_mode)) { errno = EINVAL; return -1; }
     FILE *f = fopen(path, "rb");
     if (!f) { *enoent = (errno == ENOENT); return *enoent ? 0 : -1; }
+#endif
     struct wcs_sha s;
     sha_init(&s);
     size_t n;
@@ -91,10 +150,18 @@ int wcs_sha_file(const char *path, char out[WCS_SHA])
 enum { DG_MAX = 16384, DG_INCL = 512 };
 static char dg_paths[DG_MAX][WCS_PATH];
 static int dg_n;
-static char dg_root[PATH_MAX];
+static char dg_root[DG_PATH];
+#if defined(_WIN32)
+static size_t dg_prefix;
+#endif
 
 static int dg_ext_ok(const char *p)
 {
+#if defined(_WIN32)
+    const char *dot = strrchr(p, '.');
+    return dot && (!_stricmp(dot, ".c") || !_stricmp(dot, ".h") ||
+                   !_stricmp(dot, ".inc") || !_stricmp(dot, ".def"));
+#else
     size_t n = strlen(p);
     if (n < 2 || p[n - 1] != 'c' || p[n - 2] != '.') {
         if (n >= 2 && p[n - 1] == 'h' && p[n - 2] == '.') return 1;
@@ -103,12 +170,14 @@ static int dg_ext_ok(const char *p)
         return 0;
     }
     return 1;
+#endif
 }
 
 static const char *const dg_pruned[] = { ".git", "build", "test-tmp",
     ".claude", ".cache", "vendor/tor", NULL };
 
 
+#if !defined(_WIN32)
 /* A target outside the scanned tree, or under a pruned subtree, may include
  * dependencies the digest cannot see. Disable caching for that traversal. */
 static bool dg_symlink_in_scope(const char *path, char target[PATH_MAX])
@@ -128,6 +197,7 @@ static bool dg_symlink_in_scope(const char *path, char target[PATH_MAX])
     }
     return true;
 }
+#endif
 
 
 /* Manual recursion keeps pruning portable; only vanished entries are skipped. */
@@ -135,6 +205,14 @@ static int dg_scan(const char *dir, int depth);
 
 static int dg_entry(const char *p, int depth)
 {
+#if defined(_WIN32)
+    if (wcs_name_in(p + dg_prefix, dg_pruned)) return 0;
+    enum lint_path_kind kind;
+    if (lint_path_classify(p, &kind)) return -1;
+    if (kind == LINT_PATH_DIRECTORY) return dg_scan(p, depth + 1);
+    if (kind != LINT_PATH_REGULAR) return -1;
+    if (dg_ext_ok(p)) {
+#else
     struct stat st;
     const char *rel = p[0] == '.' && p[1] == '/' ? p + 2 : p;
     if (wcs_name_in(rel, dg_pruned)) return 0;
@@ -146,6 +224,7 @@ static int dg_entry(const char *p, int depth)
         return dg_scan(p, depth + 1);
     }
     if (S_ISREG(st.st_mode) && dg_ext_ok(p)) {
+#endif
         if (dg_n >= DG_MAX) {
             fprintf(stderr, "%s: include-set digest exceeds %d files; the "
                     "cache key would be incomplete\n", k_wcs_gate, DG_MAX);
@@ -164,6 +243,24 @@ static int dg_entry(const char *p, int depth)
 static int dg_scan(const char *dir, int depth)
 {
     if (depth > 64) return -1;
+#if defined(_WIN32)
+    /* Keep reparse entries visible. Omitting them would make the digest
+     * look complete while hiding inputs reachable by the compiler. */
+    struct dirent **names;
+    int n = lint_scan_names(dir, &names);
+    if (n < 0) return -1;
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = names[i]->d_name;
+        if (!rc && strcmp(name, ".") && strcmp(name, "..")) {
+            char p[WCS_PATH];
+            rc = ovf(snprintf(p, sizeof p, "%s/%s", dir, name), sizeof p)
+                ? -1 : dg_entry(p, depth);
+        }
+        free(names[i]);
+    }
+    free(names);
+#else
     DIR *d = opendir(dir);
     if (!d) return errno == ENOENT ? 0 : -1;
     struct dirent *de;
@@ -180,12 +277,14 @@ static int dg_scan(const char *dir, int depth)
             rc = dg_entry(p, depth);
     }
     if (closedir(d) != 0) rc = -1;
+#endif
     return rc;
 }
 
 /* Collects basenames named by an include "...c" anywhere in the tree. */
 /* Matches the script's regex #[[:space:]]*include[[:space:]]*"[^"]*\.c" at s
- * (s points at the '#'); on a match, name/len give the quoted path. */
+ * (s points at the '#'); on a match, name/len give the quoted path.
+ * A Windows filename alias returns -1 to refuse an incomplete cache key. */
 static int dg_incl_name(const char *s, const char **name, size_t *len)
 {
     const char *p = s + 1;
@@ -195,7 +294,16 @@ static int dg_incl_name(const char *s, const char **name, size_t *len)
     while (*p && isspace((unsigned char)*p)) p++;
     if (*p != '"') return 0;
     const char *q = strchr(p + 1, '"');
-    if (!q || q - (p + 1) < 2 || strncmp(q - 2, ".c", 2) != 0) return 0;
+#if defined(_WIN32)
+    /* Win32 may strip trailing dots or spaces before opening an include. */
+    if (q && q > p + 1 && (q[-1] == '.' || q[-1] == ' ')) return -1;
+#endif
+    if (!q || q - (p + 1) < 2 || q[-2] != '.') return 0;
+#if defined(_WIN32)
+    if (q[-1] != 'c' && q[-1] != 'C') return 0;
+#else
+    if (q[-1] != 'c') return 0;
+#endif
     *name = p + 1;
     *len = (size_t)(q - (p + 1));
     return 1;
@@ -207,7 +315,11 @@ static int dg_incl_add(char incl[DG_INCL][256], int *nincl, const char *name,
 {
     const char *bn = name, *end = name + len;
     for (const char *c = name; c < end; c++)
+#if defined(_WIN32)
+        if (platform_path_separator(*c)) bn = c + 1;
+#else
         if (*c == '/') bn = c + 1;
+#endif
     char base[256];
     size_t bl = (size_t)(end - bn);
     if (bl >= sizeof base) {
@@ -234,8 +346,17 @@ static int dg_scan_includes_file(FILE *f, const char *path,
 {
     static char line[WCS_SRCLINE];
     int rc = 0;
+#if defined(_WIN32)
+    uint64_t consumed = 0;
+#endif
     while (rc == 0 && fgets(line, sizeof line, f)) {
         size_t raw = strlen(line);
+#if defined(_WIN32)
+        /* A NUL in an unterminated last record must not hide an include. */
+        consumed += raw;
+        if (!raw || (line[raw - 1] != '\n' && feof(f) &&
+                     (uint64_t)ftell(f) != consumed)) return -1;
+#endif
         if (raw && line[raw - 1] != '\n' && !feof(f)) {
             fprintf(stderr, "%s: source line exceeds %d bytes in %s\n",
                     k_wcs_gate, WCS_SRCLINE, path);
@@ -246,8 +367,9 @@ static int dg_scan_includes_file(FILE *f, const char *path,
              h = strchr(h + 1, '#')) {
             const char *name = NULL;
             size_t len = 0;
-            if (dg_incl_name(h, &name, &len))
-                rc = dg_incl_add(incl, nincl, name, len);
+            int match = dg_incl_name(h, &name, &len);
+            if (match < 0) return -1;
+            if (match) rc = dg_incl_add(incl, nincl, name, len);
         }
     }
     if (ferror(f)) rc = -1;
@@ -257,8 +379,12 @@ static int dg_scan_includes_file(FILE *f, const char *path,
 /* Collects basenames named by an include "...c" anywhere in the tree. */
 /* A stable source snapshot is required across collection, hashing and compile.
  * Resolve links again before each read, validate scope, then open that target. */
-static int dg_read_path(const char *path, char target[PATH_MAX], bool *link)
+static int dg_read_path(const char *path, char target[DG_PATH], bool *link)
 {
+#if defined(_WIN32)
+    *link = false;
+    return wcs_copy(target, DG_PATH, path);
+#else
     struct stat st;
     if (lstat(path, &st) != 0) return -1;
     *link = S_ISLNK(st.st_mode);
@@ -268,6 +394,7 @@ static int dg_read_path(const char *path, char target[PATH_MAX], bool *link)
     } else if (!S_ISREG(st.st_mode) ||
                snprintf(target, PATH_MAX, "%s", path) >= PATH_MAX) return -1;
     return 0;
+#endif
 }
 
 
@@ -275,10 +402,15 @@ static int dg_incl_scan(char incl[DG_INCL][256], int *nincl)
 {
     for (int i = 0; i < dg_n; i++) {
         if (!dg_ext_ok(dg_paths[i])) continue;
-        char target[PATH_MAX];
+        char target[DG_PATH];
         bool link;
         if (dg_read_path(dg_paths[i], target, &link) != 0) return -1;
+#if defined(_WIN32)
+        int missing;
+        FILE *f = dg_windows_read(target, &missing);
+#else
         FILE *f = fopen(target, "r");
+#endif
         if (!f) return -1;
         int rc = dg_scan_includes_file(f, dg_paths[i], incl, nincl);
         if (fclose(f) != 0) rc = -1;
@@ -290,8 +422,12 @@ static int dg_incl_scan(char incl[DG_INCL][256], int *nincl)
 static int dg_is_header(const char *p)
 {
     const char *dot = strrchr(p, '.');
+#if defined(_WIN32)
+    return dot && _stricmp(dot, ".c") != 0;
+#else
     return dot && (!strcmp(dot, ".h") || !strcmp(dot, ".inc") ||
                    !strcmp(dot, ".def"));
+#endif
 }
 
 static int dg_bad_path(const char *p)
@@ -309,14 +445,34 @@ static int dg_cmp(const void *a, const void *b)
 
 static int dg_mark_keep(char incl[DG_INCL][256], int nincl, char *keep)
 {
+#if defined(_WIN32)
+    /* A bytewise case fold can miss an included UTF-8 basename on NTFS.
+     * Compare by ordinal Windows spelling, hash the actual on-disk names. */
+    static wchar_t wanted[DG_INCL][256];
+    for (int j = 0; j < nincl; j++)
+        if (strchr(incl[j], '~') || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                incl[j], -1, wanted[j], 256))
+            return -1;
+#endif
     int nkeep = 0;
     for (int i = 0; i < dg_n; i++) {
         int w = dg_is_header(dg_paths[i]);
         if (!w) {
             const char *bn = strrchr(dg_paths[i], '/');
             bn = bn ? bn + 1 : dg_paths[i];
+#if defined(_WIN32)
+            wchar_t base[256];
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bn, -1, base, 256))
+                return -1;
+            for (int j = 0; j < nincl && !w; j++) {
+                int result = CompareStringOrdinal(wanted[j], -1, base, -1, TRUE);
+                if (!result) return -1;
+                w = result == CSTR_EQUAL;
+            }
+#else
             for (int j = 0; j < nincl && !w; j++)
                 if (strcmp(incl[j], bn) == 0) w = 1;
+#endif
         }
         keep[i] = (char)w;
         nkeep += w;
@@ -332,7 +488,7 @@ static int dg_digest_ordered(const int *ord, int nord, char out[WCS_SHA])
     for (int i = 0; i < nord; i++) {
         int en = 0;
         const char *p = dg_paths[ord[i]];
-        char target[PATH_MAX];
+        char target[DG_PATH];
         bool link;
         if (dg_read_path(p, target, &link) != 0) return -1;
         if (sha_file_ex(target, sha, &en) != 0) {
@@ -364,7 +520,18 @@ static int dg_digest_ordered(const int *ord, int nord, char out[WCS_SHA])
 static bool dg_collect(const char *root)
 {
     dg_n = 0;
+#if defined(_WIN32)
+    char dir[WCS_PATH];
+    if (dg_windows_path(root, dir) ||
+        !platform_directory_canonical_real(dir, dg_root, sizeof dg_root))
+        return false;
+    size_t n = strlen(dir);
+    if (dir[n - 1] == '/') dir[--n] = '\0';
+    dg_prefix = n + 1;
+    return dg_scan(dir, 0) == 0 && dg_n > 0;
+#else
     return realpath(root, dg_root) && dg_scan(root, 0) == 0 && dg_n > 0;
+#endif
 }
 
 
@@ -379,7 +546,7 @@ int wcs_include_digest(const char *root, char out[WCS_SHA])
     for (int i = 0; i < dg_n; i++)
         if (dg_bad_path(dg_paths[i])) return -1;
     if (dg_incl_scan(incl, &nincl) != 0) return -1;
-    if (dg_mark_keep(incl, nincl, keep) == 0) return -1;
+    if (dg_mark_keep(incl, nincl, keep) <= 0) return -1;
     const char *prod = getenv("ZCL_LINT_PRODUCTION_SCAN");
     if (prod && strcmp(prod, "1") == 0 && excl_ensure() == 0)
         for (int i = 0; i < dg_n; i++)

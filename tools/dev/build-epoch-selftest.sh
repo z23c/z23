@@ -482,11 +482,9 @@ fi
 exec 9<&-
 FD_TEST
 }
-test_portability() {
 # Compare absolute executable argv from genuinely different directories.
 # A relative wrapper locator is an intentional input, not probe noise; make
 # its locator absolute before this comparison without changing its bytes.
-phase compiler-id-checkout-portability
 absolute_driver_command()
 {
     local command="$1" i resolved
@@ -502,6 +500,8 @@ absolute_driver_command()
     printf -v command '%s ' "${argv[@]}"
     printf '%s\n' "${command% }"
 }
+test_portability() {
+phase compiler-id-checkout-portability
 PORTABLE_CC_COMMAND="$(absolute_driver_command "$CC_COMMAND")"
 PORTABLE_CXX_COMMAND="$(absolute_driver_command "$CXX_COMMAND")"
 read -r -a portable_cc_argv <<< "$PORTABLE_CC_COMMAND"
@@ -1224,9 +1224,7 @@ phase concurrent-publish-race
 # publishes it.  Force one compiler to pause, let the other publish, then let
 # the first finish.  Both .d and .o must remain complete atomic files.
 CONCURRENT_SOURCE="$WORK/concurrent.c"
-CONCURRENT_OBJECT="$SESSION_EPOCH_ROOT/concurrent/concurrent.o"
 COMPILER_WRAPPER="$WORK/compiler-wrapper.sh"
-mkdir -p "$(dirname "$CONCURRENT_OBJECT")"
 printf '#include <stdio.h>\nint main(void) { puts("A"); return 0; }\n' \
     > "$CONCURRENT_SOURCE"
 cat > "$COMPILER_WRAPPER" <<'COMPILER_EOF'
@@ -1250,9 +1248,6 @@ read -r -a real_cc <<< "$REAL_CC_COMMAND"
 exec "${real_cc[@]}" "$@"
 COMPILER_EOF
 chmod +x "$COMPILER_WRAPPER"
-COMPILER_BLOCK_ONCE="$WORK/compiler-block-once"
-COMPILER_BLOCK_MARKER="$WORK/compiler-blocked"
-COMPILER_BLOCK_RELEASE="$WORK/compiler-release"
 concurrent_compile()
 {
     REAL_CC_COMMAND="$CC_COMMAND" \
@@ -1265,7 +1260,14 @@ concurrent_compile()
         "$SESSION_MAIN" -- \
         "$COMPILER_WRAPPER" -std=c23 -O2 -Wall -Wextra -Werror
 }
-start_session "$SOURCE_A" "$MUTATION_A2" >/dev/null
+object_race()
+{
+local CONCURRENT_OBJECT="$1" FAILED_OBJECT="$2" SESSION_MAIN="$3" suffix="${4:-}"
+local COMPILER_BLOCK_ONCE="$WORK/compiler-block-once$suffix"
+local COMPILER_BLOCK_MARKER="$WORK/compiler-blocked$suffix"
+local COMPILER_BLOCK_RELEASE="$WORK/compiler-release$suffix"
+local dir="${CONCURRENT_OBJECT%/*}" stage= leftover
+mkdir -p "$dir"
 concurrent_compile &
 OBJECT_PID_1=$!
 CHILD_PIDS+=("$OBJECT_PID_1")
@@ -1279,6 +1281,9 @@ while [ ! -e "$COMPILER_BLOCK_MARKER" ]; do
     sleep 0.01
 done
 [ -e "$COMPILER_BLOCK_MARKER" ] || fail 'first object compiler did not block'
+if [ -n "$suffix" ]; then
+    stage="$(find "$dir" -maxdepth 1 -type d -name '.o.compile.??????' -print -quit)"
+fi
 concurrent_compile &
 OBJECT_PID_2=$!
 CHILD_PIDS+=("$OBJECT_PID_2")
@@ -1294,30 +1299,57 @@ set -e
 CHILD_PIDS=()
 [ "$OBJECT_RC_1" -eq 0 ] && [ "$OBJECT_RC_2" -eq 0 ] ||
     fail 'same-epoch concurrent object compile failed'
+[ -z "$suffix" ] || [ -n "$stage" ] || fail 'long object did not use a short unique stage'
 [ -s "$CONCURRENT_OBJECT" ] && [ -s "${CONCURRENT_OBJECT%.o}.d" ] ||
     fail 'same-epoch object/dependency publication was incomplete'
 grep -Fq "$CONCURRENT_OBJECT:" "${CONCURRENT_OBJECT%.o}.d" ||
     fail 'dependency target does not name the final object'
-if [ -n "$(find "$(dirname "$CONCURRENT_OBJECT")" -maxdepth 1 \
-        -name '.concurrent.o.compile.*' -print -quit)" ]; then
+leftover="$(find "$dir" -maxdepth 1 -name '.*.compile.*' -print -quit)" ||
+    fail 'cannot inspect successful object compile staging directory'
+if [ -n "$leftover" ]; then
     fail 'successful atomic object compile leaked staging directories'
 fi
 read -r -a cc_argv <<< "$CC_COMMAND"
 "${cc_argv[@]}" -o "$WORK/concurrent-bin" "$CONCURRENT_OBJECT"
-[ "$($WORK/concurrent-bin)" = A ] || fail 'concurrent object was corrupted'
+[ "$("$WORK/concurrent-bin")" = A ] || fail 'concurrent object was corrupted'
 # Compiler failure must not leak a same-directory staging tree that a later
 # graph walk could mistake for a valid object input.
-FAILED_OBJECT="$SESSION_EPOCH_ROOT/failure/failure.o"
 mkdir -p "$(dirname "$FAILED_OBJECT")"
 if "$OBJECT_TOOL" dep "$FAILED_OBJECT" "$CONCURRENT_SOURCE" \
         "$SOURCE_A" 1 "$MUTATION_A2" "$EPOCH_MAIN" "$COMPILER_ID" \
         "$SESSION_MAIN" -- /bin/false >/dev/null 2>&1; then
     fail 'failing compiler unexpectedly published an object'
 fi
-if [ -n "$(find "$(dirname "$FAILED_OBJECT")" -maxdepth 1 \
-        -name '.failure.o.compile.*' -print -quit)" ]; then
+leftover="$(find "${FAILED_OBJECT%/*}" -maxdepth 1 -name '.*.compile.*' -print -quit)" ||
+    fail 'cannot inspect failed object compile staging directory'
+if [ -n "$leftover" ]; then
     fail 'failing compiler leaked its staging directory'
 fi
+}
+start_session "$SOURCE_A" "$MUTATION_A2" >/dev/null
+case "$HOST_SYSTEM" in
+    MINGW*|MSYS*)
+        # Relative targets survive MSYS argv conversion unchanged in -MT.
+        local saved_dir="$PWD" saved_cc="$CC_COMMAND" epoch_dir="sessions/epochs/$EPOCH_MAIN"
+        local native_dir zeros stem
+        CC_COMMAND="$(absolute_driver_command "$saved_cc")"
+        cd "$WORK"
+        object_race "$epoch_dir/concurrent/concurrent.o" "$epoch_dir/failure/failure.o" \
+            "$epoch_dir/.build-session"
+        # Legacy .<16 bytes>.compile.XXXXXX/ added 33 characters. Place
+        # that dependency file at MAX_PATH and exercise the same race.
+        native_dir="$(cygpath -am "$epoch_dir/long")"
+        zeros=$((260 - ${#native_dir} - 1 - 33 - 5))
+        [ "$zeros" -ge 12 ] || fail 'shorter TMPDIR required for long-object fixture'
+        printf -v stem 'iw_%0*d' "$zeros" 0
+        object_race "$epoch_dir/long/$stem.o" "$epoch_dir/fail/$stem.o" \
+            "$epoch_dir/.build-session" -long
+        cd "$saved_dir"
+        CC_COMMAND="$saved_cc"
+        ;;
+    *) object_race "$SESSION_EPOCH_ROOT/concurrent/concurrent.o" \
+        "$SESSION_EPOCH_ROOT/failure/failure.o" "$SESSION_MAIN" ;;
+esac
 # Coverage cache hits require the separately retained .gcno. Delete it and
 # prove the helper repairs the cache instead of accepting an unusable object.
 COVERAGE_OBJECT="$SESSION_EPOCH_ROOT/coverage/coverage.o"

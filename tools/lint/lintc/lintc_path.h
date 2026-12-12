@@ -63,7 +63,12 @@ enum lint_path_kind {
 
 /* Like lstat, a dangling link is present. Only a missing path sets ENOENT.
  * Keep link classification distinct from both directory and regular file. */
+#if defined(_WIN32)
+/* Keep the wide path buffer out of every recursive walker frame. */
+[[maybe_unused]] static __declspec(noinline) int lint_path_classify(const char *path, enum lint_path_kind *kind)
+#else
 static inline int lint_path_classify(const char *path, enum lint_path_kind *kind)
+#endif
 {
     *kind = LINT_PATH_OTHER;
 #if defined(_WIN32)

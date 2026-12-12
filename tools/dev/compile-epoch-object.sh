@@ -237,10 +237,15 @@ compile_one()
     local compiler_rc
     local empty_deadline pid start actual owner_start now
     local stale_pid= stale_start= stale_deadline=0
-    # Long source filenames can make the staging directory path breach Windows
-    # MAX_PATH. Use a short deterministic prefix derived from OUTPUT_BASE; the
-    # XXXXXX suffix still gives mktemp its uniqueness.
+    # The full basename occurs again inside the staging directory. Even
+    # a 16-byte prefix can push a generated dependency path over MAX_PATH.
+    # Keep the mktemp suffix and the names seen by the compiler intact.
     staging_base="${OUTPUT_BASE:0:16}"
+    case "$OBJECT_HOST_SYSTEM" in
+        MINGW*|MSYS*)
+            [ "${#OUTPUT_BASE}" -le 16 ] || staging_base=o
+            ;;
+    esac
     staging_base="${staging_base//[!A-Za-z0-9_.-]/_}"
     [ -n "$staging_base" ] || staging_base=object
     staging="$(mktemp -d "$OUTPUT_DIR/.${staging_base}.compile.XXXXXX")" ||

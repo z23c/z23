@@ -22,6 +22,9 @@
 #include "lintc_read_regular.h"
 #include "base/hex.h"
 #include "gate_app_bundle_reproducible_priv.h"
+#if defined(_WIN32)
+#include "platform/private_file.h"
+#endif
 
 enum { ABR_CHUNK = 65536 };
 
@@ -315,18 +318,24 @@ static int abr_join_lines(const struct abr_list *l, struct abr_text *out)
 int abr_write_file(const char *path, const char *data, size_t len)
 {
 #if defined(_WIN32)
-    /* Native fixtures emit new files only. Never truncate an existing link. */
-    wchar_t wide[32768];
-    FILE *f = lint_path_spelling_ok(path) && platform_windows_wide_path(path, wide)
-                  ? _wfopen(wide, L"wbx") : NULL;
+    /* Retained cleanup accepts only private leaves. Create exclusively and
+     * keep the same locked file through the last write. */
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool ok = lint_path_spelling_ok(path) &&
+              platform_private_file_create_locked(path, &file) &&
+              (!len || platform_private_file_write_at(&file, data, len, 0));
+    platform_private_file_close(&file);
+    if (!ok)
+        return abr_fatal("cannot write %s", path);
 #else
     FILE *f = fopen(path, "wb");
-#endif
     if (!f)
         return abr_fatal("cannot write %s", path);
     size_t written = fwrite(data, 1, len, f);
     if (fclose(f) || written != len)
         return abr_fatal("cannot write %s", path);
+#endif
     return ABR_OK;
 }
 

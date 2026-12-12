@@ -19,6 +19,8 @@
 #include "lintc.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
+#include "lintc_stream.h"
+#include "lintc_read_regular.h"
 
 enum { CGS_CASES = 42 };
 
@@ -75,7 +77,7 @@ static int cgs_cc(const struct ccs_fx *fx, const char *src_rel, const char *obj_
     ccs_path(fx, obj_rel, obj);
     snprintf(dir, sizeof dir, "%s", obj);
     *strrchr(dir, '/') = '\0';
-    return csr_mkdirs(dir) == 0 && (cgs_cc_once(src, obj, flag, 1) || cgs_cc_once(src, obj, flag, 0)) ? 0 : -1;
+    return ccs_mkdirs(fx, dir) == 0 && (cgs_cc_once(src, obj, flag, 1) || cgs_cc_once(src, obj, flag, 0)) ? 0 : -1;
 }
 
 /* The unit every filler shares: no undefined symbol. */
@@ -86,6 +88,37 @@ static int cgs_filler(const struct ccs_fx *fx)
            && cgs_cc(fx, ".filler.c", ".filler.o", NULL) == 0 ? 0 : -1;
 }
 
+#if defined(_WIN32)
+/* Create the first member privately. CopyFileW inherits permissions
+ * incompatible with retained cleanup. Keep the exact source write time. */
+static bool cgs_anchor(const char *from, const char *to)
+{
+    FILE *in = lintc_read_regular(from);
+    if (!in)
+        return false;
+    lint_fixture_dir dir;
+    struct platform_directory_child child;
+    char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1];
+    platform_directory_transaction_init(&dir);
+    platform_directory_child_init(&child);
+    FILETIME stamp;
+    bool ok = GetFileTime((HANDLE)_get_osfhandle(_fileno(in)), NULL, NULL, &stamp) &&
+        platform_directory_transaction_parent(to, &dir, leaf) &&
+        platform_directory_child_create(&dir, leaf, &child);
+    char buf[8192];
+    uint64_t offset = 0;
+    size_t n;
+    while (ok && (n = fread(buf, 1, sizeof buf, in)) != 0) {
+        ok = platform_directory_child_write_exact(&child, buf, n, offset);
+        offset += n;
+    }
+    ok = ok && !ferror(in) && feof(in) && SetFileTime((HANDLE)child.native, NULL, NULL, &stamp);
+    platform_directory_child_close(&child);
+    platform_directory_transaction_close(&dir);
+    return fclose(in) == 0 && ok;
+}
+#endif
+
 /* Hard links filler_1..N of one compiled unit under fx/dir_rel. */
 static int cgs_links(const struct ccs_fx *fx, const char *from_rel, const char *dir_rel, const char *ext,
                      size_t count)
@@ -93,12 +126,31 @@ static int cgs_links(const struct ccs_fx *fx, const char *from_rel, const char *
     char from[CCD_PATH], to[CCD_PATH], rel[CCD_PATH];
     ccs_path(fx, from_rel, from);
     ccs_path(fx, dir_rel, to);
-    if (csr_mkdirs(to) != 0)
+    if (ccs_mkdirs(fx, to) != 0)
         return -1;
+#if defined(_WIN32)
+    wchar_t source[32768], dest[32768];
+    if (!platform_windows_wide_path(from, source))
+        return -1;
+#endif
     for (size_t i = 1; i <= count; i++) {
         snprintf(rel, sizeof rel, "%s/filler_%zu.%s", dir_rel, i, ext);
         ccs_path(fx, rel, to);
+#if defined(_WIN32)
+        if (!platform_windows_wide_path(to, dest))
+            return -1;
+        /* All epochs together exceed NTFS's per-file link limit. Anchor
+         * each multi-name batch in its first file, preserving the compiled
+         * bytes and write time. Every name in that batch shares one inode. */
+        if (i == 1 && count > 1) {
+            if (!cgs_anchor(from, to) || !platform_windows_wide_path(to, source))
+                return -1;
+            continue;
+        }
+        if (!CreateHardLinkW(dest, source, NULL))
+#else
         if (link(from, to) != 0)
+#endif
             return -1;
     }
     return 0;
@@ -162,11 +214,20 @@ static int cgs_run(const struct ccs_fx *fx, const char *dir, const struct ccg_cf
     FILE *m;
     ccs_path(fx, dir, root);
     r->text = NULL;
+#if defined(_WIN32)
+    if (!(m = lintc_tmpfile()))
+#else
     if (!(m = open_memstream(&r->text, &n)))
+#endif
         return r->rc = -1;
     cfg.out = cfg.err = m;
     r->rc = ccg_check_root(&cfg, root);
+#if defined(_WIN32)
+    if (lintc_collect_report(m, &r->text, &n))
+        return r->rc = -1;
+#else
     fclose(m);
+#endif
     return r->rc;
 }
 
@@ -536,11 +597,21 @@ static int cgs_case_q(const struct ccs_fx *fx)
                                                   "long raw_use(void) { return sys" "call(0); }\n") != 0)
         return ccs_say(0, "Q: fixture");
     ccs_path(fx, "q/build/opaque", excluded);
+#if defined(_WIN32)
+    lint_denial held;
+    if (!platform_private_directory_create(excluded) || lint_fixture_deny(excluded, 1, &held))
+#else
     if (mkdir(excluded, 0) != 0)
+#endif
         return ccs_say(0, "Q: excluded cache fixture");
     int failures = cgs_check(fx, "q", &cfg, -1, need,
         "Q: source fallback skips the top-level build tree but grades nested build sources");
+#if defined(_WIN32)
+    failures += !lint_fixture_denied(excluded, 1);
+    return failures + (lint_fixture_restore(held) != 0);
+#else
     return failures + (rmdir(excluded) != 0);
+#endif
 }
 
 /* V. a source with embedded NUL bytes is scanned in bounds: a ban hit after the NUL on
@@ -558,8 +629,13 @@ static int cgs_case_v(const struct ccs_fx *fx)
     if (cgs_base(fx, "v", "") != 0 || ccs_put(fx, "v/fixture_src/seed.txt", "x\n") != 0)
         return ccs_say(0, "V: fixture");
     ccs_path(fx, "v/fixture_src/nul_user.c", path);
+#if defined(_WIN32)
+    f = lint_fixture_output(path, false);
+#else
     f = fopen(path, "wb");
-    if (!f || fwrite(src, 1, sizeof src - 1, f) != sizeof src - 1 || fclose(f) != 0)
+#endif
+    int bad = !f || fwrite(src, 1, sizeof src - 1, f) != sizeof src - 1;
+    if ((f && fclose(f) != 0) || bad)
         return ccs_say(0, "V: write");
     return cgs_check(fx, "v", &cfg, -1, need, "V: all trap forms after embedded NULs are found at the original line numbers");
 }
@@ -589,15 +665,20 @@ static int cgs_case_source_stat(const struct ccs_fx *fx)
 {
     struct ccg_cfg cfg;
     char path[CCD_PATH];
+#if defined(_WIN32)
+    const char *const need[] = { "FATAL", "cannot read source time", "build/generated.c", NULL };
+#else
     const char *const need[] = { "FATAL", "cannot stat", "build/generated.c", NULL };
+#endif
     cgs_cfg(&cfg);
     if (cgs_base(fx, "stat", "") != 0 ||
         cgs_cc(fx, ".filler.c", "stat/build/dev-obj/epochs/fx0/build/generated.o", NULL) != 0)
         return ccs_say(0, "source stat: fixture");
     ccs_path(fx, "stat/build/generated.c", path);
-    if (symlink("generated.c", path) != 0)
+    if (ccs_symlink("generated.c", path) != 0)
         return ccs_say(0, "source stat: fixture symlink");
-    return cgs_check(fx, "stat", &cfg, 2, need, "source stat: an unresolved source is never graded fresh");
+    int failures = cgs_check(fx, "stat", &cfg, 2, need, "source stat: an unresolved source is never graded fresh");
+    return failures + (ccs_unlink_symlink(path) != 0);
 }
 
 /* W. an object older than its source is a stale build: UNPROVEN (2) and named
@@ -607,7 +688,6 @@ static int cgs_case_w(const struct ccs_fx *fx)
     struct ccg_cfg cfg;
     char src[CCD_PATH], obj[CCD_PATH];
     struct stat ost;
-    struct timespec t[2] = { { 0, UTIME_OMIT }, { 0, 0 } };
     const char *const need[] = { "UNPROVEN", "older than their sources", "fixture_src/stale_user.o", NULL };
     cgs_cfg(&cfg);
     if (cgs_base(fx, "w", "") != 0 || cgs_unit(fx, "w", "fixture_src/stale_user.c", k_use, NULL) != 0)
@@ -616,9 +696,8 @@ static int cgs_case_w(const struct ccs_fx *fx)
     ccs_path(fx, "w/build/dev-obj/epochs/fx0/fixture_src/stale_user.o", obj);
     if (stat(obj, &ost) != 0)
         return ccs_say(0, "W: stat object");
-    t[1].tv_sec = ost.st_mtime + 100;
-    if (utimensat(AT_FDCWD, src, t, 0) != 0)
-        return ccs_say(0, "W: utimensat");
+    if (ccs_time(src, ost.st_mtime + 100, 0) != 0)
+        return ccs_say(0, "W: set source time");
     return cgs_check(fx, "w", &cfg, 2, need, "W: an object older than its source is UNPROVEN, never graded");
 }
 
@@ -639,6 +718,7 @@ static int cgs_case_x(const struct ccs_fx *fx)
  * holding CAP_DAC_OVERRIDE. The FATAL expectation of the chmod-000 cases only
  * holds when the probe fails; a probe that cannot even stage its file also
  * reports false, so the case runs and fails open-eyed rather than skips. */
+#if !defined(_WIN32)
 static bool cgs_can_read_unreadable(void)
 {
     static bool probed, can;
@@ -672,6 +752,7 @@ static int cgs_skip_root(const char *label)
     printf("  SKIP %s: privileged process, chmod 000 does not deny the read\n", label);
     return 1;
 }
+#endif
 
 /* S. an object subdirectory that cannot be opened is FATAL: its objects were
  * not scanned, so a clean verdict would be a guess. Q-like control: case D. */
@@ -681,17 +762,21 @@ static int cgs_case_s(const struct ccs_fx *fx)
     char row[CCD_PATH], dir[CCD_PATH];
     const char *const need[] = { "FATAL", "cannot open directory", "Permission denied", NULL };
     int f;
+#if !defined(_WIN32)
     if (cgs_skip_root("S: unreadable object subdirectory"))
         return 0;
+#endif
     cgs_cfg(&cfg);
     if (cgs_base(fx, "s", cgs_row(row, sizeof row, "fixture_src/declared_user.c", "CAP_NETWORK")) != 0
         || cgs_unit(fx, "s", "fixture_src/declared_user.c", k_use, NULL) != 0)
         return ccs_say(0, "S: fixture");
     ccs_path(fx, "s/build/dev-obj/epochs/fx0/fixture_src", dir);
-    if (chmod(dir, 0) != 0)
-        return ccs_say(0, "S: chmod");
+    lint_denial held;
+    if (lint_fixture_deny(dir, 1, &held))
+        return ccs_say(0, "S: fixture denial");
     f = cgs_check(fx, "s", &cfg, 2, need, "S: an unopenable object subdirectory is FATAL, never an empty one");
-    return f + (chmod(dir, 0755) != 0);
+    f += !lint_fixture_denied(dir, 1);
+    return f + (lint_fixture_restore(held) != 0);
 }
 
 /* T. a tracked source the ban cannot open is FATAL, never skipped. */
@@ -701,17 +786,21 @@ static int cgs_case_t(const struct ccs_fx *fx)
     char src[CCD_PATH];
     const char *const need[] = { "FATAL", "cannot scan fixture_src/raw_user.c", "Permission denied", NULL };
     int f;
+#if !defined(_WIN32)
     if (cgs_skip_root("T: unreadable source"))
         return 0;
+#endif
     cgs_cfg(&cfg);
     if (cgs_base(fx, "t", "") != 0
         || ccs_put(fx, "t/fixture_src/raw_user.c", "long raw_use(void) { return sys" "call(0); }\n") != 0)
         return ccs_say(0, "T: fixture");
     ccs_path(fx, "t/fixture_src/raw_user.c", src);
-    if (chmod(src, 0) != 0)
-        return ccs_say(0, "T: chmod");
+    lint_denial held;
+    if (lint_fixture_deny(src, 0, &held))
+        return ccs_say(0, "T: fixture denial");
     f = cgs_check(fx, "t", &cfg, 2, need, "T: an unreadable source cannot escape the raw syscall ban");
-    return f + (chmod(src, 0644) != 0);
+    f += !lint_fixture_denied(src, 0);
+    return f + (lint_fixture_restore(held) != 0);
 }
 
 static int cgs_count_line(void *ctx, const char *line, size_t len)
@@ -890,21 +979,26 @@ static int cgs_iw_stale(const struct ccs_fx *fx, const char *unit)
     char rel[CCD_PATH], obj[CCD_PATH];
     snprintf(rel, sizeof rel, "iw/%s/%.*so", k_fx0, (int)strlen(unit) - 1, unit);
     ccs_path(fx, rel, obj);
-    const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
-    return utimensat(AT_FDCWD, obj, times, 0);
+    return ccs_time(obj, 1, 0);
 }
 
 static int cgs_iw_special(const struct ccs_fx *fx, struct ccg_cfg *cfg, const char *verifier, const char *const *stale)
 {
     char path[CCD_PATH];
     ccs_path(fx, verifier, path);
-    if (unlink(path) || symlink("link-inputs.rsp", path))
+    if (lint_fixture_unlink(path, false) || ccs_symlink("link-inputs.rsp", path))
         return ccs_say(0, "IW: symlink fixture");
     int failures = cgs_check(fx, "iw", cfg, 2, stale, "IW: symlinked link list retains census");
-    if (unlink(path) || mkfifo(path, 0600))
+    if (ccs_unlink_symlink(path))
+        return ccs_say(0, "IW: remove symlink");
+#if defined(_WIN32)
+    return failures + ccs_say(0, "IW: filesystem FIFO unavailable on Windows");
+#else
+    if (mkfifo(path, 0600))
         return ccs_say(0, "IW: fifo fixture");
     failures += cgs_check(fx, "iw", cfg, 2, stale, "IW: fifo link list retains census");
     return unlink(path) ? ccs_say(0, "IW: remove fifo") : failures;
+#endif
 }
 
 static int cgs_case_iw(const struct ccs_fx *fx)
@@ -941,7 +1035,7 @@ static int cgs_case_iw(const struct ccs_fx *fx)
     if (ccs_put(fx, verifier, token) || cgs_iw_stale(fx, current))
         return ccs_say(0, "IW: current input fixture");
     failures += cgs_check(fx, "iw", &cfg, 2, stale, "IW: current stale input refuses");
-    if (unlink(source))
+    if (lint_fixture_unlink(source, false))
         return ccs_say(0, "IW: remove fixture source");
     return failures + cgs_check(fx, "iw", &cfg, 2, stale, "IW: missing current source retains census");
 }
@@ -968,13 +1062,14 @@ int check_capability_closure_selftest(void)
     if (cgs_filler(&fx) != 0) {
         fputs("check_capability_closure --selftest: FATAL \xe2\x80\x94 cannot compile fixture objects with cc\n", stderr);
         lsc_unblock();
-        rap_rm_rf(fx.base);
+        if (lint_fixture_cleanup(&fx.owned, fx.base))
+            fputs("capability closure: fixture cleanup failed\n", stderr);
         return 2;
     }
     puts("== check_capability_closure selftest ==");
     fails = cgs_cases(&fx);
     lsc_unblock();
-    rap_rm_rf(fx.base);
+    fails += lint_fixture_cleanup(&fx.owned, fx.base) != 0;
     if (fails == 0)
         printf("== selftest: PASS (%d/%d) ==\n", CGS_CASES, CGS_CASES);
     else

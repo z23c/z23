@@ -44,6 +44,9 @@ int lct_appendf(char *buf, size_t cap, size_t *used, const char *fmt, ...);
  * *out untouched (s NULL or empty, trailing text, or an out-of-range value). */
 int lct_parse_int(const char *s, int lo, int hi, int *out);
 
+/* Parse the same values as lct_env_int, including a missing value. */
+int lct_int_or(const char *text, int fallback);
+
 /* The whole number the environment variable name holds, or fallback when it
  * is unset, empty or not a number that fits an int. */
 int lct_env_int(const char *name, int fallback);
@@ -100,8 +103,8 @@ int lct_continued(const char *line);
  * return value to *code. Returns 0 on success or 2 on redirection failure. */
 int lct_quiet_run(int (*fn)(void), int *code);
 
-/* Run fn() with stdout and stderr redirected to /dev/null and return its exit
- * code (or 2 on redirection failure). */
+/* Silence both streams. Return -1 for a redirect failure so it can never
+ * satisfy a negative control expecting a gate's diagnostic exit of 2. */
 int lct_hush(int (*fn)(void));
 
 /* Strip C // and block comments from line into out[0..cap) while preserving

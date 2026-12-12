@@ -287,16 +287,15 @@ int check_connman_addnode_onion_seed_last_resort(void)
         struct chain_params no_dns_no_fixed = *chain_params_get();
         no_dns_no_fixed.nSeeds = 0;
         no_dns_no_fixed.nFixedSeeds = 0;
-        bool ok = no_dns_no_fixed.nOnionSeeds > 0;
-
         char tmpdir[PATH_MAX];
-        ok = ok && test_mkdtemp(tmpdir, sizeof(tmpdir),
-                                "zcl_connman_lastresort") != NULL;
+        const bool have_dir = no_dns_no_fixed.nOnionSeeds > 0 &&
+            test_mkdtemp(tmpdir, sizeof(tmpdir), "zcl_connman_lastresort") != NULL;
 
         struct connman cm;
         struct node_signals sigs;
         memset(&sigs, 0, sizeof(sigs));
-        ok = ok && connman_init(&cm, &no_dns_no_fixed, &sigs);
+        const bool initialized = have_dir && connman_init(&cm, &no_dns_no_fixed, &sigs);
+        bool ok = initialized;
         if (ok)
             cm.datadir = tmpdir;
 
@@ -340,10 +339,10 @@ int check_connman_addnode_onion_seed_last_resort(void)
             ok = ok && source == CONNMAN_TARGET_ADDRMAN;
         }
 
-        connman_free(&cm);
-        char cmd[256];
-        snprintf(cmd, sizeof(cmd), "rm -rf %s", tmpdir);
-         TEST_DISCARD(system(cmd));
+        if (initialized)
+            connman_free(&cm);
+        if (have_dir && test_rm_rf_recursive(tmpdir) != 0)
+            ok = false;
 
         if (ok) printf("OK\n");
         else { printf("FAIL\n"); failures++; }

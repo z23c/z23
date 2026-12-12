@@ -20,6 +20,8 @@
 #include <stdarg.h>
 #if defined(__linux__)
 #include <sched.h>
+#elif defined(_WIN32)
+#include "platform/logical_cpu.h"
 #endif
 #include <stdlib.h>
 #include <string.h>
@@ -575,8 +577,13 @@ static long cp_nproc(void)
     if (n <= 0 && sched_getaffinity(0, sizeof set, &set) == 0)
         n = CPU_COUNT(&set);
 #endif
-    if (n <= 0)
+    if (n <= 0) {
+#if defined(_WIN32)
+        n = (long)platform_available_cpu_count();
+#else
         n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    }
     long lim = cp_env_long(getenv("OMP_THREAD_LIMIT"));
     return lim > 0 && lim < n ? lim : n;
 }

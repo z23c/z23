@@ -2,7 +2,8 @@
 
 ZCL_SHA3_KECCAK_SRCS := $(addprefix platform/modules/sha3/src/,sha3.c keccak_p1600_dispatch.c keccak_p1600_x86.c keccak_p1600_arm.c)
 
-ZCL_SUBSYSTEMS := gamelink encoding base json json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat varint hmac crc32c
+ZCL_SUBSYSTEMS := gamelink encoding base json json_pointer sha3 blobmerkle slhdsa factoryproof fdt astro codec support rvemu rvplat varint hmac crc32c \
+	fleet_typed_index compiler_diag watcher_record
 ZCL_SUB_GROUPS_gamelink := test_directlink_addr test_directlink_policy \
 	test_directlink_offer test_directlink_punch test_directlink_channel \
 	test_directlink_channel_wire test_directlink_net test_directlink_route
@@ -26,6 +27,9 @@ ZCL_SUB_GROUPS_hmac := test_hmac_sha512_kat_rfc4231_jefe \
 	test_hmac_sha512_multiblock_stateful_write \
 	test_hmac_sha512_key_len_128_boundary
 ZCL_SUB_GROUPS_crc32c := test_crc32c
+ZCL_SUB_GROUPS_fleet_typed_index := test_fleet_typed_index
+ZCL_SUB_GROUPS_compiler_diag := test_compiler_diag
+ZCL_SUB_GROUPS_watcher_record := test_watcher_record
 
 ZCL_SUB_SRCS_gamelink := $(wildcard engine/modules/gamelink/src/*.c) \
 	engine/composition/src/boot_mesh_buffer_budget.c engine/services/src/mesh_buffer_budget.c \
@@ -76,6 +80,11 @@ ZCL_SUB_SRCS_varint := platform/modules/util/src/varint_codec.c
 ZCL_SUB_SRCS_hmac := core/modules/crypto/src/hmac_sha512.c \
 	core/modules/crypto/src/sha512.c platform/modules/base/src/cleanse.c
 ZCL_SUB_SRCS_crc32c := platform/modules/util/src/crc32c.c
+ZCL_SUB_SRCS_fleet_typed_index := tools/command/native_fleet_typed_index.c \
+	platform/modules/json/src/json.c platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/cleanse.c
+ZCL_SUB_SRCS_compiler_diag := tools/command/compiler_diag.c contexts/commons/packages/zutf8/src/zutf8.c
+ZCL_SUB_SRCS_watcher_record := platform/modules/platform/src/watcher_record.c
 ZCL_SUB_TEST_SRCS_hmac := tests/harness/src/test_hmac_sha512_kat.c
 # Runtime files the subsystem opens. Sorted, deduped, relative. The verdict
 # closure hashes every inputs.txt line, so a fixture edit cannot warm-skip.
@@ -105,6 +114,8 @@ ZCL_SUB_INCLUDES_support := -Iplatform/modules/support/include
 ZCL_SUB_INCLUDES_rvemu := -Iplatform/modules/rvemu/include -Icore/modules/crypto/include
 ZCL_SUB_INCLUDES_rvplat := -Iplatform/modules/rvplat/include
 ZCL_SUB_INCLUDES_hmac := -Icore/modules/crypto/include -Iplatform/modules/support/include
+ZCL_SUB_INCLUDES_fleet_typed_index := -Itools -Iplatform/modules/json/include
+ZCL_SUB_INCLUDES_compiler_diag := -Itools -Icontexts/commons/packages/zutf8/include
 ZCL_SUB_CFLAGS = -std=c23 -O2 -Wall -Wextra -Werror -Werror=sign-compare \
 	-D_POSIX_C_SOURCE=200809L -DZCL_TESTING $(ZCL_PLATFORM_CPPFLAGS)
 ZCL_SUB_LIBS_gamelink = $(if $(ZCL_HOST_WINDOWS),-lws2_32 -l:libwinpthread.a,-pthread)

@@ -20,7 +20,14 @@
 #include <unistd.h>
 #include "gate_app_bundle_reproducible_priv.h"
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_path.h"
 #include "lintc_sig.h"
+#include "lintc_stream.h"
+#include "lintc_text.h"
+#if defined(_WIN32)
+#include "platform/private_file.h"
+#endif
 
 enum { ABR_FLIP_OFFSET = 4096 };
 
@@ -34,12 +41,14 @@ static int abr_st_fail(const char *what)
  * *msg (caller frees); ABR_OK means the compare accepted them. */
 static int abr_compare_captured(const char *a, const char *b, char **msg)
 {
-    size_t len = 0;
-    FILE *mem = open_memstream(msg, &len);
+    *msg = NULL;
+    FILE *mem = lintc_tmpfile();
     if (!mem)
-        return abr_fatal("out of memory");
+        return abr_fatal("cannot capture manifest comparison");
     int rc = abr_compare("selftest", a, b, mem);
-    fclose(mem);
+    size_t len;
+    if (lintc_collect_report(mem, msg, &len) || memchr(*msg, '\0', len))
+        return abr_fatal("incomplete manifest comparison");
     return rc;
 }
 
@@ -59,6 +68,15 @@ static int abr_st_tamper(const char *good_m, const char *bad_m)
     return rc;
 }
 
+static int abr_st_mkdir(const char *path)
+{
+#if defined(_WIN32)
+    return platform_private_directory_create(path) ? 0 : -1;
+#else
+    return mkdir(path, 0777);
+#endif
+}
+
 static int abr_st_tree(const char *root, const char *pkginfo)
 {
     static const char *const dirs[] = { "", "/Contents", "/Contents/MacOS" };
@@ -68,7 +86,7 @@ static int abr_st_tree(const char *root, const char *pkginfo)
     for (size_t i = 0; i < 3; i++) {
         if ((rc = abr_pathf(p, "%s%s", root, dirs[i])))
             return rc;
-        if (mkdir(p, 0777) != 0)
+        if (abr_st_mkdir(p) != 0)
             return abr_fatal("cannot create %s", p);
     }
     for (size_t i = 0; i < 3; i++) {
@@ -185,47 +203,31 @@ static int abr_unit_mode(void)
 }
 
 #ifdef ZCL_TESTING
-/* Redirects stderr into file for the duration of one call; abr_err_read
- * restores it and copies the captured text into out. */
-static int abr_err_redirect(const char *file, int *saved)
-{
-    int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    fflush(stderr);
-    *saved = fd < 0 ? -1 : dup(STDERR_FILENO);
-    if (*saved >= 0)
-        dup2(fd, STDERR_FILENO);
-    if (fd >= 0)
-        close(fd);
-    return *saved >= 0 ? ABR_OK : abr_fatal("cannot capture diagnostics");
-}
-
-static void abr_err_read(const char *file, int saved, char out[ABR_PATH])
-{
-    size_t n = 0;
-    FILE *f;
-    fflush(stderr);
-    dup2(saved, STDERR_FILENO);
-    close(saved);
-    f = fopen(file, "r");
-    if (f) {
-        n = fread(out, 1, ABR_PATH - 1, f);
-        fclose(f);
-    }
-    out[n] = '\0';
-}
-
-/* Walks root with the seam armed; the diagnostics land in *msg. */
+/* Keep the diagnostic file open through capture. A capture failure must
+ * never count as the ABR_FATAL result the negative walk cases expect. */
 static int abr_unit_walk(const char *root, const char *tmp, const char *tag, struct abr_seam arm,
                          char msg[ABR_PATH])
 {
-    char log[ABR_PATH];
-    int saved, lines, rc = abr_pathf(log, "%s/walk.log", tmp);
+    int lines;
     char sha[ZSHA256_HEX_LEN];
-    if (rc || (rc = abr_err_redirect(log, &saved)))
-        return rc;
+    msg[0] = '\0';
+    FILE *log = lintc_tmpfile();
+    int saved = log && !fflush(stderr) ? dup(STDERR_FILENO) : -1;
+    if (saved < 0 || dup2(fileno(log), STDERR_FILENO) < 0) {
+        if (saved >= 0)
+            close(saved);
+        if (log)
+            fclose(log);
+        return abr_st_fail("cannot capture walk diagnostics");
+    }
     abr_seam = arm;
-    rc = abr_manifest_tree(root, tmp, tag, &lines, sha);
-    abr_err_read(log, saved, msg);
+    int rc = abr_manifest_tree(root, tmp, tag, &lines, sha);
+    int bad = fflush(stderr) != 0 || ferror(stderr);
+    bad |= dup2(saved, STDERR_FILENO) < 0;
+    bad |= close(saved) != 0;
+    size_t len;
+    if (lintc_close_report(log, msg, ABR_PATH, &len) || bad || memchr(msg, '\0', len))
+        return abr_st_fail("incomplete walk diagnostics");
     return rc;
 }
 
@@ -235,8 +237,15 @@ static int abr_unit_no_manifest(const char *tmp, const char *tag)
     int rc = abr_pathf(p, "%s/content.%s", tmp, tag);
     if (rc)
         return rc;
-    return access(p, F_OK) != 0 ? ABR_OK
-        : abr_st_fail("a refused walk left a partial content manifest");
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(p, &kind) && errno == ENOENT)
+        return ABR_OK;
+#else
+    if (access(p, F_OK) != 0 && errno == ENOENT)
+        return ABR_OK;
+#endif
+    return abr_st_fail("cannot establish absence of a partial content manifest");
 }
 
 static int abr_unit_balanced(void)
@@ -249,7 +258,7 @@ static int abr_unit_walk_tree(const char *tmp, char root[ABR_PATH])
 {
     char p[ABR_PATH];
     int rc = abr_pathf(root, "%s/walk", tmp);
-    if (rc || (mkdir(root, 0777) != 0))
+    if (rc || abr_st_mkdir(root) != 0)
         return rc ? rc : abr_fatal("cannot create %s", root);
     for (const char *n = "ab"; *n; n++) {
         if ((rc = abr_pathf(p, "%s/%c", root, *n)) || (rc = abr_write_file(p, "x", 1)))
@@ -282,29 +291,56 @@ static int abr_unit_readdir(const char *tmp)
 }
 
 /* Builds root/d/d/... levels deep. */
-static int abr_unit_chain(const char *root, int levels)
+static int abr_unit_chain(char p[ABR_PATH], int levels)
 {
-    char p[ABR_PATH];
-    int rc = abr_pathf(p, "%s", root);
-    for (int i = 0; !rc && i < levels; i++) {
+    for (int i = 0; i < levels; i++) {
         size_t n = strlen(p);
-        if (n + 3 >= sizeof p)
+        if (n + 3 >= ABR_PATH)
             return abr_fatal("path too long");
         memcpy(p + n, "/d", 3);
-        if (mkdir(p, 0777) != 0)
+        if (abr_st_mkdir(p) != 0)
             return abr_fatal("cannot create %s", p);
     }
-    return rc;
+    return ABR_OK;
 }
 
 /* Past ABR_DEPTH the walk refuses before opening a directory. */
 static int abr_unit_depth(const char *tmp)
 {
-    char root[ABR_PATH], msg[ABR_PATH];
+    char root[ABR_PATH], msg[ABR_PATH], path[ABR_PATH];
     int rc = abr_pathf(root, "%s/deep", tmp);
-    if (rc || mkdir(root, 0777) != 0 || (rc = abr_unit_chain(root, ABR_DEPTH + 2)))
+    if (rc || abr_st_mkdir(root) != 0)
         return rc ? rc : abr_fatal("cannot create %s", root);
-    rc = abr_unit_walk(root, tmp, "d", (struct abr_seam){ 0 }, msg);
+    memcpy(path, root, strlen(root) + 1);
+#if defined(_WIN32)
+    /* The negative case deliberately exceeds the retained remover's own
+     * recursion limit. Pin a midpoint before building the deeper half. */
+    enum { half = ABR_DEPTH / 2 };
+    lint_fixture_dir parent, mid;
+    char leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1];
+    platform_directory_transaction_init(&parent);
+    platform_directory_transaction_init(&mid);
+    bool pinned = !abr_unit_chain(path, half) &&
+                  platform_directory_transaction_parent(path, &parent, leaf) &&
+                  platform_directory_transaction_open_child_namespace(
+                      &parent, leaf, false, &mid) == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&parent);
+    if (!pinned)
+        return abr_fatal("cannot retain depth fixture %s", path);
+    int built = abr_unit_chain(path, ABR_DEPTH + 2 - half);
+#else
+    int built = abr_unit_chain(path, ABR_DEPTH + 2);
+#endif
+    if (!built)
+        rc = abr_unit_walk(root, tmp, "d", (struct abr_seam){ 0 }, msg);
+#if defined(_WIN32)
+    bool removed = platform_directory_transaction_remove_retained(&mid, 0);
+    platform_directory_transaction_close(&mid);
+    if (!removed)
+        return abr_fatal("cannot remove lower depth fixture");
+#endif
+    if (built)
+        return built;
     if (rc != ABR_FATAL)
         return abr_st_fail("a tree nested past the depth limit was not refused");
     if (abr_seam.opened != ABR_DEPTH + 1)
@@ -333,11 +369,19 @@ static int abr_unit_walks(const char *tmp)
 static int abr_unit_run(void)
 {
     char tmp[ABR_PATH];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    char base[ABR_PATH];
+    int rc = lct_scratch_base(base, sizeof base);
+    if (rc || lint_fixture_private_root(&owned, base, "app-bundle-", tmp, sizeof tmp))
+        return abr_fatal("could not create a private temp dir");
+#else
     const char *base = env_or("TMPDIR", ABR_TMP_DEFAULT);
     int rc = csr_mkdirs(base) != 0 ? abr_fatal("could not create a temp dir")
                                    : abr_pathf(tmp, "%s/zcl-app-bundle-unit.XXXXXX", base);
     if (rc || !mkdtemp(tmp))
         return rc ? rc : abr_fatal("could not create a temp dir");
+#endif
     rc = abr_unit_mode();
     if (!rc)
         rc = abr_unit_walks(tmp);
@@ -345,7 +389,7 @@ static int abr_unit_run(void)
         rc = abr_unit_manifest(tmp);
     if (!rc)
         rc = abr_unit_probe(tmp);
-    if (rap_rm_rf(tmp) != 0 && !rc)
+    if (lint_fixture_cleanup(&owned, tmp) != 0 && !rc)
         rc = abr_fatal("could not remove %s", tmp);
     return rc;
 }
@@ -369,11 +413,22 @@ int abr_unit_checks(void)
 
 static int abr_st_flip(const char *exe)
 {
+#if defined(_WIN32)
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    uint64_t size;
+    bool ok = platform_private_file_open_locked(exe, &file) &&
+              platform_private_file_size(&file, &size) && size > ABR_FLIP_OFFSET &&
+              platform_private_file_write_at(&file, "X", 1, ABR_FLIP_OFFSET);
+    platform_private_file_close(&file);
+    return ok ? ABR_OK : abr_fatal("cannot modify %s", exe);
+#else
     int fd = open(exe, O_WRONLY);
     ssize_t n = fd < 0 ? -1 : pwrite(fd, "X", 1, ABR_FLIP_OFFSET);
     if (fd >= 0)
         close(fd);
     return n == 1 ? ABR_OK : abr_fatal("cannot modify %s", exe);
+#endif
 }
 
 /* A broken embedded signature must be caught by the verify step. */
@@ -446,7 +501,7 @@ int abr_selftest_darwin(struct abr_ctx *c)
     int rc = abr_pathf(st, "%s/selftest", c->tmp);
     if (rc)
         return rc;
-    if (mkdir(st, 0777) != 0)
+    if (abr_st_mkdir(st) != 0)
         return abr_fatal("could not create %s", st);
     if ((rc = abr_st_bundles(c, st, bundle, good, bad)) || (rc = abr_st_pkginfo(st, good, bad))
         || (rc = abr_st_signature(c, st, bundle)) || (rc = abr_st_probe(c, st, good)))

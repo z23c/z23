@@ -4,8 +4,7 @@
  * answer. Links without the bit, or with Noise disabled, are unaffected. */
 
 #include <stdatomic.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include "platform/socket_compat.h"
 #include "test/test_core.h"
 #include "net/connman.h"
 #include "net/msg_internal.h"
@@ -164,10 +163,10 @@ static bool noise_required_outbound_ok(const struct connman *cm,
 
 /* Inbound: our version reached the dialer before the quarantine began. */
 static bool noise_required_inbound_ok(struct connman *cm,
-                                      struct p2p_node *node, int dialer_fd)
+                                      struct p2p_node *node, platform_socket_t dialer_fd)
 {
     char wire[512];
-    ssize_t got = recv(dialer_fd, wire, sizeof(wire), MSG_DONTWAIT);
+    int got = platform_socket_receive_nonblocking(dialer_fd, wire, sizeof(wire));
     return got >= 16 && memcmp(wire + 4, "version", 7) == 0 &&
            noise_required_quarantined_ok(cm, node);
 }
@@ -184,12 +183,12 @@ static int noise_required_check_plaintext_refused(bool inbound)
         memset(&sigs, 0, sizeof(sigs));
         bool ok = connman_init(&cm, chain_params_get(), &sigs);
         cm.manager.noise_enabled = true;
-        int sv[2] = { -1, -1 };
-        ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+        platform_socket_t sv[2] = { PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID };
+        ok = ok && platform_socket_pair(sv);
         struct p2p_node *node = add_test_peer(
             &cm, 51, 178, 179, 75, PEER_CONNECTED, inbound, false);
         ok = ok && node != NULL;
-        if (node && sv[0] >= 0) {
+        if (node && sv[0] != PLATFORM_SOCKET_INVALID) {
             /* A live socket keeps queued sends from failing and racing the
              * disconnect reason under test. */
             node->socket = sv[0];
@@ -202,10 +201,11 @@ static int noise_required_check_plaintext_refused(bool inbound)
             ok = ok && node->state < PEER_HANDSHAKE_COMPLETE;
             ok = ok && (inbound ? noise_required_inbound_ok(&cm, node, sv[1])
                                 : noise_required_outbound_ok(&cm, node));
-        }
+        } else if (sv[0] != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_close(sv[0]);
         connman_free(&cm);
-        if (sv[1] >= 0)
-            close(sv[1]);
+        if (sv[1] != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_close(sv[1]);
         if (ok) printf("OK\n");
         else { printf("FAIL\n"); failures++; }
     }
@@ -224,12 +224,12 @@ static int noise_required_check_dialer_upgrades(void)
         memset(&sigs, 0, sizeof(sigs));
         bool ok = connman_init(&cm, chain_params_get(), &sigs);
         cm.manager.noise_enabled = true;
-        int sv[2] = { -1, -1 };
-        ok = ok && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+        platform_socket_t sv[2] = { PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID };
+        ok = ok && platform_socket_pair(sv);
         struct p2p_node *node = add_test_peer(
             &cm, 51, 178, 179, 77, PEER_CONNECTED, false, false);
         ok = ok && node != NULL;
-        if (node && sv[0] >= 0) {
+        if (node && sv[0] != PLATFORM_SOCKET_INVALID) {
             node->socket = sv[0];
             node->version = 0;
             ok = ok && !noise_hybrid_dial_allowed(true, node->addr.nServices);
@@ -237,10 +237,11 @@ static int noise_required_check_dialer_upgrades(void)
                 &cm, node, NODE_NETWORK | NODE_NOISE_HYBRID);
             ok = ok && noise_required_disconnected_for_upgrade(node);
             ok = ok && noise_hybrid_dial_allowed(true, node->addr.nServices);
-        }
+        } else if (sv[0] != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_close(sv[0]);
         connman_free(&cm);
-        if (sv[1] >= 0)
-            close(sv[1]);
+        if (sv[1] != PLATFORM_SOCKET_INVALID)
+            (void)platform_socket_close(sv[1]);
         if (ok) printf("OK\n");
         else { printf("FAIL\n"); failures++; }
     }

@@ -51,7 +51,6 @@ bool zcl_devagent_receive_answer_input(const char *, const char *, const char *,
 #include <unistd.h>
 void zcl_devagent_receive_test_watch_loss(bool enabled);
 void zcl_devagent_receive_test_before_wait(void (*hook)(void *), void *arg);
-#endif
 
 /* ── isolated state root (this group owns its own rig) ─────────────────── */
 
@@ -209,6 +208,7 @@ static void rtx_restore(void)
     else
         unsetenv("XDG_STATE_HOME");
 }
+#endif /* !defined(_WIN32) */
 
 /* ── one in-process leaf invocation ────────────────────────────────────── */
 
@@ -249,6 +249,43 @@ static const char *rtx_reply_str(const struct rtx_call *c, const char *key)
                                                          : "";
 }
 
+#if defined(_WIN32)
+/* Exercise the operator's workspace spelling at the real leaf. With no
+ * sender binding, admission stops before grants, state or checkout access.
+ * A refused preflight is a successful call with a typed receipt. */
+static bool rtx_windows_workspace(const char *workspace, const char *action,
+                                  const char *to, const char *code, bool receipt)
+{
+    struct rtx_call c;
+    rtx_begin(&c, "dev.agent.receive", "zcl.agent_receive.v1");
+    bool ok = c.request.spec &&
+        json_push_kv_str(&c.input, "action", action) &&
+        json_push_kv_str(&c.input, "receiver", "box-a") &&
+        json_push_kv_str(&c.input, "workspace", workspace) &&
+        json_push_kv_str(&c.input, "ref", "job-win") &&
+        json_push_kv_str(&c.input, "from", "sender") &&
+        json_push_kv_str(&c.input, "to", to);
+    if (ok)
+        zcl_native_handle_dev_agent_receive(&c.request, &c.reply);
+    ok = ok && !c.reply.error.mutated &&
+        !strcmp(rtx_reply_str(&c, "leaf"), "dev.agent.receive");
+    if (receipt)
+        ok = ok && rtx_ok(&c) && c.reply.exit_code == 0 &&
+            !strcmp(rtx_reply_str(&c, "state"), "refused") &&
+            !strcmp(rtx_reply_str(&c, "receiver"), "box-a") &&
+            !strcmp(rtx_reply_str(&c, "ref"), "job-win") &&
+            !strcmp(rtx_reply_str(&c, "code"), code);
+    else
+        ok = ok && c.reply.status == ZCL_COMMAND_STATUS_FAILED &&
+            c.reply.exit_code == ZCL_COMMAND_EXIT_FAILED &&
+            !strcmp(c.reply.error.code, code);
+    if (!ok)
+        fprintf(stderr, "receive %s: expected %s, got error '%s' receipt '%s'\n",
+                action, code, c.reply.error.code, rtx_reply_str(&c, "code"));
+    rtx_end(&c);
+    return ok;
+}
+#else
 /* ── which node a board call is aimed at ─────────────────────────────────
  * The RPC test hook answers nothing, so no node is sought: it counts the
  * board calls, and those aimed anywhere but the target a case named. The
@@ -3652,12 +3689,46 @@ _test_next:;
 }
 #endif
 
+#endif /* !defined(_WIN32) */
+
 int test_devagent_receive(void);
 int test_devagent_receive(void)
 {
     int failures = 0;
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    TEST("local operator paths preserve sender and target refusals on Windows")
+    {
+        static const char *const local[] = {
+            "C:/work/z23", "d:\\work\\z23", "C:/work tree\\repo.v1",
+            "C:/\xc3\xa9quipe/\xe9\x9b\xaa"
+        };
+        for (size_t i = 0; i < sizeof(local) / sizeof(local[0]); ++i)
+            ASSERT(rtx_windows_workspace(local[i], "preflight", "box-a",
+                                         "RECEIVE_SENDER_UNBOUND", true));
+        ASSERT(rtx_windows_workspace(local[0], "preflight", "box-b",
+                                     "RECEIVE_NOT_ADDRESSED", true));
+        ASSERT(rtx_windows_workspace(local[1], "run", "box-a",
+                                     "RECEIVE_WINDOWS_UNAVAILABLE", false));
+        PASS();
+    }
+    TEST("malformed Windows operator paths fail before sender admission")
+    {
+        static const char *const bad[] = {
+            "C:work", "relative", "9:/work", "/", "/work", "C:/", "C:\\",
+            "\\\\server\\share\\work", "//server/share", "\\\\?\\C:\\work",
+            "\\\\.\\C:\\work", "C:/work/", "C:\\work\\", "C:/work//repo",
+            "C:/work/./repo", "C:\\work\\..\\repo", "C:/work/..",
+            "C:/work:stream", "C:/work./repo", "C:/work /repo", "C:/work.",
+            "C:/work ", "C:/w?rk", "C:/work/*", "C:/bad|name", "C:/a<b",
+            "C:/nUl.txt", "C:/COM1/work", "C:/work\tname", "C:/bad\xc0\xaf"
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+            ASSERT(rtx_windows_workspace(bad[i], "preflight", "box-a",
+                                         "BAD_INPUT", false));
+        PASS();
+    }
+#else
     failures += test_receive_presence_identity();
     failures += test_receive_export_observation();
     failures += test_receive_export_cursor_edges();
@@ -4977,7 +5048,9 @@ int test_devagent_receive(void)
 #endif /* !defined(_WIN32) */
 
 _test_next:;
+#if !defined(_WIN32)
     rtx_restore();
+#endif
     if (failures == 0)
         printf("test_devagent_receive: all passed\n");
     else

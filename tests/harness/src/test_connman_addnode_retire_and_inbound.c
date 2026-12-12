@@ -309,11 +309,11 @@ int check_connman_addnode_census_harvest_to_addrman(void)
         struct connman cm;
         struct node_signals sigs;
         memset(&sigs, 0, sizeof(sigs));
-        bool ok = connman_init(&cm, params, &sigs);
-
+        const bool initialized = connman_init(&cm, params, &sigs);
         char tmpdir[PATH_MAX];
-        ok = ok && test_mkdtemp(tmpdir, sizeof(tmpdir),
-                                "zcl_connman_harvest") != NULL;
+        const bool have_dir = initialized &&
+            test_mkdtemp(tmpdir, sizeof(tmpdir), "zcl_connman_harvest") != NULL;
+        bool ok = have_dir;
         if (ok)
             cm.datadir = tmpdir;
 
@@ -370,10 +370,10 @@ int check_connman_addnode_census_harvest_to_addrman(void)
 
         ok = ok && addnode_census_found_only_good(&cm);
 
-        connman_free(&cm);
-        char cmd[256];
-        snprintf(cmd, sizeof(cmd), "rm -rf %s", tmpdir);
-         TEST_DISCARD(system(cmd));
+        if (initialized)
+            connman_free(&cm);
+        if (have_dir && test_rm_rf_recursive(tmpdir) != 0)
+            ok = false;
 
         if (ok) printf("OK\n");
         else { printf("FAIL\n"); failures++; }

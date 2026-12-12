@@ -42,10 +42,15 @@ int lct_parse_int(const char *s, int lo, int hi, int *out)
     return 1;
 }
 
-int lct_env_int(const char *name, int fallback)
+int lct_int_or(const char *text, int fallback)
 {
     int v;
-    return lct_parse_int(getenv(name), INT_MIN, INT_MAX, &v) ? v : fallback;
+    return lct_parse_int(text, INT_MIN, INT_MAX, &v) ? v : fallback;
+}
+
+int lct_env_int(const char *name, int fallback)
+{
+    return lct_int_or(getenv(name), fallback);
 }
 
 bool lct_is_digits(const char *s)
@@ -272,20 +277,35 @@ int lct_quiet_run(int (*fn)(void), int *code)
 
 int lct_hush(int (*fn)(void))
 {
-    int n = open("/dev/null", O_WRONLY);
-    int o = dup(1), e = dup(2);
-    if (n < 0 || o < 0 || e < 0)
-        return die("z23-lint: tmpfile failed\n", "");
-    int rc = 2;
-    if (dup2(n, 1) >= 0 && dup2(n, 2) >= 0)
+    int rc = -1, o = -1, e = -1, n = -1;
+    if (fflush(stdout) || fflush(stderr))
+        goto done;
+    o = dup(1);
+    if (o < 0 || o == 2) /* A closed stderr must stay closed. */
+        goto done;
+    e = dup(2);
+    if (e < 0)
+        goto done;
+#if defined(_WIN32)
+    n = open("NUL", O_WRONLY | _O_NOINHERIT);
+#else
+    n = open("/dev/null", O_WRONLY);
+#endif
+    if (n < 0 || dup2(n, 1) < 0)
+        goto done;
+    if (dup2(n, 2) >= 0) {
         rc = fn();
-    fflush(stdout);
-    fflush(stderr);
-    (void)dup2(o, 1);
-    (void)dup2(e, 2);
-    close(n);
-    close(o);
-    close(e);
+        if (fflush(stdout)) rc = -1;
+        if (fflush(stderr)) rc = -1;
+        if (dup2(e, 2) < 0) rc = -1;
+    }
+    if (dup2(o, 1) < 0) rc = -1;
+done:
+    if (n >= 0 && close(n)) rc = -1;
+    if (o >= 0 && close(o)) rc = -1;
+    if (e >= 0 && close(e)) rc = -1;
+    if (rc < 0)
+        fputs("z23-lint: selftest output redirection failed\n", stderr);
     return rc;
 }
 

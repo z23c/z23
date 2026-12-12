@@ -46,12 +46,17 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lint_narrow_hook.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
 #include "lintc_text.h"
 
 enum {
@@ -378,10 +383,11 @@ static int cat_cmp(const void *a, const void *b)
 
 static int cat_read_file(const char *path, char **out_buf, size_t *out_sz)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     struct stat st;
-    if (fstat(fileno(f), &st) != 0) {
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0 ||
+        (uintmax_t)st.st_size >= SIZE_MAX) {
         fclose(f);
         return die("z23-lint: cannot open %s\n", path);
     }
@@ -390,8 +396,10 @@ static int cat_read_file(const char *path, char **out_buf, size_t *out_sz)
     if (!buf) { fclose(f); return die("z23-lint: derived buffer overflow\n", ""); }
     size_t got = fread(buf, 1, sz, f);
     int rf_err = ferror(f);
-    fclose(f);
-    if (rf_err || got != sz) { free(buf); return die("z23-lint: cannot open %s\n", path); }
+    if (fclose(f) || rf_err || got != sz || memchr(buf, 0, got)) {
+        free(buf);
+        return die("z23-lint: cannot read command definitions: %s\n", path);
+    }
     *out_buf = buf;
     *out_sz = sz;
     return 0;
@@ -497,20 +505,27 @@ static const char k_cat_bad[] =
     "    \"i\", A, B, C, D, E, F, G, H, I, NULL)\n";
 
 static char g_cat_st_dir[4096];
+static lint_fixture_dir g_cat_owner;
 
 static int cat_st_prep(const char *content)
 {
-    const char *td = env_or("TMPDIR", "/tmp");
-    char tmpl[4096];
-    if (ovf(snprintf(tmpl, sizeof tmpl, "%s/z23-lint-cat.XXXXXX", td), sizeof tmpl))
+#if defined(_WIN32)
+    char base[4096];
+    if (lct_scratch_base(base, sizeof base) ||
+        lint_fixture_private_root(&g_cat_owner, base, "cat-", g_cat_st_dir,
+                                  sizeof g_cat_st_dir))
         return 2;
-    char *tmp = mkdtemp(tmpl);
-    if (!tmp) return die("z23-lint: mkdir failed: %s\n", td);
-    cat_copy_trunc(g_cat_st_dir, sizeof g_cat_st_dir, tmp);
+#else
+    if (lint_mkdtemp(g_cat_st_dir, sizeof g_cat_st_dir, "cat"))
+        return 2;
+#endif
     char fpath[4096];
-    if (ovf(snprintf(fpath, sizeof fpath, "%s/fixture.def", tmp), sizeof fpath))
+    if (ovf(snprintf(fpath, sizeof fpath, "%s/fixture.def", g_cat_st_dir),
+            sizeof fpath) || lint_fixture_write(fpath, content)) {
+        (void)lint_fixture_cleanup(&g_cat_owner, g_cat_st_dir);
         return 2;
-    return csr_write(fpath, content);
+    }
+    return 0;
 }
 
 static int cat_st_run(void)
@@ -522,16 +537,14 @@ static int cat_st_clean(void)
 {
     if (cat_st_prep(k_cat_clean)) return 1;
     int rc = lct_hush(cat_st_run);
-    (void)rap_rm_rf(g_cat_st_dir);
-    return rc != 0;
+    return lint_fixture_cleanup(&g_cat_owner, g_cat_st_dir) || rc != 0;
 }
 
 static int cat_st_bad(void)
 {
     if (cat_st_prep(k_cat_bad)) return 1;
     int rc = lct_hush(cat_st_run);
-    (void)rap_rm_rf(g_cat_st_dir);
-    return rc != 1;
+    return lint_fixture_cleanup(&g_cat_owner, g_cat_st_dir) || rc != 1;
 }
 
 static int cat_st_env_run(void)
@@ -549,21 +562,19 @@ static int cat_st_floor_env(void)
         { NULL, 18 }, { "", 18 }, { "12x", 18 },
         { "99999999999999999999", 18 }, { "7", 7 },
     };
-    const char *cur = getenv(k);
-    char *old = cur ? strdup(cur) : NULL;
-    int bad = cur != NULL && old == NULL;
+    char *old;
+    if (lint_narrow_env_save(&k, &old, 1)) return 1;
+    int bad = 0;
     for (size_t i = 0; i < sizeof e / sizeof e[0]; i++) {
-        if (e[i].v)
-            setenv(k, e[i].v, 1);
-        else
-            unsetenv(k);
+        bad |= lct_int_or(e[i].v, 18) != e[i].want;
+#if defined(_WIN32)
+        /* UCRT deletes an empty assignment. Its value is tested above. */
+        if (e[i].v && !*e[i].v) continue;
+#endif
+        bad |= e[i].v ? lct_env_set(k, e[i].v, 1) : lct_env_unset(k);
         bad |= lct_env_int(k, 18) != e[i].want;
     }
-    if (old)
-        setenv(k, old, 1);
-    else
-        unsetenv(k);
-    free(old);
+    bad |= lint_narrow_env_restore(&k, &old, 1);
     if (bad)
         fputs("check_command_availability_truthful selftest: the PLANNED "
               "floor flag did not read as a whole number or its 18 default\n",
@@ -604,23 +615,22 @@ static int cat_st_parse(void)
  * refuses instead of passing off "1x" as a floor of 1. */
 static int cat_st_malformed_floor(void)
 {
-    static const char *const k[2] = { "ZCL_COMMAND_AVAILABILITY_DIR",
-                                      "ZCL_COMMAND_AVAILABILITY_READY_FLOOR" };
-    const char *o0 = getenv(k[0]), *o1 = getenv(k[1]);
-    char *old[2] = { o0 ? strdup(o0) : NULL, o1 ? strdup(o1) : NULL };
+    static const char *const k[] = { "ZCL_COMMAND_AVAILABILITY_DIR",
+                                      "ZCL_COMMAND_AVAILABILITY_READY_FLOOR",
+                                      "ZCL_COMMAND_AVAILABILITY_PLANNED_FLOOR" };
+    char *old[3];
     if (cat_st_prep(k_cat_clean))
         return 1;
-    setenv(k[0], g_cat_st_dir, 1);
-    setenv(k[1], "1x", 1);
-    int rc = lct_hush(cat_st_env_run);
-    (void)rap_rm_rf(g_cat_st_dir);
-    for (int i = 0; i < 2; i++) {
-        if (old[i])
-            setenv(k[i], old[i], 1);
-        else
-            unsetenv(k[i]);
-        free(old[i]);
+    int rc = -1;
+    if (!lint_narrow_env_save(k, old, 3)) {
+        /* The other floor must not mask a mistaken acceptance of "1x". */
+        if (!lct_env_set(k[0], g_cat_st_dir, 1) && !lct_env_set(k[2], "0", 1) &&
+            !lct_env_set(k[1], "1", 1) && lct_hush(cat_st_env_run) == 0 &&
+            !lct_env_set(k[1], "1x", 1))
+            rc = lct_hush(cat_st_env_run);
+        if (lint_narrow_env_restore(k, old, 3)) rc = -1;
     }
+    if (lint_fixture_cleanup(&g_cat_owner, g_cat_st_dir)) rc = -1;
     if (rc != 2)
         fprintf(stderr, "check_command_availability_truthful selftest: a "
                 "READY floor of \"1x\" did not fall back to 160 (rc=%d)\n",

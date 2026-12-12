@@ -549,6 +549,12 @@ static bool dp_open_reused_executable_platform(
 }
 #endif
 
+size_t zcl_dev_proof_select_groups_capacity(void)
+{
+    return (size_t)ZCL_DEVLOOP_MAX_PLAN_SELECTIONS *
+           (ZCL_TEST_GROUP_FULL_MAX + 1);
+}
+
 #if defined(_WIN32)
 
 static bool proof_observe_legacy_platform(const char *root,
@@ -592,6 +598,48 @@ static bool proof_resolve_pair_platform(const char *repo_root,
     if (local_commit) local_commit[0] = 0;
     if (remote_base) remote_base[0] = 0;
     proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+}
+
+bool zcl_dev_proof_host_toolchain_capture(void *repo_root, uint8_t roots[4][32],
+                                          char *why, size_t why_len)
+{
+    (void)repo_root;
+    if (roots) memset(roots, 0, 4 * sizeof(*roots));
+    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+}
+
+bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
+                                         size_t *removed_out,
+                                         uint64_t *bytes_out, char *why,
+                                         size_t why_len)
+{
+    (void)repo_root;
+    if (removed_out) *removed_out = 0;
+    if (bytes_out) *bytes_out = 0;
+    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+}
+
+bool zcl_dev_proof_select_range(const char *root, const char *base,
+                                const char *local,
+                                struct zcl_dev_proof_range_selection *out,
+                                char *why, size_t why_len)
+{
+    (void)root; (void)base; (void)local;
+    const char *reason = "windows_native_proof_worker_unavailable";
+    if (out) {
+        /* Preserve caller-owned storage and the requested selection mode. */
+        *out = (struct zcl_dev_proof_range_selection){
+            .groups = out->groups, .groups_size = out->groups_size,
+            .route_only = out->route_only, .reason = reason,
+            .changed_set_us = -1, .path_plan_us = -1, .closure_us = -1,
+            .groups_us = -1,
+        };
+        if (out->groups && out->groups_size) out->groups[0] = 0;
+    }
+    proof_why(why, why_len, reason);
     return false;
 }
 
@@ -9944,12 +9992,6 @@ const char *zcl_dev_proof_test_changed_set_reason(
 static bool dp_changed_set_close(const char *root,
     const struct zcl_dev_proof_changed_set *set,
     struct zcl_devloop_plan *plan, const char **reason);
-
-size_t zcl_dev_proof_select_groups_capacity(void)
-{
-    return (size_t)ZCL_DEVLOOP_MAX_PLAN_SELECTIONS *
-           (ZCL_TEST_GROUP_FULL_MAX + 1);
-}
 
 /* The universal closure for `root` as a comma-separated selector: the groups
  * a proof of a plan that cannot be narrowed runs. Host-gated groups are left

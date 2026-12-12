@@ -44,6 +44,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lint_narrow_hook.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_read_regular.h"
 #include "lintc_scan.h"
 #include "lintc_env.h"
 #include "lintc_text.h"
@@ -72,20 +75,6 @@ static void rv_copy_trunc(char *dst, size_t dcap, const char *src)
     if (n + 1 > dcap) n = dcap - 1;
     memcpy(dst, src, n);
     dst[n] = '\0';
-}
-
-/* "<a><sep><b>" join (sep==0 for the "<prefix><body>" ids grok:/persona:,
- * sep=='/' for a selftest fixture path — `b` is always a short literal
- * there). One shared shape instead of two near-identical helpers. */
-static void rv_concat_trunc(char *dst, size_t dcap, const char *a, char sep, const char *b)
-{
-    size_t an = strlen(a), bn = strlen(b), sn = sep ? 1 : 0;
-    if (an + sn + bn + 1 > dcap) an = dcap > bn + sn + 1 ? dcap - bn - sn - 1 : 0;
-    memcpy(dst, a, an);
-    size_t o = an;
-    if (sep) dst[o++] = sep;
-    memcpy(dst + o, b, bn);
-    dst[o + bn] = '\0';
 }
 
 static int rv_list_has(const struct rv_str_list *l, const char *id)
@@ -132,9 +121,15 @@ static void rv_slug(const char *s, char *out, size_t cap)
 
 static int rv_path_missing(const char *path, int want_dir)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return lint_path_classify(path, &kind) ||
+           kind != (want_dir ? LINT_PATH_DIRECTORY : LINT_PATH_REGULAR);
+#else
     struct stat st;
     if (stat(path, &st) != 0) return 1;
     return want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode);
+#endif
 }
 
 /* ── grok headings ───────────────────────────────────────────────────── */
@@ -158,7 +153,7 @@ static int rv_grok_heading(const char *line, char *heading, size_t cap)
 
 static int rv_scan_md_file(const char *path, struct rv_str_list *raw)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     char line[RV_LINE_CAP];
     int rc = 0;
@@ -169,11 +164,13 @@ static int rv_scan_md_file(const char *path, struct rv_str_list *raw)
         if (!rv_grok_heading(line, heading, sizeof heading)) continue;
         char slug[RV_ID_CAP], id[RV_ID_CAP];
         rv_slug(heading, slug, sizeof slug);
-        rv_concat_trunc(id, sizeof id, "grok:", 0, slug);
-        rc = rv_list_add_raw(raw, id);
+        if (ovf(snprintf(id, sizeof id, "grok:%s", slug), sizeof id))
+            rc = die("z23-lint: heading id too long in %s\n", path);
+        else
+            rc = rv_list_add_raw(raw, id);
     }
     int rf_err = ferror(f);
-    fclose(f);
+    if (fclose(f)) rf_err = 1;
     return rc ? rc : (rf_err ? die("z23-lint: cannot open %s\n", path) : 0);
 }
 
@@ -184,9 +181,9 @@ static int rv_walk_md_dir(const char *dir, struct rv_walk_ctx *ctx)
     struct dirent **names = NULL;
     int n = lint_scan_names(dir, &names);
     if (n < 0) return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
-    for (int i = 0; i < n && ctx->rc == 0; i++) {
+    for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
-        if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+        if (!ctx->rc && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[RV_PATH_CAP];
             enum lint_path_kind kind;
             size_t nl = strlen(name);
@@ -238,7 +235,7 @@ static const char *rv_next_literal(const char *p, char *out, size_t cap, int *ok
 
 static int rv_collect_persona_ids(const char *path, struct rv_str_list *raw)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     char line[RV_LINE_CAP];
     int rc = 0;
@@ -250,11 +247,13 @@ static int rv_collect_persona_ids(const char *path, struct rv_str_list *raw)
         int ok = 0;
         rv_next_literal(line, lit, sizeof lit, &ok);
         if (!ok) continue;
-        rv_concat_trunc(id, sizeof id, "persona:", 0, lit);
-        rc = rv_list_add_raw(raw, id);
+        if (ovf(snprintf(id, sizeof id, "persona:%s", lit), sizeof id))
+            rc = die("z23-lint: persona id too long in %s\n", path);
+        else
+            rc = rv_list_add_raw(raw, id);
     }
     int rf_err = ferror(f);
-    fclose(f);
+    if (fclose(f)) rf_err = 1;
     return rc ? rc : (rf_err ? die("z23-lint: cannot open %s\n", path) : 0);
 }
 
@@ -445,12 +444,13 @@ static int rv_check_row(struct rv_row *r, struct rv_str_list *seen, struct rv_st
     return rc;
 }
 
-static int rv_scan_rows(const char *def, struct rv_str_list *have, const char *gdir,
+static int rv_scan_rows(const char *def, struct rv_str_list *have,
+                        struct rv_str_list *seen, const char *gdir,
                          const char *pdef, char *faults, size_t cap, size_t *used, int *rows)
 {
-    FILE *f = fopen(def, "r");
+    FILE *f = lintc_read_regular(def);
     if (!f) return die("z23-lint: cannot open %s\n", def);
-    struct rv_str_list seen = { .n = 0 };
+    seen->n = 0;
     char line[RV_LINE_CAP];
     int rc = 0;
     while (rc == 0 && fgets(line, sizeof line, f)) {
@@ -464,14 +464,14 @@ static int rv_scan_rows(const char *def, struct rv_str_list *have, const char *g
             rc = rv_fault(faults, cap, used, "  a ZCL_RULE row does not carry (id, source, state, floor, min_trials, text)\n");
             continue;
         }
-        rc = rv_check_row(&row, &seen, have, gdir, pdef, faults, cap, used);
+        rc = rv_check_row(&row, seen, have, gdir, pdef, faults, cap, used);
     }
     int rf_err = ferror(f);
-    fclose(f);
+    if (fclose(f)) rf_err = 1;
     if (rc) return rc;
     if (rf_err) return die("z23-lint: cannot open %s\n", def);
     for (int i = 0; i < have->n && rc == 0; i++)
-        if (!rv_list_has(&seen, have->s[i]))
+        if (!rv_list_has(seen, have->s[i]))
             rc = rv_fault(faults, cap, used, "  %s: exists in its source but has no row; it would be shown and never scored\n", have->s[i]);
     return rc;
 }
@@ -507,7 +507,8 @@ static int rv_run_at(const char *def, const char *pdef, const char *gdir, int ro
     static char faults[RV_FAULT_CAP];
     size_t used = 0;
     int rows = 0;
-    rc = rv_scan_rows(def, &have, gdir, pdef, faults, sizeof faults, &used, &rows);
+    /* The original ids are now in have. Reuse raw for the 1 MiB seen list. */
+    rc = rv_scan_rows(def, &have, &raw, gdir, pdef, faults, sizeof faults, &used, &rows);
     if (rc) return rc;
     faults[used] = '\0';
 
@@ -549,51 +550,52 @@ static const char k_rv_good_per[] =
     "500, 30, \"LOG_FAIL and LOG_ERR return; discarding the value changes control flow.\")";
 
 static char g_rv_dir[RV_PATH_CAP];
+static char g_rv_def[RV_PATH_CAP], g_rv_grok[RV_PATH_CAP], g_rv_pdef[RV_PATH_CAP];
+static lint_fixture_dir g_rv_owner;
 
 /* One-shot fixture setup: a temp dir with a grok/r.md heading and a
  * personas.def, both matching the shell selftest's own good_grok/good_per
  * sources so parity is provable. */
 static int rv_st_setup(void)
 {
-    const char *td = env_or("TMPDIR", "/tmp");
-    char tmpl[RV_PATH_CAP];
-    if (ovf(snprintf(tmpl, sizeof tmpl, "%s/z23-lint-rv.XXXXXX", td), sizeof tmpl)) return 2;
-    char *tmp = mkdtemp(tmpl);
-    if (!tmp) return die("z23-lint: mkdir failed: %s\n", td);
-    rv_copy_trunc(g_rv_dir, sizeof g_rv_dir, tmp);
-    char grok[RV_PATH_CAP], rmd[RV_PATH_CAP], pdef[RV_PATH_CAP];
-    rv_concat_trunc(grok, sizeof grok, g_rv_dir, '/', "grok");
-    if (csr_mkdirs(grok)) return 1;
-    rv_concat_trunc(rmd, sizeof rmd, g_rv_dir, '/', "grok/r.md"); // error-doc-ref-ok: a path this selftest creates in its own temp tree
-    rv_concat_trunc(pdef, sizeof pdef, g_rv_dir, '/', "personas.def");
-    int rc = csr_write(rmd, "# Only Rule\n");
-    rc = rc || csr_write(pdef,
+#if defined(_WIN32)
+    char base[RV_PATH_CAP];
+    if (lct_scratch_base(base, sizeof base) ||
+        lint_fixture_private_root(&g_rv_owner, base, "rv-", g_rv_dir, sizeof g_rv_dir))
+        return 2;
+#else
+    if (lint_mkdtemp(g_rv_dir, sizeof g_rv_dir, "rv")) return 2;
+#endif
+    char rmd[RV_PATH_CAP];
+    if (ovf(snprintf(g_rv_def, sizeof g_rv_def, "%s/def", g_rv_dir), sizeof g_rv_def) ||
+        ovf(snprintf(g_rv_grok, sizeof g_rv_grok, "%s/grok", g_rv_dir), sizeof g_rv_grok) ||
+        ovf(snprintf(g_rv_pdef, sizeof g_rv_pdef, "%s/personas.def", g_rv_dir), sizeof g_rv_pdef) ||
+        ovf(snprintf(rmd, sizeof rmd, "%s/r.md", g_rv_grok), sizeof rmd))
+        goto fail;
+#if defined(_WIN32)
+    if (!platform_private_directory_create(g_rv_grok)) goto fail;
+#else
+    if (csr_mkdirs(g_rv_grok)) goto fail;
+#endif
+    if (lint_fixture_write(rmd, "# Only Rule\n") || lint_fixture_write(g_rv_pdef,
         "PERSONA(\"platform/modules/base\",\n"
         "    \"LOG_FAIL, LOG_ERR and LOG_NULL RETURN; they are not print statements.\",\n"
-        "    \"platform/modules/base/include/base/log_macros.h\")\n");
-    return rc;
+        "    \"platform/modules/base/include/base/log_macros.h\")\n")) goto fail;
+    return 0;
+fail:
+    (void)lint_fixture_cleanup(&g_rv_owner, g_rv_dir);
+    return 1;
+}
+
+static int rv_st_run(void)
+{
+    return rv_run_at(g_rv_def, g_rv_pdef, g_rv_grok, 1, stdout, stderr);
 }
 
 static int rv_st_case(const char *def_body, int want_clean)
 {
-    char defpath[RV_PATH_CAP], grok[RV_PATH_CAP], pdef[RV_PATH_CAP];
-    rv_concat_trunc(defpath, sizeof defpath, g_rv_dir, '/', "def");
-    rv_concat_trunc(grok, sizeof grok, g_rv_dir, '/', "grok");
-    rv_concat_trunc(pdef, sizeof pdef, g_rv_dir, '/', "personas.def");
-    if (csr_write(defpath, def_body)) return 1;
-
-    static char faults[RV_FAULT_CAP];
-    faults[0] = '\0';
-    struct rv_str_list raw = { .n = 0 }, have = { .n = 0 };
-    int rc = rv_collect_grok_ids(grok, &raw);
-    rc = rc || rv_collect_persona_ids(pdef, &raw);
-    for (int i = 0; i < raw.n && rc == 0; i++) rc = rv_list_add_dedup(&have, raw.s[i]);
-    if (rc) return 1;
-    size_t used = 0;
-    int rows = 0;
-    if (rv_scan_rows(defpath, &have, grok, pdef, faults, sizeof faults, &used, &rows)) return 1;
-    int clean = used == 0;
-    return clean != (want_clean != 0);
+    return lint_fixture_write(g_rv_def, def_body) ||
+           lct_hush(rv_st_run) != (want_clean ? 0 : 1);
 }
 
 static int rv_st_joined(const char *const *lines, int n, int want_clean)
@@ -651,12 +653,18 @@ static int rv_st_run_noargs(void) { return check_rule_vocabulary_run(0, NULL); }
 
 static int rv_st_empty_run(void)
 {
-    char empty[RV_PATH_CAP];
-    rv_concat_trunc(empty, sizeof empty, g_rv_dir, '/', "empty.def");
-    if (csr_write(empty, "")) return 1;
-    if (lct_env_set("ZCL_RULE_VOCAB_DEF", empty, 1) != 0) return 1;
-    int rc = lct_hush(rv_st_run_noargs);
-    (void)lct_env_unset("ZCL_RULE_VOCAB_DEF");
+    static const char *const names[] = { "ZCL_RULE_VOCAB_DEF", "ZCL_RULE_PERSONA_DEF",
+                                         "ZCL_RULE_GROK_DIR", "ZCL_RULE_ROW_FLOOR" };
+    const char *values[] = { g_rv_def, g_rv_pdef, g_rv_grok, "1" };
+    const char *good[] = { k_rv_good_grok, k_rv_good_per };
+    char *saved[4];
+    if (rv_st_joined(good, 2, 1) || lint_narrow_env_save(names, saved, 4)) return 1;
+    int rc = 0;
+    for (int i = 0; i < 4; i++)
+        if (lct_env_set(names[i], values[i], 1)) rc = -1;
+    if (!rc && lct_hush(rv_st_run_noargs) == 0 && !lint_fixture_write(g_rv_def, ""))
+        rc = lct_hush(rv_st_run_noargs);
+    if (lint_narrow_env_restore(names, saved, 4)) return 1;
     return rc != 2;
 }
 
@@ -666,7 +674,7 @@ int check_rule_vocabulary_selftest(void)
     if (rv_st_setup()) return st_ok(1, "check_rule_vocabulary selftest: OK\n");
     bad |= rv_st_scan_cases();
     bad |= rv_st_empty_run();
-    (void)rap_rm_rf(g_rv_dir);
+    bad |= lint_fixture_cleanup(&g_rv_owner, g_rv_dir);
     if (bad) return st_ok(1, "check_rule_vocabulary selftest: OK\n");
     if (printf("[check_rule_vocabulary] SELFTEST PASS (unresolvable id at either end of the "
                "file, uncovered source, duplicate id, wrong source tag, bad state, impossible "

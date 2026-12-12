@@ -100,7 +100,12 @@ static inline int lint_scan_read(HANDLE h, struct lint_scan_list *list)
 
 /* Same caller ownership as scandir(dir, out, NULL, alphasort). On Windows
  * retain one directory handle throughout and never publish a partial list. */
+#if defined(_WIN32)
+/* Release the wide path and enumeration page before visiting children. */
+[[maybe_unused]] static __declspec(noinline) int lint_scan_names(const char *dir, struct dirent ***out)
+#else
 static inline int lint_scan_names(const char *dir, struct dirent ***out)
+#endif
 {
 #if defined(_WIN32)
     *out = NULL;

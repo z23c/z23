@@ -962,22 +962,19 @@ build_libevent() {     # FETCHED: libevent -> libevent.a + libevent_openssl.a + 
 }
 
 leveldb_cxx_compiler() {
+    local driver
     if [[ -n "${CXX:-}" ]]; then
         command -v "$CXX" >/dev/null 2>&1 || die "CXX not found: $CXX"
         vendor_require_same_machine "CXX" "$CXX"
         printf '%s' "$CXX"
         return
     fi
-    if command -v c++ >/dev/null 2>&1; then
-        vendor_require_same_machine "c++" c++
-        printf '%s' c++
+    for driver in c++ g++; do
+        command -v "$driver" >/dev/null 2>&1 || continue
+        vendor_require_same_machine "$driver" "$driver"
+        printf '%s' "$driver"
         return
-    fi
-    if command -v g++ >/dev/null 2>&1; then
-        vendor_require_same_machine "g++" g++
-        printf '%s' g++
-        return
-    fi
+    done
     die "required tool not found: c++ or g++ (LevelDB direct fallback)"
 }
 
@@ -985,42 +982,16 @@ build_leveldb_direct() {
     local d="$1" cxx gen objdir src obj platform_define
     local objs=()
     local sources=(
-        db/builder.cc
-        db/c.cc
-        db/db_impl.cc
-        db/db_iter.cc
-        db/dbformat.cc
-        db/dumpfile.cc
-        db/filename.cc
-        db/log_reader.cc
-        db/log_writer.cc
-        db/memtable.cc
-        db/repair.cc
-        db/table_cache.cc
-        db/version_edit.cc
-        db/version_set.cc
-        db/write_batch.cc
-        table/block_builder.cc
-        table/block.cc
-        table/filter_block.cc
-        table/format.cc
-        table/iterator.cc
-        table/merger.cc
-        table/table_builder.cc
-        table/table.cc
+        db/builder.cc db/c.cc db/db_impl.cc db/db_iter.cc db/dbformat.cc
+        db/dumpfile.cc db/filename.cc db/log_reader.cc db/log_writer.cc
+        db/memtable.cc db/repair.cc db/table_cache.cc
+        db/version_edit.cc db/version_set.cc db/write_batch.cc
+        table/block_builder.cc table/block.cc table/filter_block.cc table/format.cc
+        table/iterator.cc table/merger.cc table/table_builder.cc table/table.cc
         table/two_level_iterator.cc
-        util/arena.cc
-        util/bloom.cc
-        util/cache.cc
-        util/coding.cc
-        util/comparator.cc
-        util/crc32c.cc
-        util/env.cc
-        util/filter_policy.cc
-        util/hash.cc
-        util/logging.cc
-        util/options.cc
-        util/status.cc
+        util/arena.cc util/bloom.cc util/cache.cc util/coding.cc util/comparator.cc
+        util/crc32c.cc util/env.cc util/filter_policy.cc util/hash.cc
+        util/logging.cc util/options.cc util/status.cc
         helpers/memenv/memenv.cc
     )
 
@@ -1184,24 +1155,15 @@ if [ -n "$VENDOR_CC_MACHINE" ] &&
 '$VENDOR_AR' -- pass the matching ${VENDOR_CC_MACHINE}-ar" ;;
     esac
 fi
-REQUIRED=(libsecp256k1.a libcrypto.a libssl.a libevent.a libevent_openssl.a
-          libevent_pthreads.a libleveldb.a libsqlite3.a libz.a
-          libtor_stub.a)
+# The committed secp archive and the LevelDB oracle are host-only inputs.
+REQUIRED=()
+[[ -n "$VENDOR_TARGET" ]] || REQUIRED+=(libsecp256k1.a)
+REQUIRED+=(libcrypto.a libssl.a libevent.a libevent_openssl.a libevent_pthreads.a)
+[[ -n "$VENDOR_TARGET" ]] || REQUIRED+=(libleveldb.a)
+REQUIRED+=(libsqlite3.a libz.a libtor_stub.a)
 case "$VENDOR_TARGET_OS" in
-    darwin) REQUIRED+=(libsecp256k1-darwin.a) ;;
-    windows) REQUIRED+=(libsecp256k1-windows.a) ;;
-    android) REQUIRED+=(libsecp256k1-android.a) ;;
+    darwin|windows|android) REQUIRED+=("libsecp256k1-$VENDOR_TARGET_OS.a") ;;
 esac
-# Cross links replace libsecp256k1.a with a target archive such as
-# libsecp256k1-windows.a and omit the test-only LevelDB oracle.
-if [[ -n "$VENDOR_TARGET" ]]; then
-    REQUIRED_CROSS=()
-    for a in "${REQUIRED[@]}"; do
-        case "$a" in libsecp256k1.a|libleveldb.a) continue ;; esac
-        REQUIRED_CROSS+=("$a")
-    done
-    REQUIRED=("${REQUIRED_CROSS[@]}")
-fi
 if [[ "${1:-}" == "--check-provenance" && $# -gt 1 ]]; then
     for requested in "${@:2}"; do
         in_required=false
@@ -1247,36 +1209,18 @@ sqlite_companions_current() {
 }
 
 # build_libevent prepares OpenSSL first, including its headers and stamps.
-ALL=(build_tor_stub build_zlib build_sqlite build_libevent build_leveldb)
+ALL=(build_tor_stub build_zlib build_sqlite build_libevent)
+[[ -n "$VENDOR_TARGET" ]] || ALL+=(build_leveldb)
 case "$VENDOR_TARGET_OS" in
     darwin|windows|android) ALL+=(build_secp_native) ;;
 esac
-if [[ -n "$VENDOR_TARGET" ]]; then
-    ALL_KEPT=()
-    for b in "${ALL[@]}"; do
-        [[ "$b" == "build_leveldb" ]] && continue
-        ALL_KEPT+=("$b")
-    done
-    ALL=("${ALL_KEPT[@]}")
-fi
-
-# Map .a names -> builder for the subset form.
-declare -A BUILDER=(
-    [libtor_stub.a]=build_tor_stub
-    [libz.a]=build_zlib
-    [libsqlite3.a]=build_sqlite
-    [libcrypto.a]=build_openssl [libssl.a]=build_openssl
-    [libevent.a]=build_libevent [libevent_openssl.a]=build_libevent [libevent_pthreads.a]=build_libevent
-    [libleveldb.a]=build_leveldb
-    [libsecp256k1-darwin.a]=build_secp_native
-    [libsecp256k1-windows.a]=build_secp_native
-    [libsecp256k1-android.a]=build_secp_native
-)
 
 vendor_report() {   # pid rc: show that worker's log together; remember failures
     local n="${names[$1]}" log="$WORK/log.${names[$1]}" a
     if (( $2 == 0 )); then cat "$log" >&2; return; fi
-    for a in "${!BUILDER[@]}"; do [[ "${BUILDER[$a]}" == "$n" ]] && n+=" $a"; done
+    for a in "${REQUIRED[@]}"; do
+        [[ "build_$(archive_group "$a")" == "${names[$1]}" ]] && n+=" $a"
+    done
     printf '\033[31m[vendor] FAILED %s\033[0m  (full log: %s)\n' "$n" "$log" >&2
     tail -n 25 "$log" >&2
     failed_names+=" [$n]"
@@ -1388,9 +1332,7 @@ if [[ $# -gt 0 ]]; then
     CHECK_LIST=("$@")
     seen=""
     for a in "$@"; do
-        [[ -n "$a" ]] || die "unknown vendor archive: $a"
-        b="${BUILDER[$a]:-}"
-        [[ -n "$b" ]] || die "unknown vendor archive: $a"
+        b="build_$(archive_group "$a")" || die "unknown vendor archive: $a"
         case " $seen " in *" $b "*) ;; *) BUILD_LIST+=("$b"); seen="$seen $b";; esac
     done
 else

@@ -716,6 +716,22 @@ struct zcl_result consensus_state_install_from_bundle_terminal_old_retry(
 #include "config/consensus_state_install_runtime.h"
 #include <stdio.h>
 #include <string.h>
+struct zcl_result consensus_state_install_from_bound_bundle_terminal_guarded(
+    struct node_db *ndb, struct main_state *ms, const char *datadir,
+    struct wallet_sqlite *ws, struct wallet *wallet,
+    const struct boot_bound_bundle_observation *observation,
+    const struct wallet_history_capability *history,
+    struct consensus_state_install_runtime_result *out)
+{
+    (void)ndb; (void)ms; (void)datadir; (void)ws; (void)wallet;
+    (void)observation; (void)history;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->reason, sizeof(out->reason), "bound wallet cutover is not qualified on Windows");
+    }
+    return ZCL_ERR(-1, "bound wallet cutover is not qualified on Windows");
+}
+
 struct zcl_result bound_history_preflight_install(struct bound_history_preflight *p,
     const struct boot_bound_bundle_observation *observation, const struct wallet_history_capability *history,
     struct node_db *ndb, struct main_state *ms, const char *datadir,
