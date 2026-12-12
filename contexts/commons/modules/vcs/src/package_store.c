@@ -204,16 +204,22 @@ struct store_package *store_find(struct vcs_package_store *store,
     return NULL;
 }
 
-static enum vcs_package_store_pool store_package_pool(
-    struct vcs_package_store *store, const struct store_package *pkg)
+static enum vcs_package_store_pool store_pool_for_state(
+    const struct store_package *pkg, bool complete)
 {
     if (pkg->pinned)
         return VCS_PACKAGE_STORE_POOL_PINS;
-    if (!store_package_complete(store, pkg))
+    if (!complete)
         return VCS_PACKAGE_STORE_POOL_STAGING;
     return pkg->class_ == VCS_PACKAGE_STORE_CLASS_HOT
                ? VCS_PACKAGE_STORE_POOL_HOT
                : VCS_PACKAGE_STORE_POOL_RARE;
+}
+
+static enum vcs_package_store_pool store_package_pool(
+    struct vcs_package_store *store, const struct store_package *pkg)
+{
+    return store_pool_for_state(pkg, !pkg->pinned && store_package_complete(store, pkg));
 }
 
 uint64_t store_pool_usage_locked(struct vcs_package_store *store,
@@ -237,10 +243,12 @@ void store_pool_usages_locked(struct vcs_package_store *store,
 {
     memset(usage, 0, 4u * sizeof(*usage));
     for (size_t i = 0; i < store->pkg_count; i++) {
-        enum vcs_package_store_pool pool =
-            store_package_pool(store, &store->pkgs[i]);
+        const struct store_package *pkg = &store->pkgs[i];
+        uint32_t present = 0;
         uint64_t bytes = 0;
-        store_package_present(store, &store->pkgs[i], NULL, &bytes);
+        store_package_present(store, pkg, &present, &bytes);
+        enum vcs_package_store_pool pool =
+            store_pool_for_state(pkg, present == pkg->chunk_count);
         usage[pool] = UINT64_MAX - usage[pool] < bytes
                           ? UINT64_MAX : usage[pool] + bytes;
     }
@@ -576,13 +584,7 @@ void vcs_package_store_close(struct vcs_package_store *store)
 {
     if (!store)
         return;
-    for (size_t i = 0; i < store->pkg_count; i++) {
-        store_package_release_hot(store, &store->pkgs[i]);
-        free(store->pkgs[i].chunks);
-    }
-    free(store->pkgs);
-    free(store->root_order);
-    free(store->cas);
+    store_partial_catalog_free(store);
     vcs_package_accept_free(store->accept);
     close(store->process_lock_fd);
     pthread_mutex_destroy(&store->lock);
@@ -1318,16 +1320,12 @@ static bool store_status_locked(struct vcs_package_store *store,
     out->pinned = pkg->pinned;
     out->announce_pending_observed = true;
     out->announce_pending = pkg->pending_announce != 0;
-    out->complete = store_package_complete(store, pkg);
     out->class_ = pkg->class_;
-    out->pool = store_package_pool(store, pkg);
     out->replicas = pkg->replicas;
     out->access_count = pkg->access_count;
-    uint32_t present = 0;
-    uint64_t bytes = 0;
-    store_package_present(store, pkg, &present, &bytes);
-    out->present_chunks = present;
-    out->present_bytes = bytes;
+    store_package_present(store, pkg, &out->present_chunks, &out->present_bytes);
+    out->complete = out->present_chunks == pkg->chunk_count;
+    out->pool = store_pool_for_state(pkg, out->complete);
     out->total_chunks = (uint32_t)pkg->chunk_count;
     out->total_bytes = pkg->total_bytes;
     out->mutation_generation = pkg->mutation_generation;

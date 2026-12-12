@@ -199,6 +199,104 @@ struct vcs_package_store *zs_open(char *datadir, size_t n,
     return vcs_package_store_open(datadir, quota);
 }
 
+static bool zs_presence_status(struct vcs_package_store *s, const uint8_t root[32],
+                               size_t total, size_t present, uint64_t bytes)
+{
+    struct vcs_package_store_status st;
+    return vcs_package_store_package_status(s, root, &st) &&
+           st.total_chunks == total && st.present_chunks == present &&
+           st.present_bytes == bytes && st.complete == (present == total);
+}
+
+static bool zs_presence_stage(struct vcs_package_store *s,
+                              const struct vcs_package_manifest *manifest,
+                              uint8_t root[32])
+{
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    bool ok = vcs_package_manifest_serialize(manifest, &wire, &len) &&
+              vcs_package_store_put_manifest(s, wire, len, root) == VCS_PACKAGE_STORE_OK;
+    free(wire);
+    return ok;
+}
+
+/* The subset references the first chunk twice and the last once. Only
+ * writes to the larger package supply its bytes. */
+static bool zs_presence_subset(struct vcs_package_store *s, const struct zs_pkg *p,
+                               uint8_t subset[32])
+{
+    struct vcs_package_manifest m;
+    vcs_package_manifest_init(&m);
+    uint8_t empty[32];
+    size_t last = p->count - 1u;
+    bool ok = vcs_package_content_add_file(&m, "empty", VCS_PACKAGE_MODE_FILE,
+                                            NULL, 0) &&
+              zs_presence_stage(s, &m, empty) && zs_presence_status(s, empty, 0, 0, 0) &&
+              vcs_package_content_add_file(&m, "first", VCS_PACKAGE_MODE_FILE,
+                                            p->contents[0], p->lens[0]) &&
+              vcs_package_content_add_file(&m, "copy", VCS_PACKAGE_MODE_FILE,
+                                            p->contents[0], p->lens[0]) &&
+              vcs_package_content_add_file(&m, "last", VCS_PACKAGE_MODE_FILE,
+                                            p->contents[last], p->lens[last]) &&
+              zs_presence_stage(s, &m, subset);
+    vcs_package_manifest_free(&m);
+    return ok;
+}
+
+/* Derive the oracle from the written prefix in fixture order, independent
+ * of the hash order, the CAS index and the store's presence probes. */
+static bool zs_presence_prefix(struct vcs_package_store *s, const struct zs_pkg *p,
+                               const uint8_t subset[32], size_t written)
+{
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < written; i++)
+        bytes += p->lens[i];
+    bool full = written == p->count;
+    size_t shared_chunks = full ? 2u : (written ? 1u : 0u);
+    uint64_t shared = written ? p->lens[0] : 0;
+    if (full) shared += p->lens[p->count - 1u];
+    uint64_t charged = bytes + shared;
+    return zs_presence_status(s, p->root, p->count, written, bytes) &&
+           zs_presence_status(s, subset, 2, shared_chunks, shared) &&
+           vcs_package_store_pool_usage(s, VCS_PACKAGE_STORE_POOL_STAGING) ==
+               (full ? 0 : charged) &&
+           vcs_package_store_pool_usage(s, VCS_PACKAGE_STORE_POOL_RARE) ==
+               (full ? charged : 0);
+}
+
+static int t_store_presence_intersection(void)
+{
+    int failures = 0;
+    char dir[256];
+    struct vcs_package_store *s = zs_open(dir, sizeof(dir), "presence", 1000000u);
+    ZS_CHECK("presence: isolated store opens", s != NULL);
+    if (!s) return failures;
+    const char *paths[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"};
+    const size_t lens[] = {3, 5, 11, 21, 34, 35, 55, 64, 99, 101, 133, 192};
+    struct zs_pkg p = {0};
+    uint8_t subset[32];
+    bool ok = zs_make_package(&p, sizeof(lens) / sizeof(lens[0]), paths, lens, 17) &&
+              vcs_package_store_put_manifest(s, p.wire, p.wire_len, NULL) ==
+                  VCS_PACKAGE_STORE_OK &&
+              zs_presence_subset(s, &p, subset) && zs_presence_prefix(s, &p, subset, 0);
+    ZS_CHECK("presence: empty file and empty CAS", ok);
+    for (size_t i = 0; ok && i < p.count; i++) {
+        ok = vcs_package_store_put_chunk(s, p.root, p.paths[i], 0, p.contents[i],
+                                         p.lens[i]) == VCS_PACKAGE_STORE_OK &&
+             zs_presence_prefix(s, &p, subset, i + 1u);
+        if (!ok) printf("  presence mismatch after %zu chunks\n", i + 1u);
+    }
+    ZS_CHECK("presence: shared and duplicate charges across dense and sparse sets", ok);
+    vcs_package_store_close(s);
+    s = ok ? vcs_package_store_open(dir, 1000000u) : NULL;
+    ZS_CHECK("presence: both completed sets survive reopen",
+             s && zs_presence_prefix(s, &p, subset, p.count));
+    if (s) vcs_package_store_close(s);
+    zs_free_package(&p);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 /* ── release fixture (acceptance-layer consumption) ───────────────── */
 
 bool zs_keypair(uint8_t seed, struct privkey *sk, struct pubkey *pk)
@@ -1677,6 +1775,7 @@ int test_zcode_store(void)
     failures += t_store_chunk_commit_retry(false);
     failures += t_store_chunk_commit_retry(true);
     failures += t_store_dedup();
+    failures += t_store_presence_intersection();
     failures += t_store_recovery();
     failures += t_store_open_scale();
     failures += t_store_interrupted_empty_layout();

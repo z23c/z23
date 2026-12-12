@@ -389,10 +389,26 @@ void store_package_present(const struct vcs_package_store *store,
 {
     uint32_t chunks = 0;
     uint64_t bytes = 0;
-    for (size_t i = 0; i < pkg->chunk_count; i++) {
-        if (store_cas_contains(store, pkg->chunks[i].hash)) {
-            chunks++;
-            bytes += pkg->chunks[i].size;
+    /* Both sets contain unique hashes in ascending order. When the CAS
+     * is no larger than the package, merge them in one pass. Avoid
+     * scanning a large store for a small package. */
+    if (store->cas_count <= pkg->chunk_count) {
+        size_t i = 0, c = 0;
+        while (i < pkg->chunk_count && c < store->cas_count) {
+            int cmp = memcmp(pkg->chunks[i].hash, store->cas[c], 32);
+            if (cmp == 0) {
+                chunks++;
+                bytes += pkg->chunks[i].size;
+            }
+            if (cmp <= 0) i++;
+            if (cmp >= 0) c++;
+        }
+    } else {
+        for (size_t i = 0; i < pkg->chunk_count; i++) {
+            if (store_cas_contains(store, pkg->chunks[i].hash)) {
+                chunks++;
+                bytes += pkg->chunks[i].size;
+            }
         }
     }
     if (chunks_out)
