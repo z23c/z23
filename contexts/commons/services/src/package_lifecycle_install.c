@@ -420,29 +420,29 @@ static struct zcl_result pkgl_build_paths_init(const struct pkgl_ctx *ctx,
     return ZCL_OK;
 }
 
-/* Spawn the worker over one package root. Returns non-ok when the worker
- * could not be run or reported a non-zero verdict. */
+/* Pin the same signed release that the lifecycle verified for this step. */
 static struct zcl_result pkgl_run_worker(const struct pkgl_ctx *ctx,
                                          const struct pkgl_build_paths *p,
                                          const uint8_t root[32],
+                                         const struct vcs_package_release *release,
                                          const uint8_t lock_root[32],
                                          const uint8_t (*dep_roots)[32],
                                          size_t dep_count, char *out,
                                          size_t out_cap)
 {
     if (dep_count > VCS_PACKAGE_BUILD_MAX_DEPS)
-        return ZCL_ERR(-1, "%zu dependencies exceeds the worker bound",
-                       dep_count);
-    char root_hex[65];
+        return ZCL_ERR(-1, "%zu dependencies exceeds the worker bound", dep_count);
+    uint8_t id[32];
+    if (memcmp(root, release->package_root, 32) ||
+        vcs_package_release_id(release, id) != VCS_PACKAGE_RELEASE_OK)
+        return ZCL_ERR(-1, "cannot identify the worker's selected release");
+    char root_hex[65], lock_arg[96] = "--lock-root=", release_arg[96] = "--release-id=";
     zcl_hex_encode(root, 32, root_hex);
-    char lock_hex[65];
-    zcl_hex_encode(lock_root, 32, lock_hex);
-    char store_arg[PKGL_PATH_MAX + 16];
+    zcl_hex_encode(lock_root, 32, lock_arg + strlen(lock_arg));
+    zcl_hex_encode(id, 32, release_arg + strlen(release_arg));
+    char store_arg[PKGL_PATH_MAX + 16], emit_arg[PKGL_PATH_MAX + 16];
     (void)snprintf(store_arg, sizeof(store_arg), "--store=%s", ctx->zcode_dir);
-    char emit_arg[PKGL_PATH_MAX + 16];
     (void)snprintf(emit_arg, sizeof(emit_arg), "--emit=%s", p->emit);
-    char lock_arg[96];
-    (void)snprintf(lock_arg, sizeof(lock_arg), "--lock-root=%s", lock_hex);
 
     char *dep_args = NULL;
     const size_t dep_stride = PKGL_PATH_MAX + 96u;
@@ -458,6 +458,7 @@ static struct zcl_result pkgl_run_worker(const struct pkgl_ctx *ctx,
     argv[argc++] = store_arg;
     argv[argc++] = emit_arg;
     argv[argc++] = lock_arg;
+    argv[argc++] = release_arg;
     for (size_t i = 0; i < dep_count; i++) {
         char dep_hex[65];
         zcl_hex_encode(dep_roots[i], 32, dep_hex);
@@ -700,7 +701,7 @@ struct zcl_result pkgl_build_and_install(
 
     char worker_out[8192];
     struct zcl_result wr =
-        pkgl_run_worker(ctx, &p, root, lock_root, dep_roots, dep_count,
+        pkgl_run_worker(ctx, &p, root, release, lock_root, dep_roots, dep_count,
                         worker_out, sizeof worker_out);
     if (!wr.ok) {
         pkgl_step_fail(step, "build-failed", wr.message);

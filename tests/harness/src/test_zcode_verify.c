@@ -97,6 +97,7 @@
 #include "keys/key.h"
 #include "keys/pubkey.h"
 #include "platform/time_compat.h"
+#include "services/package_lifecycle.h"
 #include "sha3/sha3.h"
 #include "slhdsa/slhdsa_envelope.h"
 #include "slhdsa/slhdsa_kat.h"
@@ -2590,10 +2591,10 @@ static bool zv_fixture_write_recipe(const char *store, const char *program_conte
     return zv_fixture_write_recipe_mode(store, program_content, false, recipe_root_out);
 }
 
-static bool zv_fixture_write_release(const char *store,
-                                     const uint8_t package_root[32],
-                                     const uint8_t recipe_root[32],
-                                     uint8_t release_id_out[32])
+static bool zv_fixture_write_release_at(const char *store, unsigned sequence,
+                                        const uint8_t package_root[32],
+                                        const uint8_t recipe_root[32],
+                                        uint8_t release_id_out[32])
 {
     struct privkey sk;
     struct pubkey pk;
@@ -2603,11 +2604,11 @@ static bool zv_fixture_write_release(const char *store,
     memset(&rel, 0, sizeof(rel));
     rel.schema_version = VCS_PACKAGE_RELEASE_VERSION;
     snprintf(rel.name, sizeof(rel.name), "alice/addpkg");
-    snprintf(rel.semver, sizeof(rel.semver), "1.0.0");
+    snprintf(rel.semver, sizeof(rel.semver), "1.0.%u", sequence - 1u);
     memcpy(rel.package_root, package_root, 32);
     rel.has_parent = false;
     memcpy(rel.publisher_pubkey, pk.vch, COMPRESSED_PUBLIC_KEY_SIZE);
-    rel.publisher_sequence = 1;
+    rel.publisher_sequence = sequence;
     /* Empty reward is valid for this attestation fixture. A made-up t1
      * address would be rejected when the persisted release is replayed. */
     snprintf(rel.license, sizeof(rel.license), "MIT");
@@ -2623,6 +2624,8 @@ static bool zv_fixture_write_release(const char *store,
     if (!privkey_sign_compact(&sk, &hash, compact))
         return false;
     memcpy(rel.signature, compact + 1, VCS_PACKAGE_RELEASE_SIGNATURE_BYTES);
+    if (vcs_package_release_verify(&rel) != VCS_PACKAGE_RELEASE_OK)
+        return false;
     uint8_t *relwire = NULL;
     size_t relwire_len = 0;
     if (vcs_package_release_serialize(&rel, &relwire, &relwire_len) !=
@@ -2636,6 +2639,15 @@ static bool zv_fixture_write_release(const char *store,
     bool ok = zv_write_file(path, relwire, relwire_len, 0600);
     free(relwire);
     return ok;
+}
+
+static bool zv_fixture_write_release(const char *store,
+                                     const uint8_t package_root[32],
+                                     const uint8_t recipe_root[32],
+                                     uint8_t release_id_out[32])
+{
+    return zv_fixture_write_release_at(store, 1u, package_root, recipe_root,
+                                       release_id_out);
 }
 
 static bool zv_publish_fixture_ex(const char *store, const char *src_content,
@@ -6211,21 +6223,22 @@ static int zv_run_verifier(const char *root_hex, const char *store,
  * store; reproduce_against (nullable) arms the third-party byte-identity
  * check against a reference build-report. Returns the spawn exit code and
  * fills the captured stdout (stderr is not captured). */
-static int zv_run_emit(const char *root_hex, const char *store,
-                       const char *emit_dir, const char *lock_root_hex,
-                       const char *reproduce_against, const char *work,
-                       char *buf, size_t cap)
+static int zv_run_emit_release(const char *root_hex, const char *store,
+                               const char *emit_dir, const char *lock_root_hex,
+                               const char *reproduce_against, const char *work,
+                               const char *pin, bool duplicate, char *buf, size_t cap)
 {
     char store_arg[4400];
     char emit_arg[4400];
     char lock_arg[4400];
     char repro_arg[4400];
     char work_arg[4400];
+    char pin_arg[96];
     snprintf(store_arg, sizeof(store_arg), "--store=%s", store);
     snprintf(emit_arg, sizeof(emit_arg), "--emit=%s", emit_dir);
     snprintf(lock_arg, sizeof(lock_arg), "--lock-root=%s", lock_root_hex);
     snprintf(work_arg, sizeof(work_arg), "--work=%s", work);
-    const char *argv[9];
+    const char *argv[10];
     size_t n = 0;
     argv[n++] = ZV_VERIFIER_BIN;
     argv[n++] = root_hex;
@@ -6238,8 +6251,23 @@ static int zv_run_emit(const char *root_hex, const char *store,
         argv[n++] = repro_arg;
     }
     argv[n++] = work_arg;
+    if (pin) {
+        snprintf(pin_arg, sizeof(pin_arg), "--release-id=%s", pin);
+        argv[n++] = pin_arg;
+        if (duplicate)
+            argv[n++] = pin_arg;
+    }
     argv[n] = NULL;
     return zcl_spawn_capture(argv, buf, cap, 300000);
+}
+
+static int zv_run_emit(const char *root_hex, const char *store,
+                       const char *emit_dir, const char *lock_root_hex,
+                       const char *reproduce_against, const char *work,
+                       char *buf, size_t cap)
+{
+    return zv_run_emit_release(root_hex, store, emit_dir, lock_root_hex,
+                               reproduce_against, work, NULL, false, buf, cap);
 }
 
 /* The one attestation file a verifier run must have written. */
@@ -6882,6 +6910,179 @@ static int zpr_progfail(const char *base, const char *lock_hex,
     return failures;
 }
 
+static bool zpr_emit_selected(const char *store, const char *work, const char *lock,
+                              const char *emit, const uint8_t root[32],
+                              const char *pin, const uint8_t recipe[32], bool program)
+{
+    char hex[65], out[2048], path[4500];
+    zv_hex_enc(root, 32, hex);
+    struct vcs_package_build_receipt rec;
+    if (zv_run_emit_release(hex, store, emit, lock, NULL, work, pin, false,
+                            out, sizeof(out)) != 0 || !zv_read_receipt(emit, &rec) ||
+        memcmp(rec.package_root, root, 32) || memcmp(rec.recipe_root, recipe, 32) ||
+        rec.result_class != VCS_PACKAGE_BUILD_RESULT_TEST_PASS ||
+        !vcs_package_build_installable(&rec) || !zv_output_named(&rec, "lib/libaddpkg.a") ||
+        (zv_output_named(&rec, "bin/addpkg") != NULL) != program)
+        return false;
+    snprintf(path, sizeof(path), "%s/bin/addpkg", emit);
+    struct stat st;
+    if (!program)
+        return lstat(path, &st) != 0 && errno == ENOENT;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0;
+}
+
+static int zpr_refuse_pins(const char *base, const char *store, const char *lock,
+                           const char *root, const char *low, const char *high,
+                           const char *foreign)
+{
+    int failures = 0;
+    /* The work parent does not exist. Reaching work creation would return 5,
+     * so exit 3 proves the pin failed before any build could start. */
+    char work[4400], emit[4400], out[2048], upper[65];
+    snprintf(work, sizeof(work), "%s/no-work", base);
+    snprintf(emit, sizeof(emit), "%s/no-emit", base);
+    memset(upper, 'A', 64);
+    upper[64] = '\0';
+    ZV_CHECK("release pin: uppercase is a usage error",
+             zv_run_emit_release(root, store, emit, lock, NULL, work, upper, false,
+                                 out, sizeof(out)) == 2);
+    ZV_CHECK("release pin: duplicate is a usage error",
+             zv_run_emit_release(root, store, emit, lock, NULL, work, high, true,
+                                 out, sizeof(out)) == 2);
+    ZV_CHECK("release pin: valid envelope for another package is refused",
+             zv_run_emit_release(root, store, emit, lock, NULL, work, foreign, false,
+                                 out, sizeof(out)) == 3);
+
+    /* Leave the requested envelope visible to a directory scan. Its canonical
+     * path must exist and its verified contents must match the requested id. */
+    char src[4500], dst[4500], other[4500];
+    snprintf(src, sizeof(src), "%s/releases/%s", store, low);
+    snprintf(dst, sizeof(dst), "%s/releases/%s", store, high);
+    snprintf(other, sizeof(other), "%s/releases/%s", store, root);
+    uint8_t wire[VCS_PACKAGE_RELEASE_MAX_WIRE_BYTES + 1u];
+    size_t len;
+    ZV_CHECK("release pin: missing canonical file cannot fall back to a scan",
+             rename(dst, other) == 0 &&
+             zv_run_emit_release(root, store, emit, lock, NULL, work, high, false,
+                                 out, sizeof(out)) == 3);
+    bool read = zv_read_file(other, wire, sizeof(wire), &len) && len > 0;
+    if (read)
+        wire[len - 1u] ^= 1u; /* Signature only. The derived release id is unchanged. */
+    ZV_CHECK("release pin: matching id still requires a valid signature",
+             read && zv_write_file(dst, wire, len, 0600) &&
+             zv_run_emit_release(root, store, emit, lock, NULL, work, high, false,
+                                 out, sizeof(out)) == 3);
+    ZV_CHECK("release pin: a different signed release under the same id is refused",
+             zv_read_file(src, wire, sizeof(wire), &len) &&
+             zv_write_file(dst, wire, len, 0600) &&
+             zv_run_emit_release(root, store, emit, lock, NULL, work, high, false,
+                                 out, sizeof(out)) == 3);
+    struct stat st;
+    ZV_CHECK("release pin: refusal leaves work and emit untouched",
+             lstat(work, &st) != 0 && errno == ENOENT &&
+             lstat(emit, &st) != 0 && errno == ENOENT);
+    return failures;
+}
+
+/* Stop at the first increase in signed release id. Until then each new id
+ * is the minimum. The two adjacent releases always use opposite recipes. */
+static unsigned zpr_successor(const char *store, const uint8_t root[32],
+                              const uint8_t program[32], const uint8_t lib[32],
+                              uint8_t lowest[32], uint8_t newest[32])
+{
+    for (unsigned seq = 2; seq <= 12; ++seq) {
+        if (!zv_fixture_write_release_at(store, seq, root, seq % 2 ? program : lib,
+                                         newest))
+            return 0;
+        int order = memcmp(newest, lowest, 32);
+        if (order > 0)
+            return seq;
+        if (!order)
+            return 0;
+        memcpy(lowest, newest, 32);
+    }
+    return 0;
+}
+
+static bool zpr_installed_receipt(const char *base, const struct vcs_package_plan *plan,
+                                  const uint8_t receipt_id[32], const uint8_t recipe[32],
+                                  bool program)
+{
+    struct package_lifecycle_step installed;
+    bool present = false;
+    struct vcs_package_build_receipt rec;
+    return package_lifecycle_installed_inspect(base, plan->target_root, &installed, &present).ok &&
+        present && installed.receipt_reused && !memcmp(installed.receipt_id, receipt_id, 32) &&
+        package_lifecycle_receipt_read(base, receipt_id, &rec).ok &&
+        !memcmp(rec.package_root, plan->target_root, 32) && !memcmp(rec.recipe_root, recipe, 32) &&
+        !memcmp(rec.lock_root, plan->lock_root, 32) &&
+        rec.result_class == VCS_PACKAGE_BUILD_RESULT_TEST_PASS &&
+        rec.output_count == (program ? 3u : 2u) &&
+        zv_output_named(&rec, "include/add.h") && zv_output_named(&rec, "lib/libaddpkg.a") &&
+        (zv_output_named(&rec, "bin/addpkg") != NULL) == program;
+}
+
+static bool zpr_install_selected(const char *base, const char *hex, const uint8_t root[32],
+                                 unsigned sequence, const uint8_t recipe[32], bool program)
+{
+    char version[32];
+    snprintf(version, sizeof(version), "1.0.%u", sequence - 1u);
+    struct package_lifecycle_plan_report plan;
+    if (!package_lifecycle_plan(base, hex, 1700000000, &plan).ok || !plan.ready ||
+        plan.plan.step_count != 1 || memcmp(plan.plan.target_root, root, 32) ||
+        strcmp(plan.plan.steps[0].semver, version) ||
+        plan.plan.steps[0].state != VCS_PACKAGE_LIFECYCLE_VERIFIED)
+        return false;
+    struct package_lifecycle_commit_report commit;
+    struct zcl_result result = package_lifecycle_commit(base, plan.plan_id, 1700000001, &commit);
+    if (!result.ok)
+        printf("  zcode_verify: release pin commit failed rule=%s detail=%s\n",
+               commit.rule, result.message);
+    return result.ok && commit.installed && !memcmp(commit.active_root, root, 32) &&
+        commit.step_count == 1 && !commit.steps[0].already_installed &&
+        commit.steps[0].has_receipt &&
+        zpr_installed_receipt(base, &plan.plan, commit.steps[0].receipt_id, recipe, program);
+}
+
+static int zpr_release_pins(const char *base, const char *store, const char *work,
+                            const char *lock, const uint8_t root[32],
+                            const uint8_t id[32], const uint8_t recipe[32])
+{
+    int failures = 0;
+    uint8_t lib[32], lowest[32], newest[32], other[32], other_id[32];
+    memcpy(lowest, id, 32);
+    unsigned sequence = zv_fixture_write_recipe(store, NULL, lib) && memcmp(lib, recipe, 32)
+        ? zpr_successor(store, root, recipe, lib, lowest, newest) : 0;
+    bool ready = sequence &&
+        zv_fixture_write_files(store, "int add(int a,int b){return a+b;}\n",
+                               "int main(void){return 0;}\n", NULL, other) &&
+        memcmp(other, root, 32) &&
+        zv_fixture_write_release_at(store, sequence + 1u, other, lib, other_id);
+    ZV_CHECK("release pin: two signed recipes for one package and a foreign release", ready);
+    if (!ready)
+        return failures;
+    printf("  zcode_verify: release pin lowest=%u newest=%u\n", sequence - 1u, sequence);
+    bool high_program = sequence % 2u != 0;
+    char low[65], high[65], foreign[65], hex[65], emit[4400];
+    zv_hex_enc(lowest, 32, low);
+    zv_hex_enc(newest, 32, high);
+    zv_hex_enc(other_id, 32, foreign);
+    zv_hex_enc(root, 32, hex);
+    snprintf(emit, sizeof(emit), "%s/emit-default", base);
+    ZV_CHECK("release pin: unpinned caller retains lowest verified id",
+             zpr_emit_selected(store, work, lock, emit, root, NULL,
+                               high_program ? lib : recipe, !high_program));
+    snprintf(emit, sizeof(emit), "%s/emit-pinned", base);
+    ZV_CHECK("release pin: higher id selects its exact recipe and executable set",
+             zpr_emit_selected(store, work, lock, emit, root, high,
+                               high_program ? recipe : lib, high_program));
+    ZV_CHECK("release pin: exact-root install files the latest signed recipe and outputs",
+             zpr_install_selected(base, hex, root, sequence,
+                                  high_program ? recipe : lib, high_program));
+    failures += zpr_refuse_pins(base, store, lock, hex, low, high, foreign);
+    return failures;
+}
+
 /* A package that declares `app/main.c` is not only a library. The verifier
  * must compile that translation unit with the package's own flags, link it
  * against the package's own objects, the locked dependency closure and the
@@ -6939,7 +7140,7 @@ static int t_verifier_programs(void)
         "}\n";
 
     char store[4400];
-    snprintf(store, sizeof(store), "%s/store", base);
+    snprintf(store, sizeof(store), "%s/zcode", base);
     uint8_t package_root[32], release_id[32], recipe_root[32];
     bool fixture = zv_publish_fixture_ex(store, k_src, k_test, k_program,
                                          package_root, release_id,
@@ -6983,6 +7184,8 @@ static int t_verifier_programs(void)
     failures += ze_pass(base, package_root, recipe_root, release_id, root_hex, store);
     failures += zpr_clean_sanitizers(store);
     failures += zpr_live_global_sanitizer(base);
+    failures += zpr_release_pins(base, store, work1, lock_hex, package_root,
+                                 release_id, recipe_root);
 
     if (failures == 0)
         zv_rm_rf(base);

@@ -285,7 +285,7 @@ static void pv_usage(FILE *out)
         "           --key=<file> [--work=<dir>] [--require-full-isolation]\n"
         "   or: z23-package-verify <package-root-hex> --store=<dir>\n"
         "           --emit=<dir> --lock-root=<64hex> [--dep=<64hex>,<dir>]...\n"
-        "           [--reproduce-against=<build-report>] [--plan=<file>]\n"
+        "           [--release-id=<64hex>] [--reproduce-against=<build-report>] [--plan=<file>]\n"
         "           [--work=<dir>] [--require-full-isolation]\n"
         "   or: z23-package-verify <candidate-source-root-hex>\n"
         "           --zbuild-package-source=<abs-dir>\n"
@@ -1330,8 +1330,6 @@ static struct pv_run pv_run_child(enum pv_process_role role,
 
 /* ── store loading ──────────────────────────────────────────────────── */
 
-/* Find the verified release envelope naming package_root: the lowest
- * release id wins when several match (deterministic). False when none. */
 /* One candidate release file: read, parse, and check it names package_root
  * and verifies. On success fills *rel_out and id_out and returns true. */
 static bool pv_load_one_release(const char *path,
@@ -1357,11 +1355,31 @@ static bool pv_load_one_release(const char *path,
     return true;
 }
 
+/* Use the canonical store address when the lifecycle already selected a
+ * release. Verify both commitments from its signed bytes. Never fall back
+ * to another release or depend on where readdir places this one. */
+static bool pv_load_pinned_release(const char *store_dir,
+    const uint8_t package_root[32], const uint8_t release_pin[32],
+    struct vcs_package_release *out, uint8_t release_id_out[32])
+{
+    char hex[65], path[4096];
+    zcl_hex_encode(release_pin, 32, hex);
+    int n = snprintf(path, sizeof(path), "%s/releases/%s", store_dir, hex);
+    return n > 0 && (size_t)n < sizeof(path) &&
+        pv_load_one_release(path, package_root, out, release_id_out) &&
+        memcmp(release_id_out, release_pin, 32) == 0;
+}
+
+/* Without a pin the lowest verified release id still wins. */
 static bool pv_load_release(const char *store_dir,
                             const uint8_t package_root[32],
+                            const uint8_t *release_pin,
                             struct vcs_package_release *out,
                             uint8_t release_id_out[32])
 {
+    if (release_pin)
+        return pv_load_pinned_release(store_dir, package_root, release_pin,
+                                      out, release_id_out);
     char dir[4096];
     int n = snprintf(dir, sizeof(dir), "%s/releases", store_dir);
     if (n < 0 || (size_t)n >= sizeof(dir))
@@ -4949,6 +4967,8 @@ struct pv_main_opts {
     const char *candidate_source_arg, *candidate_recipe_arg;
     const char *candidate_name, *candidate_profile, *candidate_cpu_arg;
     bool require_full_isolation, allow_testless_standard;
+    bool release_pinned;
+    uint8_t release_id[32];
     struct pv_emit_dep emit_deps[PV_EMIT_MAX_DEPS];
     size_t emit_dep_count;
 };
@@ -5027,6 +5047,14 @@ static int pv_parse_main_arg(const char *arg, struct pv_main_opts *o)
             *(const char **)((char *)o + table[t].off) = arg + table[t].plen;
             return PV_ARG_MATCHED;
         }
+    if (strncmp(arg, "--release-id=", 13) == 0) {
+        if (o->release_pinned || !zcl_hex_decode_lower(arg + 13, o->release_id, 32)) {
+            fprintf(stderr, "%s: --release-id expects one 64-digit lowercase hex id\n", PV_LOG);
+            return 2;
+        }
+        o->release_pinned = true;
+        return PV_ARG_MATCHED;
+    }
     if (strncmp(arg, "--dep=", 6) == 0) {
         if (o->emit_dep_count >= PV_EMIT_MAX_DEPS) {
             fprintf(stderr, "%s: more than %u --dep entries\n", PV_LOG,
@@ -5068,6 +5096,10 @@ static int pv_parse_main_options(int argc, char **argv,
             continue;
         }
         pv_usage(stderr);
+        return 2;
+    }
+    if (o->release_pinned && (!o->store_dir || !o->emit_dir)) {
+        fprintf(stderr, "%s: --release-id requires --store and --emit\n", PV_LOG);
         return 2;
     }
     return PV_CONTINUE;
@@ -5403,15 +5435,16 @@ static int pv_check_manifest_completeness(const char *store_dir,
 
 static int pv_load_store_release_manifest_recipe(
     const char *store_dir, const uint8_t package_root[32],
+    const uint8_t *release_pin,
     struct vcs_package_release *release,
     struct vcs_package_manifest *manifest, struct vcs_package_recipe *recipe,
     uint8_t recipe_root[32], uint8_t release_id[32])
 {
     char probe[4096];
-    if (!pv_load_release(store_dir, package_root, release, release_id)) {
+    if (!pv_load_release(store_dir, package_root, release_pin, release, release_id)) {
         fprintf(stderr,
-                "%s: no verified release envelope in %s/releases names "
-                "this package root\n", PV_LOG, store_dir);
+                "%s: no verified release envelope in %s/releases matches "
+                "the package root and requested release selection\n", PV_LOG, store_dir);
         return 3;
     }
     char root_hex64[65];
@@ -5494,7 +5527,7 @@ static int pv_load_store_release_manifest_recipe(
 
 static int pv_load_release_manifest_recipe(
     bool candidate_mode, const char *store_dir,
-    const uint8_t package_root[32],
+    const uint8_t package_root[32], const uint8_t *release_pin,
     const char *candidate_source, const char *candidate_recipe,
     const char *candidate_name, struct vcs_package_release *release,
     struct vcs_package_manifest *manifest, struct vcs_package_recipe *recipe,
@@ -5508,7 +5541,7 @@ static int pv_load_release_manifest_recipe(
                                         recipe_root);
     }
     return pv_load_store_release_manifest_recipe(
-        store_dir, package_root, release, manifest, recipe, recipe_root,
+        store_dir, package_root, release_pin, release, manifest, recipe, recipe_root,
         release_id);
 }
 
@@ -8044,7 +8077,8 @@ static int pv_main_posix(int argc, char **argv)
     uint8_t recipe_root[32] = {0};
     uint8_t release_id[32] = { 0 };
     rc = pv_load_release_manifest_recipe(
-        candidate_mode, store_dir, package_root, candidate_source,
+        candidate_mode, store_dir, package_root,
+        o.release_pinned ? o.release_id : NULL, candidate_source,
         candidate_recipe, candidate_name, &release, &manifest, &recipe,
         recipe_root, release_id);
     if (rc != PV_CONTINUE) return rc;
