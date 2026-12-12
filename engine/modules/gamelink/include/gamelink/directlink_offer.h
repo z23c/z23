@@ -22,13 +22,16 @@
  * not allow; the decoder rejects the message when any candidate is not
  * allowed, so a peer cannot smuggle an internal address into an inter-fleet
  * exchange.
+ * Explicit LAN admits only intra-fleet RFC1918 and IPv6 ULA. WAN and
+ * inter-fleet require public addresses. Strict modes reject mixed lists
+ * in either direction. Use the bilateral entry points for two peer policies.
  *
  * Wire format, version 1 (little-endian):
  *
  *   0   version         u8   1
  *   1   scope           u8   0 = intra_fleet, 1 = inter_fleet; must equal
  *                            the scope of the authenticated peer
- *   2   session_id      16 bytes, random
+ *   2   session_id      16 bytes, random, nonzero
  *   18  nonce           u64
  *   26  ttl_ms          u32  1..DIRECTLINK_OFFER_TTL_MAX_MS: how long after
  *                            receipt the offer may still be used
@@ -80,6 +83,21 @@ struct directlink_offer {
     struct directlink_candidate candidate[DIRECTLINK_OFFER_CANDIDATES_MAX];
 };
 
+/* Negotiate before any wire access. Only a selected direct path enables
+ * offers, with its strict LAN or WAN filter. Refusal preserves outputs
+ * and reports zero encoded length as in the single-policy codecs. */
+enum directlink_status directlink_offer_encode_bilateral(
+    const struct directlink_policy *local, const struct directlink_policy *remote,
+    const struct directlink_peer *peer, unsigned available,
+    const struct directlink_offer *offer, uint8_t *out, size_t cap,
+    size_t *out_len, enum directlink_refusal *reason);
+
+enum directlink_status directlink_offer_decode_bilateral(
+    const struct directlink_policy *local, const struct directlink_policy *remote,
+    const struct directlink_peer *peer, unsigned available,
+    const uint8_t *in, size_t len, struct directlink_offer *out,
+    enum directlink_refusal *reason);
+
 /* Encode `offer` for `peer` (the destination). `offer->scope` is ignored: the
  * peer's scope is written. On any failure `*out_len` is 0 and `out` is
  * untouched. `*reason` (may be NULL) receives the policy refusal. */
@@ -94,6 +112,19 @@ enum directlink_status directlink_offer_decode(
     const struct directlink_policy *policy, const struct directlink_peer *peer,
     const uint8_t *in, size_t len, struct directlink_offer *out,
     enum directlink_refusal *reason);
+
+/* Version 1 has no sender clock. Check monotonic receipt-relative time
+ * before each probe. The delay is inclusive and expiry is exclusive. */
+enum directlink_window {
+    DIRECTLINK_WINDOW_INVALID,
+    DIRECTLINK_WINDOW_CLOCK,
+    DIRECTLINK_WINDOW_WAIT,
+    DIRECTLINK_WINDOW_OPEN,
+    DIRECTLINK_WINDOW_EXPIRED
+};
+
+enum directlink_window directlink_offer_window(
+    const struct directlink_offer *offer, int64_t received_ms, int64_t now_ms);
 
 /* ── Replay cache ────────────────────────────────────────────────────── */
 
@@ -126,11 +157,14 @@ struct directlink_replay_slot {
 
 struct directlink_replay {
     struct directlink_replay_slot slot[DIRECTLINK_REPLAY_SLOTS];
+    int64_t last_admitted_ms;
 };
 
 void directlink_replay_init(struct directlink_replay *cache);
 
-/* Record (peer, session, nonce) for DIRECTLINK_REPLAY_RETENTION_MS. Expired
+/* Use nonnegative monotonic milliseconds. Rollback before the last admission
+ * or an unrepresentable expiry returns DIRECTLINK_ERR_ARGUMENT.
+ * Record (peer, session, nonce) for DIRECTLINK_REPLAY_RETENTION_MS. Expired
  * entries are reclaimed first. Returns DIRECTLINK_OK when the offer is new,
  * DIRECTLINK_ERR_REPLAY when it was seen and DIRECTLINK_ERR_CACHE_FULL when
  * the peer already holds DIRECTLINK_REPLAY_PER_PEER live entries or every slot

@@ -159,9 +159,87 @@ static int dlp_case_onion_only_overrides_consent(void)
     return failures;
 }
 
+static int dlp_case_intersection(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink policy: both peers constrain every fallback") {
+        struct directlink_peer peer = {.identity = {1}, .paired = true};
+        struct directlink_policy all = {
+            .scope_setting = {DIRECTLINK_SETTING_DIRECT_ALLOWED,
+                              DIRECTLINK_SETTING_DIRECT_ALLOWED},
+            .allow_relay = true, .allow_tor = true};
+        struct directlink_policy tor = all;
+        tor.onion_only = true;
+        struct directlink_policy relay = {.allow_relay = true};
+        unsigned paths = DIRECTLINK_PATH_LAN | DIRECTLINK_PATH_WAN |
+                         DIRECTLINK_PATH_RELAY | DIRECTLINK_PATH_TOR;
+        struct directlink_decision d = directlink_negotiate(&all, &tor, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_TOR);
+        ASSERT_EQ(d.reason, DIRECTLINK_SELECT_TOR);
+        ASSERT_EQ(d.exposure, DIRECTLINK_EXPOSURE_ONION);
+        ASSERT_EQ(d.common_paths, (unsigned)DIRECTLINK_PATH_TOR);
+        d = directlink_negotiate(&tor, &all, &peer, DIRECTLINK_PATH_WAN);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_NONE);
+        ASSERT_EQ(d.reason, DIRECTLINK_SELECT_UNAVAILABLE);
+        d = directlink_negotiate(&all, &relay, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_RELAY);
+        ASSERT_EQ(d.reason, DIRECTLINK_SELECT_RELAY);
+        ASSERT_EQ(d.exposure, DIRECTLINK_EXPOSURE_RELAY);
+        ASSERT_EQ(directlink_policy_decide(&d.offer_policy, &peer),
+                  DIRECTLINK_REFUSE_SCOPE_OFF);
+        d = directlink_negotiate(&relay, &all, &peer, DIRECTLINK_PATH_TOR);
+        ASSERT_EQ(d.reason, DIRECTLINK_SELECT_UNAVAILABLE);
+        d = directlink_negotiate(&tor, &relay, &peer, paths);
+        ASSERT_EQ(d.reason, DIRECTLINK_SELECT_NO_COMMON_PATH);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_NONE);
+        ASSERT_EQ(d.exposure, DIRECTLINK_EXPOSURE_NONE);
+    } TEST_END;
+    return failures;
+}
+
+static int dlp_case_networks(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink policy: LAN and WAN require matching scope and consent") {
+        struct directlink_peer peer = {.identity = {1}, .paired = true};
+        struct directlink_policy lan = {
+            .scope_setting = {DIRECTLINK_SETTING_DIRECT_ALLOWED,
+                              DIRECTLINK_SETTING_DIRECT_ALLOWED},
+            .network = DIRECTLINK_NETWORK_LAN, .allow_relay = true, .allow_tor = true};
+        struct directlink_policy wan = lan;
+        wan.network = DIRECTLINK_NETWORK_WAN;
+        unsigned paths = DIRECTLINK_PATH_LAN | DIRECTLINK_PATH_WAN |
+                         DIRECTLINK_PATH_RELAY | DIRECTLINK_PATH_TOR;
+        struct directlink_decision d = directlink_negotiate(&lan, &lan, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_LAN);
+        ASSERT_EQ(d.exposure, DIRECTLINK_EXPOSURE_PEER);
+        ASSERT_EQ(d.offer_policy.network, DIRECTLINK_NETWORK_LAN);
+        d = directlink_negotiate(&lan, &wan, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_RELAY);
+        wan.allow_relay = false;
+        d = directlink_negotiate(&wan, &lan, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_TOR);
+        peer.scope = DIRECTLINK_SCOPE_INTER_FLEET;
+        ASSERT_EQ(directlink_policy_decide(&lan, &peer), DIRECTLINK_REFUSE_NETWORK);
+        d = directlink_negotiate(&wan, &wan, &peer, paths);
+        ASSERT_EQ(d.path, DIRECTLINK_PATH_WAN);
+        ASSERT_EQ(d.offer_policy.network, DIRECTLINK_NETWORK_WAN);
+        peer.join_in_progress = true;
+        ASSERT_EQ(directlink_negotiate(&wan, &wan, &peer, paths).reason,
+                  DIRECTLINK_SELECT_INVALID);
+        peer.join_in_progress = false;
+        wan.network = (enum directlink_network)99;
+        ASSERT_EQ(directlink_negotiate(&lan, &wan, &peer, paths).reason,
+                  DIRECTLINK_SELECT_INVALID);
+    } TEST_END;
+    return failures;
+}
+
 int test_directlink_policy(void)
 {
     int failures = 0;
+    failures += dlp_case_intersection();
+    failures += dlp_case_networks();
     failures += dlp_case_table();
     failures += dlp_case_default_refuses();
     failures += dlp_case_scopes_independent();

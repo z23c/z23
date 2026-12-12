@@ -395,9 +395,243 @@ static int dlo_case_replay(void)
     return failures;
 }
 
+static int dlo_case_tor(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: remote onion requirement gates both directions") {
+        struct directlink_policy local = allow_all();
+        local.allow_tor = true;
+        struct directlink_policy remote = local;
+        remote.onion_only = true;
+        for (unsigned i = 0; i < DIRECTLINK_SCOPE_COUNT; i++) {
+            struct directlink_peer peer = make_peer((enum directlink_scope)i);
+            unsigned paths = DIRECTLINK_PATH_WAN | DIRECTLINK_PATH_TOR;
+            struct directlink_offer o = sample_offer();
+            struct directlink_offer sink = {0};
+            uint8_t out[DIRECTLINK_OFFER_MAX_BYTES] = {0};
+            const uint8_t empty[sizeof out] = {0};
+            size_t n = 99;
+            enum directlink_refusal why = DIRECTLINK_ALLOW;
+            ASSERT_EQ(directlink_offer_encode_bilateral(
+                          &local, &remote, &peer, paths, &o, out, sizeof out, &n, &why),
+                      DIRECTLINK_ERR_POLICY);
+            ASSERT_EQ(why, DIRECTLINK_REFUSE_ONION_ONLY);
+            ASSERT_EQ(n, (size_t)0);
+            ASSERT(memcmp(out, empty, sizeof out) == 0);
+            why = DIRECTLINK_ALLOW;
+            ASSERT_EQ(directlink_offer_decode_bilateral(
+                          &local, &remote, &peer, paths, k_kat, sizeof k_kat, &sink, &why),
+                      DIRECTLINK_ERR_POLICY);
+            ASSERT_EQ(why, DIRECTLINK_REFUSE_ONION_ONLY);
+            ASSERT_EQ(sink.candidate_count, 0);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int dlo_case_bilateral(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: both policies and path availability constrain the codec") {
+        struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+        struct directlink_policy local = allow_all();
+        struct directlink_policy remote = local;
+        remote.network = DIRECTLINK_NETWORK_WAN;
+        unsigned paths = DIRECTLINK_PATH_LAN | DIRECTLINK_PATH_WAN;
+        struct directlink_offer o = sample_offer();
+        struct directlink_offer sink = {0};
+        uint8_t wire[DIRECTLINK_OFFER_MAX_BYTES];
+        size_t n = 0;
+        ASSERT_EQ(directlink_offer_encode_bilateral(
+                      &local, &remote, &peer, paths, &o, wire, sizeof wire, &n, NULL),
+                  DIRECTLINK_ERR_ADDRESS);
+        ASSERT_EQ(directlink_offer_decode_bilateral(
+                      &local, &remote, &peer, paths, k_kat, sizeof k_kat, &sink, NULL),
+                  DIRECTLINK_ERR_ADDRESS);
+        o.candidate[0] = o.candidate[1];
+        o.candidate_count = 1;
+        ASSERT_EQ(directlink_offer_encode_bilateral(
+                      &local, &remote, &peer, paths, &o, wire, sizeof wire, &n, NULL),
+                  DIRECTLINK_OK);
+        ASSERT_EQ(directlink_offer_decode_bilateral(
+                      &remote, &local, &peer, paths, wire, n, &sink, NULL), DIRECTLINK_OK);
+        ASSERT_EQ(sink.candidate_count, 1);
+        local.allow_relay = remote.allow_relay = true;
+        const unsigned blocked[] = {0, DIRECTLINK_PATH_RELAY, DIRECTLINK_PATH_LAN};
+        for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; i++) {
+            size_t len = n;
+            ASSERT_EQ(directlink_offer_encode_bilateral(
+                          &local, &remote, &peer, blocked[i], &o, wire, sizeof wire, &len, NULL),
+                      DIRECTLINK_ERR_POLICY);
+            ASSERT_EQ(len, (size_t)0);
+            ASSERT_EQ(directlink_offer_decode_bilateral(
+                          &local, &remote, &peer, blocked[i], wire, 1, &sink, NULL),
+                      DIRECTLINK_ERR_POLICY);
+            ASSERT_EQ(sink.candidate_count, 1);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static bool network_pair(struct directlink_addr addr, enum directlink_network network,
+                         enum directlink_status expected)
+{
+    struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+    struct directlink_policy pol = allow_all();
+    struct directlink_offer o = sample_offer();
+    o.candidate_count = 1;
+    o.candidate[0].addr = addr;
+    uint8_t wire[DIRECTLINK_OFFER_MAX_BYTES];
+    size_t n = 0;
+    if (directlink_offer_encode(&pol, &peer, &o, wire, sizeof wire, &n, NULL) != DIRECTLINK_OK)
+        return false;
+    pol.network = network;
+    struct directlink_offer sink = {0};
+    if (directlink_offer_decode(&pol, &peer, wire, n, &sink, NULL) != expected)
+        return false;
+    return directlink_offer_encode(&pol, &peer, &o, wire, sizeof wire, &n, NULL) == expected &&
+           (expected == DIRECTLINK_OK || (n == 0 && sink.candidate_count == 0));
+}
+
+static int dlo_case_network(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: strict LAN and WAN check every address") {
+        const struct directlink_addr rows[] = {
+            v4(10, 0, 0, 1, 42),
+            {.family = DIRECTLINK_V6, .ip = {0xfd, 1}, .port = 42},
+            v4(45, 20, 113, 7, 42),
+            {.family = DIRECTLINK_V6, .ip = {0x26, 1}, .port = 42},
+            v4(127, 0, 0, 1, 42), v4(169, 254, 1, 1, 42), v4(100, 64, 1, 1, 42),
+            {.family = DIRECTLINK_V6, .ip = {0xfe, 0x80, 1}, .port = 42},
+            {.family = DIRECTLINK_V6, .ip = {0x3f, 0xff, 0}, .port = 42},
+            {.family = DIRECTLINK_V6, .ip = {1, 0}, .port = 42},
+        };
+        for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+            ASSERT(network_pair(rows[i], DIRECTLINK_NETWORK_LAN,
+                                i < 2 ? DIRECTLINK_OK : DIRECTLINK_ERR_ADDRESS));
+            ASSERT(network_pair(rows[i], DIRECTLINK_NETWORK_WAN,
+                                i == 2 || i == 3 ? DIRECTLINK_OK : DIRECTLINK_ERR_ADDRESS));
+        }
+        struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+        struct directlink_policy pol = allow_all();
+        pol.network = DIRECTLINK_NETWORK_LAN;
+        struct directlink_offer o = sample_offer();
+        uint8_t wire[DIRECTLINK_OFFER_MAX_BYTES] = {0};
+        size_t n = 1;
+        ASSERT_EQ(directlink_offer_encode(&pol, &peer, &o, wire, sizeof wire, &n, NULL),
+                  DIRECTLINK_ERR_ADDRESS);
+        ASSERT_EQ(n, (size_t)0);
+        ASSERT_EQ(directlink_offer_decode(&pol, &peer, k_kat, sizeof k_kat, &o, NULL),
+                  DIRECTLINK_ERR_ADDRESS);
+    } TEST_END;
+    return failures;
+}
+
+static int dlo_case_wan_v6(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: strict WAN excludes special IPv6 on send and receive") {
+        static const uint8_t denied[][16] = {
+            {0x3f, 0xfe, 0xff, 0xff}, /* 6bone */
+            {0x3f, 0xff, 0x0f, 0xff}, /* RFC 9637 */
+            {0x20, 1, 0x0d, 0xb8},    /* RFC 3849 */
+            {0x20, 1, 0, 2, 0, 0},    /* benchmarking */
+            {0x20, 1, 0, 0x10},       /* ORCHID */
+            {0x20, 1, 0, 0x20},       /* ORCHIDv2 */
+            {0x20, 1, 0, 0},          /* Teredo */
+            {0x20, 2, 0xab, 0xcd},    /* 6to4 */
+        };
+        struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+        struct directlink_policy pol = allow_all();
+        pol.network = DIRECTLINK_NETWORK_WAN;
+        struct directlink_offer o = sample_offer();
+        o.candidate_count = 1;
+        struct directlink_addr *addr = &o.candidate[0].addr;
+        addr->family = DIRECTLINK_V6;
+        /* Build a valid single-candidate frame independently of sender filtering. */
+        uint8_t wire[39 + 16];
+        memcpy(wire, k_kat, 39);
+        wire[34] = 1;
+        wire[36] = DIRECTLINK_V6;
+        for (size_t i = 0; i < sizeof denied / sizeof denied[0]; i++) {
+            memcpy(addr->ip, denied[i], 16);
+            addr->ip[15] = 1;
+            memcpy(wire + 39, addr->ip, 16);
+            struct directlink_offer sink = {0};
+            ASSERT_EQ(directlink_offer_decode(&pol, &peer, wire, sizeof wire, &sink, NULL),
+                      DIRECTLINK_ERR_ADDRESS);
+            ASSERT_EQ(sink.candidate_count, 0);
+            size_t n = 1;
+            ASSERT_EQ(directlink_offer_encode(&pol, &peer, &o, wire, sizeof wire, &n, NULL),
+                      DIRECTLINK_ERR_ADDRESS);
+            ASSERT_EQ(n, (size_t)0);
+        }
+        struct directlink_addr adjacent = {
+            .family = DIRECTLINK_V6, .ip = {0x3f, 0xff, 0x10}, .port = 42};
+        ASSERT(network_pair(adjacent, DIRECTLINK_NETWORK_WAN, DIRECTLINK_OK));
+    } TEST_END;
+    return failures;
+}
+
+static int dlo_case_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: exact wire, session and endpoint bounds") {
+        struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+        uint8_t wire[DIRECTLINK_OFFER_MAX_BYTES + 1] = {0};
+        memcpy(wire, k_kat, sizeof k_kat);
+        ASSERT_EQ(decode(&peer, wire, sizeof wire), DIRECTLINK_ERR_TRAILING);
+        memset(wire + 2, 0, DIRECTLINK_OFFER_SESSION_BYTES);
+        ASSERT_EQ(decode(&peer, wire, sizeof k_kat), DIRECTLINK_ERR_FIELD);
+        memcpy(wire, k_kat, sizeof k_kat);
+        memcpy(wire + 44, wire + 36, 7); /* Same endpoint, distinct kinds. */
+        ASSERT_EQ(decode(&peer, wire, sizeof k_kat), DIRECTLINK_ERR_FIELD);
+        struct directlink_offer o = sample_offer();
+        o.candidate[1].addr = o.candidate[0].addr;
+        struct directlink_policy pol = allow_all();
+        size_t n = 99;
+        ASSERT_EQ(directlink_offer_encode(&pol, &peer, &o, wire, sizeof wire, &n, NULL),
+                  DIRECTLINK_ERR_FIELD);
+        ASSERT_EQ(n, (size_t)0);
+    } TEST_END;
+    return failures;
+}
+
+static int dlo_case_clock(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink offer: monotonic delay, expiry and replay boundaries") {
+        struct directlink_offer o = sample_offer();
+        ASSERT_EQ(directlink_offer_window(&o, 10, 9), DIRECTLINK_WINDOW_CLOCK);
+        ASSERT_EQ(directlink_offer_window(&o, 10, 209), DIRECTLINK_WINDOW_WAIT);
+        ASSERT_EQ(directlink_offer_window(&o, 10, 210), DIRECTLINK_WINDOW_OPEN);
+        ASSERT_EQ(directlink_offer_window(&o, 10, 5009), DIRECTLINK_WINDOW_OPEN);
+        ASSERT_EQ(directlink_offer_window(&o, 10, 5010), DIRECTLINK_WINDOW_EXPIRED);
+        ASSERT_EQ(directlink_offer_window(&o, 0, INT64_MAX), DIRECTLINK_WINDOW_EXPIRED);
+        struct directlink_peer peer = make_peer(DIRECTLINK_SCOPE_INTRA_FLEET);
+        struct directlink_replay cache = {0};
+        ASSERT_EQ(directlink_replay_admit(&cache, &peer, &o, -1), DIRECTLINK_ERR_ARGUMENT);
+        ASSERT_EQ(directlink_replay_admit(&cache, &peer, &o, 10), DIRECTLINK_OK);
+        o.nonce++;
+        ASSERT_EQ(directlink_replay_admit(&cache, &peer, &o, 9), DIRECTLINK_ERR_ARGUMENT);
+        ASSERT_EQ(directlink_replay_admit(&cache, &peer, &o, INT64_MAX),
+                  DIRECTLINK_ERR_ARGUMENT);
+        o.nonce--;
+        ASSERT_EQ(directlink_replay_admit(&cache, &peer, &o, 11), DIRECTLINK_ERR_REPLAY);
+    } TEST_END;
+    return failures;
+}
+
 int test_directlink_offer(void)
 {
     int failures = 0;
+    failures += dlo_case_tor();
+    failures += dlo_case_bilateral();
+    failures += dlo_case_wan_v6();
+    failures += dlo_case_network();
+    failures += dlo_case_bounds();
+    failures += dlo_case_clock();
     failures += dlo_case_known_answer();
     failures += dlo_case_policy_refusal();
     failures += dlo_case_peer_required();
