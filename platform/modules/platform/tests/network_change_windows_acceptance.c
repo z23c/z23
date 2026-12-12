@@ -4,6 +4,7 @@
 #include "adapters/outbound/network/network_change.h"
 #include "config/boot_mesh_route.h"
 #include "net/connman.h"
+#include "net/netbase.h"
 
 #include <windows.h>
 #include <inttypes.h>
@@ -22,6 +23,8 @@ static const char refused_id[] =
 static struct connman fixture_connman;
 static unsigned hints;
 static _Atomic unsigned redial_wakes;
+
+bool netbase_onlynet_onion(void) { return false; }
 
 /* The composition code is real. Record its effects at the dialer boundary. */
 bool connman_queue_dht_hint(struct connman *cm, const struct net_address *addr)

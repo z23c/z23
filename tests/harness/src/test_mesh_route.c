@@ -7,6 +7,7 @@
 #include "config/boot_mesh_route.h"
 #include "net/connman.h"
 #include "net/protocol.h"
+#include "net/netbase.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -190,6 +191,55 @@ static int route_test_abandoned_reclaim(struct connman *cm)
     return failures;
 }
 
+static int route_test_bounds(struct connman *cm)
+{
+    int failures = 0;
+    bool prior = netbase_onlynet_onion();
+    TEST_CASE("mesh route: privacy blocks dial and match, connecting expires") {
+        boot_mesh_route_reset();
+        char id[65];
+        struct net_address endpoint, queued;
+        uint8_t attempts = 0;
+        route_pairing_id(id, 5);
+        route_endpoint(&endpoint, 5, 20027);
+        netbase_set_onlynet_onion(true);
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_NONE,
+                                            true, 1, cm, &attempts),
+                  BOOT_MESH_ROUTE_UNAVAILABLE);
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_MATCHED_NOISE,
+                                            true, 2, cm, &attempts),
+                  BOOT_MESH_ROUTE_UNAVAILABLE);
+        ASSERT(!connman_dht_hint_pending(cm));
+        netbase_set_onlynet_onion(false);
+        boot_mesh_route_reset();
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_CONNECTING,
+                                            true, 1, cm, &attempts), BOOT_MESH_ROUTE_PENDING);
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_CONNECTING,
+                                            true, 15001, cm, &attempts), BOOT_MESH_ROUTE_EXHAUSTED);
+        boot_mesh_route_reset();
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_CONNECTING,
+                                            true, 1, cm, &attempts), BOOT_MESH_ROUTE_PENDING);
+        char other[65];
+        route_pairing_id(other, 6);
+        ASSERT_EQ(boot_mesh_route_test_step(other, &endpoint, BOOT_MESH_ROUTE_OBS_CONNECTING,
+                                            true, 15001, cm, &attempts), BOOT_MESH_ROUTE_PENDING);
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_CONNECTING,
+                                            true, 15001, cm, &attempts), BOOT_MESH_ROUTE_EXHAUSTED);
+        boot_mesh_route_reset();
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_NONE,
+                                            true, UINT64_MAX - 2, cm, &attempts),
+                  BOOT_MESH_ROUTE_PENDING);
+        ASSERT(connman_take_dht_hint(cm, &queued));
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, BOOT_MESH_ROUTE_OBS_NONE,
+                                            true, UINT64_MAX - 1, cm, &attempts),
+                  BOOT_MESH_ROUTE_PENDING);
+        ASSERT_EQ(attempts, 1);
+        ASSERT(!connman_dht_hint_pending(cm));
+    } TEST_END
+    netbase_set_onlynet_onion(prior);
+    return failures;
+}
+
 int test_mesh_route(void)
 {
     chain_params_select(CHAIN_MAIN);
@@ -209,6 +259,7 @@ int test_mesh_route(void)
                    route_test_exhaustion(&cm, BOOT_MESH_ROUTE_OBS_MATCHED_NOISE,
                                          BOOT_MESH_ROUTE_ACQUIRED) +
                    route_test_abandoned_reclaim(&cm);
+    failures += route_test_bounds(&cm);
     boot_mesh_route_reset();
     connman_free(&cm);
     return failures;

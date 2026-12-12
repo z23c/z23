@@ -37,11 +37,13 @@ static _Thread_local bool g_inspect_relay_candidate;
 
 bool boot_mesh_relay_candidate_status(const uint8_t peer_noise[32])
 {
+    if (netbase_onlynet_onion())
+        return false;
     bool prior = g_inspect_relay_candidate;
     g_inspect_relay_candidate = true;
     bool available = mesh_relay_has_relay_peer(peer_noise);
     g_inspect_relay_candidate = prior;
-    return available;
+    return available && !netbase_onlynet_onion();
 }
 
 struct mesh_route_slot {
@@ -102,42 +104,57 @@ static void route_lock(void)
     zcl_mutex_lock(&g_route_lock);
 }
 
+static uint64_t route_deadline(uint64_t now, uint64_t delay)
+{
+    return delay > UINT64_MAX - now ? UINT64_MAX : now + delay;
+}
+
+static void route_expire_slot(struct mesh_route_slot *slot, uint64_t now_ms)
+{
+    if (!slot->used || now_ms < slot->deadline_ms)
+        return;
+    const uint64_t retention_end =
+        route_deadline(slot->deadline_ms, BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS);
+    if (slot->terminal || now_ms >= retention_end) {
+        memset(slot, 0, sizeof(*slot));
+        return;
+    }
+    slot->terminal = true;
+    slot->terminal_result = BOOT_MESH_ROUTE_EXHAUSTED;
+    slot->deadline_ms = retention_end;
+}
+
 static struct mesh_route_slot *route_slot(const char *pairing_id,
                                           const struct net_address *endpoint,
                                           uint64_t now_ms)
 {
     struct mesh_route_slot *free_slot = NULL;
+    struct mesh_route_slot *oldest = NULL;
     for (size_t i = 0; i < BOOT_MESH_ROUTE_MAX; i++) {
         struct mesh_route_slot *slot = &g_routes[i];
+        route_expire_slot(slot, now_ms);
         if (slot->used && strcmp(slot->pairing_id, pairing_id) == 0) {
-            if (slot->terminal && now_ms >= slot->deadline_ms) {
-                memset(slot, 0, sizeof(*slot));
-                free_slot = slot;
-                break;
-            }
             if (!net_service_eq(&slot->endpoint.svc, &endpoint->svc)) {
-                memset(slot, 0, sizeof(*slot));
                 free_slot = slot;
                 break;
             }
             return slot;
         }
-        if (slot->used && now_ms >= slot->deadline_ms) {
-            memset(slot, 0, sizeof(*slot));
-            if (!free_slot)
-                free_slot = slot;
-            continue;
-        }
+        if (slot->terminal && slot->terminal_result == BOOT_MESH_ROUTE_EXHAUSTED &&
+            (!oldest || slot->deadline_ms < oldest->deadline_ms))
+            oldest = slot;
         if (!slot->used && !free_slot)
             free_slot = slot;
     }
+    if (!free_slot)
+        free_slot = oldest;
     if (!free_slot)
         return NULL;
     memset(free_slot, 0, sizeof(*free_slot));
     free_slot->used = true;
     memcpy(free_slot->pairing_id, pairing_id, 65);
     free_slot->endpoint = *endpoint;
-    free_slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_LIFETIME_MS;
+    free_slot->deadline_ms = route_deadline(now_ms, BOOT_MESH_ROUTE_LIFETIME_MS);
     return free_slot;
 }
 
@@ -158,7 +175,7 @@ static enum boot_mesh_route_result route_queue_attempt(
         return BOOT_MESH_ROUTE_RESOURCE_DEFERRED;
     slot->attempts++;
     uint64_t delay = ROUTE_BACKOFF_BASE_MS << (slot->attempts - 1u);
-    slot->next_attempt_ms = now_ms + delay;
+    slot->next_attempt_ms = route_deadline(now_ms, delay);
     return BOOT_MESH_ROUTE_PENDING;
 }
 
@@ -166,7 +183,7 @@ static enum boot_mesh_route_result route_step_locked(
     struct mesh_route_slot *slot, enum boot_mesh_route_observation observation,
     bool resource_admitted, uint64_t now_ms, struct connman *connman)
 {
-    if (!slot || !connman)
+    if (!slot || !connman || netbase_onlynet_onion())
         return BOOT_MESH_ROUTE_UNAVAILABLE;
     if (slot->terminal && slot->terminal_result != BOOT_MESH_ROUTE_EXHAUSTED)
         return slot->terminal_result;
@@ -181,19 +198,17 @@ static enum boot_mesh_route_result route_step_locked(
             observation == BOOT_MESH_ROUTE_OBS_WRONG_NOISE
                 ? BOOT_MESH_ROUTE_IDENTITY_MISMATCH
                 : BOOT_MESH_ROUTE_DOWNGRADE;
-        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
+        slot->deadline_ms = route_deadline(now_ms, BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS);
         return slot->terminal_result;
     }
     if (slot->terminal)
         return slot->terminal_result;
-    if (observation == BOOT_MESH_ROUTE_OBS_CONNECTING)
-        return BOOT_MESH_ROUTE_PENDING;
     if (now_ms >= slot->deadline_ms) {
-        slot->terminal = true;
-        slot->terminal_result = BOOT_MESH_ROUTE_EXHAUSTED;
-        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
+        route_expire_slot(slot, now_ms);
         return slot->terminal_result;
     }
+    if (observation == BOOT_MESH_ROUTE_OBS_CONNECTING)
+        return BOOT_MESH_ROUTE_PENDING;
     return route_queue_attempt(slot, resource_admitted, now_ms, connman);
 }
 
@@ -348,7 +363,7 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
 {
     if (peer_out)
         *peer_out = NULL;
-    if (!route_acquire_args_valid(svc, pairing, peer_out, session_out,
+    if (netbase_onlynet_onion() || !route_acquire_args_valid(svc, pairing, peer_out, session_out,
                                   wall_unix, monotonic_ms))
         return BOOT_MESH_ROUTE_UNAVAILABLE;
 
@@ -373,6 +388,8 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
                             monotonic_ms, svc->connman)
         : BOOT_MESH_ROUTE_BUSY;
     zcl_mutex_unlock(&g_route_lock);
+    if (result == BOOT_MESH_ROUTE_ACQUIRED && netbase_onlynet_onion())
+        result = BOOT_MESH_ROUTE_UNAVAILABLE;
     if (result == BOOT_MESH_ROUTE_ACQUIRED) {
         *peer_out = matched;
     } else if (matched) {
@@ -747,6 +764,12 @@ static enum boot_mesh_session_result mesh_select_captured_session(
     struct noise_transport_snapshot *session_out, bool *direct_out,
     bool allow_degraded_tcp)
 {
+    if (netbase_onlynet_onion()) {
+        if (!onion->established)
+            return BOOT_MESH_SESSION_UNAVAILABLE_ONION_ONLY;
+        *session_out = *onion;
+        return BOOT_MESH_SESSION_OK;
+    }
     struct directlink_route_decision decision;
     if (!mesh_score_sessions(peer_noise, tcp, onion, mesh_session_now_ms(), order,
                              &decision, g_inspect_relay_candidate))
@@ -825,15 +848,17 @@ bool boot_mesh_route_status(struct net_manager *nm, const uint8_t peer_noise[32]
     }
     struct noise_transport_snapshot tcp = {0}, onion = {0};
     mesh_select_transport_session(nm, peer_noise, false, &onion);
-    if (!netbase_onlynet_onion())
+    bool onion_only = netbase_onlynet_onion();
+    struct directlink_route_decision decision = {0};
+    if (!onion_only) {
         mesh_select_transport_session(nm, peer_noise, true, &tcp);
-    if (netbase_onlynet_onion()) {
+        (void)mesh_score_sessions(peer_noise, &tcp, &onion, now_ms, 0, &decision, true);
+    }
+    if (onion_only || netbase_onlynet_onion()) {
         *reason_out = directlink_route_reason_label(DIRECTLINK_ROUTE_POLICY_ONION_ONLY);
         *session_out = onion;
         return onion.established;
     }
-    struct directlink_route_decision decision;
-    (void)mesh_score_sessions(peer_noise, &tcp, &onion, now_ms, 0, &decision, true);
     *reason_out = directlink_route_reason_label(decision.reason);
     *direct_out = decision.selected == DIRECTLINK_TRANSPORT_DIRECT_TCP;
     *session_out = *direct_out ? tcp : onion;

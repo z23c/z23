@@ -93,6 +93,7 @@ struct directlink_route_tracker {
     uint64_t selected_at_ms;
     enum directlink_transport current;
     bool initialized;
+    bool evaluated; /* time zero is a valid first evaluation */
     uint64_t generation;
     uint64_t route_generation;
 };
@@ -164,7 +165,7 @@ bool gamelink_stats_to_route_sample(const struct gamelink_stats *stats,
  * NULL treats the link counters as a fresh window. A non-NULL baseline is the
  * previous snapshot, so a live link that later returns no new pong is
  * unreachable and fails over without reopening. The landed observation entry
- * is directlink_route_record_sample(). Policy is enforced there: the default
+ * is directlink_route_record_sample(). Policy is enforced at selection: the default
  * onion-only setting never selects a direct transport. A NULL tracker or
  * link, an unknown transport, now_ms of 0, or a counter regression returns an
  * invalid decision and leaves the tracker unchanged. */

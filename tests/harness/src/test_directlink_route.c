@@ -28,6 +28,178 @@ static struct directlink_route_decision select_at(struct directlink_route_tracke
     return directlink_route_select(tr, &allowed, &paired, now);
 }
 
+struct route_trace {
+    unsigned switches;
+    unsigned excess_ms;
+    unsigned violations;
+    unsigned recovery_ms;
+    unsigned probes;
+};
+
+static void trace_spike(struct route_trace *trace)
+{
+    struct directlink_route_tracker tr;
+    directlink_route_tracker_init(&tr, NULL, paired.identity);
+    const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+    const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+    observe(&tr, udp, 1, 20000, 0, true);
+    (void)select_at(&tr, 1);
+    for (unsigned i = 0; i < 60; i++) {
+        uint64_t now = 10001 + i * 1000;
+        unsigned latency = i == 0 ? 500 : 19 + i % 3;
+        observe(&tr, udp, now, latency * 1000, 0, true);
+        observe(&tr, tcp, now, 45000, 0, true);
+        struct directlink_route_decision d = select_at(&tr, now);
+        trace->switches += d.switched;
+        unsigned actual = d.selected == udp ? latency : 45;
+        trace->excess_ms += actual - (latency < 45 ? latency : 45);
+    }
+}
+
+static void trace_recovery(struct route_trace *trace)
+{
+    struct directlink_route_tracker tr;
+    directlink_route_tracker_init(&tr, NULL, paired.identity);
+    const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+    const enum directlink_transport relay = DIRECTLINK_TRANSPORT_RELAY;
+    observe(&tr, udp, 0, 10000, 0, true);
+    (void)select_at(&tr, 0);
+    directlink_route_record_failure(&tr, udp, 1);
+    for (unsigned elapsed = 0; elapsed <= 65000; elapsed += 1000) {
+        uint64_t now = 1 + elapsed;
+        observe(&tr, relay, now, 60000, 0, true);
+        struct directlink_route_decision d = select_at(&tr, now);
+        if (d.probe_due && d.probe_transport == udp) {
+            struct directlink_route_sample result = {
+                .available = true, .reachable = true, .rtt_us = 10000,
+                .observed_at_ms = now, .generation = d.probe_generation,
+            };
+            trace->probes++;
+            directlink_route_record_sample(&tr, udp, &result);
+            d = select_at(&tr, now);
+        }
+        if (d.selected == udp) {
+            trace->recovery_ms = elapsed;
+            return;
+        }
+    }
+}
+
+static void trace_refusals(struct route_trace *trace)
+{
+    const struct directlink_policy onion = {.onion_only = true};
+    struct directlink_route_tracker tr;
+    directlink_route_tracker_init(&tr, NULL, paired.identity);
+    observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_UDP, 1, 0, 0, false);
+    observe(&tr, DIRECTLINK_TRANSPORT_RELAY, 1, 20000, 0, true);
+    struct directlink_route_decision probe = select_at(&tr, 1);
+    for (unsigned i = 2; i < 102; i++) {
+        if (i == 50)
+            directlink_route_on_network_change(&tr, i);
+        struct directlink_route_sample result = {
+            .available = true, .reachable = true, .rtt_us = 1000,
+            .observed_at_ms = i, .generation = probe.probe_generation,
+        };
+        directlink_route_record_sample(&tr, DIRECTLINK_TRANSPORT_DIRECT_UDP, &result);
+        observe(&tr, DIRECTLINK_TRANSPORT_DIRECT_TCP, i, 2000, 0, true);
+        observe(&tr, DIRECTLINK_TRANSPORT_RELAY, i, 3000, 0, true);
+        observe(&tr, DIRECTLINK_TRANSPORT_ONION, i, 90000, 0, i % 2 == 0);
+        struct directlink_route_decision d = directlink_route_select(&tr, &onion, &paired, i);
+        if (d.selected != (i % 2 ? DIRECTLINK_TRANSPORT_COUNT : DIRECTLINK_TRANSPORT_ONION) ||
+            d.probe_due || d.probe_generation || d.policy_refusal != DIRECTLINK_REFUSE_ONION_ONLY)
+            trace->violations++;
+    }
+}
+
+static int route_simulation(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: isolated spike, confirmed recovery and policy replay") {
+        struct route_trace trace = {0};
+        trace_spike(&trace);
+        trace_recovery(&trace);
+        trace_refusals(&trace);
+        ASSERT_EQ(trace.switches, 0u);
+        ASSERT_EQ(trace.excess_ms, 455u);
+        ASSERT_EQ(trace.recovery_ms, 10000u);
+        ASSERT_EQ(trace.probes, 3u);
+        ASSERT_EQ(trace.violations, 0u);
+    } TEST_END;
+    return failures;
+}
+
+static int route_loss_sequence(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: loss ladder and interrupted direct recovery") {
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        const enum directlink_transport udp = DIRECTLINK_TRANSPORT_DIRECT_UDP;
+        const enum directlink_transport relay = DIRECTLINK_TRANSPORT_RELAY;
+        const enum directlink_transport onion = DIRECTLINK_TRANSPORT_ONION;
+        observe(&tr, udp, 1, 10000, 0, true);
+        observe(&tr, relay, 1, 50000, 0, true);
+        observe(&tr, onion, 1, 90000, 0, true);
+        ASSERT_EQ(select_at(&tr, 1).selected, udp);
+        observe(&tr, udp, 2, 10000, 800, true);
+        ASSERT_EQ(select_at(&tr, 2).selected, relay);
+        observe(&tr, relay, 3, 50000, 900, true);
+        ASSERT_EQ(select_at(&tr, 3).selected, onion);
+        for (unsigned i = 0; i < 30; i++) {
+            observe(&tr, udp, 10004 + i, 10000, i % 2 ? 600 : 0, true);
+            ASSERT_EQ(select_at(&tr, 10004 + i).selected, onion);
+        }
+        for (unsigned i = 0; i < 3; i++) {
+            observe(&tr, udp, 10034 + i, 10000, 0, true);
+            ASSERT_EQ(select_at(&tr, 10034 + i).selected, i == 2 ? udp : onion);
+        }
+    } TEST_END;
+    return failures;
+}
+
+static int route_clock_edges(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: sleep from zero and expired ping evidence") {
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        observe(&tr, tcp, 0, 1000, 0, true);
+        observe(&tr, DIRECTLINK_TRANSPORT_ONION, 0, 90000, 0, true);
+        ASSERT_EQ(select_at(&tr, 0).selected, tcp);
+        ASSERT_EQ(select_at(&tr, 30000).selected, DIRECTLINK_TRANSPORT_ONION);
+        ASSERT_EQ(select_at(&tr, 29999).reason, DIRECTLINK_ROUTE_INVALID);
+        struct directlink_route_sample ping = {
+            .available = true, .reachable = true, .rtt_us = 1000,
+            .observed_at_ms = 60002, .rtt_observed_at_ms = 1,
+        };
+        directlink_route_refresh_sample(&tr, tcp, &ping);
+        ASSERT_EQ(tr.candidates[tcp].sample.rtt_us, DIRECTLINK_ROUTE_RTT_UNKNOWN);
+        ASSERT_EQ(tr.candidates[tcp].confidence, 0u);
+    } TEST_END;
+    return failures;
+}
+
+static int route_ping_expiry(void)
+{
+    int failures = 0;
+    TEST_CASE("directlink route: refresh cannot extend ping lifetime") {
+        struct directlink_route_tracker tr;
+        directlink_route_tracker_init(&tr, NULL, paired.identity);
+        const enum directlink_transport tcp = DIRECTLINK_TRANSPORT_DIRECT_TCP;
+        const uint64_t now = tr.config.stale_after_ms;
+        struct directlink_route_sample ping = {
+            .available = true, .reachable = true, .rtt_us = 1000,
+            .observed_at_ms = now, .rtt_observed_at_ms = 1,
+        };
+        directlink_route_refresh_sample(&tr, tcp, &ping);
+        observe(&tr, DIRECTLINK_TRANSPORT_ONION, now, 90000, 0, true);
+        ASSERT_EQ(select_at(&tr, now + 1).selected, tcp);
+        ASSERT_EQ(select_at(&tr, now + 2).selected, DIRECTLINK_TRANSPORT_ONION);
+    } TEST_END;
+    return failures;
+}
+
 static int route_privacy(void)
 {
     int failures = 0;
@@ -1070,6 +1242,10 @@ static int route_bridge_dark(void)
 int test_directlink_route(void)
 {
     int failures = 0;
+    failures += route_simulation();
+    failures += route_loss_sequence();
+    failures += route_clock_edges();
+    failures += route_ping_expiry();
     failures += route_privacy();
     failures += route_ladder();
     failures += route_hysteresis();

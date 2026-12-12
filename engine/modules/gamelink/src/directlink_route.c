@@ -202,6 +202,12 @@ static void store_sample(struct directlink_route_candidate *candidate,
         candidate->confidence = 0;
     }
     candidate->sample = *sample;
+    if (sample->rtt_observed_at_ms &&
+        sample->observed_at_ms - sample->rtt_observed_at_ms > stale_after_ms) {
+        candidate->sample.rtt_us = DIRECTLINK_ROUTE_RTT_UNKNOWN;
+        candidate->confidence = 0;
+        candidate->improving_samples = 0;
+    }
     if (sample->loss_pct_x100 > 10000)
         candidate->sample.reachable = false;
     if (sample->requires_validation || sample->generation) {
@@ -212,18 +218,52 @@ static void store_sample(struct directlink_route_candidate *candidate,
     }
 }
 
+static void expedite_confirmation(const struct directlink_route_tracker *tr,
+                                  enum directlink_transport t,
+                                  struct directlink_route_candidate *candidate)
+{
+    const struct directlink_route_sample *s = &candidate->sample;
+    /* While recovering from fallback, collect the remaining confirmations
+     * at the retry floor. Failures still use exponential backoff. */
+    if (s->generation && is_direct(t) && !is_direct(tr->current) &&
+        candidate->improving_samples &&
+        candidate->improving_samples < tr->config.confirmation_samples) {
+        uint64_t retry = sat_add(s->observed_at_ms, tr->config.min_backoff_ms);
+        if (retry < candidate->next_probe_at_ms)
+            candidate->next_probe_at_ms = retry;
+    }
+}
+
+static bool prepare_sample(struct directlink_route_tracker *tr,
+                           enum directlink_transport t,
+                           const struct directlink_route_sample *s, bool snapshot,
+                           bool *fresh)
+{
+    if (!tr || !tr->initialized || (unsigned)t >= DIRECTLINK_TRANSPORT_COUNT || !s)
+        return false;
+    struct directlink_route_candidate *candidate = &tr->candidates[t];
+    if (!accepts_sample(candidate, s))
+        return false;
+    if (s->rtt_observed_at_ms > s->observed_at_ms)
+        return false;
+    *fresh = fresh_observation(candidate, s);
+    if (t == tr->current &&
+        s->observed_at_ms - candidate->sample.observed_at_ms > tr->config.stale_after_ms)
+        for (unsigned i = 0; i < DIRECTLINK_TRANSPORT_COUNT; i++)
+            tr->candidates[i].improving_samples = 0;
+    store_sample(candidate, s, tr->config.stale_after_ms, snapshot);
+    return true;
+}
+
 static void record_sample(struct directlink_route_tracker *tr,
                           enum directlink_transport t,
                           const struct directlink_route_sample *s,
                           bool clear_backoff)
 {
-    if (!tr || !tr->initialized || (unsigned)t >= DIRECTLINK_TRANSPORT_COUNT || !s)
+    bool fresh;
+    if (!prepare_sample(tr, t, s, !clear_backoff, &fresh))
         return;
     struct directlink_route_candidate *candidate = &tr->candidates[t];
-    if (!accepts_sample(candidate, s))
-        return;
-    bool fresh = fresh_observation(candidate, s);
-    store_sample(candidate, s, tr->config.stale_after_ms, !clear_backoff);
     if (s->requires_validation && !s->generation) {
         if (candidate->validation == DIRECTLINK_ROUTE_VALIDATED)
             invalidate(candidate);
@@ -245,6 +285,7 @@ static void record_sample(struct directlink_route_tracker *tr,
     if (fresh)
         record_metrics(candidate);
     confirm_observation(tr, t, s->observed_at_ms, fresh);
+    expedite_confirmation(tr, t, candidate);
 }
 
 void directlink_route_record_sample(struct directlink_route_tracker *tr,
@@ -346,6 +387,7 @@ void directlink_route_on_network_change(struct directlink_route_tracker *tr,
     }
     tr->route_generation = sat_add(tr->generation, 1);
     tr->generation = tr->route_generation;
+    tr->evaluated = true;
     tr->last_eval_ms = now_ms;
 }
 
@@ -357,6 +399,7 @@ static bool usable(const struct directlink_route_tracker *tr,
     return (candidate->validation == DIRECTLINK_ROUTE_VALIDATED ||
             candidate->session_snapshot) &&
         s->available && s->reachable && now >= candidate->cooldown_until_ms &&
+        (!s->rtt_observed_at_ms || now - s->rtt_observed_at_ms <= tr->config.stale_after_ms) &&
         now >= s->observed_at_ms && now - s->observed_at_ms <= tr->config.stale_after_ms;
 }
 
@@ -366,11 +409,11 @@ static bool healthy(const struct directlink_route_tracker *tr,
     return tr->candidates[t].sample.loss_pct_x100 <= tr->config.max_healthy_loss_x100;
 }
 
-static uint64_t score(const struct directlink_route_tracker *tr,
-                      enum directlink_transport t)
+static uint64_t route_cost(const struct directlink_route_tracker *tr,
+                           enum directlink_transport t, bool smooth)
 {
     const struct directlink_route_candidate *candidate = &tr->candidates[t];
-    bool measured = candidate->confidence && !candidate->session_snapshot;
+    bool measured = smooth && candidate->confidence && !candidate->session_snapshot;
     uint64_t srtt = measured ? candidate->srtt_us : candidate->sample.rtt_us;
     uint64_t jitter = measured ? candidate->jitter_us : 0;
     uint32_t loss = measured ? candidate->smoothed_loss_x100 : candidate->sample.loss_pct_x100;
@@ -395,6 +438,13 @@ static bool compare_scores(const struct directlink_route_tracker *tr,
            tr->candidates[b].sample.rtt_us != DIRECTLINK_ROUTE_RTT_UNKNOWN;
 }
 
+static bool clears_margin(uint64_t base, uint64_t challenger, uint64_t minimum)
+{
+    uint64_t relative = (base / 100) * 15 + ((base % 100) * 15 + 99) / 100;
+    uint64_t margin = relative > minimum ? relative : minimum;
+    return challenger < base && base - challenger >= margin;
+}
+
 static bool switch_advantage(const struct directlink_route_tracker *tr,
                              enum directlink_transport candidate,
                              enum directlink_transport incumbent)
@@ -402,12 +452,13 @@ static bool switch_advantage(const struct directlink_route_tracker *tr,
     if (!compare_scores(tr, candidate, incumbent))
         return candidate < incumbent;
 
-    uint64_t base = score(tr, incumbent);
-    uint64_t challenger = score(tr, candidate);
-    uint64_t relative = (base / 100) * 15 + ((base % 100) * 15 + 99) / 100;
+    /* A past spike can inflate both SRTT and jitter for many probes.
+     * Require the latest observations to corroborate the smoothed win. */
     uint64_t minimum = tr->config.switch_margin_us;
-    uint64_t margin = relative > minimum ? relative : minimum;
-    return challenger < base && base - challenger >= margin;
+    return clears_margin(route_cost(tr, incumbent, true), route_cost(tr, candidate, true),
+                         minimum) &&
+           clears_margin(route_cost(tr, incumbent, false), route_cost(tr, candidate, false),
+                         minimum);
 }
 
 static bool preferred(const struct directlink_route_tracker *tr,
@@ -420,7 +471,7 @@ static bool preferred(const struct directlink_route_tracker *tr,
         return healthy(tr, candidate);
     /* Iteration order breaks ties and preserves the fallback ladder. */
     return compare_scores(tr, candidate, best) &&
-           score(tr, candidate) < score(tr, best);
+           route_cost(tr, candidate, true) < route_cost(tr, best, true);
 }
 
 static bool should_hold(const struct directlink_route_tracker *tr,
@@ -430,7 +481,7 @@ static bool should_hold(const struct directlink_route_tracker *tr,
     if (current == best || current == DIRECTLINK_TRANSPORT_COUNT ||
         !usable(tr, current, now) || !healthy(tr, current))
         return false;
-    if (now - tr->selected_at_ms < tr->config.min_hold_ms)
+    if (now < tr->selected_at_ms || now - tr->selected_at_ms < tr->config.min_hold_ms)
         return true;
 
     return !switch_advantage(tr, best, current) ||
@@ -527,9 +578,10 @@ struct directlink_route_decision directlink_route_select(
         decision.policy_refusal = refusal;
     }
 
-    if (tr->last_eval_ms > 0 && tr->config.sleep_jump_ms > 0 &&
+    if (tr->evaluated && tr->config.sleep_jump_ms > 0 &&
         now_ms - tr->last_eval_ms >= tr->config.sleep_jump_ms)
         directlink_route_on_network_change(tr, now_ms);
+    tr->evaluated = true;
     tr->last_eval_ms = now_ms;
 
     if (refusal != DIRECTLINK_ALLOW) {
