@@ -396,10 +396,44 @@ static int test_tsr_runner(void)
 
 /* ---- the janitor (tools/scripts/host_gc.sh --only ramscratch) --------- */
 
+/* Use the host mount table, but give both sweeps the same private process.
+ * Its cwd and an open file each protect an otherwise reapable, unlocked root. */
+static bool tsc_janitor_proc(const char *base, const char *parent)
+{
+    static const char *const dirs[] = {"proc", "proc/123", "proc/123/fd"};
+    char path[PATH_MAX], target[PATH_MAX];
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i)
+        if (!tsc_path(path, sizeof(path), base, dirs[i]) || mkdir(path, 0700) != 0)
+            return false;
+    return tsc_path(path, sizeof(path), base, "proc/mounts") &&
+           symlink("/proc/self/mounts", path) == 0 &&
+           tsc_path(path, sizeof(path), base, "proc/123/cwd") &&
+           tsc_path(target, sizeof(target), parent, "66666666.CWD000") &&
+           symlink(target, path) == 0 &&
+           tsc_path(path, sizeof(path), base, "proc/123/fd/7") &&
+           tsc_path(target, sizeof(target), parent, "77777777.FD0000/ro/evidence") &&
+           symlink(target, path) == 0;
+}
+
+static bool tsc_janitor_busy(const char *parent, const char *out)
+{
+    static const char *const names[] = {"66666666.CWD000", "77777777.FD0000"};
+    char line[PATH_MAX + 64];
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
+        int n = snprintf(line, sizeof(line), "KEEP (live process inside): %s/%s", parent, names[i]);
+        if (n <= 0 || (size_t)n >= sizeof(line) || !strstr(out, line) ||
+            !tsc_exists(parent, names[i])) return false;
+    }
+    return true;
+}
+
 static int tsc_run_janitor(const char *base, const char *parent, bool apply,
                            char *out, size_t cap)
 {
     char home[PATH_MAX], state[PATH_MAX], h[PATH_MAX + 40], s[PATH_MAX + 40], p[PATH_MAX + 48];
+    char proc[PATH_MAX + 40];
+    int n = snprintf(proc, sizeof(proc), "ZCL_HOST_GC_PROC=%s/proc", base);
+    if (n <= 0 || (size_t)n >= sizeof(proc)) return -1;
     if (!tsc_path(home, sizeof(home), base, "home") || !tsc_path(state, sizeof(state), base, "state") ||
         snprintf(h, sizeof(h), "ZCL_HOST_GC_HOME=%s", home) <= 0 ||
         snprintf(s, sizeof(s), "ZCL_HOST_GC_STATE=%s", state) <= 0 ||
@@ -407,7 +441,7 @@ static int tsc_run_janitor(const char *base, const char *parent, bool apply,
         return -1;
     if ((mkdir(home, 0700) != 0 && errno != EEXIST) || (mkdir(state, 0700) != 0 && errno != EEXIST))
         return -1;   /* the sweep refuses a home that does not exist */
-    const char *args[] = {"/usr/bin/env", h, s, p, "tools/scripts/host_gc.sh", "--only",
+    const char *args[] = {"/usr/bin/env", h, s, p, proc, "tools/scripts/host_gc.sh", "--only",
         "ramscratch", apply ? "--apply" : "--dry-run", NULL};
     bool timed_out = false;
     int rc = zcl_spawn_capture_merged_in_dir_observed(args, ".", out, cap, 120000, &timed_out);
@@ -428,6 +462,8 @@ static bool tsc_janitor_roots(const char *parent, int *held)
         !tsc_make_root(parent, "33333333.KEEP00", true, TSC_AGED) ||
         !tsc_make_root(parent, "44444444.OLDKP0", true, TSC_AGED) ||
         !tsc_make_root(parent, "55555555.FRESH0", true, 0) ||
+        !tsc_make_root(parent, "66666666.CWD000", true, TSC_AGED) ||
+        !tsc_make_root(parent, "77777777.FD0000", true, TSC_AGED) ||
         !tsc_path(root, sizeof(root), parent, "33333333.KEEP00") || !tsr_keep_mark(root))
         return false;
     if (!tsc_path(root, sizeof(root), parent, "44444444.OLDKP0") || !tsr_keep_mark(root) ||
@@ -450,14 +486,18 @@ static int test_tsr_janitor(void)
             goto _test_next;
         }
         test_make_tmpdir(base, sizeof(base), "tsr", "janitor");
+        ASSERT(base[0]);
         ASSERT(tsc_janitor_roots(parent, &held));
+        ASSERT(tsc_janitor_proc(base, parent));
         ASSERT(tsc_run_janitor(base, parent, false, dry, sizeof(dry)) == 0);
+        ASSERT(tsc_janitor_busy(parent, dry));
         ASSERT(strstr(dry, "ramscratch: REFUSED") == NULL);
         ASSERT(strstr(dry, "KEEP (runner lock held)") != NULL);
         ASSERT(strstr(dry, "KEEP (.z23-keep marker, bounded)") != NULL);
         ASSERT(strstr(dry, "KEEP (inside the 120 s grace)") != NULL);
         ASSERT(tsc_exists(parent, "11111111.DEAD00") && tsc_exists(parent, "44444444.OLDKP0"));
         ASSERT(tsc_run_janitor(base, parent, true, applied, sizeof(applied)) == 0);
+        ASSERT(tsc_janitor_busy(parent, applied));
         ASSERT(!tsc_exists(parent, "11111111.DEAD00") && !tsc_exists(parent, "44444444.OLDKP0"));
         ASSERT(tsc_exists(parent, "22222222.LIVE00") && tsc_exists(parent, "33333333.KEEP00") &&
                tsc_exists(parent, "55555555.FRESH0"));
