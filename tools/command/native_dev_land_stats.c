@@ -835,55 +835,86 @@ static bool ls_attempt_is_directory(const char *root, const char *name)
            platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_OK;
 }
 
-/* Every group gets a binding; the report picks which to show. */
-static void ls_save_binding(struct ls_stats *s, const char *prefix, int64_t rows,
-                            int64_t attempts, const char *sole, int64_t seq)
+/* Pairs are sorted by key, then by train member for deduplication. The last
+ * member need not be the newest ledger row. Keep key order until reporting. */
+static void ls_index_bindings(struct ls_stats *s)
 {
-    struct ls_binding *b = &s->bindings[s->nbindings++];
-    b->key = prefix;
-    b->rows = rows;
-    b->attempts = attempts;
-    b->seq = seq;
-    b->ambiguous = attempts > 1;
-    if (attempts == 1) {
-        b->newest = zcl_frame_strndup(s->fr, sole, SIZE_MAX, "dev_land_stats_newest");
-        if (!b->newest)
-            s->oom = true;
+    for (size_t i = 0; i < s->npairs;) {
+        struct ls_binding *b = &s->bindings[s->nbindings++];
+        b->key = s->pairs[i].key;
+        b->seq = s->pairs[i].seq;
+        do {
+            if (s->pairs[i].seq > b->seq)
+                b->seq = s->pairs[i].seq;
+            b->rows++;
+            i++;
+        } while (i < s->npairs && strcmp(b->key, s->pairs[i].key) == 0);
     }
 }
 
-static void ls_attempt_group(struct ls_stats *s, DIR *dir, const char *root,
-                             size_t first, size_t end)
+/* Compare the whole pair prefix, excluding exactly six suffix bytes. */
+struct ls_prefix { const char *name; size_t len; };
+
+static int ls_cmp_attempt_key(const void *key, const void *item)
 {
-    struct dirent *entry;
-    const char *prefix = s->pairs[first].key;
-    size_t len = strlen(prefix);
-    int64_t count = 0, rows = (int64_t)(end - first);
-    char sole[LS_PATH] = {0};
-    rewinddir(dir);
-    errno = 0;
-    while ((entry = readdir(dir)) != NULL) {
-        if (strncmp(entry->d_name, prefix, len) != 0 || strlen(entry->d_name) != len + 6)
+    const struct ls_prefix *prefix = key;
+    const struct ls_binding *b = item;
+    int cmp = strncmp(prefix->name, b->key, prefix->len);
+    return cmp ? cmp : (b->key[prefix->len] ? -1 : 0);
+}
+
+static struct ls_binding *ls_find_binding(const struct ls_stats *s, const char *name)
+{
+    size_t len = strlen(name);
+    if (!s->nbindings || len <= 6)
+        return NULL;
+    const struct ls_prefix prefix = {name, len - 6};
+    return bsearch(&prefix, s->bindings, s->nbindings, sizeof(*s->bindings),
+                   ls_cmp_attempt_key);
+}
+
+static void ls_scan_attempts(struct ls_stats *s, DIR *dir, const char *root)
+{
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno)
+                s->attempt_error = true;
+            return;
+        }
+        struct ls_binding *b = ls_find_binding(s, entry->d_name);
+        if (!b)
             continue;
         if (!ls_attempt_is_directory(root, entry->d_name)) {
             s->attempt_error = true;
-            errno = 0;
             continue;
         }
-        if (!count)
-            (void)snprintf(sole, sizeof(sole), "%s", entry->d_name);
-        count++;
-        errno = 0;
+        b->attempts++;
+        if (b->attempts == 1) {
+            b->newest = zcl_frame_strndup(s->fr, entry->d_name, SIZE_MAX, "dev_land_stats_newest");
+            if (!b->newest) {
+                s->oom = true;
+                return;
+            }
+        } else {
+            b->ambiguous = true;
+            b->newest = NULL;
+        }
     }
-    if (errno)
-        s->attempt_error = true;
+}
+
+static void ls_attempt_group(struct ls_stats *s, const char *root,
+                             const struct ls_binding *b, size_t first)
+{
+    int64_t count = b->attempts, rows = b->rows;
     s->attempts_found += count;
     if (count > s->max_per_pair)
         s->max_per_pair = count;
     /* A future proof_attempt_id will bind rows to physical attempts directly.
      * Until then only a unique pair is attributable; retries stay unknown. */
     if (count == 1) {
-        ls_attempt_entry(s, root, sole);
+        ls_attempt_entry(s, root, b->newest);
         s->pairs[first].unique_attempt = true;
         s->attributed_attempts++;
         s->attributed += rows;
@@ -894,11 +925,9 @@ static void ls_attempt_group(struct ls_stats *s, DIR *dir, const char *root,
             s->proof_pairs_retried++;
             s->proof_rows_unattributed_retried += rows;
         }
-        for (size_t i = first; i < end; i++)
+        for (size_t i = first; i < first + (size_t)rows; i++)
             ls_unknown(s, s->pairs[i].seq);
     }
-    /* The group is sorted by seq, so its last row is its newest. */
-    ls_save_binding(s, prefix, rows, count, sole, s->pairs[end - 1].seq);
 }
 
 static void ls_attempts(struct ls_stats *s, const char *root)
@@ -917,15 +946,16 @@ static void ls_attempts(struct ls_stats *s, const char *root)
         (void)closedir(dir);
         return;
     }
-    for (size_t i = 0; i < s->npairs;) {
-        size_t end = i + 1;
-        while (end < s->npairs && strcmp(s->pairs[i].key, s->pairs[end].key) == 0)
-            end++;
-        ls_attempt_group(s, dir, root, i, end);
-        i = end;
-    }
+    ls_index_bindings(s);
+    if (s->nbindings)
+        ls_scan_attempts(s, dir, root);
     if (closedir(dir) != 0)
         s->attempt_error = true;
+    size_t first = 0;
+    for (size_t i = 0; i < s->nbindings && !s->oom; i++) {
+        ls_attempt_group(s, root, &s->bindings[i], first);
+        first += (size_t)s->bindings[i].rows;
+    }
     if (s->nsteps)
         qsort(s->steps, s->nsteps, sizeof(*s->steps), ls_cmp_step);
 }
@@ -1057,13 +1087,8 @@ static int ls_failed_phase(struct ls_stats *s, const char *attempt, uint64_t *cp
  * landed phase projection already counts that same physical attempt. */
 static bool ls_failed_overlaps_landed(const struct ls_stats *s, const char *attempt)
 {
-    for (size_t i = 0; i < s->npairs; ++i) {
-        const struct ls_pair_row *pair = &s->pairs[i];
-        size_t len = strlen(pair->key);
-        if (pair->unique_attempt && !strncmp(attempt, pair->key, len) &&
-            strlen(attempt) == len + 6) return true;
-    }
-    return false;
+    const struct ls_binding *b = ls_find_binding(s, attempt);
+    return b && b->attempts == 1;
 }
 
 static void ls_failed_phases(struct ls_stats *s)

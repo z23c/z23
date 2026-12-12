@@ -797,6 +797,20 @@ static void dls_repair_seed_single(FILE *f, const char *kind)
                             "step=delta elapsed_ms=300 cpu_user_us=300000 cpu_system_us=0\n");
 }
 
+static void dls_seed_index(FILE *f)
+{
+    (void)fputs("{\"seq\":10,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base\",\"train_commit\":\"z\"}\n"
+                "{\"seq\":20,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base.more\"}\n"
+                "{\"seq\":30,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base\",\"train_commit\":\"a\"}\n", f);
+    dls_attempt_fixture(dls_attempts, "a-base.more.BBBBBB", "step=beta elapsed_ms=20\n");
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAA", "step=short elapsed_ms=50\n");
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAAAA", "step=long elapsed_ms=70\n");
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAAA", "step=alpha elapsed_ms=30\n");
+}
+
 /* Copies of the independent review's three isolated ledgers and phase files. */
 static void dls_repair_setup(const char *dir, const char *kind)
 {
@@ -811,7 +825,9 @@ static void dls_repair_setup(const char *dir, const char *kind)
     FILE *f = fopen(ledger, "wb");
     if (!f)
         abort();
-    if (strcmp(kind, "shared") == 0 || strcmp(kind, "repeat") == 0 ||
+    if (strcmp(kind, "index") == 0)
+        dls_seed_index(f);
+    else if (strcmp(kind, "shared") == 0 || strcmp(kind, "repeat") == 0 ||
         strcmp(kind, "train_retry") == 0)
         dls_repair_seed_shared(f, kind);
     else
@@ -863,6 +879,29 @@ static int dls_repair_identity(const char *dir)
         ASSERT_EQ(dls_int(a, "rows_unattributed"), 1);
         ASSERT_EQ((int)json_size(seqs), 1);
         ASSERT_EQ(json_get_int(json_at(seqs, 0)), 4);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_binding_order(const char *dir)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: newest sequence wins even when its train member sorts first") {
+        dls_repair_run(&c, dir, "index");
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *a = dls_sub(&c, "attempts");
+        const struct json_value *bindings = json_get(a, "bindings");
+        ASSERT_EQ(dls_int(a, "found"), 2);
+        ASSERT_EQ(dls_int(a, "rows_attributed"), 3);
+        ASSERT_EQ((int)json_size(bindings), 2);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(bindings, 0), "newest")), "a-base.AAAAAA");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(bindings, 1), "newest")), "a-base.more.BBBBBB");
+        ASSERT_EQ(dls_int(json_at(bindings, 0), "rows"), 2);
+        ASSERT_EQ((int)json_size(dls_sub(&c, "proof_steps")), 2);
         dls_end(&c);
         PASS();
     }
@@ -1729,6 +1768,8 @@ _test_next:;
     failures += dls_v2_missing(v2);
     failures += dls_v2_unreadable(v2, dir);
     dls_repair_setup(dir, "shared");
+    dls_repair_setup(dir, "index");
+    failures += dls_binding_order(dir);
     dls_repair_setup(dir, "duplicates");
     dls_repair_setup(dir, "train_retry");
     dls_repair_setup(dir, "mixed");
