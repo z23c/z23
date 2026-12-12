@@ -19,6 +19,7 @@
 /* ── bounds (the packet's contract; every one is enforced, none advisory) ── */
 enum {
     PK_SYMBOLS_MAX = 8,
+    PK_DIGEST_MAX = 16,
     PK_FILES_MAX = 8,
     PK_TOUCH_MAX = 16,        /* input files plus symbol definition files */
     PK_GOAL_MAX = 512,
@@ -55,6 +56,7 @@ struct pk_src {
     char path[256];
     char *text;
     size_t len;
+    int lines;
     bool ok;
     const char *why;
 };
@@ -91,6 +93,8 @@ struct pk_excerpt {
     int first, last;          /* the window actually shown */
     int elide_from, elide_to; /* inclusive elided range, 0 when none */
     int shown;                /* source lines shown (marker excluded) */
+    const char *window;
+    size_t window_len;
     struct pk_sb text;
 };
 void pk_excerpt_free(struct pk_excerpt *ex);
@@ -109,9 +113,14 @@ void pk_excerpt_site(struct pk_ctx *ctx, const char *file, int line,
 
 /* ── the governed definition-file scans ── */
 struct pk_row {
+    bool caps_incomplete;
+    const char *definition;
+    size_t definition_len;
     bool found;
     int line;
     char source[256];         /* which def file the row came from */
+    const char *raw;
+    size_t raw_len;
     char caps[96];            /* capability list or remote class token */
     char note[200];
 };
@@ -129,6 +138,8 @@ struct pk_input {
     const char *goal;
     const char *change;
     const char *packet_cursor;
+    char refs[PK_DIGEST_MAX][33];
+    int nrefs;
     char symbols[PK_SYMBOLS_MAX][128];
     int nsym;
     char files[PK_FILES_MAX][256];

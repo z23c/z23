@@ -2111,9 +2111,333 @@ static int pkt_text_builder_bounds(void)
     return failures;
 }
 
+static void pkt_multi(struct json_value *in)
+{
+    struct json_value arr;
+    json_init(in); json_set_object(in);
+    json_init(&arr); json_set_array(&arr);
+    pkt_push_str(&arr, "pk_small_add");
+    for (int i = 0; i < 6; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "pk_wide_%d", i);
+        pkt_push_str(&arr, name);
+    }
+    (void)json_push_kv_str(in, "goal", "Update arithmetic");
+    (void)json_push_kv(in, "symbols", &arr);
+    json_free(&arr);
+}
+
+static bool pkt_measure(struct json_value *in, const char *label)
+{
+    int64_t times[30], cpu[30];
+    size_t bytes = 0;
+    for (int i = -1; i < 30; i++) {
+        struct zcl_command_reply r;
+        int64_t start = clock_now_monotonic_ns();
+        int64_t thread = clock_thread_cpu_ns();
+        pkt_run(PKT_FIX, in, &r);
+        thread = clock_thread_cpu_ns() - thread;
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        bool ok = r.status == ZCL_COMMAND_STATUS_PASSED;
+        bytes = json_write(&r.data, NULL, 0);
+        zcl_command_reply_free(&r);
+        if (!ok) return false;
+        if (i < 0) continue;
+        int j = i;
+        while (j && times[j-1] > elapsed) {
+            times[j] = times[j-1];
+            j--;
+        }
+        times[j] = elapsed;
+        j = i;
+        while (j && cpu[j-1] > thread) {
+            cpu[j] = cpu[j-1];
+            j--;
+        }
+        cpu[j] = thread;
+    }
+    fprintf(stderr, "packet %s bytes=%zu n=30 p50=%.3f p95=%.3f ms\n",
+            label, bytes, times[14]/1e6, times[28]/1e6);
+    fprintf(stderr, "packet %s thread p50=%.3f p95=%.3f ms\n", label, cpu[14]/1e6, cpu[28]/1e6);
+    return times[28] < 50000000;
+}
+
+static bool pkt_add_refs(struct json_value *in, const struct zcl_command_reply *base)
+{
+    const struct json_value *rows = json_get(&base->data, "excerpts");
+    const struct json_value *map = json_get(&base->data, "section_digests");
+    if (!rows || !map) return false;
+    char refs[PK_DIGEST_MAX * 33];
+    size_t count = json_size(rows) + map->num_children;
+    if (!count || count > PK_DIGEST_MAX) return false;
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *v = i < json_size(rows) ? json_get(json_at(rows, i), "digest")
+            : &map->children[i - json_size(rows)];
+        const char *hex = json_get_str(v);
+        if (strlen(hex) != 32) return false;
+        memcpy(refs + 33 * i, hex, 32);
+        refs[33 * i + 32] = i + 1 == count ? '\0' : ',';
+    }
+    return json_push_kv_str(in, "ref_digests", refs);
+}
+
+static bool pkt_reused(const struct zcl_command_reply *base, const struct zcl_command_reply *delta)
+{
+    const struct json_value *before = json_get(&base->data, "excerpts");
+    const struct json_value *after = json_get(&delta->data, "excerpts");
+    if (json_size(after) != 7) return false;
+    for (size_t i = 1; i < 7; i++) {
+        const struct json_value *row = json_at(after, i);
+        const char *digest = json_get_str(json_get(json_at(before, i), "digest"));
+        if (strlen(digest) != 32 || strcmp(digest, json_get_str(json_get(row, "unchanged_ref"))) ||
+            json_get(row, "text") || !json_get(row, "first_line") || !json_get(row, "last_line"))
+            return false;
+    }
+    return json_get(json_get(&delta->data, "tests"), "unchanged_ref") &&
+           json_get(json_get(&delta->data, "capabilities"), "unchanged_ref");
+}
+
+static int test_code_packet_bad_refs(void)
+{
+    int failures = 0;
+    TEST("code_packet: malformed and oversized references are typed refusals") {
+        const char *bad[] = {"", "123", "0123456789abcdef0123456789abcdeG",
+                             "0123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdef"};
+        for (int i = 0; i < 5; i++) {
+            struct json_value input;
+            pkt_multi(&input);
+            char oversized[17 * 33];
+            for (int j = 0; j < 17; j++) {
+                memcpy(oversized + j * 33, bad[4], 32);
+                oversized[j * 33 + 32] = j == 16 ? '\0' : ',';
+            }
+            (void)json_push_kv_str(&input, "ref_digests", i == 4 ? oversized : bad[i]);
+            struct zcl_command_reply r;
+            pkt_run(PKT_FIX, &input, &r);
+            json_free(&input);
+            ASSERT(r.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(r.error.code, i == 4 ? "TOO_MANY_REF_DIGESTS" : "BAD_REF_DIGEST");
+            zcl_command_reply_free(&r);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_code_packet_advisory(void)
+{
+    int failures = 0;
+    struct zcl_command_reply r = {0};
+    TEST("code_packet: missing symbols and unmapped files advise full verification") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture() && pkt_index_build());
+        const char *symbols[] = {"pk_missing"};
+        const char *files[] = {"unknown/path.c"};
+        pkt_call("Find missing", symbols, 1, NULL, 0, 0, &r);
+        ASSERT(strstr(json_get_str(json_get(&r.data, "verification_advisory")), "test-parallel"));
+        zcl_command_reply_free(&r);
+        pkt_call("Unmapped", NULL, 0, files, 1, 0, &r);
+        ASSERT(strstr(json_get_str(json_get(&r.data, "verification_advisory")), "test-parallel"));
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&r);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static int test_code_packet_references(void)
+{
+    int failures = 0;
+    struct json_value in;
+    struct zcl_command_reply base = {0}, next = {0};
+    pkt_multi(&in);
+    TEST("code_packet: reusable sections and one-byte source invalidation") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture() && pkt_index_build());
+        pkt_run(PKT_FIX, &in, &base);
+        ASSERT(pkt_add_refs(&in, &base));
+        const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), "code.packet", NULL);
+        ASSERT(spec && zcl_command_registry_input_validate(spec, &in, NULL, 0));
+        pkt_run(PKT_FIX, &in, &next);
+        ASSERT(pkt_reused(&base, &next));
+        ASSERT_STR_EQ(json_get_str(json_get(pkt_first(&next, "excerpts"), "unchanged_ref")),
+                      json_get_str(json_get(pkt_first(&base, "excerpts"), "digest")));
+        zcl_command_reply_free(&next);
+        char changed[] = PKT_SMALL;
+        *strstr(changed, "1;") = '3';
+        ASSERT(pkt_write("core/modules/net/src/pk_small.c", changed));
+        ASSERT(pkt_index_build());
+        pkt_run(PKT_FIX, &in, &next);
+        ASSERT(pkt_reused(&base, &next));
+        const struct json_value *first = pkt_first(&next, "excerpts");
+        ASSERT(!json_get(first, "unchanged_ref"));
+        ASSERT(strstr(json_get_str(json_get(first, "text")), "return x + 3;"));
+        ASSERT(json_write(&next.data, NULL, 0) * 2 <= json_write(&base.data, NULL, 0));
+        PASS();
+    } _test_next:;
+    json_free(&in);
+    zcl_command_reply_free(&base);
+    zcl_command_reply_free(&next);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static int test_code_packet_changed_context(void)
+{
+    int failures = 0;
+    struct json_value in;
+    struct zcl_command_reply base = {0}, next = {0};
+    pkt_multi(&in);
+    TEST("code_packet: span, test and capability changes invalidate references") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture() && pkt_index_build());
+        pkt_run(PKT_FIX, &in, &base);
+        ASSERT(pkt_add_refs(&in, &base));
+        ASSERT(pkt_write("core/modules/net/src/pk_small.c", "\n" PKT_SMALL));
+        ASSERT(pkt_write("tests/harness/src/test_pk_user.c",
+                         "int pk_small_add(int x);\n\n"
+                         "static int test_pk_case(void)\n{\n"
+                         "    return pk_small_add(1) == 3;\n}\n"));
+        ASSERT(pkt_write("engine/composition/module_capabilities.def",
+                         "/* fixture */\n\n"
+                         "ZCL_MODULE_CAPABILITY(\"core/modules/net/src/pk_small.c\","
+                         " CAP_FS_READ, \"fixture Reach\")\n"));
+        ASSERT(pkt_index_build());
+        pkt_run(PKT_FIX, &in, &next);
+        ASSERT_EQ(json_get_int(json_get(pkt_first(&next, "excerpts"), "site_line")), 6);
+        ASSERT(strstr(json_get_str(json_get(pkt_first(&next, "pattern"), "text")), "== 3;"));
+        ASSERT_STR_EQ(json_get_str(json_get(pkt_first(&next, "capabilities"), "note")), "fixture Reach");
+        PASS();
+    } _test_next:;
+    json_free(&in);
+    zcl_command_reply_free(&base);
+    zcl_command_reply_free(&next);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static const char *pkt_section_digest(const struct zcl_command_reply *r, const char *key)
+{
+    return json_get_str(json_get(json_get(&r->data, "section_digests"), key));
+}
+
+static int test_code_packet_changed_groups(void)
+{
+    int failures = 0;
+    struct json_value in;
+    json_init(&in);
+    struct zcl_command_reply base = {0}, fresh = {0}, delta = {0};
+    TEST("code_packet: new harness referrer invalidates the mapped tests array") {
+        test_rm_rf_recursive(PKT_FIX);
+        const char request[] = "{\"goal\":\"Check routing\",\"files\":[\"tools/pk_probe.c\"]}";
+        ASSERT(json_read(&in, request, sizeof(request) - 1));
+        ASSERT(pkt_fixture() && pkt_write("tools/pk_probe.c", "int pk_probe(void) { return 0; }\n"));
+        ASSERT(pkt_index_build());
+        pkt_run(PKT_FIX, &in, &base);
+        ASSERT(base.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(pkt_write("tests/harness/src/test_hex_codec.c", "const char *probe = \"pk_probe\";\n"));
+        ASSERT(pkt_index_build());
+        pkt_run(PKT_FIX, &in, &fresh);
+        ASSERT(fresh.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(pkt_add_refs(&in, &base));
+        pkt_run(PKT_FIX, &in, &delta);
+        ASSERT(delta.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *before = json_get(pkt_first(&base, "tests"), "test_groups");
+        const struct json_value *after = json_get(pkt_first(&delta, "tests"), "test_groups");
+        ASSERT(before && after && json_size(after) == json_size(before) + 1);
+        ASSERT_STR_EQ(json_get_str(json_at(after, json_size(before))), "hex_codec");
+        ASSERT(strlen(pkt_section_digest(&delta, "tests")) == 32);
+        ASSERT(strcmp(pkt_section_digest(&base, "tests"), pkt_section_digest(&delta, "tests")));
+        ASSERT(!json_get(json_get(&delta.data, "tests"), "unchanged_ref"));
+        ASSERT(pkt_same_value(json_get(&fresh.data, "tests"), json_get(&delta.data, "tests")));
+        PASS();
+    } _test_next:;
+    json_free(&in);
+    zcl_command_reply_free(&base);
+    zcl_command_reply_free(&fresh);
+    zcl_command_reply_free(&delta);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static int test_code_packet_long_capabilities(void)
+{
+    int failures = 0;
+    struct json_value in;
+    struct zcl_command_reply base = {0}, delta = {0};
+    pkt_multi(&in);
+    TEST("code_packet: truncated multiline capabilities never elide and bind late edits") {
+        test_rm_rf_recursive(PKT_FIX);
+        const char *path = "engine/composition/module_capabilities.def";
+        char def[] = "ZCL_MODULE_CAPABILITY(\"core/modules/net/src/pk_small.c\", "
+                     "CAP_FS_READ | CAP_FS_READ | CAP_FS_READ | CAP_FS_READ | "
+                     "CAP_FS_READ | CAP_FS_READ | CAP_FS_READ | CAP_FS_READ |\n"
+                     "    CAP_FS_WRITE, \"late reach\")\n";
+        ASSERT(pkt_fixture() && pkt_write(path, def) && pkt_index_build());
+        pkt_run(PKT_FIX, &in, &base);
+        ASSERT(pkt_add_refs(&in, &base));
+        pkt_run(PKT_FIX, &in, &delta);
+        const struct json_value *row = pkt_first(&delta, "capabilities");
+        ASSERT(row && json_get_bool(json_get(row, "capabilities_incomplete")));
+        ASSERT_STR_EQ(pkt_section_digest(&base, "capabilities"), pkt_section_digest(&delta, "capabilities"));
+        ASSERT(strstr(json_get_str(json_get(row, "text")), "CAP_FS_WRITE"));
+        zcl_command_reply_free(&delta);
+        memcpy(strstr(def, "WRITE"), "READ ", 5);
+        ASSERT(pkt_write(path, def) && pkt_index_build());
+        pkt_run(PKT_FIX, &in, &delta);
+        row = pkt_first(&delta, "capabilities");
+        ASSERT(row && json_get_bool(json_get(row, "capabilities_incomplete")));
+        ASSERT_STR_EQ(json_get_str(json_get(row, "capabilities")),
+                      json_get_str(json_get(pkt_first(&base, "capabilities"), "capabilities")));
+        ASSERT(strstr(json_get_str(json_get(row, "text")), "\n    CAP_FS_READ "));
+        ASSERT(strlen(pkt_section_digest(&delta, "capabilities")) == 32);
+        ASSERT(strcmp(pkt_section_digest(&base, "capabilities"), pkt_section_digest(&delta, "capabilities")));
+        PASS();
+    } _test_next:;
+    json_free(&in);
+    zcl_command_reply_free(&base);
+    zcl_command_reply_free(&delta);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
+static int test_code_packet_warm(void)
+{
+    int failures = 0;
+    struct json_value in;
+    pkt_multi(&in);
+    TEST("code_packet: warm seven-symbol wall latency") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture() && pkt_index_build());
+        bool fast = pkt_measure(&in, "full");
+        struct zcl_command_reply base;
+        pkt_run(PKT_FIX, &in, &base);
+        bool added = pkt_add_refs(&in, &base);
+        zcl_command_reply_free(&base);
+        ASSERT(added);
+        char changed[] = PKT_SMALL;
+        *strstr(changed, "1;") = '3';
+        ASSERT(pkt_write("core/modules/net/src/pk_small.c", changed));
+        ASSERT(pkt_index_build());
+        ASSERT(pkt_measure(&in, "delta"));
+        ASSERT(fast);
+        PASS();
+    } _test_next:;
+    json_free(&in);
+    test_rm_rf_recursive(PKT_FIX);
+    return failures;
+}
+
 int test_code_packet(void)
 {
     int failures = 0;
+    failures += test_code_packet_references();
+    failures += test_code_packet_bad_refs();
+    failures += test_code_packet_advisory();
+    failures += test_code_packet_changed_context();
+    failures += test_code_packet_changed_groups();
+    failures += test_code_packet_long_capabilities();
+    failures += test_code_packet_warm();
     failures += pkt_text_builder_bounds();
     failures += test_code_packet_excerpt_verbatim();
     failures += test_code_packet_long_function_elided();

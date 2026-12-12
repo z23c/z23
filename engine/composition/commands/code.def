@@ -422,10 +422,13 @@ ZCL_COMMAND_READY_READ(
     "of strings supplied inside --input=JSON. With neither, the goal seeds at most "
     "two story-ranked files and one definition symbol, bounded below 12 KiB; "
     "an empty ranking keeps EMPTY_PACKET. max_lines is an integer from "
-    "20 to 120 (default 60).", 65536,
+    "20 to 120 (default 60). Structured requests without a cursor may pass "
+    "ref_digests, a comma-separated string of up to 16 excerpt digest or section_digests "
+    "values (first 32 lowercase hex digits of SHA3-256). Matching rows or "
+    "sections become unchanged_ref objects.", 65536,
     "code,packet,brief,scout,excerpt,tests,impact,gates",
     "zcl.code_packet.input.v1", "zcl.code_packet.v1",
-    "goal,symbols,files,max_lines,change,include_markdown", "goal",
+    "goal,symbols,files,max_lines,change,include_markdown,ref_digests", "goal",
     "z23 code packet --input='{\"goal\":\"Inspect landing hold\",\"symbols\":[\"dl_hold\"],\"files\":[\"tools/command/native_dev_land.c\"],\"max_lines\":120}'",
     ZCL_COMMAND_LAYER_CODE, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,

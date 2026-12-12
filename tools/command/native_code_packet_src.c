@@ -95,6 +95,8 @@ static const struct pk_src *pk_cached(const struct pk_ctx *ctx, const char *rel)
     return NULL;
 }
 
+static int pk_line_count(const char *t, size_t len);
+
 /* Read `e->path` under the per-request and per-file budgets. */
 static void pk_read_entry(struct pk_ctx *ctx, struct pk_src *e)
 {
@@ -107,6 +109,7 @@ static void pk_read_entry(struct pk_ctx *ctx, struct pk_src *e)
         e->text = code_read_source_file(ctx->fr, full, max, &e->len);
     if (e->text) {
         ctx->bytes_read += e->len;
+        e->lines = pk_line_count(e->text, e->len);
         e->ok = true;
         return;
     }
@@ -238,8 +241,13 @@ static void pk_window_fill(struct pk_excerpt *ex, const struct pk_src *src,
                            int max_lines)
 {
     int n = ex->last - ex->first + 1;
+    size_t start = pk_line_start(src->text, src->len, ex->first);
+    ex->window = src->text + start;
+    ex->window_len = pk_line_start(ex->window, src->len - start, n + 1);
     if (n <= max_lines) {
-        pk_emit_lines(&ex->text, src->text, src->len, ex->first, ex->last);
+        pk_sb_raw(&ex->text, ex->window, ex->window_len);
+        if (ex->window_len && ex->window[ex->window_len - 1] != '\n')
+            pk_sb_raw(&ex->text, "\n", 1);
         ex->shown = n;
         return;
     }
@@ -247,11 +255,10 @@ static void pk_window_fill(struct pk_excerpt *ex, const struct pk_src *src,
     int head = max_lines - 1 - tail;
     ex->elide_from = ex->first + head;
     ex->elide_to = ex->last - tail;
-    pk_emit_lines(&ex->text, src->text, src->len, ex->first,
-                  ex->elide_from - 1);
+    pk_emit_lines(&ex->text, ex->window, ex->window_len, 1, head);
     pk_sb_add(&ex->text, "/* ... %d lines elided (L%d-L%d); open the source file to read these lines ... */\n",
               ex->elide_to - ex->elide_from + 1, ex->elide_from, ex->elide_to);
-    pk_emit_lines(&ex->text, src->text, src->len, ex->elide_to + 1, ex->last);
+    pk_emit_lines(&ex->text, ex->window, ex->window_len, n - tail + 1, n);
     ex->shown = head + tail;
 }
 
@@ -293,7 +300,7 @@ void pk_excerpt_symbol(struct pk_ctx *ctx, const struct ci_symbol *s,
         ex->status = why ? why : "source_unreadable";
         return;
     }
-    int total = pk_line_count(src->text, src->len);
+    int total = src->lines;
     if (ex->site_line > total) {
         ex->status = "no_body";
         return;
@@ -302,18 +309,18 @@ void pk_excerpt_symbol(struct pk_ctx *ctx, const struct ci_symbol *s,
                                      &ex->status);
     ex->first = ex->site_line > context ? ex->site_line - context : 1;
     ex->last = ex->end_line + context < total ? ex->end_line + context : total;
-    pk_window_fill(ex, src, max_lines);
+    if (max_lines > 0) pk_window_fill(ex, src, max_lines);
 }
 
 void pk_excerpt_neighborhood(struct pk_ctx *ctx, const struct ci_symbol *s,
                              int first, int last, int max_lines,
                              struct pk_excerpt *ex)
 {
-    pk_excerpt_symbol(ctx, s, 0, max_lines, ex);
-    if (!ex->text.len) return;
+    pk_excerpt_symbol(ctx, s, 0, 0, ex);
+    if (!ex->end_line) return;
     const struct pk_src *src = pk_load(ctx, ex->file, NULL);
     if (!src) return;
-    int total = pk_line_count(src->text, src->len);
+    int total = src->lines;
     int spare = max_lines - (last - first + 1);
     ex->first = first - spare / 2;
     if (ex->first < 1) ex->first = 1;
@@ -342,7 +349,7 @@ void pk_excerpt_site(struct pk_ctx *ctx, const char *file, int line,
         ex->status = why ? why : "source_unreadable";
         return;
     }
-    int total = pk_line_count(src->text, src->len);
+    int total = src->lines;
     ex->end_line = line;
     ex->first = line > context ? line - context : 1;
     ex->last = line + context < total ? line + context : total;
@@ -388,12 +395,21 @@ static void pk_quoted(const char **p, char *out, size_t cap)
 }
 
 /* Fill row from the macro call starting after `("key",`: TOKEN, "note". */
-static void pk_row_args(const char *after, struct pk_row *row)
+static const char *pk_row_args(const char *after, struct pk_row *row)
 {
     while (*after == ' ' || *after == '\t') after++;
-    size_t n = 0;
-    while (*after && *after != ',' && *after != ')' && n + 1 < sizeof(row->caps))
-        row->caps[n++] = *after++;
+    const char *start = after;
+    int depth = 0;
+    while (*after) {
+        if (!depth && (*after == ',' || *after == ')')) break;
+        if (*after == '(') depth++;
+        if (*after == ')') depth--;
+        after++;
+    }
+    size_t n = (size_t)(after - start);
+    row->caps_incomplete = n >= sizeof(row->caps) || *after != ',';
+    if (n >= sizeof(row->caps)) n = sizeof(row->caps) - 1;
+    memcpy(row->caps, start, n);
     while (n > 0 && (row->caps[n - 1] == ' ' || row->caps[n - 1] == '\n'))
         n--;
     row->caps[n] = '\0';
@@ -401,6 +417,7 @@ static void pk_row_args(const char *after, struct pk_row *row)
         after++;
         pk_quoted(&after, row->note, sizeof(row->note));
     }
+    return after;
 }
 
 /* The macro call `macro("key", ...)` at a line start in `src`; line 0 when
@@ -417,8 +434,13 @@ static int pk_scan_macro(const struct pk_src *src, const char *macro,
         return 0;
     size_t off = pk_line_start(src->text, src->len, line);
     const char *at = strstr(src->text + off, needle);
-    if (at)
-        pk_row_args(at + nn, row);
+    if (at) {
+        const char *end = pk_row_args(at + nn, row);
+        row->definition = src->text;
+        row->definition_len = src->len;
+        row->raw = src->text + off;
+        row->raw_len = (size_t)(end - row->raw) + strcspn(end, "\n");
+    }
     return line;
 }
 

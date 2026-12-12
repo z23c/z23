@@ -82,6 +82,7 @@ struct pk_run {
     bool neighborhoods;
     bool declarations;
     bool declaration_output_failed;
+    bool capabilities_incomplete;
     char impact_error_path[256];
     struct agent_impact_acc *route_accs;
     const char *routes[PK_TOUCH_MAX];
@@ -248,6 +249,34 @@ static bool pk_parse_markdown(const struct zcl_command_request *request,
     return true;
 }
 
+static bool pk_parse_refs(const struct zcl_command_request *request,
+                          struct zcl_command_reply *reply, struct pk_input *in)
+{
+    const struct json_value *value = json_get(request->input, "ref_digests");
+    if (!value) return true;
+    const char *p = json_get_str(value);
+    for (;;) {
+        if (in->nrefs == PK_DIGEST_MAX) {
+            pk_refuse(reply, "TOO_MANY_REF_DIGESTS", "at most 16 references", "ref_digests");
+            return false;
+        }
+        if (!p || strspn(p, "0123456789abcdef") != 32 || (p[32] && p[32] != ',')) {
+            pk_refuse(reply, "BAD_REF_DIGEST", "expected comma-separated 32-digit lowercase hex values",
+                      "ref_digests");
+            return false;
+        }
+        memcpy(in->refs[in->nrefs++], p, 32); /* pk_input is zero-initialized */
+        if (!p[32]) break;
+        p += 33;
+    }
+    if (in->nrefs && (in->include_markdown || in->packet_cursor)) {
+        pk_refuse(reply, "BAD_REF_MODE", "references require structured output without a cursor",
+                  "ref_digests");
+        return false;
+    }
+    return true;
+}
+
 static bool pk_parse_input(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply,
                            struct pk_input *in)
@@ -266,7 +295,7 @@ static bool pk_parse_input(const struct zcl_command_request *request,
                        pk_path_ok, "TOO_MANY_FILES", "BAD_PATH"))
         return false;
     in->auto_seed = in->nsym == 0 && in->nfile == 0;
-    return true;
+    return pk_parse_refs(request, reply, in);
 }
 
 #define PK_AUTO_REPLY_CAP ((size_t)10240u)
@@ -444,7 +473,102 @@ static bool pk_json_declarations(struct json_value *out, const struct pk_choice 
     return ok;
 }
 
-static bool pk_json_excerpt(struct json_value *arr, const struct pk_excerpt *ex,
+/* Hash the exact JSON in emission order. NUL separates fields and cannot
+ * occur in serialized JSON or in a validated path or symbol. */
+static bool pk_hash_json(struct sha3_256_ctx *hash, struct zcl_frame *fr,
+                         const struct json_value *value)
+{
+    size_t len = json_write(value, NULL, 0);
+    if (len == SIZE_MAX) return false;
+    struct zcl_frame_mark mark = zcl_frame_mark(fr);
+    char *bytes = zcl_frame_alloc(fr, len + 1, "packet_section");
+    bool ok = bytes && json_write(value, bytes, len + 1) == len;
+    if (ok) sha3_256_write(hash, (const unsigned char *)bytes, len + 1);
+    zcl_frame_release_to(fr, mark);
+    return ok;
+}
+
+static void pk_hash_field(struct sha3_256_ctx *hash, const char *value)
+{
+    sha3_256_write(hash, (const unsigned char *)value, strlen(value) + 1);
+}
+
+static bool pk_digest(struct zcl_frame *fr, const char *key,
+                      const struct json_value *value, const struct pk_excerpt *ex,
+                      char hex[33])
+{
+    struct sha3_256_ctx hash;
+    unsigned char digest[32];
+    sha3_256_init(&hash);
+    pk_hash_field(&hash, key);
+    if (!pk_hash_json(&hash, fr, value)) return false;
+    /* Include the unabridged window, even a missing final newline and
+     * lines hidden by max_lines. The JSON binds span and presentation. */
+    if (ex && ex->window)
+        sha3_256_write(&hash, (const unsigned char *)ex->window, ex->window_len);
+    sha3_256_finalize(&hash, digest);
+    zcl_hex_encode(digest, 16, hex);
+    return true;
+}
+
+static bool pk_known(const struct pk_input *in, const char *hex)
+{
+    for (int i = 0; i < in->nrefs; i++)
+        if (!strcmp(in->refs[i], hex)) return true;
+    return false;
+}
+
+static bool pk_bind_excerpt(struct pk_run *run, struct json_value *row,
+                            const struct pk_excerpt *ex, bool shared)
+{
+    char hex[33];
+    if (ex->text.len && !shared && !json_push_kv_str(row, "text", ex->text.p))
+        return false;
+    if (!pk_digest(run->ctx.fr, "excerpt", row, ex, hex)) return false;
+    if (!ex->window || !pk_known(&run->in, hex))
+        return json_push_kv_str(row, "digest", hex);
+    json_set_object(row);
+    return json_push_kv_str(row, "symbol", ex->symbol) &&
+           json_push_kv_str(row, "unchanged_ref", hex) &&
+           json_push_kv_int(row, "first_line", ex->first) &&
+           json_push_kv_int(row, "last_line", ex->last);
+}
+
+static bool pk_context_sections(const struct pk_run *run, struct json_value *out)
+{
+    const struct {
+        const char *key;
+        const struct json_value *value;
+    } sections[] = {
+        {"files", &run->files}, {"tests", &run->tests}, {"pattern", &run->pattern},
+        {"impact", &run->impact}, {"capabilities", &run->caps},
+        {"authority", &run->auth}, {"claims", &run->claims}
+    };
+    struct json_value map;
+    pk_obj(&map);
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(sections) / sizeof(sections[0]); i++) {
+        char hex[33];
+        const char *key = sections[i].key;
+        const struct json_value *value = sections[i].value;
+        ok = pk_digest(run->ctx.fr, key, value, NULL, hex) &&
+             json_push_kv_str(&map, key, hex);
+        if (!ok) break;
+        struct json_value ref;
+        pk_obj(&ref);
+        if (!(value == &run->caps && run->capabilities_incomplete) && pk_known(&run->in, hex)) {
+            ok = json_push_kv_str(&ref, "unchanged_ref", hex);
+            value = &ref;
+        }
+        ok = ok && json_push_kv(out, key, value);
+        json_free(&ref);
+    }
+    ok = ok && json_push_kv(out, "section_digests", &map);
+    json_free(&map);
+    return ok;
+}
+
+static bool pk_json_excerpt(struct pk_run *run, const struct pk_excerpt *ex,
                             const struct ci_symbol *s, bool neighborhood,
                             const char *shared_with, const struct pk_choice *choice,
                             bool declarations)
@@ -475,11 +599,12 @@ static bool pk_json_excerpt(struct json_value *arr, const struct pk_excerpt *ex,
     }
     if (neighborhood) (void)json_push_kv_str(&o, "context", "same_file_neighborhood");
     if (shared_with) (void)json_push_kv_str(&o, "shared_with", shared_with);
-    if (!pk_json_declarations(&o, choice, declarations)) {
+    if (!pk_json_declarations(&o, choice, declarations) ||
+        !pk_bind_excerpt(run, &o, ex, shared_with != NULL)) {
         json_free(&o);
         return false;
     }
-    pk_push(arr, &o);
+    pk_push(&run->excerpts, &o);
     return true;
 }
 
@@ -667,9 +792,9 @@ static void pk_prepare_symbols(struct pk_run *run)
         choice->status = pk_resolve_symbol(run, run->in.symbols[i], choice);
         if (strcmp(choice->status, "ok")) continue;
         struct pk_excerpt ex;
-        pk_excerpt_symbol(&run->ctx, &choice->symbol, 0, run->ctx.max_lines, &ex);
-        if (ex.text.len) choice->body_end = ex.end_line;
-        pk_excerpt_free(&ex);
+        if (!pk_file_supplied(run, choice->symbol.def_path)) continue;
+        pk_excerpt_symbol(&run->ctx, &choice->symbol, 0, 0, &ex);
+        choice->body_end = ex.end_line;
     }
 }
 
@@ -724,6 +849,23 @@ static void pk_md_declarations(struct pk_run *run, const char *name,
                   choice->declarations[i].line);
 }
 
+static void pk_symbol_summary(struct pk_run *run, const char *name,
+                              const struct pk_excerpt *ex, int shared, bool neighborhood)
+{
+    if (ex->text.len > 0 && shared < 0) {
+        char label[200];
+        (void)snprintf(label, sizeof(label), "%s (%s)", name,
+                       neighborhood ? "same-file context; no binding inferred" : pk_kind_name(ex->kind));
+        if (run->in.include_markdown) pk_md_excerpt(&run->exc, ex, label);
+        run->f.excerpt_lines += ex->shown;
+        if (ex->text.p && strstr(ex->text.p, "#if"))
+            run->traps |= PK_TRAP_ARM;
+    } else if (!ex->text.len) {
+        pk_sb_add(&run->exc, "### %s  NOT AVAILABLE: %s (try `code find %s`)\n\n",
+                  name, ex->status, name);
+    }
+}
+
 static void pk_do_symbol(struct pk_run *run, int index)
 {
     const char *name = run->in.symbols[index];
@@ -742,31 +884,20 @@ static void pk_do_symbol(struct pk_run *run, int index)
         (void)snprintf(ex.symbol, sizeof(ex.symbol), "%s", name);
         ex.status = choice->status;
     }
-    if (!pk_json_excerpt(&run->excerpts, &ex, found ? &s : NULL, neighborhood,
+    if (ex.text.over || !pk_json_excerpt(run, &ex, found ? &s : NULL, neighborhood,
                     shared >= 0 ? run->in.symbols[shared] : NULL, choice, run->declarations))
         run->declaration_output_failed = true;
     pk_md_declarations(run, name, choice);
     if (found)
         pk_touch_add(run, s.def_path[0] ? s.def_path : s.decl_path, false);
-    if (ex.text.len > 0 && shared < 0) {
-        char label[200];
-        (void)snprintf(label, sizeof(label), "%s (%s)", name,
-                       neighborhood ? "same-file context; no binding inferred" : pk_kind_name(ex.kind));
-        pk_md_excerpt(&run->exc, &ex, label);
-        run->f.excerpt_lines += ex.shown;
-        if (ex.text.p && strstr(ex.text.p, "#if"))
-            run->traps |= PK_TRAP_ARM;
-    } else if (!ex.text.len) {
-        pk_sb_add(&run->exc, "### %s  NOT AVAILABLE: %s (try `code find %s`)\n\n",
-                  name, ex.status, name);
-    }
+    pk_symbol_summary(run, name, &ex, shared, neighborhood);
     pk_claim_defined_once(run, name, choice);
     pk_excerpt_free(&ex);
 }
 
 /* ── per-file sections ──────────────────────────────────────────────────── */
 
-static void pk_do_file_map(struct pk_run *run, const char *path, bool from_input)
+static bool pk_do_file_map(struct pk_run *run, const char *path, bool from_input)
 {
     struct ci_file cf;
     bool found = false;
@@ -781,7 +912,7 @@ static void pk_do_file_map(struct pk_run *run, const char *path, bool from_input
                   "FILE %s  NOT INDEXED (a new file, or outside the code "
                   "corpus): no excerpt and no impact\n", path);
         pk_push(&run->files, &o);
-        return;
+        return false;
     }
     static struct ci_symbol syms[64];
     int total = -1;
@@ -811,6 +942,7 @@ static void pk_do_file_map(struct pk_run *run, const char *path, bool from_input
         pk_sb_add(&run->map, " (+%d more)", total - shown);
     pk_sb_add(&run->map, "\n");
     pk_push(&run->files, &o);
+    return true;
 }
 
 static void pk_need_text(const char *full, char *out, size_t cap)
@@ -1021,6 +1153,21 @@ static const char *pk_resolved_remote_class(const struct pk_row *rr)
     return "REMOTE_CLASS_NEVER";
 }
 
+/* Bind the original row too, including bytes beyond the display note. */
+static void pk_contract_text(struct pk_run *run, struct json_value *o, const struct pk_row *row)
+{
+    if (!row->raw) return;
+    struct zcl_frame_mark mark = zcl_frame_mark(run->ctx.fr);
+    char *text = zcl_frame_alloc(run->ctx.fr, row->raw_len + 1, "packet_contract");
+    if (text) {
+        memcpy(text, row->raw, row->raw_len);
+        text[row->raw_len] = '\0';
+    }
+    if (!text || !json_push_kv_str(o, "source", row->source) || !json_push_kv_str(o, "text", text))
+        run->declaration_output_failed = true;
+    zcl_frame_release_to(run->ctx.fr, mark);
+}
+
 static void pk_authority_commands(struct pk_run *run, const char *path)
 {
     const char *cmds[CODE_COMMAND_CAP];
@@ -1035,6 +1182,7 @@ static void pk_authority_commands(struct pk_run *run, const char *path)
         (void)json_push_kv_str(&o, "remote_class",
                                pk_resolved_remote_class(&rr));
         (void)json_push_kv_int(&o, "line", rr.line);
+        pk_contract_text(run, &o, &rr);
         pk_push(&run->auth, &o);
         pk_sb_add(&run->authority, "  command %-22s remote class %s", cmds[i],
                   pk_resolved_remote_class(&rr));
@@ -1054,6 +1202,19 @@ static void pk_do_capability(struct pk_run *run, const char *path, bool indexed)
     (void)json_push_kv_bool(&o, "row", row.found);
     pk_sb_add(&run->authority, "%s\n", path);
     if (row.found) {
+        /* Bind the whole definition even when the display parser stops early. */
+        unsigned char digest[32];
+        char hex[65];
+        zcl_sha3_256((const unsigned char *)row.definition, row.definition_len, digest);
+        zcl_hex_encode(digest, sizeof(digest), hex);
+        if (!json_push_kv_str(&o, "definition_sha3", hex))
+            run->declaration_output_failed = true;
+        if (row.caps_incomplete) {
+            run->capabilities_incomplete = true;
+            run->f.dependencies_incomplete = true;
+            if (!json_push_kv_bool(&o, "capabilities_incomplete", true))
+                run->declaration_output_failed = true;
+        }
         (void)json_push_kv_str(&o, "capabilities", row.caps);
         (void)json_push_kv_str(&o, "note", row.note);
         (void)json_push_kv_int(&o, "line", row.line);
@@ -1068,6 +1229,7 @@ static void pk_do_capability(struct pk_run *run, const char *path, bool indexed)
         (void)json_push_kv_str(&o, "capabilities", why);
         pk_sb_add(&run->authority, "  module_capabilities %s\n", why);
     }
+    pk_contract_text(run, &o, &row);
     pk_push(&run->caps, &o);
     char at[280];
     (void)snprintf(at, sizeof(at), "%s:%d", row.found ? row.source : "no row",
@@ -1081,10 +1243,7 @@ static void pk_do_touched(struct pk_run *run, int i)
 {
     const char *path = run->touch[i];
     bool given = run->touch_from_input[i];
-    pk_do_file_map(run, path, given);
-    struct ci_file cf;
-    bool indexed = false;
-    (void)codeindex_file(run->ctx.ci, path, &cf, &indexed);
+    bool indexed = pk_do_file_map(run, path, given);
     if (given)
         pk_claim(run, indexed, indexed ? "code index" : "not in the code index",
                  "file %s is in the code index", path);
@@ -1164,6 +1323,17 @@ static void pk_pattern_none(struct pk_run *run, const char *name, int nr)
               nr, nr >= PK_REFS_SCAN ? " (scan capped: not proof of absence)" : "");
 }
 
+static bool pk_pattern_text(struct pk_run *run, struct json_value *row,
+                            const struct pk_excerpt *ex)
+{
+    if (ex->text.over) return false;
+    if (!ex->text.len) return true;
+    char hex[33];
+    return json_push_kv_str(row, "text", ex->text.p) &&
+           pk_digest(run->ctx.fr, "pattern_site", row, ex, hex) &&
+           json_push_kv_str(row, "digest", hex);
+}
+
 static void pk_do_pattern(struct pk_run *run, int index)
 {
     const char *name = run->in.symbols[index];
@@ -1197,6 +1367,7 @@ static void pk_do_pattern(struct pk_run *run, int index)
     (void)json_push_kv_int(&o, "first_line", ex.first);
     (void)json_push_kv_int(&o, "last_line", ex.last);
     (void)json_push_kv_bool(&o, "in_covering_group", covering);
+    if (!pk_pattern_text(run, &o, &ex)) run->declaration_output_failed = true;
     pk_push(&run->pattern, &o);
     if (ex.text.len > 0) {
         char label[360];
@@ -1205,7 +1376,7 @@ static void pk_do_pattern(struct pk_run *run, int index)
                        exact ? "" : " (reference site, enclosing definition "
                                     "not resolved)",
                        covering ? "  [in a covering group]" : "");
-        pk_md_excerpt(&run->pat, &ex, label);
+        if (run->in.include_markdown) pk_md_excerpt(&run->pat, &ex, label);
         if (strstr(ex.text.p, "#if")) run->traps |= PK_TRAP_ARM;
     }
     pk_excerpt_free(&ex);
@@ -1419,18 +1590,6 @@ static bool pk_tail_header(const struct pk_run *run, struct json_value *out)
     return pk_tail_auto_seed(run, out);
 }
 
-static bool pk_context_sections(const struct pk_run *run, struct json_value *out)
-{
-    if (!json_push_kv(out, "files", &run->files) ||
-        !json_push_kv(out, "tests", &run->tests) ||
-        !json_push_kv(out, "pattern", &run->pattern) ||
-        !json_push_kv(out, "impact", &run->impact) ||
-        !json_push_kv(out, "capabilities", &run->caps) ||
-        !json_push_kv(out, "authority", &run->auth) ||
-        !json_push_kv(out, "claims", &run->claims)) return false;
-    return true;
-}
-
 static bool pk_json_format_tail(const struct pk_run *run, struct json_value *out,
                                 const struct pk_sb *doc)
 {
@@ -1438,26 +1597,6 @@ static bool pk_json_format_tail(const struct pk_run *run, struct json_value *out
         return json_push_kv_str(out, "markdown", doc->p ? doc->p : "");
     return json_push_kv_str(out, "keep_unchanged", run->keep.p ? run->keep.p : "") &&
            json_push_kv_str(out, "packer_notes", run->notes.p ? run->notes.p : "");
-}
-
-/* Hash the exact JSON in emission order. NUL separates fields and cannot
- * occur in serialized JSON or in a validated path or symbol. */
-static bool pk_hash_json(struct sha3_256_ctx *hash, struct zcl_frame *fr,
-                         const struct json_value *value)
-{
-    size_t len = json_write(value, NULL, 0);
-    if (len == SIZE_MAX) return false;
-    struct zcl_frame_mark mark = zcl_frame_mark(fr);
-    char *bytes = zcl_frame_alloc(fr, len + 1, "packet_section");
-    bool ok = bytes && json_write(value, bytes, len + 1) == len;
-    if (ok) sha3_256_write(hash, (const unsigned char *)bytes, len + 1);
-    zcl_frame_release_to(fr, mark);
-    return ok;
-}
-
-static void pk_hash_field(struct sha3_256_ctx *hash, const char *value)
-{
-    sha3_256_write(hash, (const unsigned char *)value, strlen(value) + 1);
 }
 
 /* --cursor=packet-v1 starts a full pair. Only its entire digest can
@@ -1521,6 +1660,10 @@ static bool pk_packet_fields(struct pk_run *run, struct json_value *out)
         !json_push_kv_bool(out, "test_guidance_incomplete", run->f.test_guidance_incomplete) ||
         !json_push_kv_bool(out, "dependencies_incomplete", run->f.dependencies_incomplete) ||
         !json_push_kv_bool(out, "group_inventory_truncated", run->f.group_inventory_truncated))
+        return false;
+    if ((run->f.dependencies_incomplete || run->f.test_guidance_incomplete || !run->f.ngroup) &&
+        !json_push_kv_str(out, "verification_advisory",
+                          "Incomplete dependency or test mapping. Run the full test-parallel suite."))
         return false;
     if (!run->in.packet_cursor &&
         (!json_push_kv(out, "excerpts", &run->excerpts) || !pk_context_sections(run, out)))
