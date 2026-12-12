@@ -321,6 +321,361 @@ static int ztd_case_hardening_identity_3way_and_clear(void)
     return failures;
 }
 
+struct ztd_fleet {
+    struct vcs_zcode_tu_action_v1 actions[6];
+    struct vcs_zcode_tu_cost_v1 costs[6];
+    struct vcs_zcode_tu_worker_v1 workers[3];
+    struct vcs_zcode_tu_load_v1 loads[3];
+    uint8_t keys[3][32], secrets[3][32];
+    struct vcs_zcode_tu_assembly_policy_v1 policy;
+    struct vcs_zcode_tu_batch_v1 batch;
+    struct vcs_zcode_tu_plan_v1 plan;
+};
+
+static void ztd_fleet_init(struct ztd_fleet *f, size_t count)
+{
+    memset(f, 0, sizeof(*f));
+    /* RFC 8032 section 7.1 vectors 1 and 2, as used by test_zid. */
+    test_hex_to_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                      f->secrets[0], 32);
+    test_hex_to_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                      f->keys[0], 32);
+    test_hex_to_bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                      f->secrets[1], 32);
+    test_hex_to_bytes("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                      f->keys[1], 32);
+    ztd_fill32(f->keys[2], 0x22u); /* placement only */
+    const uint16_t weights[] = {32, 10, 1};
+    const int64_t rtts[] = {100, 10100, 200000};
+    for (size_t j = 0; j < 3u; j++) {
+        struct vcs_zcode_tu_worker_v1 *w = &f->workers[j];
+        memcpy(w->worker_pubkey, f->keys[j], 32u);
+        ztd_fill32(w->noise_fingerprint, (uint8_t)(0x40u + j));
+        w->noise_established = true;
+        w->via_tor = j == 2u;
+        w->rtt_us = rtts[j];
+        w->weight = weights[j];
+        f->loads[j] = (struct vcs_zcode_tu_load_v1){
+            .healthy = true, .reachable = true, .available_ram_mib = 4096,
+            .capacity = 8, .bytes_per_second = 1000000,
+        };
+    }
+    for (size_t i = 0; i < count; i++) {
+        char path[] = "unit0.c";
+        path[4] = (char)('0' + i);
+        f->actions[i] = ztd_make_action(1, (uint8_t)(i + 1u), path);
+        f->costs[i].cpu_us = (uint32_t)(i + 1u) * 320000u;
+        f->costs[i].required_ram_mib = 1024;
+    }
+    f->policy = (struct vcs_zcode_tu_assembly_policy_v1){
+        .min_matching_workers = 1, .require_allowlist = true,
+        .allowed_workers = f->keys, .allowed_worker_count = 3,
+        .max_receipt_age_seconds = 60,
+    };
+    f->batch = (struct vcs_zcode_tu_batch_v1){
+        .actions = f->actions, .costs = f->costs, .action_count = count,
+        .workers = f->workers, .loads = f->loads, .worker_count = 3,
+        .policy = &f->policy,
+    };
+}
+
+/* Independent serial-queue simulation. All six CPU costs divide exactly
+ * by each worker weight, and these TUs have no payload transfer cost. */
+static uint64_t ztd_makespan(const struct ztd_fleet *f, const size_t *indices)
+{
+    uint64_t finish[3] = {0};
+    uint64_t longest = 0;
+    for (size_t i = 0; i < f->batch.action_count; i++) {
+        size_t j = indices[i];
+        finish[j] += f->costs[i].cpu_us / f->workers[j].weight +
+                     (uint64_t)f->workers[j].rtt_us;
+        if (finish[j] > longest)
+            longest = finish[j];
+    }
+    return longest;
+}
+
+static int ztd_case_makespan(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: longest first and predicted finish beat HRW and round robin") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 6u);
+        size_t hrw[6], predicted[6], round_robin[] = {0, 1, 2, 0, 1, 2};
+        ASSERT_EQ(vcs_zcode_tu_plan_assign(f.actions, 6u, f.workers, 3u, hrw),
+                  VCS_ZCODE_TU_OK);
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.order_count, 6u);
+        for (size_t i = 0; i < 6u; i++) {
+            ASSERT_EQ(f.plan.order[i], 5u - i);
+            predicted[i] = f.plan.placements[i].ranked[0];
+            ASSERT(predicted[i] < 2u);
+        }
+        uint64_t span = ztd_makespan(&f, predicted);
+        ASSERT_EQ(span, 170500u);
+        ASSERT_EQ(f.plan.placements[0].predicted_completion_us, span);
+        ASSERT_EQ(ztd_makespan(&f, hrw), 210600u);
+        ASSERT_EQ(ztd_makespan(&f, round_robin), 3280000u);
+        ASSERT(span < ztd_makespan(&f, hrw));
+        ASSERT(span < ztd_makespan(&f, round_robin));
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_locality(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: warm input saves transfer, result and RTT still charged") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 1u);
+        f.workers[0].weight = 11;
+        f.costs[0].input_bytes = 100000;
+        f.costs[0].result_bytes = 2000;
+        f.costs[0].warm_workers = 2u;
+        f.loads[1].queue_delay_us = 500;
+        f.loads[1].bytes_per_second = 500000;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 1u);
+        ASSERT_EQ(f.plan.placements[0].predicted_completion_us, 46600u);
+        memset(&f.plan, 0, sizeof(f.plan));
+        f.costs[0].warm_workers = 0;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 0u);
+        ASSERT_EQ(f.plan.placements[0].predicted_completion_us, 131191u);
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_backoff(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: refuse unsafe, overloaded, unreachable and unauthorized peers") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 1u);
+        f.loads[0].thermally_throttled = true;
+        f.loads[1].available_ram_mib = 1023;
+        f.loads[2].in_flight = f.loads[2].capacity;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_INCOMPLETE);
+        ASSERT_EQ(f.plan.order_count, 0u);
+        f.loads[0].thermally_throttled = false;
+        f.workers[0].noise_established = false;
+        f.loads[1].available_ram_mib = 1024;
+        f.loads[1].reachable = false;
+        f.loads[2].in_flight = 0;
+        f.policy.allowed_worker_count = 2;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 101, &f.plan), VCS_ZCODE_TU_INCOMPLETE);
+        f.policy.allowed_worker_count = 3;
+        f.loads[1].reachable = true;
+        f.loads[1].queue_delay_us = 477900; /* tie Tor at 520000 us */
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 102, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.placements[0].ranked_count, 2u);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 1u);
+        ASSERT_EQ(f.plan.placements[0].predicted_completion_us, 520000u);
+        f.loads[1].reachable = false;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 103, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 2u);
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_refresh(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: refresh filters backups and retires RAM-starved primary") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 1u);
+        struct vcs_zcode_tu_placement_v1 *p = &f.plan.placements[0];
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(p->ranked_count, 3u);
+        ASSERT_EQ(p->ranked[0], 0u);
+        f.loads[1].reachable = false;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 101, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.order_count, 0u);
+        ASSERT_EQ(p->ranked_count, 2u);
+        ASSERT_EQ(p->ranked[1], 2u);
+        f.loads[0].available_ram_mib = 1023;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 102, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.order_count, 1u);
+        ASSERT_EQ(p->ranked_count, 1u);
+        ASSERT_EQ(p->ranked[0], 2u);
+        f.loads[2].in_flight = f.loads[2].capacity;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 103, &f.plan), VCS_ZCODE_TU_INCOMPLETE);
+        ASSERT_EQ(p->ranked_count, 0u);
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_transport(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: fast Tor beats queued direct, direct wins equal finish") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 1u);
+        f.loads[0].queue_delay_us = 2000000;
+        f.loads[1].queue_delay_us = 1000000;
+        struct vcs_zcode_tu_placement_v1 *p = &f.plan.placements[0];
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(p->ranked[0], 2u);
+        ASSERT_EQ(p->predicted_completion_us, 520000u);
+        memset(&f.plan, 0, sizeof(f.plan));
+        f.loads[1].queue_delay_us = 477900;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 101, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(p->ranked[0], 1u);
+        ASSERT_EQ(p->predicted_completion_us, 520000u);
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_retired(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: retired observations fence conflicting replacements") {
+        const struct {
+            int64_t compiled, max_age;
+            bool revoked;
+        } cases[] = {
+            {101, 60, false}, {103, 60, false},
+            {101, 1, false}, {101, 60, true},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct ztd_fleet f;
+            ztd_fleet_init(&f, 1u);
+            struct vcs_zcode_tu_receipt_v1 old, next;
+            struct vcs_zcode_tu_divergence_v1 w;
+            struct vcs_zcode_tu_placement_v1 *p = &f.plan.placements[0];
+            /* Neither an outsider nor a ranked backup has been assigned this TU. */
+            ASSERT(ztd_sign_receipt(f.actions, 4, 66, 101, f.secrets[1], f.keys[1], &next));
+            f.batch.worker_count = 1;
+            f.policy.allowed_worker_count = 1;
+            ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+            ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 101, &f.plan, 0, &next, &w),
+                      VCS_ZCODE_TU_UNAUTHORIZED_WORKER);
+            ASSERT(!p->observed.schema_version && !p->observed_workers && !p->conflict);
+            ztd_fleet_init(&f, 1u);
+            ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+            f.policy.allowed_worker_count = 1;
+            ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 101, &f.plan, 0, &next, &w),
+                      VCS_ZCODE_TU_UNAUTHORIZED_WORKER);
+            ASSERT(!p->observed.schema_version && !p->observed_workers && !p->conflict);
+            f.policy.allowed_worker_count = 3;
+            f.loads[0].reachable = false;
+            ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 102, &f.plan), VCS_ZCODE_TU_OK);
+            ASSERT_EQ(p->ranked[0], 1u);
+            f.policy.max_receipt_age_seconds = cases[i].max_age;
+            if (cases[i].revoked) {
+                f.policy.allowed_workers = &f.keys[1];
+                f.policy.allowed_worker_count = 2;
+            }
+            ASSERT(ztd_sign_receipt(f.actions, 2, 64, cases[i].compiled,
+                                    f.secrets[0], f.keys[0], &old));
+            ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &old, &w),
+                      cases[i].revoked ? VCS_ZCODE_TU_UNAUTHORIZED_WORKER
+                                       : VCS_ZCODE_TU_STALE_RECEIPT);
+            ASSERT_EQ(p->observed_workers, 1u);
+            ASSERT(!p->complete);
+            ASSERT(ztd_sign_receipt(f.actions, 3, 65, 104, f.secrets[1], f.keys[1], &next));
+            ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 104, &f.plan, 0, &next, &w),
+                      VCS_ZCODE_TU_DIVERGENCE);
+            ASSERT(!memcmp(w.tu_action_root, p->action_root, 32u));
+            ASSERT(!memcmp(w.worker_a_pubkey, f.keys[0], 32u));
+            ASSERT(!memcmp(w.worker_b_pubkey, f.keys[1], 32u));
+            ASSERT(!memcmp(w.obj_a_sha3, old.obj_sha3, 32u));
+            ASSERT(!memcmp(w.obj_b_sha3, next.obj_sha3, 32u));
+            ASSERT_EQ(w.obj_a_bytes, 64u);
+            ASSERT_EQ(w.obj_b_bytes, 65u);
+            ASSERT(ztd_sign_receipt(f.actions, 2, 64, 105, f.secrets[1], f.keys[1], &next));
+            ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 105, &f.plan, 0, &next, &w),
+                      VCS_ZCODE_TU_DIVERGENCE);
+            ASSERT(!p->complete);
+        }
+    } TEST_END
+    return failures;
+}
+
+static int ztd_case_recovery(void)
+{
+    int failures = 0;
+    TEST_CASE("zcode_tu_dag: partition retries only interrupted TU and fences retired signer") {
+        struct ztd_fleet f;
+        ztd_fleet_init(&f, 2u);
+        struct vcs_zcode_tu_receipt_v1 done, late, backup;
+        struct vcs_zcode_tu_divergence_v1 witness;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 100, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 0u);
+        ASSERT_EQ(f.plan.placements[0].ranked[1], 1u);
+        ASSERT(ztd_sign_receipt(&f.actions[1], 1, 64, 101, f.secrets[0], f.keys[0], &done));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 101, &f.plan, 1, &done, &witness),
+                  VCS_ZCODE_TU_OK);
+        f.loads[0].reachable = false;
+        ASSERT_EQ(vcs_zcode_tu_dispatch(&f.batch, 102, &f.plan), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(f.plan.order_count, 1u);
+        ASSERT_EQ(f.plan.order[0], 0u);
+        ASSERT_EQ(f.plan.placements[0].ranked[0], 1u);
+        struct vcs_zcode_tu_placement_v1 before_receipts = f.plan.placements[0];
+        f.loads[0].reachable = true;
+        ASSERT(ztd_sign_receipt(&f.actions[0], 2, 64, 103, f.secrets[0], f.keys[0], &late));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_STALE_RECEIPT);
+        ASSERT(ztd_sign_receipt(&f.actions[0], 2, 64, 101, f.secrets[1], f.keys[1], &backup));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_STALE_RECEIPT);
+        ASSERT(ztd_sign_receipt(&f.actions[0], 2, 64, 103, f.secrets[1], f.keys[1], &backup));
+        f.policy.allowed_worker_count = 1;
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_UNAUTHORIZED_WORKER);
+        f.policy.allowed_worker_count = 3;
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_OK);
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_STALE_RECEIPT);
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_STALE_RECEIPT);
+        ASSERT(ztd_sign_receipt(&f.actions[0], 3, 64, 103, f.secrets[1], f.keys[1], &backup));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_WORKER_EQUIVOCATION);
+        ASSERT(!memcmp(witness.worker_a_pubkey, f.keys[1], 32u));
+        ASSERT(ztd_sign_receipt(&f.actions[0], 3, 64, 103, f.secrets[0], f.keys[0], &late));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_WORKER_EQUIVOCATION);
+        ASSERT(!memcmp(witness.worker_a_pubkey, f.keys[0], 32u));
+
+        /* Independent ordering: replacement accepted before the retired
+         * signer's first receipt, compiled before reassignment. */
+        f.plan.placements[0] = before_receipts;
+        ASSERT(ztd_sign_receipt(&f.actions[0], 2, 64, 103, f.secrets[1], f.keys[1], &backup));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_OK);
+        ASSERT(ztd_sign_receipt(&f.actions[0], 3, 64, 101, f.secrets[0], f.keys[0], &late));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_DIVERGENCE);
+        struct vcs_zcode_tu_receipt_v1 accepted[] = {
+            f.plan.placements[0].accepted, f.plan.placements[1].accepted,
+        };
+        struct vcs_zcode_tu_build_proof_v1 proof;
+        ASSERT_EQ(vcs_zcode_tu_build_assemble(f.actions, 2u, accepted, 2u,
+                  &f.policy, 103, &proof), VCS_ZCODE_TU_OK);
+        ASSERT_EQ(proof.verified_receipts, 2u);
+        /* Full revocation still permits evidence from a retired signer. */
+        f.plan.placements[0] = before_receipts;
+        f.policy.allowed_worker_count = 0;
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &backup, &witness),
+                  VCS_ZCODE_TU_UNAUTHORIZED_WORKER);
+        f.policy.allowed_workers = NULL;
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_DIVERGENCE);
+        ASSERT(!memcmp(witness.worker_b_pubkey, f.keys[0], 32u));
+        ASSERT(!f.plan.placements[0].complete);
+        f.plan.placements[0] = before_receipts;
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_UNAUTHORIZED_WORKER);
+        ASSERT(ztd_sign_receipt(&f.actions[0], 2, 64, 101, f.secrets[0], f.keys[0], &late));
+        ASSERT_EQ(vcs_zcode_tu_accept(&f.batch, 103, &f.plan, 0, &late, &witness),
+                  VCS_ZCODE_TU_WORKER_EQUIVOCATION);
+        ASSERT(!f.plan.placements[0].complete);
+    } TEST_END
+    return failures;
+}
+
 int test_zcode_tu_dag_cases(void)
 {
     int failures = 0;
@@ -328,5 +683,12 @@ int test_zcode_tu_dag_cases(void)
     failures += ztd_case_receipt_wire_and_commutative_proof();
     failures += ztd_case_divergence_and_equivocation();
     failures += ztd_case_hardening_identity_3way_and_clear();
+    failures += ztd_case_makespan();
+    failures += ztd_case_locality();
+    failures += ztd_case_backoff();
+    failures += ztd_case_refresh();
+    failures += ztd_case_transport();
+    failures += ztd_case_retired();
+    failures += ztd_case_recovery();
     return failures;
 }

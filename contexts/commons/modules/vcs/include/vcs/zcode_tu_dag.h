@@ -150,4 +150,81 @@ enum vcs_zcode_tu_result vcs_zcode_tu_build_assemble(
     int64_t now_unix,
     struct vcs_zcode_tu_build_proof_v1 *proof_out);
 
+/* Optional trusted snapshot. One serial queue per worker, weight is relative
+ * throughput. queue_delay_us includes outstanding work outside this plan.
+ * Mark unreachable on disconnect or expired telemetry. */
+struct vcs_zcode_tu_load_v1 {
+    bool reachable;
+    bool healthy;
+    bool thermally_throttled;
+    uint32_t available_ram_mib;
+    uint32_t bytes_per_second;
+    uint32_t queue_delay_us;
+    uint32_t in_flight; /* outside this plan */
+    uint32_t capacity; /* hard limit including planned jobs */
+};
+
+struct vcs_zcode_tu_cost_v1 {
+    uint32_t cpu_us; /* at unit weight */
+    uint32_t input_bytes;
+    uint32_t result_bytes;
+    uint32_t required_ram_mib;
+    uint32_t warm_workers; /* bit i means all inputs present on worker i */
+};
+
+struct vcs_zcode_tu_batch_v1 {
+    const struct vcs_zcode_tu_action_v1 *actions;
+    const struct vcs_zcode_tu_cost_v1 *costs;
+    size_t action_count;
+    const struct vcs_zcode_tu_worker_v1 *workers;
+    const struct vcs_zcode_tu_load_v1 *loads;
+    size_t worker_count;
+    const struct vcs_zcode_tu_assembly_policy_v1 *policy; /* explicit allowlist */
+};
+
+struct vcs_zcode_tu_placement_v1 {
+    uint8_t action_root[32];
+    uint32_t retired_workers;
+    uint8_t ranked[VCS_ZCODE_TU_DAG_MAX_WORKERS]; /* primary first */
+    size_t ranked_count;
+    uint64_t predicted_completion_us;
+    uint64_t service_us; /* outstanding reservation excluding queue delay */
+    int64_t dispatched_unix;
+    /* Verified observations survive retries. A conflict permanently fences acceptance. */
+    struct vcs_zcode_tu_receipt_v1 observed;
+    uint32_t observed_workers;
+    enum vcs_zcode_tu_result conflict;
+    struct vcs_zcode_tu_divergence_v1 conflict_witness;
+    bool complete;
+    struct vcs_zcode_tu_receipt_v1 accepted;
+};
+
+/* Zero-initialize once per batch and serialize updates. Keep actions and
+ * worker identities in fixed order. On refresh only newly assigned indices
+ * appear in order[]. INCOMPLETE leaves unplaced TUs pending for retry.
+ * Never reissue a TU to a retired signer (v1 receipts have no attempt ID). */
+struct vcs_zcode_tu_plan_v1 {
+    size_t action_count;
+    size_t worker_count;
+    uint8_t keys[VCS_ZCODE_TU_DAG_MAX_WORKERS][32];
+    struct vcs_zcode_tu_placement_v1 placements[VCS_ZCODE_TU_DAG_MAX_ACTIONS];
+    size_t order[VCS_ZCODE_TU_DAG_MAX_ACTIONS];
+    size_t order_count;
+};
+
+enum vcs_zcode_tu_result vcs_zcode_tu_dispatch(
+    const struct vcs_zcode_tu_batch_v1 *batch, int64_t now_unix,
+    struct vcs_zcode_tu_plan_v1 *plan);
+
+/* OK only on first acceptance. Expired or revoked receipts from assigned
+ * or previously observed TU signers still witness conflicts, never completion.
+ * Discard a conflicted plan even if a
+ * previously completed action diverges. Feed accepted receipts to build_assemble
+ * for the final proof and any multi-worker quorum across independent plans. */
+enum vcs_zcode_tu_result vcs_zcode_tu_accept(
+    const struct vcs_zcode_tu_batch_v1 *batch, int64_t now_unix,
+    struct vcs_zcode_tu_plan_v1 *plan, size_t action_idx,
+    const struct vcs_zcode_tu_receipt_v1 *receipt,
+    struct vcs_zcode_tu_divergence_v1 *witness);
+
 #endif /* ZCL_VCS_ZCODE_TU_DAG_H */

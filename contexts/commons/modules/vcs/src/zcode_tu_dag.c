@@ -156,17 +156,17 @@ static void zctu_worker_hrw_best(const struct vcs_zcode_tu_action_v1 *action,
 
 struct zctu_worker_rank {
     int transport_tier; /* 2 = direct Noise/TCP, 1 = Noise over Tor */
-    int64_t rtt_bucket; /* 10 ms locality bucket, lower is better */
+    int64_t time_cost; /* RTT bucket or predicted completion, lower wins */
     uint8_t hrw[32];    /* sticky weighted SHA3-256 score, higher wins */
 };
 
 static bool zctu_rank_better(const struct zctu_worker_rank *cand,
                              const struct zctu_worker_rank *best)
 {
+    if (cand->time_cost != best->time_cost)
+        return cand->time_cost < best->time_cost;
     if (cand->transport_tier != best->transport_tier)
         return cand->transport_tier > best->transport_tier;
-    if (cand->rtt_bucket != best->rtt_bucket)
-        return cand->rtt_bucket < best->rtt_bucket;
     return memcmp(cand->hrw, best->hrw, 32u) > 0;
 }
 
@@ -182,10 +182,12 @@ static bool zctu_assign_one(const struct vcs_zcode_tu_action_v1 *action,
             continue;
         struct zctu_worker_rank rank;
         rank.transport_tier = workers[j].via_tor ? 1 : 2;
-        rank.rtt_bucket = workers[j].rtt_us > 0
+        rank.time_cost = workers[j].rtt_us > 0
             ? workers[j].rtt_us / ZCTU_RTT_BUCKET_US : INT64_MAX;
         zctu_worker_hrw_best(action, &workers[j], rank.hrw);
-        if (!found || zctu_rank_better(&rank, &best_rank)) {
+        if (!found || rank.transport_tier > best_rank.transport_tier ||
+            (rank.transport_tier == best_rank.transport_tier &&
+             zctu_rank_better(&rank, &best_rank))) {
             found = true;
             best_idx = j;
             best_rank = rank;
@@ -585,5 +587,308 @@ enum vcs_zcode_tu_result vcs_zcode_tu_build_assemble(
     if (proof_out->missing_actions > 0)
         return VCS_ZCODE_TU_INCOMPLETE;
     zctu_hash_build_proof(slots, action_count, proof_out->build_proof_root);
+    return VCS_ZCODE_TU_OK;
+}
+
+/* Optional completion-time placement. Keep the original HRW and receipt
+ * domains unchanged. One RTT covers request and response, even on cache hits. */
+static uint64_t zctu_ceil_div(uint64_t n, uint32_t d)
+{
+    return n / d + (n % d != 0);
+}
+
+static bool zctu_batch_valid(const struct vcs_zcode_tu_batch_v1 *b, bool accepting)
+{
+    return b && b->actions && b->costs && b->workers && b->loads &&
+           b->action_count && b->action_count <= VCS_ZCODE_TU_DAG_MAX_ACTIONS &&
+           b->worker_count && b->worker_count <= VCS_ZCODE_TU_DAG_MAX_WORKERS &&
+           b->policy && b->policy->require_allowlist && b->policy->min_matching_workers &&
+           (b->policy->allowed_worker_count ? b->policy->allowed_workers != NULL : accepting);
+}
+
+static bool zctu_live(const struct vcs_zcode_tu_batch_v1 *b, size_t j)
+{
+    const struct vcs_zcode_tu_worker_v1 *w = &b->workers[j];
+    return zctu_worker_usable(w) && zcode_factory_pubkey_strong(w->worker_pubkey) &&
+           b->loads[j].reachable && b->loads[j].healthy &&
+           !b->loads[j].thermally_throttled &&
+           zcode_factory_key_allowed(true, b->policy->allowed_workers,
+                                     b->policy->allowed_worker_count, w->worker_pubkey);
+}
+
+static bool zctu_roster_valid(const struct vcs_zcode_tu_batch_v1 *b,
+                               const struct vcs_zcode_tu_plan_v1 *plan)
+{
+    if (plan->worker_count && (plan->worker_count != b->worker_count ||
+                              plan->action_count != b->action_count))
+        return false;
+    for (size_t j = 0; j < b->worker_count; j++) {
+        const uint8_t *key = b->workers[j].worker_pubkey;
+        if (plan->worker_count && memcmp(key, plan->keys[j], 32u))
+            return false;
+        for (size_t k = 0; k < j; k++)
+            if (!memcmp(key, b->workers[k].worker_pubkey, 32u))
+                return false;
+    }
+    return true;
+}
+
+static enum vcs_zcode_tu_result zctu_priority(
+    const struct vcs_zcode_tu_batch_v1 *b, struct vcs_zcode_tu_plan_v1 *plan,
+    size_t *priority)
+{
+    for (size_t i = 0; i < b->action_count; i++) {
+        if (plan->placements[i].conflict)
+            return plan->placements[i].conflict;
+        uint8_t root[32];
+        enum vcs_zcode_tu_result rc = vcs_zcode_tu_action_root(&b->actions[i], root);
+        if (rc != VCS_ZCODE_TU_OK)
+            return rc;
+        if (!b->costs[i].cpu_us)
+            return VCS_ZCODE_TU_BAD_INPUT;
+        if (plan->action_count && memcmp(root, plan->placements[i].action_root, 32u))
+            return VCS_ZCODE_TU_BAD_ACTION;
+        memcpy(plan->placements[i].action_root, root, 32u);
+        for (size_t k = 0; k < i; k++)
+            if (!strcmp(b->actions[k].rel_path, b->actions[i].rel_path))
+                return VCS_ZCODE_TU_DUPLICATE_ACTION;
+        size_t k = i;
+        while (k && b->costs[priority[k - 1u]].cpu_us < b->costs[i].cpu_us) {
+            priority[k] = priority[k - 1u];
+            k--;
+        }
+        priority[k] = i;
+    }
+    return VCS_ZCODE_TU_OK;
+}
+
+struct zctu_queue {
+    uint64_t delay;
+    uint32_t jobs;
+};
+
+/* With 32-bit byte counts, rates >= 1 and <= 64 actions even the sum
+ * of all transfers at one byte per second fits comfortably in uint64_t. */
+static uint64_t zctu_finish(const struct vcs_zcode_tu_batch_v1 *b,
+                             size_t i, size_t j, uint64_t delay)
+{
+    const struct vcs_zcode_tu_cost_v1 *cost = &b->costs[i];
+    const struct vcs_zcode_tu_worker_v1 *w = &b->workers[j];
+    uint32_t rate = b->loads[j].bytes_per_second;
+    uint64_t input = (cost->warm_workers & (UINT32_C(1) << j)) ? 0 :
+        zctu_ceil_div(cost->input_bytes * UINT64_C(1000000), rate);
+    uint64_t output = zctu_ceil_div(cost->result_bytes * UINT64_C(1000000), rate);
+    return delay + input + zctu_ceil_div(cost->cpu_us, zctu_worker_weight(w->weight))
+           + output + (uint64_t)w->rtt_us;
+}
+
+static bool zctu_available(const struct vcs_zcode_tu_batch_v1 *b,
+                           size_t i, size_t j, const struct zctu_queue *q)
+{
+    const struct vcs_zcode_tu_load_v1 *l = &b->loads[j];
+    return zctu_live(b, j) && l->available_ram_mib >= b->costs[i].required_ram_mib &&
+           l->bytes_per_second && b->workers[j].rtt_us > 0 &&
+           b->workers[j].rtt_us <= UINT32_MAX && l->in_flight < l->capacity &&
+           q->jobs < l->capacity - l->in_flight;
+}
+
+static void zctu_rank_candidates(const struct vcs_zcode_tu_batch_v1 *b,
+                                  size_t i, const struct zctu_queue *queues,
+                                  struct vcs_zcode_tu_placement_v1 *p)
+{
+    /* A reserved primary stays first while the remaining slots are reranked. */
+    size_t fixed = p->ranked_count;
+    struct zctu_worker_rank ranks[VCS_ZCODE_TU_DAG_MAX_WORKERS];
+    for (size_t j = 0; j < b->worker_count; j++) {
+        if ((fixed && j == p->ranked[0]) ||
+            (p->retired_workers & (UINT32_C(1) << j)) ||
+            !zctu_available(b, i, j, &queues[j]))
+            continue;
+        ranks[j].transport_tier = b->workers[j].via_tor ? 1 : 2;
+        ranks[j].time_cost = (int64_t)zctu_finish(b, i, j, queues[j].delay);
+        zctu_worker_hrw_best(&b->actions[i], &b->workers[j], ranks[j].hrw);
+        size_t k = p->ranked_count++;
+        while (k > fixed && zctu_rank_better(&ranks[j], &ranks[p->ranked[k - 1u]])) {
+            p->ranked[k] = p->ranked[k - 1u];
+            k--;
+        }
+        p->ranked[k] = (uint8_t)j;
+    }
+    if (!fixed && p->ranked_count)
+        p->predicted_completion_us = (uint64_t)ranks[p->ranked[0]].time_cost;
+}
+
+static bool zctu_pending(const struct vcs_zcode_tu_batch_v1 *b,
+                         size_t i, struct vcs_zcode_tu_placement_v1 *p,
+                         struct zctu_queue *queues)
+{
+    if (p->complete) {
+        p->ranked_count = 0;
+        return false;
+    }
+    if (!p->ranked_count)
+        return true;
+    size_t j = p->ranked[0];
+    if (zctu_available(b, i, j, &queues[j])) {
+        p->service_us = zctu_finish(b, i, j, 0);
+        queues[j].jobs++;
+        queues[j].delay += p->service_us;
+        p->predicted_completion_us = queues[j].delay;
+        return false;
+    }
+    p->retired_workers |= UINT32_C(1) << j;
+    p->ranked_count = 0;
+    p->predicted_completion_us = 0;
+    p->service_us = 0;
+    return true;
+}
+
+enum vcs_zcode_tu_result vcs_zcode_tu_dispatch(
+    const struct vcs_zcode_tu_batch_v1 *b, int64_t now_unix,
+    struct vcs_zcode_tu_plan_v1 *plan)
+{
+    if (plan)
+        plan->order_count = 0;
+    if (!plan || now_unix <= 0 || !zctu_batch_valid(b, false) || !zctu_roster_valid(b, plan))
+        return VCS_ZCODE_TU_BAD_INPUT;
+    size_t priority[VCS_ZCODE_TU_DAG_MAX_ACTIONS];
+    enum vcs_zcode_tu_result rc = zctu_priority(b, plan, priority);
+    if (rc != VCS_ZCODE_TU_OK)
+        return rc;
+    plan->action_count = b->action_count;
+    plan->worker_count = b->worker_count;
+    struct zctu_queue queues[VCS_ZCODE_TU_DAG_MAX_WORKERS] = {0};
+    for (size_t j = 0; j < b->worker_count; j++) {
+        memcpy(plan->keys[j], b->workers[j].worker_pubkey, 32u);
+        queues[j].delay = b->loads[j].queue_delay_us;
+    }
+    bool pending[VCS_ZCODE_TU_DAG_MAX_ACTIONS];
+    for (size_t n = 0; n < b->action_count; n++) {
+        size_t i = priority[n];
+        pending[i] = zctu_pending(b, i, &plan->placements[i], queues);
+    }
+    for (size_t n = 0; n < b->action_count; n++) {
+        size_t i = priority[n];
+        if (!pending[i])
+            continue;
+        struct vcs_zcode_tu_placement_v1 *p = &plan->placements[i];
+        zctu_rank_candidates(b, i, queues, p);
+        if (!p->ranked_count) {
+            rc = VCS_ZCODE_TU_INCOMPLETE;
+            continue;
+        }
+        p->dispatched_unix = now_unix;
+        plan->order[plan->order_count++] = i;
+        p->service_us = p->predicted_completion_us - queues[p->ranked[0]].delay;
+        queues[p->ranked[0]].delay = p->predicted_completion_us;
+        queues[p->ranked[0]].jobs++;
+    }
+    /* Backups compete for capacity left after all primary reservations. */
+    for (size_t i = 0; i < b->action_count; i++) {
+        struct vcs_zcode_tu_placement_v1 *p = &plan->placements[i];
+        if (p->ranked_count) {
+            p->ranked_count = 1;
+            zctu_rank_candidates(b, i, queues, p);
+        }
+    }
+    return rc;
+}
+
+static enum vcs_zcode_tu_result zctu_check_attempt(
+    const struct vcs_zcode_tu_batch_v1 *b, size_t i,
+    const struct vcs_zcode_tu_placement_v1 *p,
+    const struct vcs_zcode_tu_receipt_v1 *r)
+{
+    enum vcs_zcode_tu_result rc = vcs_zcode_tu_receipt_verify(r);
+    if (rc != VCS_ZCODE_TU_OK)
+        return rc;
+    uint8_t root[32];
+    if (vcs_zcode_tu_action_root(&b->actions[i], root) != VCS_ZCODE_TU_OK ||
+        memcmp(root, p->action_root, 32u) || memcmp(root, r->tu_action_root, 32u))
+        return VCS_ZCODE_TU_UNKNOWN_ACTION;
+    if (memcmp(b->actions[i].toolchain_capsule_root, r->toolchain_capsule_root, 32u))
+        return VCS_ZCODE_TU_TOOLCHAIN_MISMATCH;
+    return VCS_ZCODE_TU_OK;
+}
+
+/* A roster entry or backup ranking alone is not an assignment. */
+static bool zctu_known_signer(const struct vcs_zcode_tu_placement_v1 *p,
+                              const struct vcs_zcode_tu_receipt_v1 *r,
+                              size_t j, uint32_t bit)
+{
+    if (bit)
+        return ((p->retired_workers | p->observed_workers) & bit) ||
+               (p->ranked_count && p->ranked[0] == j);
+    return p->observed.schema_version &&
+           !memcmp(p->observed.worker_pubkey, r->worker_pubkey, 32u);
+}
+
+static enum vcs_zcode_tu_result zctu_observe(
+    const struct vcs_zcode_tu_plan_v1 *plan, struct vcs_zcode_tu_placement_v1 *p,
+    const struct vcs_zcode_tu_receipt_v1 *r, enum vcs_zcode_tu_result meta,
+    struct vcs_zcode_tu_divergence_v1 *witness)
+{
+    /* Attempt freshness fences acceptance only. Compare verified observations
+     * even in the gap between retirement and a new dispatch. */
+    size_t j = 0;
+    while (j < plan->worker_count && memcmp(r->worker_pubkey, plan->keys[j], 32u))
+        j++;
+    uint32_t bit = j < plan->worker_count ? UINT32_C(1) << j : 0;
+    const struct vcs_zcode_tu_receipt_v1 *first = &p->observed;
+    if (meta != VCS_ZCODE_TU_OK && !zctu_known_signer(p, r, j, bit))
+        return meta;
+    if (!first->schema_version) {
+        p->observed = *r;
+    } else if (memcmp(first->obj_sha3, r->obj_sha3, 32u) ||
+               first->obj_bytes != r->obj_bytes) {
+        bool same = (p->observed_workers & bit) ||
+                    !memcmp(first->worker_pubkey, r->worker_pubkey, 32u);
+        struct zctu_slot slot = {0};
+        memcpy(slot.action_root, p->action_root, 32u);
+        memcpy(slot.first_worker, first->worker_pubkey, 32u);
+        memcpy(slot.obj_sha3, first->obj_sha3, 32u);
+        slot.obj_bytes = first->obj_bytes;
+        zctu_record_divergence(witness, &slot, r, same);
+        enum vcs_zcode_tu_result rc = same ? VCS_ZCODE_TU_WORKER_EQUIVOCATION
+                                           : VCS_ZCODE_TU_DIVERGENCE;
+        if (!p->conflict) {
+            p->conflict = rc;
+            p->conflict_witness = *witness;
+        }
+        return rc;
+    }
+    if (p->conflict) {
+        *witness = p->conflict_witness;
+        return p->conflict;
+    }
+    p->observed_workers |= bit;
+    return meta;
+}
+
+enum vcs_zcode_tu_result vcs_zcode_tu_accept(
+    const struct vcs_zcode_tu_batch_v1 *b, int64_t now_unix,
+    struct vcs_zcode_tu_plan_v1 *plan, size_t action_idx,
+    const struct vcs_zcode_tu_receipt_v1 *r,
+    struct vcs_zcode_tu_divergence_v1 *witness)
+{
+    if (witness)
+        memset(witness, 0, sizeof(*witness));
+    if (!plan || !witness || !r || !zctu_batch_valid(b, true) ||
+        action_idx >= plan->action_count || !zctu_roster_valid(b, plan))
+        return VCS_ZCODE_TU_BAD_INPUT;
+    struct vcs_zcode_tu_placement_v1 *p = &plan->placements[action_idx];
+    enum vcs_zcode_tu_result rc = zctu_check_attempt(b, action_idx, p, r);
+    if (rc != VCS_ZCODE_TU_OK)
+        return rc;
+    rc = zctu_observe(plan, p, r, zctu_check_receipt_meta(r, b->policy, now_unix), witness);
+    if (rc != VCS_ZCODE_TU_OK)
+        return rc;
+    if (p->complete || !p->ranked_count || r->compiled_unix < p->dispatched_unix)
+        return VCS_ZCODE_TU_STALE_RECEIPT;
+    size_t j = p->ranked[0];
+    if (memcmp(r->worker_pubkey, plan->keys[j], 32u) || !zctu_live(b, j))
+        return VCS_ZCODE_TU_STALE_RECEIPT;
+    p->accepted = *r;
+    p->complete = true;
     return VCS_ZCODE_TU_OK;
 }
