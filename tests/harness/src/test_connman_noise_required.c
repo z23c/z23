@@ -4,6 +4,7 @@
  * answer. Links without the bit, or with Noise disabled, are unaffected. */
 
 #include <stdatomic.h>
+#include "platform/clock.h"
 #include "platform/socket_compat.h"
 #include "test/test_core.h"
 #include "net/connman.h"
@@ -161,14 +162,49 @@ static bool noise_required_outbound_ok(const struct connman *cm,
            cm->addnode_last_attempt[0] > 0;
 }
 
+/* A Windows socket pair is a loopback TCP stream. The version prefix can
+ * arrive in pieces, but no piece or transient error resets the deadline. */
+static bool noise_required_version_prefix(platform_socket_t dialer_fd)
+{
+#if defined(_WIN32)
+    char wire[16];
+    size_t got = 0;
+    const int64_t start = clock_now_monotonic_raw_us();
+    if (start <= 0)
+        return false;
+    for (;;) {
+        /* real-clock: bound the entire local Winsock read to one second. */
+        int64_t elapsed = clock_now_monotonic_raw_us() - start;
+        if (elapsed < 0 || elapsed >= 1000000)
+            return false;
+        if (got == sizeof(wire))
+            break;
+        int remaining = (int)((1000000 - elapsed + 999) / 1000);
+        int n = platform_socket_wait_readable(dialer_fd, remaining);
+        if (n > 0)
+            n = platform_socket_receive_nonblocking(dialer_fd, wire + got, sizeof(wire) - got);
+        if (n == 0)
+            return false;
+        if (n < 0) {
+            int error = platform_socket_last_error();
+            if (!platform_socket_error_would_block(error) && !platform_socket_error_interrupted(error))
+                return false;
+        } else {
+            got += (size_t)n;
+        }
+    }
+#else
+    char wire[512];
+    int got = platform_socket_receive_nonblocking(dialer_fd, wire, sizeof(wire));
+#endif
+    return got >= 16 && memcmp(wire + 4, "version", 7) == 0;
+}
+
 /* Inbound: our version reached the dialer before the quarantine began. */
 static bool noise_required_inbound_ok(struct connman *cm,
                                       struct p2p_node *node, platform_socket_t dialer_fd)
 {
-    char wire[512];
-    int got = platform_socket_receive_nonblocking(dialer_fd, wire, sizeof(wire));
-    return got >= 16 && memcmp(wire + 4, "version", 7) == 0 &&
-           noise_required_quarantined_ok(cm, node);
+    return noise_required_version_prefix(dialer_fd) && noise_required_quarantined_ok(cm, node);
 }
 
 static int noise_required_check_plaintext_refused(bool inbound)
@@ -181,10 +217,13 @@ static int noise_required_check_plaintext_refused(bool inbound)
         struct connman cm;
         struct node_signals sigs;
         memset(&sigs, 0, sizeof(sigs));
-        bool ok = connman_init(&cm, chain_params_get(), &sigs);
+        if (!connman_init(&cm, chain_params_get(), &sigs)) {
+            puts("FAIL (connman_init)");
+            return 1;
+        }
         cm.manager.noise_enabled = true;
         platform_socket_t sv[2] = { PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID };
-        ok = ok && platform_socket_pair(sv);
+        bool ok = platform_socket_pair(sv);
         struct p2p_node *node = add_test_peer(
             &cm, 51, 178, 179, 75, PEER_CONNECTED, inbound, false);
         ok = ok && node != NULL;
@@ -222,10 +261,13 @@ static int noise_required_check_dialer_upgrades(void)
         struct connman cm;
         struct node_signals sigs;
         memset(&sigs, 0, sizeof(sigs));
-        bool ok = connman_init(&cm, chain_params_get(), &sigs);
+        if (!connman_init(&cm, chain_params_get(), &sigs)) {
+            puts("FAIL (connman_init)");
+            return 1;
+        }
         cm.manager.noise_enabled = true;
         platform_socket_t sv[2] = { PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID };
-        ok = ok && platform_socket_pair(sv);
+        bool ok = platform_socket_pair(sv);
         struct p2p_node *node = add_test_peer(
             &cm, 51, 178, 179, 77, PEER_CONNECTED, false, false);
         ok = ok && node != NULL;
@@ -258,10 +300,13 @@ static int noise_required_check_unaffected(void)
         struct connman cm;
         struct node_signals sigs;
         memset(&sigs, 0, sizeof(sigs));
-        bool ok = connman_init(&cm, chain_params_get(), &sigs);
+        if (!connman_init(&cm, chain_params_get(), &sigs)) {
+            puts("FAIL (connman_init)");
+            return 1;
+        }
         struct p2p_node *node = add_test_peer(
             &cm, 51, 178, 179, 76, PEER_CONNECTED, false, false);
-        ok = ok && node != NULL;
+        bool ok = node != NULL;
         if (node) {
             node->version = PROTOCOL_VERSION;
             node->services = NODE_NETWORK | NODE_NOISE_HYBRID;
