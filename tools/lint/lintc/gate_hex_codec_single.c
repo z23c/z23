@@ -32,6 +32,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 #include "lintc_text.h"
 #include "lint_narrow_hook.h"
 
@@ -118,23 +120,27 @@ struct hcs_walk_ctx { char (*out)[HCS_PATH]; int max; int *n; };
 
 static int hcs_walk(const char *dir, struct hcs_walk_ctx *c);
 
-/* Entry kind from d_type, falling back to lstat: 1 dir, 0 regular, -1 other,
- * -2 stat failure. */
-static int hcs_kind(const char *path, unsigned char dt)
+/* Retain the POSIX dirent fast path. Windows entries carry names only. */
+static int hcs_kind(const char *path, const struct dirent *entry)
 {
-    struct stat st;
-    if (dt == DT_DIR)
+#if !defined(_WIN32)
+    if (entry->d_type == DT_DIR)
         return 1;
-    if (dt == DT_REG)
+    if (entry->d_type == DT_REG)
         return 0;
-    if (lstat(path, &st) != 0)
+#else
+    (void)entry;
+#endif
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0)
         return -2;
-    return S_ISDIR(st.st_mode) ? 1 : S_ISREG(st.st_mode) ? 0 : -1;
+    return kind == LINT_PATH_DIRECTORY ? 1 : kind == LINT_PATH_REGULAR ? 0 : -1;
 }
 
-static int hcs_walk_entry(const char *dir, const char *nm, unsigned char dt,
+static int hcs_walk_entry(const char *dir, const struct dirent *entry,
                           struct hcs_walk_ctx *c)
 {
+    const char *nm = entry->d_name;
     char path[4096];
     int k;
     size_t nl;
@@ -143,7 +149,7 @@ static int hcs_walk_entry(const char *dir, const char *nm, unsigned char dt,
     k = snprintf(path, sizeof path, "%s/%s", dir, nm);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    k = hcs_kind(path, dt);
+    k = hcs_kind(path, entry);
     if (k == -2)
         return die("z23-lint: cannot stat %s\n", path);
     if (k == 1)
@@ -167,13 +173,13 @@ static int hcs_walk_entry(const char *dir, const char *nm, unsigned char dt,
 static int hcs_walk(const char *dir, struct hcs_walk_ctx *c)
 {
     struct dirent **names = NULL;
-    int cnt = scandir(dir, &names, NULL, alphasort);
+    int cnt = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (cnt < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     for (i = 0; i < cnt; i++) {
         if (rc == 0)
-            rc = hcs_walk_entry(dir, names[i]->d_name, names[i]->d_type, c);
+            rc = hcs_walk_entry(dir, names[i], c);
         free(names[i]);
     }
     free(names);
@@ -187,12 +193,14 @@ static int hcs_collect(char roots[][RS_PATH], int nroots, char out[][HCS_PATH],
                        int max, int *n)
 {
     struct hcs_walk_ctx c = { out, max, n };
-    struct stat st;
     int rc = 0;
     *n = 0;
     for (int i = 0; rc == 0 && i < nroots; i++) {
+#if !defined(_WIN32)
+        struct stat st;
         if (stat(roots[i], &st) != 0 || !S_ISDIR(st.st_mode))
             continue;
+#endif
         rc = hcs_walk(roots[i], &c);
     }
     if (rc == 0)
@@ -466,22 +474,12 @@ static void hcs_scan_line(const char *line, const struct hcs_regs *re,
         fl->has_nib = 1;
 }
 
-static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
-                             const struct hcs_regs *re, int *found)
+static int hcs_scan_stdio(FILE *f, const char *path, const struct hcs_regs *re,
+                           int *found)
 {
     char line[HCS_LINE];
     struct hcs_flags fl = {0};
     int rc = 0, eof = 0;
-    if (rewind_fd && lseek(fd, 0, SEEK_SET) != 0) {
-        close(fd);
-        return die("z23-lint: read failed: %s\n", path);
-    }
-    FILE *f = fdopen(fd, "r");
-    if (!f) {
-        close(fd);
-        fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
-        return 2;
-    }
     while (rc == 0) {
         rc = lct_read_line_checked(f, path, line, sizeof line, &eof);
         if (rc || eof)
@@ -499,6 +497,24 @@ static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
     *found = hcs_flags_done(&fl);
     return 0;
 }
+
+#if !defined(_WIN32)
+static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
+                             const struct hcs_regs *re, int *found)
+{
+    if (rewind_fd && lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
+        return 2;
+    }
+    return hcs_scan_stdio(f, path, re, found);
+}
+#endif
 
 static int hcs_scan_buf(const char *path, const char *fbuf, size_t len,
                         const struct hcs_regs *re, int *found)
@@ -543,8 +559,25 @@ static int hcs_finish_buf(const char *path, const char *fbuf, size_t got,
 static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found)
 {
     static char fbuf[HCS_BULK];
-    struct stat st;
     *found = 0;
+#if defined(_WIN32)
+    FILE *f = lintc_read_regular(path);
+    if (!f)
+        return die("z23-lint: UNPROVEN — cannot read %s\n", path);
+    size_t got = fread(fbuf, 1, sizeof fbuf, f);
+    if (ferror(f) || (got < sizeof fbuf && !feof(f))) {
+        fclose(f);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    if (got < sizeof fbuf)
+        return hcs_finish_buf(path, fbuf, got, fclose(f) != 0, re, found);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    return hcs_scan_stdio(f, path, re, found);
+#else
+    struct stat st;
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
@@ -571,6 +604,7 @@ static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found
         got += (size_t)r;
     }
     return hcs_scan_fd_stdio(fd, path, 1, re, found);
+#endif
 }
 
 static int hcs_compile(regex_t *ladder, regex_t *scanf_re, regex_t *table,

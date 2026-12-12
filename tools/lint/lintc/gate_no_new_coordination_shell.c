@@ -46,6 +46,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
+#if defined(_WIN32)
+#include "lintc_denied_fixture.h"
+#endif
 
 enum { NCS_MAX = 1024, NCS_LINE = 8192 };
 
@@ -144,15 +150,31 @@ static int ncs_on_idx(const char *path, int stage, void *ctx)
 /* One directory, NOT recursive: the coordination path is top-level only.
  * walk_src() cannot be used here because its matcher yields only .c (and
  * .h) names, never .sh. */
+static int ncs_regular(struct ncs_ctx *c, const char *path, int optional)
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind))
+        return optional && errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", path);
+    if (kind == LINT_PATH_LINK)
+        return die("z23-lint: reparse point in coordination scan: %s\n", path);
+    if (kind != LINT_PATH_REGULAR)
+        return 0;
+#else
+    (void)optional;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        return 0;
+#endif
+    return ncs_visit(path, c);
+}
+
 static int ncs_walk_one(struct ncs_ctx *c, const char *path, const char *name)
 {
     char file[4096];
-    struct stat st;
     if (ovf(snprintf(file, sizeof file, "%s/%s", path, name), sizeof file))
         return 2;
-    if (stat(file, &st) != 0 || !S_ISREG(st.st_mode))
-        return 0;
-    return ncs_visit(file, c);
+    return ncs_regular(c, file, 0);
 }
 
 static int ncs_walk_dir(struct ncs_ctx *c, const char *dir)
@@ -161,7 +183,7 @@ static int ncs_walk_dir(struct ncs_ctx *c, const char *dir)
     struct dirent **names = NULL;
     if (ovf(snprintf(path, sizeof path, "%s%s", c->base, dir), sizeof path))
         return 2;
-    int n = scandir(path, &names, NULL, alphasort);
+    int n = lint_scan_names(path, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", path);
     int rc = 0;
@@ -177,14 +199,11 @@ static int ncs_walk_dir(struct ncs_ctx *c, const char *dir)
 static int ncs_walk_named(struct ncs_ctx *c)
 {
     char path[4096];
-    struct stat st;
     for (int i = 0; i < NCS_NNAMED; i++) {
         if (ovf(snprintf(path, sizeof path, "%s%s", c->base,
                          k_ncs_named[i]), sizeof path))
             return 2;
-        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-            continue;
-        int rc = ncs_visit(path, c);
+        int rc = ncs_regular(c, path, 1);
         if (rc)
             return rc;
     }
@@ -204,11 +223,23 @@ static int ncs_walk_all(struct ncs_ctx *c)
 static int ncs_collect(struct ncs_set *s, const char *base, int use_git)
 {
     struct ncs_ctx c = { .s = s, .base = base };
-    struct stat st;
     char bad[8] = {0};
     int rc;
     s->n = 0;
-    if (use_git && stat(".git", &st) == 0) {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (use_git && lint_path_classify(".git", &kind)) {
+        if (errno != ENOENT)
+            return die("z23-lint: cannot stat %s\n", ".git");
+        use_git = 0;
+    }
+    if (use_git && kind == LINT_PATH_LINK)
+        return die("z23-lint: reparse point in coordination scan: %s\n", ".git");
+#else
+    struct stat st;
+    use_git = use_git && stat(".git", &st) == 0;
+#endif
+    if (use_git) {
         rc = lint_git_index_foreach(ncs_on_idx, &c, bad);
         if (rc)
             fprintf(stderr,
@@ -309,9 +340,14 @@ static int ncs_load_list(struct ncs_set *b, const char *path, FILE *err)
     char buf[NCS_LINE];
     int rc = 0;
     b->n = 0;
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
+#if defined(_WIN32)
+        enum lint_path_kind kind;
+        if (!lint_path_classify(path, &kind) || errno != ENOENT) {
+#else
         if (errno != ENOENT) {
+#endif
             fprintf(err, "check-no-new-coordination-shell: cannot read %s\n",
                     path);
             return 2;
@@ -332,12 +368,11 @@ static int ncs_load_list(struct ncs_set *b, const char *path, FILE *err)
             buf[--n] = '\0';
         rc = ncs_load_one(&L, buf);
     }
-    if (ferror(f)) {
-        fclose(f);
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed) {
         fprintf(err, "check-no-new-coordination-shell: cannot read %s\n", path);
         return 2;
     }
-    fclose(f);
     return rc ? rc : L.bad;
 }
 
@@ -540,7 +575,11 @@ static int ncs_st_list_gone(const char *root, const char *name, int as_dir,
         return 1;
     if (unlink(list) != 0)
         return 1;
+#if defined(_WIN32)
+    if (as_dir && lint_fixture_mkdir(list) != 0)
+#else
     if (as_dir && mkdir(list, 0700) != 0)
+#endif
         return 1;
     return ncs_st_run(name, base, list, want_rc, needle);
 }
@@ -685,15 +724,17 @@ static int ncs_env_save(char *buf, size_t cap, int *had)
     *had = old != NULL;
     if (!old)
         return 0;
+#if defined(_WIN32)
+    if (!*old)
+        return die("z23-lint: cannot restore empty production scan setting\n", "");
+#endif
     return ovf(snprintf(buf, cap, "%s", old), cap);
 }
 
-static void ncs_env_restore(const char *buf, int had)
+static int ncs_env_restore(const char *buf, int had)
 {
-    if (had)
-        (void)setenv("ZCL_LINT_PRODUCTION_SCAN", buf, 1);
-    else
-        (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    return had ? lct_env_set("ZCL_LINT_PRODUCTION_SCAN", buf, 1)
+               : lct_env_unset("ZCL_LINT_PRODUCTION_SCAN");
 }
 
 static int ncs_st_cases(const char *root)
@@ -733,7 +774,8 @@ int check_no_new_coordination_shell_selftest(void)
     int had_prod = 0;
     if (ncs_env_save(old_prod, sizeof old_prod, &had_prod))
         return 2;
-    (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    if (lct_env_unset("ZCL_LINT_PRODUCTION_SCAN"))
+        return 2;
     const char *td = env_or("TMPDIR", "test-tmp");
     char tmpl[4096];
     if (ovf(snprintf(tmpl, sizeof tmpl, "%s/z23-lint-ncs-XXXXXX", td),
@@ -741,12 +783,16 @@ int check_no_new_coordination_shell_selftest(void)
         ncs_env_restore(old_prod, had_prod);
         return 2;
     }
+#if defined(_WIN32)
+    int made_td = lint_fixture_mkdir(td) == 0;
+#else
     int made_td = mkdir(td, 0700) == 0;
+#endif
     char *root = mkdtemp(tmpl);
     if (!root) {
-        ncs_env_restore(old_prod, had_prod);
         if (made_td)
             (void)rmdir(td);
+        ncs_env_restore(old_prod, had_prod);
         return die("z23-lint: mkdtemp failed: %s\n", tmpl);
     }
     int bad = ncs_st_cases(root);
@@ -762,7 +808,8 @@ int check_no_new_coordination_shell_selftest(void)
                         "remove %s\n", td);
         bad = 1;
     }
-    ncs_env_restore(old_prod, had_prod);
+    if (ncs_env_restore(old_prod, had_prod))
+        return 2;
     return st_ok(bad, "check_no_new_coordination_shell selftest: OK\n");
 }
 

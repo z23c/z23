@@ -185,43 +185,82 @@ fi
 cache_src="$tmp/cache-vendor-src"
 cache_dst="$tmp/cache-vendor-dst"
 export VENDOR_ARCHIVE_CACHE="$tmp/cache-store"
-mkdir -p "$cache_src/lib" "$cache_src/include/zz" "$cache_dst/lib"
-cache_mark="$tmp/cache-mark"
-: >"$cache_mark"
-sleep 0.05
-printf 'archive-bytes' >"$cache_src/lib/libzz.a"
-printf 'header-bytes' >"$cache_src/include/zz/zz.h"
+mkdir -p "$cache_src/lib" "$cache_src/include" "$cache_dst/lib"
+printf 'archive-bytes' >"$cache_src/lib/libz.a"
+printf 'header-bytes' >"$cache_src/include/zlib.h"
+# A parallel SQLite build installs its header during the same zlib build.
+printf 'sibling-bytes' >"$cache_src/include/sqlite3.h"
+printf 'config-bytes' >"$cache_src/include/zconf.h"
 cache_desc="schema=test
-archive=libzz.a"
-vp_write_stamp "$cache_src/lib" libzz.a "$cache_desc"
-vp_cache_save "$cache_src" zz key1 "$cache_mark" \
-    lib/libzz.a lib/.provenance/libzz.a.stamp
-vp_cache_restore "$cache_dst" zz key2 &&
+archive=libz.a"
+vp_write_stamp "$cache_src/lib" libz.a "$cache_desc"
+vp_cache_save "$cache_src" zlib key1 lib/libz.a lib/.provenance/libz.a.stamp
+bundle="$VENDOR_ARCHIVE_CACHE/zlib/key1/bundle.tar"
+tar -tf "$bundle" >"$tmp/members" || die "missing zlib bundle"
+if grep -Fxq 'include/sqlite3.h' "$tmp/members"; then
+    die "zlib cache saved a concurrent SQLite header"
+fi
+vp_cache_restore "$cache_dst" zlib key2 libz.a &&
     die "vendor cache restored an entry saved under a different key"
-vp_cache_restore "$cache_dst" zz key1 || die "vendor cache did not restore"
-cmp -s "$cache_src/lib/libzz.a" "$cache_dst/lib/libzz.a" ||
-    die "restored archive bytes differ"
-cmp -s "$cache_src/include/zz/zz.h" "$cache_dst/include/zz/zz.h" ||
-    die "restored header differs"
-vp_verify_stamp "$cache_dst/lib" libzz.a "$cache_desc" ||
-    die "restored stamp does not verify"
-vp_verify_stamp "$cache_dst/lib" libzz.a "$cache_desc-changed" &&
+check_zlib_restore() {
+    for member in lib/libz.a include/zlib.h include/zconf.h; do
+        cmp -s "$cache_src/$member" "$cache_dst/$member" ||
+            die "restored $member differs"
+    done
+    vp_verify_stamp "$cache_dst/lib" libz.a "$cache_desc" ||
+        die "restored stamp does not verify"
+}
+vp_cache_restore "$cache_dst" zlib key1 libz.a || die "vendor cache did not restore"
+check_zlib_restore
+vp_verify_stamp "$cache_dst/lib" libz.a "$cache_desc-changed" &&
     die "restored stamp verified against a different descriptor"
 # Corrupt the stored bundle: the digest check must refuse it.
 rm -rf "$cache_dst/lib" "$cache_dst/include"; mkdir -p "$cache_dst/lib"
-printf 'x' >>"$VENDOR_ARCHIVE_CACHE/zz/key1/bundle.tar"
-vp_cache_restore "$cache_dst" zz key1 &&
+printf 'x' >>"$bundle"
+vp_cache_restore "$cache_dst" zlib key1 libz.a &&
     die "vendor cache restored a corrupt bundle"
-[[ ! -e "$cache_dst/lib/libzz.a" ]] || die "corrupt bundle was extracted"
+[ ! -e "$cache_dst/lib/libz.a" ] || die "corrupt bundle was extracted"
 # A bundle whose members escape lib/ and include/ is refused even with a
 # matching digest.
-mkdir -p "$VENDOR_ARCHIVE_CACHE/zz/key3"
+mkdir -p "$VENDOR_ARCHIVE_CACHE/zlib/key3"
 printf 'evil' >"$tmp/evil"
-tar -C "$tmp" -cf "$VENDOR_ARCHIVE_CACHE/zz/key3/bundle.tar" evil
-vp_sha256_file "$VENDOR_ARCHIVE_CACHE/zz/key3/bundle.tar" \
-    >"$VENDOR_ARCHIVE_CACHE/zz/key3/bundle.sha256"
-vp_cache_restore "$cache_dst" zz key3 &&
+tar -C "$tmp" -cf "$VENDOR_ARCHIVE_CACHE/zlib/key3/bundle.tar" evil
+vp_sha256_file "$VENDOR_ARCHIVE_CACHE/zlib/key3/bundle.tar" \
+    >"$VENDOR_ARCHIVE_CACHE/zlib/key3/bundle.sha256"
+vp_cache_restore "$cache_dst" zlib key3 libz.a &&
     die "vendor cache extracted a member outside lib/ and include/"
+
+# A valid digest cannot compensate for a missing companion header.
+check_zlib_absent() {
+    for member in lib/libz.a lib/.provenance/libz.a.stamp include/zlib.h include/zconf.h; do
+        [ ! -e "$cache_dst/$member" ] || die "refused $1 bundle installed $member"
+    done
+}
+incomplete="$VENDOR_ARCHIVE_CACHE/zlib/incomplete"
+mkdir -p "$incomplete"
+tar -C "$cache_src" -cf "$incomplete/bundle.tar" lib/libz.a \
+    lib/.provenance/libz.a.stamp include/zlib.h
+vp_sha256_file "$incomplete/bundle.tar" >"$incomplete/bundle.sha256"
+vp_cache_restore "$cache_dst" zlib incomplete libz.a &&
+    die "vendor cache restored zlib without zconf.h"
+check_zlib_absent incomplete
+
+# Old timestamp-based bundles can have a valid digest and a foreign header.
+# Reject the whole bundle before writing, or restore only the zlib files.
+legacy="$VENDOR_ARCHIVE_CACHE/zlib/legacy"
+mkdir -p "$legacy" "$cache_dst/include"
+printf 'live-sqlite' >"$tmp/live-sqlite"
+cp "$tmp/live-sqlite" "$cache_dst/include/sqlite3.h"
+tar -C "$cache_src" -cf "$legacy/bundle.tar" lib/libz.a \
+    lib/.provenance/libz.a.stamp include/zlib.h include/zconf.h include/sqlite3.h
+vp_sha256_file "$legacy/bundle.tar" >"$legacy/bundle.sha256"
+if vp_cache_restore "$cache_dst" zlib legacy libz.a; then
+    check_zlib_restore
+else
+    check_zlib_absent mixed
+fi
+cmp -s "$tmp/live-sqlite" "$cache_dst/include/sqlite3.h" ||
+    die "legacy zlib bundle replaced the live SQLite header"
 vp_cache_enabled || die "vendor cache disabled by default"
 ZCL_USE_CCACHE=0 vp_cache_enabled && die "vendor cache ignored ZCL_USE_CCACHE=0"
 VENDOR_FORCE=1 vp_cache_enabled && die "vendor cache ignored VENDOR_FORCE=1"

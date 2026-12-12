@@ -35,6 +35,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 #include "gate_sqlite_step_row_priv.h"
 #include "lint_narrow_hook.h"
 
@@ -270,7 +272,11 @@ static int ssr_cand(const char *b, size_t n)
 
 static int ssr_count_file(const char *path, int *out)
 {
+#if defined(_WIN32)
+    FILE *f = lintc_read_regular(path);
+#else
     FILE *f = fopen(path, "rb");
+#endif
     static char buf[SSR_FILE_MAX + 1];
     *out = 0;
     if (!f)
@@ -278,8 +284,7 @@ static int ssr_count_file(const char *path, int *out)
     size_t n = fread(buf, 1, SSR_FILE_MAX, f);
     int big = n == SSR_FILE_MAX && fgetc(f) != EOF;
     int err = ferror(f);
-    fclose(f);
-    if (err || big)
+    if (fclose(f) != 0 || err || big)
         return die("z23-lint: check-sqlite-step-row: read failed or file "
                    "too large: %s; check read permissions and the 8 MiB scan limit, then rerun the check\n", path);
     buf[n] = '\0';
@@ -294,27 +299,27 @@ struct ssr_walk { const char *root; struct ssr_set *live; int files; };
 
 static int ssr_walk_dir(struct ssr_walk *w, const char *rel);
 
-static int ssr_lkind(const char *full, unsigned char *dt)
+static int ssr_walk_entry(struct ssr_walk *w, const char *rel,
+                          const struct dirent *entry)
 {
-    struct stat st;
-    if (lstat(full, &st) != 0)
-        return -1;
-    *dt = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
-    return 0;
-}
-
-static int ssr_walk_entry(struct ssr_walk *w, const char *rel, const char *nm,
-                          unsigned char dt)
-{
+    const char *nm = entry->d_name;
     char relp[RS_PATH], full[4096];
     if (ovf(snprintf(relp, sizeof relp, "%s/%s", rel, nm), sizeof relp) ||
         ovf(snprintf(full, sizeof full, "%s/%s", w->root, relp), sizeof full))
         return die("z23-lint: check-sqlite-step-row: path too long: %s\n", nm);
-    if (dt != DT_DIR && dt != DT_REG && ssr_lkind(full, &dt) != 0)
+    enum lint_path_kind kind;
+#if !defined(_WIN32)
+    if (entry->d_type == DT_DIR)
+        kind = LINT_PATH_DIRECTORY;
+    else if (entry->d_type == DT_REG)
+        kind = LINT_PATH_REGULAR;
+    else
+#endif
+    if (lint_path_classify(full, &kind) != 0)
         return die("z23-lint: check-sqlite-step-row: cannot stat %s\n", full);
-    if (dt == DT_DIR)
+    if (kind == LINT_PATH_DIRECTORY)
         return ssr_skipped_dir(relp, nm) ? 0 : ssr_walk_dir(w, relp);
-    if (dt != DT_REG || !ssr_is_source(nm))
+    if (kind != LINT_PATH_REGULAR || !ssr_is_source(nm))
         return 0;
     int count = 0;
     int rc = ssr_count_file(full, &count);
@@ -328,7 +333,7 @@ static int ssr_walk_dir(struct ssr_walk *w, const char *rel)
     struct dirent **names = NULL;
     if (ovf(snprintf(full, sizeof full, "%s/%s", w->root, rel), sizeof full))
         return die("z23-lint: check-sqlite-step-row: path too long: %s\n", rel);
-    int cnt = scandir(full, &names, NULL, alphasort);
+    int cnt = lint_scan_names(full, &names);
     if (cnt < 0)
         return errno == ENOENT ? 0
              : die("z23-lint: check-sqlite-step-row: cannot scan %s\n", full);
@@ -336,7 +341,7 @@ static int ssr_walk_dir(struct ssr_walk *w, const char *rel)
     for (int i = 0; i < cnt; i++) {
         const char *nm = names[i]->d_name;
         if (rc == 0 && strcmp(nm, ".") != 0 && strcmp(nm, "..") != 0)
-            rc = ssr_walk_entry(w, rel, nm, names[i]->d_type);
+            rc = ssr_walk_entry(w, rel, names[i]);
         free(names[i]);
     }
     free(names);
@@ -375,13 +380,13 @@ static int ssr_changed_file(const char *root, const char *path,
                             struct ssr_set *live, int *files)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s", root, path), sizeof full))
         return die("z23-lint: check-sqlite-step-row: path too long: %s\n", path);
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0
              : die("z23-lint: check-sqlite-step-row: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     int count = 0;
     int rc = ssr_count_file(full, &count);

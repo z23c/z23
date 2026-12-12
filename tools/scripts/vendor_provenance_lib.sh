@@ -179,11 +179,33 @@ vp_cache_enabled() {
        "${VENDOR_FORCE:-0}" != "1" ]]
 }
 
-# vp_cache_save VENDOR_DIR GROUP KEY MARKER FILE...   (FILE relative to VENDOR_DIR)
-# Headers installed by the build are every file under include/ newer than MARKER.
+# Builders share include/ and can finish concurrently. A timestamp cannot
+# identify the headers a group installed. Apply the same ownership rules to
+# new entries and legacy bundles. SQLite installs its pinned companions
+# separately and LevelDB uses tracked headers.
+vp_cache_headers() {
+    LC_ALL=C awk -v group="$1" '
+        group == "zlib" && /^include\/(zlib|zconf)\.h$/ ||
+        group == "openssl" && /^include\/openssl\/[a-zA-Z0-9_.-]+\.h$/ ||
+        group == "libevent" && /^include\/event2\/[a-zA-Z0-9_.-]+\.h$/ {
+            present[$0] = 1
+            print
+        }
+        END {
+            if (group == "zlib" && !(present["include/zlib.h"] && present["include/zconf.h"]))
+                exit 1
+            if (group == "openssl" && !(present["include/openssl/ssl.h"] &&
+                                        present["include/openssl/crypto.h"])) exit 1
+            if (group == "libevent" && !(present["include/event2/event.h"] &&
+                present["include/event2/event-config.h"] && present["include/event2/util.h"])) exit 1
+        }
+    '
+}
+
+# vp_cache_save VENDOR_DIR GROUP KEY FILE...   (FILE relative to VENDOR_DIR)
 vp_cache_save() {
-    local vendor="$1" group="$2" key="$3" marker="$4"
-    shift 4
+    local vendor="$1" group="$2" key="$3"
+    shift 3
     local root dir tmp list f old
     root="$(vp_cache_root)" || return 0
     dir="$root/$group/$key"
@@ -195,8 +217,8 @@ vp_cache_save() {
         [[ -f "$vendor/$f" ]] || { rm -rf "$tmp"; return 0; }
         printf '%s\n' "$f" >>"$list"
     done
-    (cd "$vendor" && find include -type f -newer "$marker" 2>/dev/null) \
-        >>"$list" || true
+    (cd "$vendor" && printf '%s\n' include/*.h include/*/*.h | vp_cache_headers "$group") \
+        >>"$list" || { rm -rf "$tmp"; return 0; }
     if tar -C "$vendor" -cf "$tmp/bundle.tar" -T "$list" &&
        printf '%s\n' "$(vp_sha256_file "$tmp/bundle.tar")" \
            >"$tmp/bundle.sha256" &&
@@ -215,20 +237,44 @@ vp_cache_save() {
     return 0
 }
 
-# vp_cache_restore VENDOR_DIR GROUP KEY: extract a digest-checked bundle.
+# vp_cache_restore VENDOR_DIR GROUP KEY ARCHIVE...: only the requested
+# archive/stamp pairs and their own generated headers may be installed.
 vp_cache_restore() {
-    local vendor="$1" group="$2" key="$3" root dir
+    local vendor="$1" group="$2" key="$3" root dir members selected archive list rc
+    shift 3
+    [ "$#" -gt 0 ] || return 1
     root="$(vp_cache_root)" || return 1
     dir="$root/$group/$key"
     [[ -f "$dir/bundle.tar" && -f "$dir/bundle.sha256" ]] || return 1
     [[ "$(vp_sha256_file "$dir/bundle.tar")" == "$(cat "$dir/bundle.sha256")" ]] ||
         return 1
-    # Only relative member names under lib/ or include/, never "..".
-    if tar -tf "$dir/bundle.tar" | grep -Ev '^(lib|include)/' >/dev/null ||
-       tar -tf "$dir/bundle.tar" | grep -E '(^|/)\.\.(/|$)' >/dev/null; then
+    members="$(LC_ALL=C tar -tf "$dir/bundle.tar")" || return 1
+    members="$(printf '%s\n' "$members" | LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        !/^(lib|include)\/[a-zA-Z0-9_./-]+$/ || /(^|\/)\.\.?(\/|$)/ || seen[$0]++ { exit 1 }
+        { print }
+    ')" || return 1
+    # A regular file list only. Never follow an archived link during restore.
+    LC_ALL=C tar -tvf "$dir/bundle.tar" | LC_ALL=C awk '!/^-/ { bad=1 } END { exit bad }' ||
         return 1
+    selected="$(printf '%s\n' "$members" | vp_cache_headers "$group")" || return 1
+    for archive in "$@"; do
+        case "$archive" in ''|*[!a-zA-Z0-9_.-]*) return 1 ;; esac
+        printf '%s\n' "$members" | grep -Fx "lib/$archive" >/dev/null || return 1
+        printf '%s\n' "$members" | grep -Fx "lib/.provenance/$archive.stamp" >/dev/null || return 1
+        selected="lib/$archive
+lib/.provenance/$archive.stamp
+$selected"
+    done
+    # Native Windows bsdtar treats "-T -" as a literal file named "-".
+    list="$(mktemp)" || return 1
+    rc=1
+    if printf '%s\n' "$selected" | sed '/^$/d' >"$list" &&
+        tar -C "$vendor" -xf "$dir/bundle.tar" -T "$list"; then
+        rc=0
     fi
-    tar -C "$vendor" -xf "$dir/bundle.tar" || return 1
+    rm -f "$list"
+    [ "$rc" -eq 0 ] || return 1
     touch "$dir" 2>/dev/null || true
     return 0
 }

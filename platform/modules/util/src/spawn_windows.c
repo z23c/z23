@@ -288,9 +288,13 @@ static int spawn_windows_result(struct spawn_windows_capture *c, bool ok)
     if (o->refused) *o->refused = c->refused;
     spawn_windows_evidence(c, ok, status);
     if (o->exact) {
+        /* Callers can use a complete nonzero exit as evidence. Keep the
+         * physical EOF but qualify the exit only after transport and Job
+         * cleanup succeed. Diagnostic evidence retains the raw status. */
         *o->exact = (struct zcl_spawn_binary_observation){
             .output_len = c->used, .overflow = c->overflow, .eof = c->output.eof,
-            .timed_out = c->timed_out, .exit_observed = c->exited, .exit_code = status,
+            .timed_out = c->timed_out, .exit_observed = ok && c->exited,
+            .exit_code = ok ? status : -1,
         };
     } else {
         c->bytes[c->used] = 0;

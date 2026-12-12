@@ -17,7 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include "util/spawn.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include "lintc.h"
 #include "gate_quality_lane_freshness_priv.h"
@@ -30,6 +34,7 @@ static void qf_trim(char *s, size_t n)
         n--;
     s[n] = '\0';
 }
+#if !defined(_WIN32)
 /* Drains fd into out (NUL-terminated, at most cap-1 bytes). Returns the byte
  * count, or -1 on a read error other than EINTR (caller fails closed). */
 static ssize_t qf_drain(int fd, char *out, size_t cap)
@@ -52,7 +57,7 @@ static ssize_t qf_drain(int fd, char *out, size_t cap)
     out[n] = '\0';
     return (ssize_t)n;
 }
-
+#endif
 
 /* Runs git (optionally with -C root), child stderr silenced, stdout drained
  * into out. Returns the exit status, 128+sig, or -1 on failure to run. */
@@ -60,8 +65,15 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
 {
     enum { MAXV = 20 };
     char *gv[MAXV];
+#if defined(_WIN32)
+    if (!out || !olen || cap == 0)
+        return -1;
+    *olen = 0;
+    out[0] = '\0';
+#else
     int pfd[2];
-    size_t n = 0, ai = 1;
+#endif
+    size_t ai = 1;
     gv[0] = (char *)"git";
     if (root) {
         gv[1] = (char *)"-C";
@@ -74,6 +86,22 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
         gv[ai++] = args[i];
     }
     gv[ai] = NULL;
+#if defined(_WIN32)
+    /* A nonzero git status has meaning only after both pipes reach EOF
+     * and the Job is reaped. Never use a partial text prefix as a ref. */
+    struct zcl_spawn_evidence e = {0};
+    int rc = zcl_spawn_capture_evidence((const char *const *)gv, out, cap, 60000, &e);
+    if (rc < 0 || e.timed_out || !e.exit_observed || e.exit_code != rc ||
+        !e.stdout_complete || !e.stderr_complete || e.stdout_truncated ||
+        (rc == 1 && e.stderr_observed != 0) ||
+        e.stdout_observed >= cap || memchr(out, '\0', (size_t)e.stdout_observed)) {
+        out[0] = '\0';
+        return -1;
+    }
+    *olen = (size_t)e.stdout_observed;
+    out[*olen] = '\0';
+    return rc;
+#else
     if (pipe(pfd) != 0)
         return -1;
     pid_t pid = fork();
@@ -94,7 +122,7 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
     close(pfd[1]);
     ssize_t got = qf_drain(pfd[0], out, cap);
     close(pfd[0]);
-    n = got < 0 ? 0 : (size_t)got;
+    size_t n = got < 0 ? 0 : (size_t)got;
     int st = -1;
     if (waitpid(pid, &st, 0) != pid || got < 0)
         return -1;
@@ -104,6 +132,21 @@ int qf_git(const char *root, char **args, char *out, size_t cap, size_t *olen)
     if (WIFSIGNALED(st))
         return 128 + WTERMSIG(st);
     return -1;
+#endif
+}
+
+static int qf_read_sha(char out[QF_SHA], size_t n, char sha[QF_SHA])
+{
+    qf_trim(out, n);
+#if defined(_WIN32)
+    /* A full SHA-1 is the only Git object ID that fits QF_SHA with its NUL. */
+    if (strlen(out) != 40 || strspn(out, "0123456789abcdef") != 40)
+        return -1;
+#endif
+    if (out[0] == '\0')
+        return -1;
+    snprintf(sha, QF_SHA, "%s", out);
+    return 0;
 }
 
 static int qf_sha(const char *root, const char *spec, char sha[QF_SHA])
@@ -113,11 +156,7 @@ static int qf_sha(const char *root, const char *spec, char sha[QF_SHA])
     sha[0] = '\0';
     if (qf_git(root, args, out, sizeof out, &n) != 0)
         return -1;
-    qf_trim(out, n);
-    if (out[0] == '\0')
-        return -1;
-    snprintf(sha, QF_SHA, "%s", out);
-    return 0;
+    return qf_read_sha(out, n, sha);
 }
 
 static int qf_ref_local(const char *root, const char *ref, char sha[QF_SHA])
@@ -130,9 +169,17 @@ static int qf_ref_local(const char *root, const char *ref, char sha[QF_SHA])
     va[3] = spec;
     char out[QF_SHA];
     size_t n = 0;
-    if (qf_git(root, va, out, sizeof out, &n) != 0)
+    int rc = qf_git(root, va, out, sizeof out, &n);
+#if defined(_WIN32)
+    /* Only --verify -q's quiet miss permits the origin fallback. */
+    if (rc != 0)
+        return rc == 1 && n == 0 ? 0 : -1;
+    return qf_read_sha(out, n, sha) == 0 ? 1 : -1;
+#else
+    if (rc != 0)
         return 0;
     return qf_sha(root, spec, sha) == 0 ? 1 : -1;
+#endif
 }
 
 static int qf_ref_origin(const char *root, const char *ref, char sha[QF_SHA],
@@ -166,15 +213,25 @@ static int qf_ancestor(const char *root, const char *a, const char *b)
                       (char *)a, (char *)b, NULL };
     char out[8];
     size_t n = 0;
-    return qf_git(root, args, out, sizeof out, &n) == 0;
+    int rc = qf_git(root, args, out, sizeof out, &n);
+#if defined(_WIN32)
+    if ((rc != 0 && rc != 1) || n != 0)
+        return -1;
+#endif
+    return rc == 0;
 }
 
 static int qf_ref_head(const char *root, const char *ref, char sha[QF_SHA],
                        const char **source, FILE *err)
 {
     int rc = qf_ref_local(root, ref, sha);
-    if (rc < 0)
+    if (rc < 0) {
+#if defined(_WIN32)
+        fprintf(err, "%s: FATAL — cannot verify local branch '%s' in '%s'\n",
+                k_qf_gate, ref, root);
+#endif
         return -1;
+    }
     if (rc == 1) {
         *source = "local";
         return 0;
@@ -212,6 +269,13 @@ int qf_report(const char *root, const char *ref, char *line, size_t cap,
                 root);
         return 2;
     }
+#if defined(_WIN32)
+    qf_trim(out, n);
+    if (strcmp(out, "true") != 0) {
+        fprintf(err, "%s: FATAL — '%s' is not a work tree\n", k_qf_gate, root);
+        return 2;
+    }
+#endif
     if (qf_sha(root, "HEAD", root_head) != 0) {
         fprintf(err, "%s: FATAL — cannot resolve HEAD in '%s'\n", k_qf_gate,
                 root);
@@ -221,7 +285,12 @@ int qf_report(const char *root, const char *ref, char *line, size_t cap,
         return 2;
     if (strcmp(root_head, ref_head) == 0)
         return qf_line(line, cap, "0", root_head, ref_head, source, "");
-    if (qf_ancestor(root, root_head, ref_head)) {
+    int ancestor = qf_ancestor(root, root_head, ref_head);
+    if (ancestor < 0) {
+        fprintf(err, "%s: FATAL — cannot determine ancestry in '%s'\n", k_qf_gate, root);
+        return 2;
+    }
+    if (ancestor) {
         char range[2 * QF_SHA + 4], cnt[32] = "?";
         if (ovf(snprintf(range, sizeof range, "%s..%s", root_head, ref_head),
                 sizeof range))
@@ -230,15 +299,27 @@ int qf_report(const char *root, const char *ref, char *line, size_t cap,
                                 NULL };
         ca[2] = range;
         size_t cn = 0;
-        if (qf_git(root, ca, co, sizeof co, &cn) == 0) {
+        int rc = qf_git(root, ca, co, sizeof co, &cn);
+        if (rc == 0) {
             qf_trim(co, cn);
             snprintf(cnt, sizeof cnt, "%s", co);
         }
+#if defined(_WIN32)
+        if (!cnt[0] || strspn(cnt, "0123456789") != strlen(cnt)) {
+            fprintf(err, "%s: FATAL — cannot count commits in '%s'\n", k_qf_gate, root);
+            return 2;
+        }
+#endif
         if (qf_line(line, cap, cnt, root_head, ref_head, source, ""))
             return 2;
         return 1;
     }
-    if (qf_ancestor(root, ref_head, root_head))
+    ancestor = qf_ancestor(root, ref_head, root_head);
+    if (ancestor < 0) {
+        fprintf(err, "%s: FATAL — cannot determine ancestry in '%s'\n", k_qf_gate, root);
+        return 2;
+    }
+    if (ancestor)
         return qf_line(line, cap, "0", root_head, ref_head, source,
                        " note=root_is_ahead");
     fprintf(err,
@@ -299,8 +380,17 @@ int qf_do_refresh(const char *root, const char *ref, FILE *out, FILE *err)
     }
     char *ba[5] = { (char *)"symbolic-ref", (char *)"--short", (char *)"-q",
                     (char *)"HEAD", NULL };
-    qf_git(root, ba, branch, sizeof branch, &n);
+    int br = qf_git(root, ba, branch, sizeof branch, &n);
     qf_trim(branch, n);
+#if defined(_WIN32)
+    /* A detached HEAD is a quiet exit 1. Never check out on an I/O error. */
+    if (!((br == 0 && branch[0]) || (br == 1 && n == 0))) {
+        fprintf(err, "%s: FATAL — cannot determine branch in '%s'\n", k_qf_gate, root);
+        return 2;
+    }
+#else
+    (void)br;
+#endif
     if (branch[0] != '\0' && strcmp(branch, ref) != 0) {
         fprintf(err,
                 "%s: REFUSING to refresh — '%s' is on branch '%s', not '%s'.\n"
@@ -327,8 +417,14 @@ int qf_do_refresh(const char *root, const char *ref, FILE *out, FILE *err)
         return 2;
     }
     char new_head[QF_SHA];
-    if (qf_sha(root, "HEAD", new_head) != 0)
+    if (qf_sha(root, "HEAD", new_head) != 0) {
+#if defined(_WIN32)
+        fprintf(err, "%s: FATAL — cannot confirm refreshed HEAD in '%s'\n", k_qf_gate, root);
+        return 2;
+#else
         new_head[0] = '\0';
+#endif
+    }
     fprintf(out, "%s: refreshed '%s' to %s (%s)\n", k_qf_gate, root, ref,
             new_head);
     return 0;

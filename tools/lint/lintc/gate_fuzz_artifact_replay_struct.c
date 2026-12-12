@@ -16,7 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <limits.h>
+#include "platform/process_lifecycle.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include "lintc.h"
 #include "gate_fuzz_artifact_replay_priv.h"
@@ -31,12 +36,51 @@ static const char *const k_fars_nearmiss[] = {
     "minimized", "hang", "hangs", "repro", "abort", "assert"
 };
 
-/* Runs argv with fork+execvp (never a shell), capturing stdout into out.
- * quiet_err redirects the child's stderr to /dev/null. Returns 0 with the
+/* Runs argv without a shell, capturing stdout into out.
+ * quiet_err discards the child's stderr. Returns 0 with the
  * child's exit status in *code; 2 on truncation; -1 on spawn failure. */
 int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
                   size_t *len, int *code)
 {
+#if defined(_WIN32)
+    /* Only the gate's quiet host Git queries. Never replace a caller's
+     * repository or index selection with the default in our clean child. */
+    static const char *const overrides[] = {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_DIR",
+        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH", "GIT_WORK_TREE", "GIT_NAMESPACE",
+        "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE",
+        "GIT_NO_REPLACE_OBJECTS", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"
+    };
+    if (!quiet_err || !argv || !argv[0] || strcmp(argv[0], "git"))
+        return -1;
+    for (size_t i = 0; i < sizeof overrides / sizeof overrides[0]; i++)
+        if (getenv(overrides[i]))
+            return -1;
+    const char *image = getenv("ZCL_DEV_GIT_EXE");
+    if (!image || !*image)
+        image = "C:/msys64/usr/bin/git.exe";
+    static const char *const env[] = {
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_PAGER=",
+        "GIT_TERMINAL_PROMPT=0", "LANG=C", "LC_ALL=C", "MSYS=noglob", NULL
+    };
+    const struct platform_process_options options = {
+        .image = image, .argv = (const char *const *)argv, .env = env
+    };
+    struct platform_process_capture_result result = {0};
+    struct platform_process_evidence evidence = {0};
+    if (!platform_process_capture_evidence(&options, out, cap, 30000,
+                                           &result, &evidence) ||
+        result.timed_out || !evidence.stdout_complete ||
+        !evidence.stderr_complete || result.exit_code > INT_MAX)
+        return -1;
+    if (result.output_truncated || evidence.stdout_observed >= cap)
+        return 2;
+    *len = (size_t)evidence.stdout_observed; /* ls-files -z contains NULs. */
+    *code = (int)result.exit_code;
+    return 0;
+#else
     int pfd[2];
     size_t got = 0;
     if (pipe(pfd) != 0)
@@ -84,6 +128,7 @@ int far_spawn_cap(char *const argv[], int quiet_err, char *out, size_t cap,
     waitpid(pid, &st, 0);
     *code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
     return 0;
+#endif
 }
 
 struct fars_kind_ctx { struct far_ctx *c; int rc; };
@@ -351,6 +396,20 @@ static char fars_cap[1u << 20];
 static int fars_feed(struct far_ctx *c, char *buf, size_t len, int origin)
 {
     size_t st = 0;
+#if defined(_WIN32)
+    /* Reject an incomplete record before considering even the first one.
+     * The capture's extra terminator is not evidence of Git's delimiter. */
+    while (st < len) {
+        const char *end = memchr(buf + st, '\0', len - st);
+        size_t pre = strlen(k_far_seed_root);
+        if (!end || (size_t)(end - (buf + st)) <= pre + 1 ||
+            (size_t)(end - (buf + st)) - pre - 1 >= FAR_NAME ||
+            memcmp(buf + st, k_far_seed_root, pre) || buf[st + pre] != '/')
+            return 2;
+        st = (size_t)(end - buf) + 1;
+    }
+    st = 0;
+#endif
     for (size_t i = 0; i <= len; i++) {
         if (i < len && buf[i] != '\0')
             continue;
@@ -383,11 +442,28 @@ static int fars_git_pass(struct far_ctx *c, int others)
     rc = far_spawn_cap(av, 1, fars_cap, sizeof fars_cap, &len, &code);
     if (rc != 0)
         return 2;
+#if defined(_WIN32)
+    if (code != 0)
+        return 2;
+#endif
     return fars_feed(c, fars_cap, len, others);
 }
 
 static int fars_git_here(struct far_ctx *c)
 {
+#if defined(_WIN32)
+    /* Relative output avoids comparing an MSYS path to a native drive path.
+     * Require this root: the POSIX find lane is not qualified on Windows. */
+    (void)c;
+    char *av[] = {"git", "rev-parse", "--path-format=relative",
+                  "--show-toplevel", NULL};
+    size_t len;
+    int code;
+    if (far_spawn_cap(av, 1, fars_cap, sizeof fars_cap, &len, &code) != 0 ||
+        code != 0 || len != 3 || memcmp(fars_cap, "./\n", 3))
+        return -1;
+    return 1;
+#else
     char *av[4];
     size_t len = 0;
     int code;
@@ -400,6 +476,7 @@ static int fars_git_here(struct far_ctx *c)
     while (len && fars_cap[len - 1] == '\n')
         fars_cap[--len] = '\0';
     return len && !strcmp(fars_cap, c->root);
+#endif
 }
 
 /* find "$SEED_ROOT" -mindepth 2 -maxdepth 2 -type f, enumerated by hand. */
@@ -450,7 +527,12 @@ static int fars_find_pass(struct far_ctx *c)
 int far_enumerate(struct far_ctx *c)
 {
     int rc;
-    if (fars_git_here(c)) {
+    int here = fars_git_here(c);
+    if (here < 0) {
+        fprintf(c->err, "%s: cannot verify git worktree root\n", k_far_gate);
+        return 2;
+    }
+    if (here) {
         rc = fars_git_pass(c, 0);
         if (!rc)
             rc = fars_git_pass(c, 1);

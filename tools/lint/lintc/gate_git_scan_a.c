@@ -31,6 +31,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
 #include "gate_git_scan_a_priv.h"
 
 struct sr_acc { struct sr_set allowed; int tracked; };
@@ -120,7 +123,7 @@ static int sr_scan_root_entries(const struct sr_set *al, char stray[][SR_NAME],
     *ns = 0;
     *scanned = 0;
     struct dirent **names = NULL;
-    int nd = scandir(".", &names, NULL, alphasort);
+    int nd = lint_scan_names(".", &names);
     if (nd < 0) return die("z23-lint: cannot scan %s\n", ".");
     int rc = 0;
     for (int i = 0; i < nd; i++) {
@@ -197,8 +200,16 @@ int check_no_stray_root_files_selftest(void)
     ns = sc = 0;
     bad |= sr_feed(&al, core, 2, stray, 8, &ns, &sc) || ns != 0;
     bad |= sr_selftest_pool_markers();
-    const char *old = getenv("ZCL_ROOT_STRAY_EXTRA_FOR_TEST");
-    if (setenv("ZCL_ROOT_STRAY_EXTRA_FOR_TEST", "build", 1) != 0) bad = 1;
+    const char *key = "ZCL_ROOT_STRAY_EXTRA_FOR_TEST", *old = getenv(key);
+    int present = old != NULL;
+    char saved[4096];
+#if defined(_WIN32)
+    if (old && !*old)
+        return die("z23-lint: cannot restore empty %s\n", key);
+#endif
+    if (old && ovf(snprintf(saved, sizeof saved, "%s", old), sizeof saved))
+        return 2;
+    if (lct_env_set(key, "build", 1) != 0) return 2;
     {
         const char *e = getenv("ZCL_ROOT_STRAY_EXTRA_FOR_TEST");
         if (e && e[0]) sr_del(&al, e);
@@ -206,8 +217,8 @@ int check_no_stray_root_files_selftest(void)
     const char *ex[] = { "build" };
     ns = sc = 0;
     bad |= sr_feed(&al, ex, 1, stray, 8, &ns, &sc) || ns != 1 || strcmp(stray[0], "build");
-    if (old) (void)setenv("ZCL_ROOT_STRAY_EXTRA_FOR_TEST", old, 1);
-    else (void)unsetenv("ZCL_ROOT_STRAY_EXTRA_FOR_TEST");
+    if (present ? lct_env_set(key, saved, 1) : lct_env_unset(key))
+        return die("z23-lint: cannot restore %s\n", key);
     return st_ok(bad, "check_no_stray_root_files selftest: OK\n");
 }
 
@@ -1003,10 +1014,14 @@ static int ffs_buf_has_marker(const char *text, const regex_t *re)
 
 static int ffs_file_has_marker(const char *path, const regex_t *re, int *hit)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         *hit = 0;
+#if defined(_WIN32)
+        return die("z23-lint: cannot open %s\n", path);
+#else
         return 0;
+#endif
     }
     char *line = NULL;
     size_t cap = 0;
@@ -1042,14 +1057,14 @@ static int ffs_scan_entry(const char *src, const char *name, const char *own,
                           const regex_t *re, char v[][FFS_VLEN], int *nv)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t nl = strlen(name);
     int k = snprintf(path, sizeof path, "%s/%s", src, name);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", src);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (!S_ISREG(st.st_mode) || nl < 2 || name[nl - 2] != '.' || name[nl - 1] != 'c')
+    if (kind != LINT_PATH_REGULAR || nl < 2 || name[nl - 2] != '.' || name[nl - 1] != 'c')
         return 0;
     char b[256];
     if (nl - 2 >= sizeof b)
@@ -1066,7 +1081,7 @@ static int ffs_scan_room(const char *d, const char *own, const regex_t *re,
     if (ovf(snprintf(src, sizeof src, "%s/src", d), sizeof src))
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(src, &names, NULL, alphasort);
+    int n = lint_scan_names(src, &names);
     if (n < 0)
         return (errno == ENOENT || errno == ENOTDIR) ? 0
             : die("z23-lint: cannot scan %s\n", src);

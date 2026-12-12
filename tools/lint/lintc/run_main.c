@@ -33,7 +33,13 @@
 
 #include "lintc.h"
 #include "lintc_commands.h"
+#include "lintc_env.h"
 #include "run_priv.h"
+#if defined(_WIN32)
+#include "platform/logical_cpu.h"
+#include <io.h>
+#include <windows.h>
+#endif
 
 enum { DEFAULT_JOBS = 8, DEFAULT_BUDGET = 75, DEFAULT_HOST = 8 };
 
@@ -96,7 +102,7 @@ static void env_default(const char *name, const char *value)
 {
     const char *v = getenv(name);
     if (!v || !*v)
-        (void)setenv(name, value, 1);
+        (void)lct_env_set(name, value, 1);
 }
 
 static bool wants(char *const *gates, int n, const char *name)
@@ -117,7 +123,13 @@ static int clamp(int v, int lo, int hi)
  * linking owns its capped native default; the driver never injects one. */
 static void setup_env(char *const *gates, int n, const char *bin_dir)
 {
+#if defined(_WIN32)
+    /* Both shares saturate at 32 logical processors. Bound before multiplying. */
+    uint32_t online = platform_logical_cpu_count();
+    int host = online > 32 ? 32 : (int)online;
+#else
     long host = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     char buf[24];
     int sweep = env_int(getenv("ZCL_HOST_JOBS"), host > 0 ? (int)host : DEFAULT_HOST);
     if (wants(gates, n, "check-clang-portability")
@@ -130,8 +142,43 @@ static void setup_env(char *const *gates, int n, const char *bin_dir)
         env_default("ZCL_CC_JOBS", "1");
     }
     env_default("ZCL_FUZZ_REPLAY_JOBS", "1");
-    (void)setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1);
-    (void)setenv("ZCL_LINT_BIN_DIR", bin_dir, 1);
+    (void)lct_env_set("ZCL_LINT_PRODUCTION_SCAN", "1", 1);
+    (void)lct_env_set("ZCL_LINT_BIN_DIR", bin_dir, 1);
+}
+
+#if defined(_WIN32) && (defined(_UCRT) || defined(_MSC_VER))
+#if defined(__MINGW32__)
+/* MinGW declares the type but omits this UCRT thread-local setter. */
+_CRTIMP _invalid_parameter_handler __cdecl
+_set_thread_local_invalid_parameter_handler(_invalid_parameter_handler handler);
+#endif
+
+static void __cdecl invalid_standard_fd(const wchar_t *, const wchar_t *,
+                                       const wchar_t *, unsigned int, uintptr_t)
+{
+}
+#endif
+
+static bool standard_open(int fd)
+{
+#if defined(_WIN32)
+    DWORD flags;
+    HANDLE h = GetStdHandle(fd == STDERR_FILENO ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE || !GetHandleInformation(h, &flags))
+        return false;
+    /* A valid OS slot can outlive the CRT descriptor. */
+#if defined(_UCRT) || defined(_MSC_VER)
+    _invalid_parameter_handler previous =
+        _set_thread_local_invalid_parameter_handler(invalid_standard_fd);
+#endif
+    intptr_t native = _get_osfhandle(fd);
+#if defined(_UCRT) || defined(_MSC_VER)
+    _set_thread_local_invalid_parameter_handler(previous);
+#endif
+    return (HANDLE)native == h;
+#else
+    return fcntl(fd, F_GETFD) >= 0;
+#endif
 }
 
 /* Run PLAN with the driver's stdout parked, so the generator's own stdout
@@ -145,26 +192,55 @@ static int run_parked(const struct lr_plan *plan)
     /* With stderr closed the parked copy would take its descriptor, and the
      * generator's stdout would stay on the driver's own. stderr cannot say
      * so, so stdout does: nothing else is printed on it from here on. */
-    if (fcntl(STDERR_FILENO, F_GETFD) < 0) {
+    if (!standard_open(STDERR_FILENO)) {
         (void)fputs("z23-lint run: cannot park stdout for inventory generation: "
                     "stderr is closed\n", stdout);
         return 1;
     }
+#if defined(_WIN32)
+    DWORD original_flags;
+    if (!standard_open(STDOUT_FILENO) ||
+        !GetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE), &original_flags)) {
+        (void)fputs("z23-lint run: cannot park stdout for inventory generation: "
+                    "stdout is closed\n", stderr);
+        return 1;
+    }
+#endif
     int saved = dup(STDOUT_FILENO);
     if (saved < 0) {
         (void)fprintf(stderr, "z23-lint run: cannot park stdout for inventory generation: %s\n",
                       strerror(errno));
         return 1;
     }
+#if defined(_WIN32)
+    if (!SetHandleInformation((HANDLE)_get_osfhandle(saved), HANDLE_FLAG_INHERIT, 0)) {
+        (void)fprintf(stderr, "z23-lint run: cannot protect saved stdout (error %lu)\n",
+                      (unsigned long)GetLastError());
+        (void)close(saved);
+        return 1;
+    }
+#endif
     rc = dup2(STDERR_FILENO, STDOUT_FILENO) < 0 ? -1 : lr_run_plan(plan);
     if (rc < 0)
         (void)fprintf(stderr, "z23-lint run: cannot send inventory generation stdout to stderr: %s\n",
                       strerror(errno));
+#if defined(_WIN32)
+    if (fflush(stdout) != 0 && rc == 0)
+        rc = 1;
+#endif
     if (dup2(saved, STDOUT_FILENO) < 0) {
         (void)fprintf(stderr, "z23-lint run: cannot put stdout back after inventory generation: %s\n",
                       strerror(errno));
         rc = rc < 0 ? rc : 1;
     }
+#if defined(_WIN32)
+    else if (!SetHandleInformation((HANDLE)_get_osfhandle(STDOUT_FILENO),
+                                   HANDLE_FLAG_INHERIT, original_flags)) {
+        (void)fprintf(stderr, "z23-lint run: cannot restore stdout inheritance (error %lu)\n",
+                      (unsigned long)GetLastError());
+        rc = 1;
+    }
+#endif
     (void)close(saved);
     return rc < 0 ? 1 : rc;
 }
@@ -388,7 +464,7 @@ static int start_run(const struct run_args *a)
     }
     if (inv && copy_under(inv_copy, sizeof inv_copy, inv, "%s", "ZCL_LINT_INVENTORY_TOOL") != 0)
         return 2;
-    (void)unsetenv("ZCL_LINT_INVENTORY_TOOL");
+    (void)lct_env_unset("ZCL_LINT_INVENTORY_TOOL");
     if (timing_dir(cwd, state, sizeof state) != 0
         || copy_under(lint_bin, sizeof lint_bin, a->bin_dir, "%s/z23-lint", "--bin-dir") != 0)
         return 2;

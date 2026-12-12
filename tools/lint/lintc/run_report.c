@@ -11,7 +11,15 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
+#if defined(_WIN32)
+#include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
+#include "platform/directory_transaction.h"
+#include "platform/path_compat.h"
+#else
 #include <ftw.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +33,9 @@ enum { PRUNE_AGE_S = 120 * 60 };
 
 int lr_mkdir_p(const char *path)
 {
+#if defined(_WIN32)
+    return strlen(path) >= LR_PATH || csr_mkdirs(path) != 0;
+#else
     char buf[LR_PATH];
     size_t n = strlen(path);
     if (n == 0 || n >= sizeof buf)
@@ -39,8 +50,127 @@ int lr_mkdir_p(const char *path)
         buf[i] = '/';
     }
     return (mkdir(buf, 0755) != 0 && errno != EEXIST) ? 1 : 0;
+#endif
 }
 
+#if defined(_WIN32)
+/* A name from the scan is only a hint. Verify ownership, age and identity
+ * on the same no-reparse handle that authorizes removal. */
+static bool run_expired(const struct platform_directory_transaction *run)
+{
+    FILETIME now;
+    FILE_BASIC_INFO info;
+    if (!GetFileInformationByHandleEx((HANDLE)run->native, FileBasicInfo,
+                                      &info, sizeof info) || info.LastWriteTime.QuadPart <= 0)
+        return false;
+    GetSystemTimeAsFileTime(&now);
+    uint64_t ticks = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    uint64_t written = (uint64_t)info.LastWriteTime.QuadPart;
+    return ticks > written && ticks - written > PRUNE_AGE_S * UINT64_C(10000000);
+}
+
+static bool remove_run(struct platform_directory_transaction *parent,
+                       const char *leaf, bool stale_only)
+{
+    struct platform_directory_transaction run;
+    platform_directory_transaction_init(&run);
+    enum platform_directory_result rc = platform_directory_transaction_open_child_namespace(
+        parent, leaf, false, &run);
+    bool ok = rc == PLATFORM_DIRECTORY_MISSING ||
+        (rc == PLATFORM_DIRECTORY_OK && ((stale_only && !run_expired(&run)) ||
+          platform_directory_transaction_remove_retained(&run, 0)));
+    platform_directory_transaction_close(&run);
+    return ok;
+}
+
+/* Create only the private timing leaf under a pinned checkout/cache parent.
+ * Never change permissions on a pre-existing directory. */
+static bool open_state(const char *state, struct platform_directory_transaction *out)
+{
+    wchar_t wide[32768], resolved[32768];
+    char full[LR_PATH];
+    if (!lint_path_spelling_ok(state) || !platform_windows_wide_path(state, wide))
+        return false;
+    DWORD n = GetFullPathNameW(wide, 32768, resolved, NULL);
+    const wchar_t *plain = n && n < 32768 && !wcsncmp(resolved, L"\\\\?\\", 4)
+        ? resolved + 4 : resolved;
+    if (!n || n >= 32768 || !platform_windows_copy_utf8(plain, full, sizeof full) ||
+        !platform_path_drive_absolute(full))
+        return false;
+    char *leaf = strrchr(full, '\\');
+    if (!leaf || leaf <= full + 2 || !leaf[1])
+        return false;
+    *leaf++ = '\0';
+    return lr_mkdir_p(full) == 0 &&
+        platform_directory_transaction_bootstrap_child(full, leaf, true, out)
+            == PLATFORM_DIRECTORY_OK;
+}
+
+static bool open_gates(const char *state, char dir[LR_PATH], bool create,
+                       struct platform_directory_transaction *parent)
+{
+    int n = snprintf(dir, LR_PATH, "%s/gates", state);
+    if (!*state || n < 0 || n >= LR_PATH)
+        return false;
+    struct platform_directory_transaction timing;
+    platform_directory_transaction_init(&timing);
+    bool ok = (create ? open_state(state, &timing) :
+               platform_directory_transaction_open_confined(&timing, state)) &&
+        platform_directory_transaction_open_child(&timing, "gates", create, parent)
+            == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&timing);
+    return ok;
+}
+
+void lr_prune_old_runs(const char *state_dir)
+{
+    char dir[LR_PATH];
+    struct platform_directory_transaction parent;
+    platform_directory_transaction_init(&parent);
+    if (!open_gates(state_dir, dir, false, &parent))
+        return;
+    struct dirent **names = NULL;
+    int n = lint_scan_names(dir, &names);
+    for (int i = 0; i < n; i++) {
+        const char *name = names[i]->d_name;
+        if (!strncmp(name, "run.", 4) && name[4] &&
+            name[4 + strspn(name + 4, "0123456789")] == '\0')
+            (void)remove_run(&parent, name, true);
+        free(names[i]);
+    }
+    free(names);
+    platform_directory_transaction_close(&parent);
+}
+
+/* The default CRT create can leave a file that private cleanup must refuse. */
+static bool prepare_run(const struct lr_run *r, const char *leaf)
+{
+    char dir[LR_PATH];
+    struct platform_directory_transaction parent, run;
+    struct platform_directory_child list;
+    platform_directory_transaction_init(&parent);
+    platform_directory_transaction_init(&run);
+    platform_directory_child_init(&list);
+    bool ok = open_gates(r->o->state_dir, dir, true, &parent) &&
+        remove_run(&parent, leaf, false) &&
+        platform_directory_transaction_create_child_namespace(&parent, leaf, &run)
+            == PLATFORM_DIRECTORY_OK &&
+        platform_directory_child_create(&run, "requested.list", &list);
+    uint64_t offset = 0;
+    for (int i = 0; ok && i < r->n; i++) {
+        char line[LR_NAME + 1];
+        int n = snprintf(line, sizeof line, "%s\n", r->g[i].name);
+        ok = n > 0 && (size_t)n < sizeof line &&
+             platform_directory_child_write_exact(&list, line, (size_t)n, offset);
+        if (ok)
+            offset += (size_t)n;
+    }
+    platform_directory_child_close(&list);
+    platform_directory_transaction_close(&run);
+    platform_directory_transaction_close(&parent);
+    return ok;
+}
+#else
 static int rm_cb(const char *p, const struct stat *sb, int flag, struct FTW *w)
 {
     (void)sb;
@@ -75,12 +205,55 @@ void lr_prune_old_runs(const char *state_dir)
     }
     (void)closedir(d);
 }
+#endif
+
+#if defined(_WIN32)
+static FILE *report_stream(struct platform_directory_child *file, bool append)
+{
+    int fd = platform_directory_child_duplicate_fd(file->native,
+                                                  _O_WRONLY | (append ? _O_APPEND : 0));
+    if (fd < 0)
+        return NULL;
+    FILE *f = _fdopen(fd, append ? "ab" : "wb");
+    if (!f)
+        (void)_close(fd);
+    return f;
+}
+
+static FILE *open_catches(const char *state)
+{
+    struct platform_directory_transaction parent;
+    struct platform_directory_child child;
+    struct platform_directory_child_info info;
+    platform_directory_transaction_init(&parent);
+    platform_directory_child_init(&child);
+    FILE *f = NULL;
+    if (platform_directory_transaction_open_confined(&parent, state) &&
+        platform_directory_child_open_result(&parent, "gate-catches.jsonl", true, true,
+                                              &child, NULL) == PLATFORM_DIRECTORY_OK &&
+        platform_directory_child_info(&child, &info) && info.link_count == 1 &&
+        platform_directory_child_try_lock(&child))
+        f = report_stream(&child, true);
+    platform_directory_child_close(&child);
+    platform_directory_transaction_close(&parent);
+    if (!f)
+        errno = EIO;
+    return f;
+}
+#endif
 
 int lr_make_dirs(struct lr_run *r)
 {
+    int n = snprintf(r->gates_dir, sizeof r->gates_dir, "%s/gates/run.%ld",
+                     r->o->state_dir, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof r->gates_dir ||
+        strlen(r->o->state_dir) > LR_PATH - 32)
+        return 1;
+#if defined(_WIN32)
+    if (!prepare_run(r, strrchr(r->gates_dir, '/') + 1))
+        return 1;
+#else
     char list[LR_PATH + 32];
-    (void)snprintf(r->gates_dir, sizeof r->gates_dir, "%s/gates/run.%ld",
-                   r->o->state_dir, (long)getpid());
     rm_rf(r->gates_dir);
     if (lr_mkdir_p(r->gates_dir) != 0)
         return 1;
@@ -91,6 +264,7 @@ int lr_make_dirs(struct lr_run *r)
     for (int i = 0; i < r->n; i++)
         (void)fprintf(f, "%s\n", r->g[i].name);
     (void)fclose(f);
+#endif
     lr_prune_old_runs(r->o->state_dir);
     return 0;
 }
@@ -173,7 +347,11 @@ static void append_gate_catches(const struct lr_run *r, const char *stamp)
     if (snprintf(path, sizeof path, "%s/gate-catches.jsonl",
                  r->o->state_dir) >= (int)sizeof path)
         return;
+#if defined(_WIN32)
+    FILE *f = open_catches(r->o->state_dir);
+#else
     FILE *f = fopen(path, "a");
+#endif
     if (!f) {
         (void)fprintf(r->o->err, "z23-lint run: catch ledger append failed (%s): %s\n",
                       path, strerror(errno));
@@ -185,21 +363,15 @@ static void append_gate_catches(const struct lr_run *r, const char *stamp)
         (void)fprintf(f, "{\"ts\":\"%s\",\"gate\":\"%s\",\"rc\":%d,\"ms\":%lld}\n",
                       stamp, r->g[i].name, r->g[i].rc, r->g[i].ms);
     }
-    if (fclose(f) != 0)
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed)
         (void)fprintf(r->o->err, "z23-lint run: catch ledger append failed (%s): %s\n",
                       path, strerror(errno));
 }
 
-static void write_last_run(const struct lr_run *r, const struct lr_gate **rank,
-                           int nrank, long long wall_ms, int failed,
-                           const char *stamp)
+static bool write_snapshot(FILE *f, const struct lr_run *r, const struct lr_gate **rank,
+                           int nrank, long long wall_ms, int failed, const char *stamp)
 {
-    char tmp[LR_PATH], fin[LR_PATH];
-    (void)snprintf(tmp, sizeof tmp, "%s/last-run.json.%ld.tmp", r->o->state_dir, (long)getpid());
-    (void)snprintf(fin, sizeof fin, "%s/last-run.json", r->o->state_dir);
-    FILE *f = fopen(tmp, "w");
-    if (!f)
-        return;
     (void)fprintf(f, "{\n  \"schema\":\"zcl.lint_timing.v1\",\n  \"generated_at_utc\":\"%s\",\n"
                      "  \"wall_ms\":%lld,\n  \"jobs\":%d,\n  \"budget_sec\":%d,\n"
                      "  \"gate_count\":%d,\n  \"failed_count\":%d,\n  \"gates\":[\n",
@@ -216,8 +388,45 @@ static void write_last_run(const struct lr_run *r, const struct lr_gate **rank,
         (void)fputs("]", f);
     }
     (void)fputs("\n}\n", f);
-    if (fclose(f) == 0)
+    int error = ferror(f);
+    return fclose(f) == 0 && !error;
+}
+
+static void write_last_run(const struct lr_run *r, const struct lr_gate **rank,
+                           int nrank, long long wall_ms, int failed, const char *stamp)
+{
+#if defined(_WIN32)
+    char tmp[64];
+    (void)snprintf(tmp, sizeof tmp, "last-run.json.%ld.tmp", (long)getpid());
+    struct platform_directory_transaction parent;
+    struct platform_directory_child file;
+    platform_directory_transaction_init(&parent);
+    platform_directory_child_init(&file);
+    bool created = platform_directory_transaction_open_confined(&parent, r->o->state_dir) &&
+                   platform_directory_child_create(&parent, tmp, &file);
+    FILE *f = created ? report_stream(&file, false) : NULL;
+    enum platform_directory_result moved = PLATFORM_DIRECTORY_IO;
+    if (f && write_snapshot(f, r, rank, nrank, wall_ms, failed, stamp) &&
+        platform_directory_child_flush(&file))
+        moved = platform_directory_child_move_between(&parent, &file, &parent,
+                                                       "last-run.json", false);
+    if (moved != PLATFORM_DIRECTORY_OK) {
+        if (created && moved != PLATFORM_DIRECTORY_OUTCOME_UNKNOWN)
+            (void)platform_directory_child_remove_retained(&parent, &file);
+        (void)fprintf(r->o->err, "z23-lint run: cannot confirm last-run.json publication\n");
+    }
+    platform_directory_child_close(&file);
+    platform_directory_transaction_close(&parent);
+#else
+    char tmp[LR_PATH], fin[LR_PATH];
+    int n = snprintf(tmp, sizeof tmp, "%s/last-run.json.%ld.tmp", r->o->state_dir, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof tmp)
+        return;
+    (void)snprintf(fin, sizeof fin, "%s/last-run.json", r->o->state_dir);
+    FILE *f = fopen(tmp, "w");
+    if (f && write_snapshot(f, r, rank, nrank, wall_ms, failed, stamp))
         (void)rename(tmp, fin);
+#endif
 }
 
 static void cat_log(const struct lr_run *r, const struct lr_gate *g, long *bytes)
@@ -227,7 +436,11 @@ static void cat_log(const struct lr_run *r, const struct lr_gate *g, long *bytes
     FILE *f;
     *bytes = 0;
     (void)snprintf(path, sizeof path, "%s/%s.log", r->gates_dir, g->name);
+#if defined(_WIN32)
+    f = lintc_read_regular(path);
+#else
     f = fopen(path, "r");
+#endif
     if (!f)
         return;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) {

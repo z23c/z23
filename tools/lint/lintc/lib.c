@@ -16,10 +16,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include "platform/path_compat.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include "base/serialize_le.h"
 #include "lintc.h"
+#include "lintc_scan.h"
 
 const char k_ls_all[] = "git ls-files -z";
 int die(const char *msg, const char *arg)
@@ -47,11 +52,23 @@ int reg_fail(regex_t *re, int err)
     return die("z23-lint: regcomp failed: %s\n", msg);
 }
 
+/* UCRT pclose returns the exit code itself. POSIX returns a wait status. */
+static int lc_pipe_code(int st)
+{
+    if (st == -1)
+        return 127;
+#if defined(_WIN32)
+    return st;
+#else
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 127;
+#endif
+}
+
 int cmd_done(const char *cmd, int st, int allow_exit1)
 {
     if (st == 0)
         return 0;
-    if (allow_exit1 && st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 1)
+    if (allow_exit1 && lc_pipe_code(st) == 1)
         return 0;
     return die("z23-lint: command failed (%s)\n", cmd);
 }
@@ -453,16 +470,16 @@ static int walk_src_entry(const char *dir, const char *name, int hdrs,
                           int (*scan)(const char *, void *), void *ctx)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t nl = strlen(name);
     int k = snprintf(path, sizeof path, "%s/%s", dir, name);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return walk_src(path, hdrs, scan, ctx);
-    if (S_ISREG(st.st_mode) && walk_src_match(name, nl, hdrs))
+    if (kind == LINT_PATH_REGULAR && walk_src_match(name, nl, hdrs))
         return scan(path, ctx);
     return 0;
 }
@@ -471,7 +488,7 @@ int walk_src(const char *dir, int hdrs,
                     int (*scan)(const char *, void *), void *ctx)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
@@ -497,9 +514,16 @@ int walk_src(const char *dir, int hdrs,
  * walk_src() directly — see each such call site's own comment. */
 int require_scan_root(const char *gate, const char *root)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(root, &kind) == 0)
+        return kind == LINT_PATH_DIRECTORY || kind == LINT_PATH_REGULAR
+            ? 0 : die("z23-lint: invalid scan root %s\n", root);
+#else
     struct stat st;
     if (stat(root, &st) == 0)
         return 0;
+#endif
     if (errno == ENOENT) {
         fprintf(stderr, "FATAL — scan root '%s' does not exist (gate %s)\n",
                 root, gate);
@@ -645,12 +669,21 @@ int pair_comp(regex_t *a, int fa, const char *a0, const char *a1,
 
 int miss(const char *path, FILE *out, const char *fmt)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0) {
+        if (errno != ENOENT)
+            return die("z23-lint: cannot stat %s\n", path);
+    } else if (kind == LINT_PATH_REGULAR)
+        return 0;
+#else
     struct stat st;
     if (stat(path, &st) != 0) {
         if (errno != ENOENT)
             return die("z23-lint: cannot stat %s\n", path);
     } else if (S_ISREG(st.st_mode))
         return 0;
+#endif
     fprintf(out, fmt, path);
     return 1;
 }
@@ -1006,13 +1039,13 @@ static int rs_mod_collect(const char *path, int nd)
 static int rs_mod_entry(const char *dir, const char *name, int depth)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     int k = snprintf(path, sizeof path, "%s/%s", dir, name);
     if (ovf(k, sizeof path)) return 2;
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return errno == ENOENT ? 0
             : die("z23-lint: cannot stat %s\n", path);
-    if (!S_ISDIR(st.st_mode))
+    if (kind != LINT_PATH_DIRECTORY)
         return 0;
     int nd = depth + 1;
     int rc = rs_mod_collect(path, nd);
@@ -1023,7 +1056,7 @@ static int rs_mod_entry(const char *dir, const char *name, int depth)
 static int rs_mod_walk(const char *dir, int depth)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return errno == ENOENT ? 0
             : die("z23-lint: cannot scan %s\n", dir);
@@ -1041,10 +1074,17 @@ static int rs_mod_walk(const char *dir, int depth)
 static int rs_isdir(const char *rel)
 {
     char path[4096];
-    struct stat st;
     if (ovf(snprintf(path, sizeof path, "%s/%s", rs_root(), rel), sizeof path))
-        return 0;
+        return -1;
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0)
+        return errno == ENOENT ? 0 : -1;
+    return kind == LINT_PATH_LINK ? -1 : kind == LINT_PATH_DIRECTORY;
+#else
+    struct stat st;
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
 }
 
 static int rs_put(char out[][RS_PATH], int max, int *n, const char *base,
@@ -1054,7 +1094,9 @@ static int rs_put(char out[][RS_PATH], int max, int *n, const char *base,
     int k = (leaf && leaf[0]) ? snprintf(path, sizeof path, "%s/%s", base, leaf)
                               : snprintf(path, sizeof path, "%s", base);
     if (ovf(k, sizeof path)) return 2;
-    if (!rs_isdir(path)) return 0;
+    int found = rs_isdir(path);
+    if (found < 0) return die("z23-lint: cannot stat %s\n", path);
+    if (!found) return 0;
     if (*n >= max) return rs_ovf();
     memcpy(out[*n], path, strlen(path) + 1);
     (*n)++;
@@ -1245,20 +1287,59 @@ int capture_cmd(const char *cmd, char *out, size_t cap, int *code)
         return rc;
     while (used && out[used - 1] == '\n')
         out[--used] = '\0';
-    if (st == -1)
-        *code = 127;
-    else if (WIFEXITED(st))
-        *code = WEXITSTATUS(st);
-    else
-        *code = 127;
+    *code = lc_pipe_code(st);
     return 0;
 }
+
+#if defined(_WIN32)
+/* Validate each existing prefix before descending, including a competing
+ * creator's result. A reparse point is never an existing directory here. */
+static int csr_ensure_dir(const char *path)
+{
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0) {
+        wchar_t wide[32768];
+        if (errno != ENOENT || !platform_windows_wide_path(path, wide) ||
+            (!CreateDirectoryW(wide, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) ||
+            lint_path_classify(path, &kind) != 0)
+            return die("z23-lint: mkdir failed: %s\n", path);
+    }
+    return kind == LINT_PATH_DIRECTORY ? 0 : die("z23-lint: not a directory: %s\n", path);
+}
+#endif
 
 int csr_mkdirs(const char *path)
 {
     char buf[4096];
     if (ovf(snprintf(buf, sizeof buf, "%s", path), sizeof buf))
         return 2;
+#if defined(_WIN32)
+    if (!lint_path_spelling_ok(buf) || !zcl_windows_path_utf8_valid(buf))
+        return die("z23-lint: invalid directory: %s\n", path);
+    for (char *s = buf; *s; s++)
+        if (*s == '\\')
+            *s = '/';
+    char *first = buf;
+    if (platform_path_drive_absolute(buf))
+        first += 3;
+    else if (buf[0] == '/' && buf[1] == '/') {
+        if (!platform_path_unc_absolute(buf))
+            return die("z23-lint: invalid share: %s\n", path);
+        first = strchr(buf + 2, '/') + 1;
+        first += strcspn(first, "/");
+    }
+    if (strchr(first, ':'))
+        return die("z23-lint: invalid directory: %s\n", path);
+    for (char *p = first; *p; p++) {
+        if (*p != '/' || p == buf || p[-1] == '/')
+            continue;
+        *p = '\0';
+        if (csr_ensure_dir(buf))
+            return 2;
+        *p = '/';
+    }
+    return csr_ensure_dir(buf);
+#else
     for (char *p = buf + 1; *p; p++) {
         if (*p != '/')
             continue;
@@ -1270,6 +1351,7 @@ int csr_mkdirs(const char *path)
     if (mkdir(buf, 0700) != 0 && errno != EEXIST)
         return die("z23-lint: mkdir failed: %s\n", buf);
     return 0;
+#endif
 }
 
 int csr_write(const char *path, const char *text)

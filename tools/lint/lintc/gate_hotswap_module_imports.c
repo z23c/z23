@@ -21,7 +21,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc_host.h"
+#if defined(_WIN32)
+#include "util/spawn.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include "lintc.h"
 #include "lintc_text.h"
@@ -73,6 +77,36 @@ void hmi_canonical(const char *raw, int darwin, char *out, size_t cap)
 int hmi_spawn_argv(char *const argv[], int merge_err, char *out, size_t cap,
                    size_t *olen, int *code)
 {
+#if defined(_WIN32)
+    if (olen)
+        *olen = 0;
+    if (!out || !cap || !code)
+        return -1;
+    *code = -1;
+    /* Capture one byte beyond the allowed payload. This also distinguishes
+     * empty output from overflow when cap is just the terminator. */
+    struct zcl_spawn_binary_observation ob = {0};
+    const char *const *args = (const char *const *)argv;
+    struct zcl_result result = merge_err
+        ? zcl_spawn_capture_binary_merged(args, out, cap, 60000, &ob)
+        : zcl_spawn_capture_binary(args, out, cap, 60000, &ob);
+    /* nm -D may refuse a format that nm -u understands. Only a complete,
+     * observed nonzero exit qualifies for that second attempt. */
+    if (ob.overflow || ob.output_len >= cap) {
+        out[0] = '\0';
+        return -2;
+    }
+    if (ob.timed_out || !ob.exit_observed || !ob.eof || ob.exit_code < 0 ||
+        result.ok != (ob.exit_code == 0)) {
+        out[0] = '\0';
+        return -1;
+    }
+    out[ob.output_len] = '\0';
+    if (olen)
+        *olen = ob.output_len;
+    *code = ob.exit_code;
+    return 0;
+#else
     int fds[2];
     if (pipe(fds) != 0)
         return -1;
@@ -117,6 +151,7 @@ int hmi_spawn_argv(char *const argv[], int merge_err, char *out, size_t cap,
     if (olen)
         *olen = n;
     return overflow ? -2 : 0;
+#endif
 }
 
 static void hmi_bad(struct hmi_ctx *c, const char *msg)
@@ -738,6 +773,12 @@ static int hmi_run_nm(struct hmi_ctx *c, char *const argv[], int merge_err,
                 k_gate, mod, HMI_TXT - 1);
         return 2;
     }
+#if defined(_WIN32)
+    if (r != 0) {
+        fprintf(c->err, "%s: FATAL — cannot complete nm capture for %s\n", k_gate, mod);
+        return 2;
+    }
+#endif
     if (r != 0 || *code == 127) {
         fprintf(c->err,
                 "%s: FATAL — nm(1) is not on PATH; the undefined-symbol set cannot be read\n",

@@ -34,6 +34,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_path.h"
+#if defined(_WIN32)
+#include "lintc_denied_fixture.h"
+#endif
 #include "lint_narrow_hook.h"
 
 static int pg_pref(const char *path, const char *pref)
@@ -97,7 +102,7 @@ struct rpc_acc { regex_t *re; FILE *out; int hits; };
 
 static int rpc_note(struct rpc_acc *a, const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
         return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
@@ -130,8 +135,8 @@ static int rpc_on_file(const char *path, void *ctx)
  * optional, but errors inspecting them are never evidence of absence. */
 static int rpc_scan(struct rpc_acc *a)
 {
-    struct stat st;
-    if (lstat(".git", &st) == 0 || getenv("GIT_INDEX_FILE"))
+    enum lint_path_kind kind;
+    if (getenv("GIT_INDEX_FILE") || lint_path_classify(".git", &kind) == 0)
         return each_zpath(k_ls_all, rpc_on_file, a);
     if (errno != ENOENT)
         return die("z23-lint: cannot stat %s\n", ".git");
@@ -140,7 +145,7 @@ static int rpc_scan(struct rpc_acc *a)
         "engine", "contexts", "cognition", "platform", "lib", "app", "config"
     };
     for (size_t i = 0; rc == 0 && i < sizeof optional / sizeof optional[0]; i++) {
-        if (lstat(optional[i], &st) == 0)
+        if (lint_path_classify(optional[i], &kind) == 0)
             rc = walk_src_root("check-rpc-registrar", optional[i], 1, rpc_on_file, a);
         else if (errno != ENOENT)
             rc = die("z23-lint: cannot stat %s\n", optional[i]);
@@ -261,7 +266,11 @@ static int rpc_st_scan_errors(void)
     int bad = chdir(tmp) != 0;
     if (!bad) {
         bad |= rpc_st_eval(2); /* Missing required nongit scan root. */
+#if defined(_WIN32)
+        bad |= lint_fixture_mkdir("tools") != 0;
+#else
         bad |= mkdir("tools", 0700) != 0;
+#endif
         bad |= rpc_st_eval(0); /* A successfully scanned empty root is valid. */
         bad |= csr_write("engine/controllers/src/fixture.c",
                          "void f(void) { rpc_table_appe" "nd(0, 0); }\n") != 0;
@@ -269,7 +278,11 @@ static int rpc_st_scan_errors(void)
         bad |= csr_write("engine/controllers/src/fixture.c",
                          "void f(void) { rpc_table_must_append(0, 0); }\n") != 0;
         bad |= rpc_st_eval(0);
+#if defined(_WIN32)
+        bad |= lint_fixture_mkdir(".git") != 0;
+#else
         bad |= mkdir(".git", 0700) != 0;
+#endif
         bad |= rpc_st_eval(2); /* Invalid Git metadata must not trigger fallback. */
     }
     if (chdir(old) != 0)
@@ -403,8 +416,8 @@ static int cln_eval(const char *scan_dir, FILE *out)
     if (scan_dir) {
         rc = walk_src(scan_dir, 0, cln_on_file, &a);
     } else {
-        struct stat st;
-        if (lstat(".git", &st) == 0 || getenv("GIT_INDEX_FILE"))
+        enum lint_path_kind kind;
+        if (getenv("GIT_INDEX_FILE") || lint_path_classify(".git", &kind) == 0)
             rc = each_zpath(k_ls_all, cln_on_file, &a);
         else if (errno != ENOENT)
             rc = die("z23-lint: cannot stat %s\n", ".git");
@@ -505,7 +518,7 @@ static int lg_scan_at(const char *open_path, const char *logical, struct lg_acc 
         || (a->skip_eq && strcmp(logical, a->skip_eq) == 0))
         return 0;
     a->files++;
-    FILE *f = fopen(open_path, "r");
+    FILE *f = lintc_read_regular(open_path);
     if (!f)
         return die("z23-lint: cannot open %s\n", open_path);
     char *buf[2] = { NULL, NULL };
@@ -639,12 +652,12 @@ static int pt_under_roots(const char *path)
 static int pt_selected_file(const char *root, const char *path, struct lg_acc *a)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s", root, path), sizeof full))
         return die("z23-lint: path too long: %s\n", path);
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     return lg_scan_at(full, path, a);
 }

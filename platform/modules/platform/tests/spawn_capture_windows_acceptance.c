@@ -205,6 +205,55 @@ static bool exact_binary(void)
         memcmp(buf, payload, sizeof(payload)) == 0 && buf[sizeof(payload)] == 42;
 }
 
+/* A real nonzero exit is still a qualified observation, unlike a failure
+ * to finish the capture itself. Neither is a successful command. */
+static bool binary_nonzero_exit(void)
+{
+    const char *argv[] = {self, "exit", NULL};
+    unsigned char buf[1] = {42};
+    struct zcl_spawn_binary_observation o;
+    struct zcl_result r = zcl_spawn_capture_binary(argv, buf, sizeof(buf), 5000, &o);
+    return !r.ok && o.eof && o.exit_observed && o.exit_code == 37 &&
+        !o.timed_out && !o.overflow && o.output_len == 0 && buf[0] == 42;
+}
+
+#if defined(ZCL_TESTING) && defined(ZCL_SPAWN_ACCEPTANCE_FAIL_JOB_CLOSE)
+/* Link with -Wl,--wrap=platform_process_close_windows_job. Only report
+ * failure after real cleanup succeeds. Never suppress a Job close. */
+static bool fail_close, close_injected;
+bool __real_platform_process_close_windows_job(struct platform_process *, uint32_t,
+                                              struct platform_process_job_accounting *);
+bool __wrap_platform_process_close_windows_job(struct platform_process *process,
+    uint32_t exit_code, struct platform_process_job_accounting *accounting)
+{
+    bool ok = __real_platform_process_close_windows_job(process, exit_code, accounting);
+    if (!ok || !fail_close)
+        return ok;
+    fail_close = false;
+    close_injected = true;
+    return false;
+}
+
+static bool binary_late_failure(const char *mode, size_t expected)
+{
+    const char *argv[] = {self, mode, NULL};
+    unsigned char buf[sizeof(payload) + 1] = {0};
+    struct zcl_spawn_binary_observation o;
+    buf[expected] = 42;
+    close_injected = false;
+    fail_close = true;
+    struct zcl_result r = zcl_spawn_capture_binary(argv, buf, sizeof(payload), 5000, &o);
+    fail_close = false;
+    bool ok = close_injected && !r.ok && o.eof && !o.exit_observed && o.exit_code == -1 &&
+        !o.timed_out && !o.overflow && o.output_len == expected &&
+        memcmp(buf, payload, expected) == 0 && buf[expected] == 42;
+    if (!ok)
+        fprintf(stderr, "late cleanup (%s): injected=%d success=%d eof=%d observed=%d exit=%d\n",
+                mode, close_injected, r.ok, o.eof, o.exit_observed, o.exit_code);
+    return ok;
+}
+#endif
+
 static bool binary_timeout_after_eof(void)
 {
     const char *argv[] = {self, "eof", NULL};
@@ -511,6 +560,11 @@ static void run_checks(void)
     DWORD before = 0, after = 0;
     bool counted = GetProcessHandleCount(GetCurrentProcess(), &before) != 0;
     report("exact binary", exact_binary());
+#if defined(ZCL_TESTING) && defined(ZCL_SPAWN_ACCEPTANCE_FAIL_JOB_CLOSE)
+    report("late Job failure after binary output", binary_late_failure("binary", sizeof(payload)));
+    report("late Job failure after nonzero exit", binary_late_failure("exit", 0));
+#endif
+    report("binary nonzero exit remains observed", binary_nonzero_exit());
     report("merged exact binary", merged_binary());
     report("binary overflow", binary_overflow());
     report("complete grandchild marker after direct child exits", delayed_grandchild());

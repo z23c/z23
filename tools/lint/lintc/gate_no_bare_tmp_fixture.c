@@ -42,6 +42,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_env.h"
+#include "lintc_path.h"
+#include "lintc_read_regular.h"
 #include "lint_narrow_hook.h"
 
 enum { NTF_MAX = 1024, NTF_LINEBUF = CSTRIP_LINE_MAX, NTF_KEEP_LINES = 4 };
@@ -207,7 +211,7 @@ static int ntf_count_hits(const char *line)
 
 static int ntf_scan_file(const char *path, struct ntf_set *s)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         fprintf(stderr,
                 "check-no-bare-tmp-fixture: UNPROVEN — cannot read %s\n",
@@ -353,17 +357,28 @@ static int ntf_load_line(struct ntf_set *b, char *buf)
 static int ntf_load_baseline(struct ntf_set *b, const char *path)
 {
     b->n = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    FILE *f = lintc_read_regular(path);
+    if (!f) {
+#if defined(_WIN32)
+        enum lint_path_kind kind;
+        if (!lint_path_classify(path, &kind) || errno != ENOENT)
+            return die("z23-lint: cannot read baseline %s\n", path);
+#endif
+        return 0;
+    }
     char buf[512];
     int rc = 0;
     while (rc == 0 && fgets(buf, (int)sizeof buf, f)) {
         size_t n = strlen(buf);
-        if (n && buf[n - 1] == '\n') buf[--n] = '\0';
+        if (n && buf[n - 1] == '\n') {
+            buf[--n] = '\0';
+#if defined(_WIN32)
+            if (n && buf[n - 1] == '\r') buf[n - 1] = '\0';
+#endif
+        }
         rc = ntf_load_line(b, buf);
     }
-    fclose(f);
-    return rc;
+    return fin(f, NULL, path, rc);
 }
 
 static int ntf_compare(FILE *err, const struct ntf_set *base,
@@ -449,12 +464,12 @@ static int ntf_selected_file(const char *root, const char *path,
                              struct ntf_walk_ctx *ctx)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ntf_logical(root, path, full) != 0)
         return 2;
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     return ntf_visit(full, ctx);
 }
@@ -705,6 +720,7 @@ static int ntf_st_narrow(const char *root, const char *baseline)
     return bad;
 }
 
+#if !defined(_WIN32)
 /* True when this process can read a file chmod-ed to 0000: root, or a runner
  * holding CAP_DAC_OVERRIDE. The UNPROVEN expectation of the unreadable-file
  * case only holds when the probe fails; a probe that cannot even stage its
@@ -745,26 +761,38 @@ static bool ntf_can_read_unreadable(void)
     (void)rap_rm_rf(td);
     return can;
 }
+#endif
 
 /* The unreadable-fixture case: a file chmod-ed to 0 must be UNPROVEN, not
  * silently skipped. Split from check_no_bare_tmp_fixture_selftest() to keep
  * both under the cyclomatic-complexity cap. */
 static int ntf_case_unreadable(const char *root)
 {
+#if !defined(_WIN32)
     if (ntf_can_read_unreadable()) {
         printf("  SKIP unreadable-file case: privileged process, chmod 000 "
                "does not deny the read\n");
         return 0;
     }
+#endif
     char case_path[4096];
     if (ovf(snprintf(case_path, sizeof case_path, "%s/case.c", root),
             sizeof case_path))
         return 1;
-    if (csr_write(case_path, "int x;\n") || chmod(case_path, 0) != 0)
-        return 1;
     char base_path[4096];
-    (void)snprintf(base_path, sizeof base_path, "%s/baseline.txt", root);
-    (void)csr_write(base_path, "");
+    lint_denial held;
+    if (ovf(snprintf(base_path, sizeof base_path, "%s/baseline.txt", root),
+            sizeof base_path) || csr_write(base_path, "") ||
+        csr_write(case_path, "int x;\n") || lint_fixture_deny(case_path, 0, &held))
+        return 1;
+#if defined(_WIN32)
+    if (!lint_fixture_denied(case_path, 0)) {
+        (void)lint_fixture_restore(held);
+        return 1;
+    }
+#else
+    held.mode = 0600;
+#endif
     const char *roots[1] = { root };
     FILE *out = lintc_tmpfile(), *err = lintc_tmpfile();
     int rc = (out && err)
@@ -775,8 +803,7 @@ static int ntf_case_unreadable(const char *root)
     if (rc != 2)
         fprintf(stderr, "check_no_bare_tmp_fixture selftest: "
                         "unreadable file want rc 2 got %d\n", rc);
-    (void)chmod(case_path, 0600);
-    return rc != 2;
+    return lint_fixture_restore(held) != 0 || rc != 2;
 }
 
 int check_no_bare_tmp_fixture_selftest(void)
@@ -798,25 +825,34 @@ int check_no_bare_tmp_fixture_selftest(void)
     char old_prod_buf[64];
     int had_prod = 0;
     if (old_prod) {
+#if defined(_WIN32)
+        if (!*old_prod)
+            return die("z23-lint: cannot restore empty production scan setting\n", "");
+#endif
         if (ovf(snprintf(old_prod_buf, sizeof old_prod_buf, "%s", old_prod),
                 sizeof old_prod_buf))
             return 2;
         had_prod = 1;
     }
-    (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
     const char *td = env_or("TMPDIR", "test-tmp");
     char tmpl[4096];
     if (ovf(snprintf(tmpl, sizeof tmpl, "%s/z23-lint-ntf-XXXXXX", td),
             sizeof tmpl))
         return 2;
+#if defined(_WIN32)
+    (void)lint_fixture_mkdir(td);
+#else
     (void)mkdir(td, 0700);
+#endif
     char *root = mkdtemp(tmpl);
     if (!root)
         return die("z23-lint: mkdtemp failed: %s\n", tmpl);
     char baseline1[4160];
     if (ovf(snprintf(baseline1, sizeof baseline1, "%s/case.c 1\n", root),
-            sizeof baseline1))
+            sizeof baseline1) || lct_env_unset("ZCL_LINT_PRODUCTION_SCAN")) {
+        (void)rap_rm_rf(root);
         return 2;
+    }
     int bad = 0;
     /* clean tree: no literal at all, empty baseline */
     bad |= ntf_st_case(root, "int x;\n", "", 0, NULL);
@@ -842,9 +878,8 @@ int check_no_bare_tmp_fixture_selftest(void)
     bad |= ntf_case_unreadable(root);
     bad |= ntf_st_narrow(root, baseline1);
     (void)rap_rm_rf(root);
-    if (had_prod)
-        (void)setenv("ZCL_LINT_PRODUCTION_SCAN", old_prod_buf, 1);
-    else
-        (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    if (had_prod ? lct_env_set("ZCL_LINT_PRODUCTION_SCAN", old_prod_buf, 1)
+                 : lct_env_unset("ZCL_LINT_PRODUCTION_SCAN"))
+        return 2;
     return st_ok(bad, "check_no_bare_tmp_fixture selftest: OK\n");
 }

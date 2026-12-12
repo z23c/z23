@@ -32,6 +32,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
+#include "lintc_env.h"
 #include "gate_tree_walk_priv.h"
 
 
@@ -316,7 +319,7 @@ static int scan_clock(const char *path, void *ctx)
             return die("z23-lint: path too long: %s\n", path);
         disk = full;
     }
-    FILE *f = fopen(disk, "r");
+    FILE *f = lintc_read_regular(disk);
     if (!f) return die("z23-lint: cannot open %s\n", disk);
     char *line = NULL;
     size_t cap = 0;
@@ -439,12 +442,12 @@ static int clock_selected_file(const char *root, const char *path,
                                struct clock_acc *a)
 {
     char full[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s", root, path), sizeof full))
         return die("z23-lint: path too long: %s\n", path);
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot stat %s\n", full);
-    if (!S_ISREG(st.st_mode))
+    if (kind != LINT_PATH_REGULAR)
         return 0;
     int rc = scan_clock(path, a);
     if (rc == 0)
@@ -617,17 +620,25 @@ static int clock_st_narrow(regex_t *re, const char *hit, const char *marked)
     return bad | clean;
 }
 
+struct tw_saved { const char *key; int present; char value[8192]; };
+static int tw_override(struct tw_saved *s, const char *key, const char *value)
+{
+    const char *old = getenv(key);
+    s->key = key;
+    s->present = old != NULL;
+#if defined(_WIN32)
+    if (old && !*old) return die("z23-lint: cannot restore empty %s\n", key);
+#endif
+    if (old && ovf(snprintf(s->value, sizeof s->value, "%s", old), sizeof s->value))
+        return 2;
+    return lct_env_set(key, value, 1);
+}
+static int tw_restore(const struct tw_saved *s)
+{
+    return s->present ? lct_env_set(s->key, s->value, 1) : lct_env_unset(s->key);
+}
 int check_no_raw_clock_outside_platform_selftest(void)
 {
-    const char *oldm = getenv("ZCL_LINT_MODE");
-    char saved_mode[8192];
-    int had_mode = oldm != NULL;
-    if (had_mode) {
-        size_t n = strlen(oldm);
-        if (n >= sizeof saved_mode)
-            return die("z23-lint: inherited clock mode too long\n", "");
-        memcpy(saved_mode, oldm, n + 1);
-    }
     regex_t re;
     int cr = clock_comp(&re);
     if (cr) return cr;
@@ -646,13 +657,10 @@ int check_no_raw_clock_outside_platform_selftest(void)
             | keep_case(clock_keep, &re, "platform/modules/platform/src/clock.c", hit, 0, 0, "FAIL")
             | keep_case(clock_keep, &re, "tools/lint/foo.c", marked, 0, 0, "FAIL")
             | clock_st_narrow(&re, hit, marked);
-    if (setenv("ZCL_LINT_MODE", "WARN", 1) != 0) bad = 1;
+    struct tw_saved s;
+    if (tw_override(&s, "ZCL_LINT_MODE", "WARN")) { regfree(&re); return 2; }
     bad |= keep_case(clock_keep, &re, "tools/lint/foo.c", hit, 1, 0, clock_mode());
-    if (had_mode ? setenv("ZCL_LINT_MODE", saved_mode, 1)
-                 : unsetenv("ZCL_LINT_MODE")) {
-        (void)die("z23-lint: cannot restore clock mode\n", "");
-        bad = 1;
-    }
+    bad |= tw_restore(&s) != 0;
     (void)lint_filter_excluded;
     (void)lint_annotate_stray;
     regfree(&re);
@@ -716,11 +724,10 @@ int check_no_shellouts_selftest(void)
             | keep_case(so_keep, &re, "tests/foo.c", hit, 0, 0, "FAIL")
             | keep_case(so_keep, &re, "engine/foo.c", marked, 0, 0, "FAIL")
             | keep_case(so_keep, &re, "engine/foo.c", commented, 0, 0, "FAIL");
-    const char *oldm = getenv("ZCL_LINT_MODE");
-    if (setenv("ZCL_LINT_MODE", "WARN", 1) != 0) bad = 1;
+    struct tw_saved s;
+    if (tw_override(&s, "ZCL_LINT_MODE", "WARN")) { regfree(&re); return 2; }
     bad |= keep_case(so_keep, &re, "engine/foo.c", hit, 1, 0, clock_mode());
-    if (oldm) (void)setenv("ZCL_LINT_MODE", oldm, 1);
-    else (void)unsetenv("ZCL_LINT_MODE");
+    bad |= tw_restore(&s) != 0;
     regfree(&re);
     return st_ok(bad, "check_no_shellouts selftest: OK\n");
 }
@@ -958,11 +965,10 @@ int check_no_writer_below_sealed_frontier_selftest(void)
             | keep_case(wf_keep, &re, "tests/foo.c", hit, 0, 0, "FAIL")
             | keep_case(wf_keep, &re, "engine/foo.c", marked, 0, 0, "FAIL")
             | keep_case(wf_keep, &re, "engine/foo.c", commented, 0, 0, "FAIL");
-    const char *oldm = getenv("ZCL_LINT_MODE");
-    if (setenv("ZCL_LINT_MODE", "WARN", 1) != 0) bad = 1;
+    struct tw_saved s;
+    if (tw_override(&s, "ZCL_LINT_MODE", "WARN")) { regfree(&re); return 2; }
     bad |= keep_case(wf_keep, &re, "engine/foo.c", hit, 1, 0, clock_mode());
-    if (oldm) (void)setenv("ZCL_LINT_MODE", oldm, 1);
-    else (void)unsetenv("ZCL_LINT_MODE");
+    bad |= tw_restore(&s) != 0;
     regfree(&re);
     return st_ok(bad, "check_no_writer_below_sealed_frontier selftest: OK\n");
 }
@@ -1054,11 +1060,10 @@ int check_proc_self_shim_selftest(void)
     if (sr_add(&base, "tools/foo.c")) return 2;
     bad |= !(ps_hit_line(hit) && !ps_skip("tools/foo.c", &empty));
     bad |= ps_hit_line(hit) && !ps_skip("tools/foo.c", &base);
-    const char *old = getenv("ZCL_LINT_PRODUCTION_SCAN");
-    if (setenv("ZCL_LINT_PRODUCTION_SCAN", "1", 1) != 0) bad = 1;
+    struct tw_saved s;
+    if (tw_override(&s, "ZCL_LINT_PRODUCTION_SCAN", "1")) return 2;
     bad |= !lint_path_is_excluded("tools/_xfixture.c") || !ps_skip("tools/_xfixture.c", &empty);
-    if (old) (void)setenv("ZCL_LINT_PRODUCTION_SCAN", old, 1);
-    else (void)unsetenv("ZCL_LINT_PRODUCTION_SCAN");
+    if (tw_restore(&s)) return 2;
     bad |= lint_path_is_excluded("tools/_xfixture.c") || ps_skip("tools/_xfixture.c", &empty);
     bad |= require_scan_root("check-proc-self-shim", "app") == 0;
     return st_ok(bad, "check_proc_self_shim selftest: OK\n");
@@ -1177,7 +1182,7 @@ int hs_scan_text(const char *text, const char *path, const regex_t *re,
 static int hs_scan_path(const char *path, const regex_t *re, char *buf, size_t cap,
                         size_t *used)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     struct hs_st s = {
         .re = re, .path = path, .buf = buf, .cap = cap, .used = used,
@@ -1237,14 +1242,14 @@ static int hs_each_file(const char *dir, const char *name, const regex_t *re,
                         int *saw)
 {
     char path[4096], bad[CLK_MATCH];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t nl = strlen(name);
     int k = snprintf(path, sizeof path, "%s/%s", dir, name);
     if (k < 0 || (size_t)k >= sizeof path)
         return die("z23-lint: path too long: %s\n", dir);
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (!S_ISREG(st.st_mode) || nl < 2 || name[nl - 2] != '.'
+    if (kind != LINT_PATH_REGULAR || nl < 2 || name[nl - 2] != '.'
         || name[nl - 1] != 'c')
         return 0;
     size_t used = 0;
@@ -1263,7 +1268,7 @@ static int hs_each_file(const char *dir, const char *name, const regex_t *re,
 static int hs_each_src(const char *dir, const regex_t *re, int *saw)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0) return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
     int rc = 0;
     for (int i = 0; i < n; i++) {
