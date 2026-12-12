@@ -31,7 +31,7 @@ static void psk_header(uint8_t header[24], unsigned type, size_t body, uint64_t 
 }
 static bool psk_equal(const uint8_t *left, const uint8_t *right, size_t length)
 {
-    unsigned difference = 0;
+    volatile unsigned difference = 0;
     for (size_t i = 0; i < length; ++i) difference |= left[i] ^ right[i];
     return difference == 0;
 }
@@ -193,6 +193,7 @@ static void psk_transcript_zero(struct device_host_psk_session *session)
     sha3_512_write(&hash, session->transcript + 198, 88);
     sha3_512_finalize(&hash, session->t0); memory_cleanse(&hash, sizeof(hash));
     hkdf_sha3_256_extract(session->t0, 64, session->snapshot.secret, 32, session->prk);
+    memory_cleanse(session->snapshot.secret, sizeof(session->snapshot.secret));
 }
 /* Independent one-way chains bind every traffic key to the transcript, wire
  * direction and generation. Erased past generations have forward security
@@ -225,6 +226,14 @@ static bool psk_ratchet_step(struct device_host_psk_session *session, bool sendi
     }
     return ok;
 }
+#ifdef ZCL_TESTING
+struct zcl_result device_host_psk_test_steps(struct device_host_psk_session *session, unsigned steps)
+{
+    for (unsigned i = 0; i < steps; ++i)
+        if (!psk_ratchet_step(session, true)) return ZCL_ERR(-1, "PSK benchmark step failed");
+    return ZCL_OK;
+}
+#endif
 static bool psk_established_keys(struct device_host_psk_session *session)
 {
     static const uint8_t domain[] = "Z23PSK1/ESTABLISHED";
@@ -233,7 +242,7 @@ static bool psk_established_keys(struct device_host_psk_session *session)
     sha3_512_write(&hash, session->transcript, sizeof(session->transcript)); sha3_512_finalize(&hash, session->t1);
     uint8_t c2s[32], s2c[32];
     bool ok = psk_expand(session, "Z23PSK1/C2S", session->t1, c2s) && psk_expand(session, "Z23PSK1/S2C", session->t1, s2c);
-    if (ok) ok = shake_wrap_init(&session->send, session->client_role ? c2s : s2c) &&
+    if (ok && !session->ratchet) ok = shake_wrap_init(&session->send, session->client_role ? c2s : s2c) &&
         shake_wrap_init(&session->receive, session->client_role ? s2c : c2s);
     if (ok && session->ratchet) {
         memcpy(session->send_chain, session->client_role ? c2s : s2c, 32);
@@ -241,7 +250,7 @@ static bool psk_established_keys(struct device_host_psk_session *session)
         ok = psk_ratchet_step(session, true) && psk_ratchet_step(session, false);
     }
     memory_cleanse(&hash, sizeof(hash)); memory_cleanse(c2s, sizeof(c2s)); memory_cleanse(s2c, sizeof(s2c));
-    memory_cleanse(session->prk, sizeof(session->prk)); memory_cleanse(session->snapshot.secret, sizeof(session->snapshot.secret));
+    memory_cleanse(session->prk, sizeof(session->prk));
     return ok;
 }
 static void psk_queue_handshake(struct device_host_psk_session *session, size_t offset, size_t length,
@@ -352,9 +361,6 @@ static size_t psk_record_ad(const struct device_host_psk_session *session,
 static void psk_finish_if_drained(struct device_host_psk_session *session)
 {
     if (session->send_fin && session->receive_fin && !session->pending_used && !session->plaintext_used) {
-        shake_wrap_destroy(&session->send); shake_wrap_destroy(&session->receive);
-        memory_cleanse(session->send_chain, sizeof(session->send_chain));
-        memory_cleanse(session->receive_chain, sizeof(session->receive_chain));
         session->phase = DEVICE_HOST_PSK_FINISHED;
     }
 }
@@ -382,8 +388,11 @@ static bool psk_receive_record(struct device_host_psk_session *session)
         return updated;
     }
     session->receive_sequence++;
-    if (session->incoming[10] == PSK_FIN) session->receive_fin = true;
-    else {
+    if (session->incoming[10] == PSK_FIN) {
+        session->receive_fin = true;
+        shake_wrap_destroy(&session->receive);
+        memory_cleanse(session->receive_chain, sizeof(session->receive_chain));
+    } else {
         if (UINT64_MAX - session->receive_total < plain) return false;
         session->receive_total += plain; session->plaintext_used = plain; session->plaintext_sent = 0;
         session->receive_epoch_bytes += plain;
@@ -527,6 +536,19 @@ static bool psk_update_before_data(const struct device_host_psk_session *session
          length > DEVICE_HOST_PSK_RATCHET_BYTES - session->send_epoch_bytes);
 }
 
+static void psk_record_queued(struct device_host_psk_session *session, unsigned type, size_t length)
+{
+    if (type != PSK_KEY_UPDATE) ++session->send_sequence;
+    session->send_total += length; session->send_fin = type == PSK_FIN;
+    /* The sealed FIN suffix can drain without retaining its traffic keys. */
+    if (session->send_fin) {
+        shake_wrap_destroy(&session->send);
+        memory_cleanse(session->send_chain, sizeof(session->send_chain));
+    }
+    session->pending_sent = 0;
+    session->send_epoch_bytes += length;
+}
+
 static enum device_host_psk_result psk_queue_record(struct device_host_psk_session *session,
     const uint8_t *plaintext, size_t length, unsigned type, const struct device_pairing_guard *held)
 {
@@ -553,10 +575,7 @@ static enum device_host_psk_result psk_queue_record(struct device_host_psk_sessi
     if (ok && type == PSK_KEY_UPDATE) ok = psk_ratchet_step(session, true);
     device_pairing_guard_release(&own);
     if (!ok) return psk_refuse(session, "record sealing failed");
-    if (type != PSK_KEY_UPDATE) ++session->send_sequence;
-    session->send_total += length; session->send_fin = type == PSK_FIN;
-    session->pending_sent = 0;
-    session->send_epoch_bytes += length;
+    psk_record_queued(session, type, length);
     return update_before_data ? DEVICE_HOST_PSK_WAIT : DEVICE_HOST_PSK_PROGRESS;
 }
 static enum device_host_psk_result device_host_psk_queue_data_state(struct device_host_psk_session *session,
@@ -648,10 +667,10 @@ static enum device_host_psk_result psk_span_complete(struct device_host_psk_sess
     size_t *used = plaintext ? &session->plaintext_used : &session->pending_used;
     size_t *sent = plaintext ? &session->plaintext_sent : &session->pending_sent;
     if (count > *used - *sent) return psk_refuse(session, "write count exceeds exact pending suffix");
+    if (count) memory_cleanse((plaintext ? session->plaintext : session->pending) + *sent, count);
     *sent += count;
     device_pairing_guard_release(guard); session->borrowed_guard = NULL;
     if (*sent == *used) {
-        memory_cleanse(plaintext ? session->plaintext : session->pending, *used);
         *used = 0; *sent = 0;
         if (!plaintext) psk_sent_handshake(session);
     }

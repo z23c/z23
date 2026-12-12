@@ -177,9 +177,11 @@ static bool psk_fixture_open_keys(struct psk_fixture *f, bool wrong_peer_secret)
         uint8_t proposal[32]; struct device_pairing_psk_publication report;
         uint8_t secret[32]; memcpy(secret, f->secret, sizeof(secret));
         if (wrong_peer_secret && i) secret[0] ^= 1;
-        if (!device_pairing_store_open(&f->store[i], f->directory[i], row->profile, row->local_key) ||
-            !device_pairing_host_proposal_root(row, proposal) ||
-            !db_device_pairing_insert_host_psk(&f->store[i], row, secret, proposal, &report)) return false;
+        bool inserted = device_pairing_store_open(&f->store[i], f->directory[i], row->profile, row->local_key) &&
+            device_pairing_host_proposal_root(row, proposal) &&
+            db_device_pairing_insert_host_psk(&f->store[i], row, secret, proposal, &report);
+        memory_cleanse(secret, sizeof(secret));
+        if (!inserted) return false;
         struct db_device_pairing found;
         if (!db_device_pairing_inspect(&f->store[i], row->peer_key, &found, f->root[i])) return false;
     }
@@ -613,6 +615,7 @@ static int psk_partial_record_suffixes(void)
         bool first = length == sizeof(plaintext) && bytes[0] == plaintext[0];
         completed = typed_test_device_host_psk_plaintext_released(&s, &guard, 1);
         ASSERT(first); ASSERT_EQ(completed, DEVICE_HOST_PSK_PROGRESS);
+        ASSERT_EQ(s.plaintext[0], 0);
         ASSERT_EQ(s.receive_sequence, 1); ASSERT_EQ(s.receive_total, sizeof(plaintext)); ASSERT(!memcmp(&s.receive, &opened, sizeof(opened)));
         ASSERT_EQ(typed_test_device_host_psk_plaintext_acquire(&s, &guard, &bytes, &length), DEVICE_HOST_PSK_PROGRESS);
         suffix = length == sizeof(plaintext) - 1 && !memcmp(bytes, plaintext + 1, length);
@@ -963,6 +966,82 @@ static int psk_ratchet_limits(void)
     device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
     return failures;
 }
+static int psk_half_close(void)
+{
+    int failures = 0;
+    struct psk_fixture f = {0};
+    struct device_host_psk_session c = {0}, s = {0};
+    const uint8_t zero[32] = {0};
+    const struct shake_wrap_state empty = {0};
+    TEST_CASE("psk extract and half-close erase each secret at last use") {
+        ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_start(&f, &c, &s, 0));
+        ASSERT(psk_flight(&c, &s, 0, NULL, 1));
+        ASSERT(!memcmp(s.snapshot.secret, zero, sizeof(zero)));
+        ASSERT(psk_flight(&s, &c, 0, NULL, 7));
+        ASSERT(!memcmp(c.snapshot.secret, zero, sizeof(zero)));
+        ASSERT(psk_flight(&c, &s, 0, NULL, 1)); ASSERT(psk_target_ready(&s));
+        ASSERT(psk_flight(&s, &c, 0, NULL, 3));
+        ASSERT(!memcmp(c.prk, zero, sizeof(zero))); ASSERT(!memcmp(s.prk, zero, sizeof(zero)));
+        ASSERT_EQ(typed_test_device_host_psk_queue_fin(&c), DEVICE_HOST_PSK_PROGRESS);
+        ASSERT(!memcmp(c.send_chain, zero, sizeof(zero))); ASSERT(!memcmp(&c.send, &empty, sizeof(empty)));
+        ASSERT(psk_flight(&c, &s, 0, NULL, 1));
+        ASSERT(!memcmp(s.receive_chain, zero, sizeof(zero))); ASSERT(!memcmp(&s.receive, &empty, sizeof(empty)));
+        const uint8_t reply[] = {0x41, 0x00, 0xff};
+        ASSERT_EQ(typed_test_device_host_psk_queue_data(&s, reply, sizeof(reply)), DEVICE_HOST_PSK_PROGRESS);
+        ASSERT(psk_flight(&s, &c, 0, NULL, 3));
+        ASSERT(psk_release_plaintext(&c, reply, sizeof(reply)));
+        ASSERT_EQ(typed_test_device_host_psk_queue_fin(&s), DEVICE_HOST_PSK_PROGRESS);
+        ASSERT(psk_flight(&s, &c, 0, NULL, 1));
+        ASSERT_EQ(c.phase, DEVICE_HOST_PSK_FINISHED); ASSERT_EQ(s.phase, DEVICE_HOST_PSK_FINISHED);
+    } TEST_END
+    device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+    return failures;
+}
+
+static int psk_skip_refusal(void)
+{
+    int failures = 0;
+    struct psk_fixture f = {0};
+    struct device_host_psk_session c = {0}, s = {0};
+    char hex[65];
+    TEST_CASE("psk oversized update sequence refuses at header and erases without echo") {
+        ASSERT(psk_fixture_open(&f)); ASSERT(psk_live_handshake(&f, &c, &s, 0));
+        enum device_host_psk_result status;
+        struct zcl_result result = device_host_psk_request_key_update(&c, &status);
+        ASSERT(result.ok);
+        uint8_t wire[DEVICE_HOST_PSK_WIRE]; size_t length = 0, consumed = 0;
+        ASSERT(psk_take_wire(&c, wire, &length));
+        zcl_write_u64_be(wire + 16, UINT64_MAX);
+        zcl_hex_encode(s.receive_chain, 32, hex);
+        result = device_host_psk_receive_bytes(&s, wire, length, &consumed, &status);
+        ASSERT(!result.ok); ASSERT_EQ(status, DEVICE_HOST_PSK_REFUSED);
+        ASSERT_EQ(consumed, DEVICE_HOST_PSK_HEADER); ASSERT(psk_failed_erased(&s));
+        ASSERT(!strstr(result.message, hex));
+        zcl_hex_encode(f.secret, 32, hex);
+        ASSERT(!strstr(result.message, hex));
+    } TEST_END
+    memory_cleanse(hex, sizeof(hex));
+    device_host_psk_destroy(&c); device_host_psk_destroy(&s); psk_fixture_close(&f);
+    return failures;
+}
+
+static int psk_step_latency(void)
+{
+    int failures = 0;
+    struct device_host_psk_session fixture = {.client_role = true, .send_chain = {1}, .t1 = {2}};
+    TEST_CASE("psk deterministic directional ratchet step latency") {
+        const unsigned steps = 4096;
+        int64_t start = clock_now_monotonic_ns();
+        struct zcl_result measured = device_host_psk_test_steps(&fixture, steps);
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        ASSERT(measured.ok);
+        ASSERT_EQ(fixture.send_generation, steps);
+        fprintf(stderr, "PSK ratchet %u steps, %.1f ns/step\n", steps, (double)elapsed / steps);
+    } TEST_END
+    device_host_psk_destroy(&fixture);
+    return failures;
+}
+
 int test_device_host_psk(void);
 int test_device_host_psk(void)
 {
@@ -976,5 +1055,6 @@ int test_device_host_psk(void)
     failures += psk_partial_record_suffixes(); failures += psk_entropy_and_cancel();
     failures += psk_typed_custody(); failures += psk_large_records();
     failures += psk_ratchet_records(); failures += psk_ratchet_limits();
+    failures += psk_half_close(); failures += psk_skip_refusal(); failures += psk_step_latency();
     return failures + (int)typed_state_failures;
 }

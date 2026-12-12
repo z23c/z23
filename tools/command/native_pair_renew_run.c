@@ -797,7 +797,7 @@ static void pro_mac(const uint8_t secret[32], const uint8_t envelope[PAIR_EPOCH_
 
 static bool pro_equal(const uint8_t a[32], const uint8_t b[32])
 {
-    uint8_t different = 0;
+    volatile uint8_t different = 0;
     for (size_t i = 0; i < 32; ++i) different |= (uint8_t)(a[i] ^ b[i]);
     return different == 0;
 }
@@ -1000,7 +1000,7 @@ static bool pro_crypto_binding(const uint8_t *envelope, const struct prr_current
     pro_mac(current->secret, envelope, "z23.pair.epoch.rollover.mac.v1", PRO_BODY, mac);
     bool ok = pro_equal(current_fp, envelope + PRO_CURRENT_FP) && pro_equal(mac, envelope + PRO_MAC) &&
               pro_next(current->secret, envelope, next) &&
-              memcmp(next->credential, current->ep.row.host_scope.binding.psk.credential_id, 32) != 0 &&
+              !pro_equal(next->credential, current->ep.row.host_scope.binding.psk.credential_id) &&
               pro_equal(next->credential, envelope + PRO_NEXT_CREDENTIAL) && pro_equal(next->fingerprint, envelope + PRO_NEXT_FP);
     memory_cleanse(current_fp, sizeof(current_fp));
     memory_cleanse(mac, sizeof(mac));
@@ -1313,8 +1313,10 @@ static enum pair_epoch_rollover_status pro_apply_stage(const struct pair_epoch_r
     char envelope_hex[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES * 2 + 1];
     zcl_hex_encode(envelope, PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES, envelope_hex);
     uint32_t to = zcl_read_u32_le(envelope + PRO_TO);
-    if (!authority_receipt_write_atomic(stage, "rollover.envelope", (const uint8_t *)envelope_hex,
-            strlen(envelope_hex), NULL, 0) ||
+    bool written = authority_receipt_write_atomic(stage, "rollover.envelope", (const uint8_t *)envelope_hex,
+            strlen(envelope_hex), NULL, 0);
+    memory_cleanse(envelope_hex, sizeof(envelope_hex));
+    if (!written ||
         !pro_prepare(stage, current, envelope, next, now, root) ||
         !pro_route_write(side, current, stage, final, to, root) ||
         !pro_sync_directory(stage) || !pro_sync_directory(side->state_dir) ||
@@ -1340,6 +1342,7 @@ static enum pair_epoch_rollover_status pro_apply_finish(const struct pair_epoch_
         uint8_t fingerprint[32];
         pro_psk_digest(installed.secret, fingerprint);
         pro_result_fill(result, fingerprint, envelope);
+        memory_cleanse(fingerprint, sizeof(fingerprint));
         memcpy(result->next_root, root, 32);
         bool receipt = pro_receipt(side, &installed, envelope, result->receipt_digest, replay);
         if (!receipt && replay) {
@@ -1371,9 +1374,11 @@ static bool pro_envelope_read(const char *path, uint8_t envelope[PAIR_EPOCH_ROLL
 {
     char text[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES * 2 + 2];
     size_t length = 0;
-    return zcl_native_device_host_input_file_read(path, text, sizeof(text), &length) &&
+    bool ok = zcl_native_device_host_input_file_read(path, text, sizeof(text), &length) &&
         length == PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES * 2 &&
         zcl_hex_decode(text, envelope, PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES);
+    memory_cleanse(text, sizeof(text));
+    return ok;
 }
 
 static bool pro_retained_envelope(const char *directory, const uint8_t *envelope)
@@ -1381,8 +1386,10 @@ static bool pro_retained_envelope(const char *directory, const uint8_t *envelope
     char path[PAIR_PATH_MAX + 32];
     int n = snprintf(path, sizeof(path), "%s/rollover.envelope", directory);
     uint8_t retained[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
-    return n > 0 && (size_t)n < sizeof(path) && pro_envelope_read(path, retained) &&
-        !memcmp(retained, envelope, sizeof(retained));
+    bool ok = n > 0 && (size_t)n < sizeof(path) && pro_envelope_read(path, retained) &&
+        !memcmp(retained, envelope, PRO_MAC) && pro_equal(retained + PRO_MAC, envelope + PRO_MAC);
+    memory_cleanse(retained, sizeof(retained));
+    return ok;
 }
 
 static bool pro_epoch_meta(const struct pair_epoch_rollover_side *side, uint32_t epoch, struct pair_epoch *out)
@@ -1523,6 +1530,8 @@ static enum pair_epoch_rollover_status pro_resume(const struct pair_epoch_rollov
     return status == PAIR_ROLLOVER_OK && replay.installed ? PAIR_ROLLOVER_REPLAY : status;
 }
 
+static uint32_t pro_recovery_epoch(const struct pair_epoch_rollover_side *side);
+
 static enum pair_epoch_rollover_status pro_verify_apply_locked(const struct pair_epoch_rollover_side *side,
     uint64_t now, const uint8_t *envelope, size_t length, struct pair_epoch_rollover_result *result)
 {
@@ -1531,6 +1540,11 @@ static enum pair_epoch_rollover_status pro_verify_apply_locked(const struct pair
     result->mutation_attempted = recovered.mutation_attempted;
     if (!pro_recovery_succeeded(status)) return status;
 
+    /* Only the latest installed transaction can return an idempotent ACK. */
+    uint32_t latest = pro_recovery_epoch(side);
+    if (!latest) return PAIR_ROLLOVER_STATE;
+    if (zcl_read_u32_le(envelope + PRO_TO) < latest)
+        return PAIR_ROLLOVER_REPLAY;
     bool resumed = false;
     enum pair_epoch_rollover_status resume = pro_resume(side, now, envelope, result, &resumed, false);
     /* Report the recovery's outcome when the caller supplied that exact envelope. */
@@ -1588,12 +1602,13 @@ static bool pro_undecided_stage(const struct pair_epoch_rollover_side *side, uin
     int p = snprintf(path, sizeof(path), "%s/rollover.envelope", stage);
     if (n < 0 || (size_t)n >= sizeof(stage) || p < 0 || (size_t)p >= sizeof(path)) return false;
     uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
-    if (pro_stage_wire_matches(side, path, stage, envelope)) {
-        bool found = false;
-        enum pair_epoch_rollover_status status = pro_resume(side, now, envelope, result, &found, true);
-        if (status == PAIR_ROLLOVER_EPOCH && found) return true;
-        if (status != PAIR_ROLLOVER_OK || found) return false;
-    }
+    bool found = false;
+    enum pair_epoch_rollover_status status = PAIR_ROLLOVER_OK;
+    if (pro_stage_wire_matches(side, path, stage, envelope))
+        status = pro_resume(side, now, envelope, result, &found, true);
+    memory_cleanse(envelope, sizeof(envelope));
+    if (status == PAIR_ROLLOVER_EPOCH && found) return true;
+    if (status != PAIR_ROLLOVER_OK || found) return false;
     result->mutation_attempted = true;
     return pro_remove_stage(side->state_dir, stage);
 }
@@ -1625,29 +1640,80 @@ static bool pro_discard_undecided(const struct pair_epoch_rollover_side *side, u
 }
 
 static enum pair_epoch_rollover_status pro_recover_path(const struct pair_epoch_rollover_side *side,
-    uint64_t now, const char *path, bool staged, struct pair_epoch_rollover_result *result)
+    uint64_t now, const char *path, uint32_t target, const uint8_t *staged_id,
+    struct pair_epoch_rollover_result *result)
 {
-    if (!staged && platform_private_path_absent(path)) return PAIR_ROLLOVER_EPOCH;
+    if (!staged_id && platform_private_path_absent(path)) return PAIR_ROLLOVER_EPOCH;
     uint8_t envelope[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
-    if (!pro_envelope_read(path, envelope) || !pro_shape(envelope, sizeof(envelope)))
-        return PAIR_ROLLOVER_PUBLICATION;
-    bool found = false;
-    enum pair_epoch_rollover_status status = pro_resume(side, now, envelope, result, &found, true);
-    return found || status != PAIR_ROLLOVER_OK ? status : PAIR_ROLLOVER_STATE;
+    /* Never let a misplaced retained wire redirect recovery to another directory. */
+    enum pair_epoch_rollover_status status = PAIR_ROLLOVER_PUBLICATION;
+    if (pro_envelope_read(path, envelope) && pro_shape(envelope, sizeof(envelope)) &&
+        zcl_read_u32_le(envelope + PRO_TO) == target &&
+        (!staged_id || pro_equal(envelope + PRO_NONCE, staged_id))) {
+        bool found = false;
+        status = pro_resume(side, now, envelope, result, &found, true);
+        if (!found && status == PAIR_ROLLOVER_OK) status = PAIR_ROLLOVER_STATE;
+    }
+    memory_cleanse(envelope, sizeof(envelope));
+    return status;
+}
+
+/* Match pair_epoch_name's canonical <peer>-e<N> spelling. */
+static uint32_t pro_client_epoch(const char *name, const char *peer)
+{
+    size_t len = strlen(peer);
+    if (strncmp(name, peer, len) || strncmp(name + len, "-e", 2)) return 0;
+    const char *digits = name + len + 2;
+    if (*digits == '0' || strlen(digits) > 6) return 0;
+    uint32_t epoch = 0;
+    for (const char *p = digits; *p; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        epoch = epoch * 10u + (unsigned)(*p - '0');
+    }
+    return epoch;
+}
+
+enum pro_client_status { PRO_CLIENT_ERROR, PRO_CLIENT_NOT_INSTALLED, PRO_CLIENT_INSTALLED };
+
+static enum pro_client_status pro_client_installed(const char *state, const char *name)
+{
+    char path[PAIR_PATH_MAX + 32];
+    struct stat info;
+    int n = snprintf(path, sizeof(path), "%s/%s/burned", state, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return PRO_CLIENT_ERROR;
+    if (lstat(path, &info) == 0) return PRO_CLIENT_NOT_INSTALLED;
+    if (errno != ENOENT) return PRO_CLIENT_ERROR;
+    n = snprintf(path, sizeof(path), "%s/%s/client.json", state, name);
+    if (n < 0 || (size_t)n >= sizeof(path)) return PRO_CLIENT_ERROR;
+    if (lstat(path, &info) != 0)
+        return errno == ENOENT ? PRO_CLIENT_NOT_INSTALLED : PRO_CLIENT_ERROR;
+    return S_ISREG(info.st_mode) ? PRO_CLIENT_INSTALLED : PRO_CLIENT_ERROR;
 }
 
 static uint32_t pro_recovery_epoch(const struct pair_epoch_rollover_side *side)
 {
-    uint32_t maximum = pair_dir_max(side->state_dir, side->peer);
-    if (!maximum || side->role != PAIR_EPOCH_ROLLOVER_CLIENT) return maximum;
-
-    /* A failed local renewal can burn a client epoch without publishing a route. */
-    char burned[PAIR_PATH_MAX + 32];
-    int n = snprintf(burned, sizeof(burned), "%s/%s-e%u/burned", side->state_dir, side->peer, (unsigned)maximum);
-    if (n < 0 || (size_t)n >= sizeof(burned) || access(burned, F_OK) != 0) return maximum;
-    uint32_t epochs[PAIR_EPOCH_LIST_MAX];
-    size_t count = pair_epoch_list(side->state_dir, side->peer, epochs, PAIR_EPOCH_LIST_MAX);
-    return count && count < PAIR_EPOCH_LIST_MAX ? epochs[count - 1] : maximum;
+    if (side->role != PAIR_EPOCH_ROLLOVER_CLIENT) return pair_dir_max(side->state_dir, side->peer);
+    /* The bounded route list can omit the newest epoch in directory order. */
+    DIR *directory = opendir(side->state_dir);
+    if (!directory) return 0;
+    uint32_t best = 0;
+    for (;;) {
+        errno = 0;
+        const struct dirent *entry = readdir(directory);
+        if (!entry) {
+            if (errno) best = 0;
+            break;
+        }
+        uint32_t epoch = pro_client_epoch(entry->d_name, side->peer);
+        if (epoch <= best) continue;
+        enum pro_client_status status = pro_client_installed(side->state_dir, entry->d_name);
+        if (status == PRO_CLIENT_ERROR) {
+            best = 0;
+            break;
+        }
+        if (status == PRO_CLIENT_INSTALLED) best = epoch;
+    }
+    return closedir(directory) == 0 ? best : 0;
 }
 
 static enum pair_epoch_rollover_status pro_recover_locked(const struct pair_epoch_rollover_side *side,
@@ -1673,7 +1739,8 @@ static enum pair_epoch_rollover_status pro_recover_locked(const struct pair_epoc
         n = snprintf(path, sizeof(path), "%s/rollover.envelope", current.dir);
     }
     if (n < 0 || (size_t)n >= sizeof(path)) return PAIR_ROLLOVER_PUBLICATION;
-    return pro_recover_path(side, now, path, staged, result);
+    return pro_recover_path(side, now, path, staged ? epoch + 1 : epoch,
+        staged ? tx.transaction_id : NULL, result);
 }
 
 enum pair_epoch_rollover_status pair_epoch_rollover_recover(const struct pair_epoch_rollover_side *side,

@@ -9,6 +9,7 @@
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "base/hex.h"
+#include "base/cleanse.h"
 #include "base/serialize_le.h"
 #include "platform/clock.h"
 #include "platform/socket_compat.h"
@@ -135,9 +136,11 @@ static bool pr_grant(struct device_identity *own, struct device_identity *peer, 
     uint8_t secret[32] = {17}, proposal[32];
     struct device_pairing_psk_publication report;
     struct db_device_pairing found;
-    return device_pairing_host_proposal_root(&row, proposal) &&
+    bool ok = device_pairing_host_proposal_root(&row, proposal) &&
         db_device_pairing_insert_host_psk(store, &row, secret, proposal, &report) &&
         db_device_pairing_inspect(store, row.peer_key, &found, root);
+    memory_cleanse(secret, sizeof(secret));
+    return ok;
 }
 
 static bool pr_target(struct pr_fx *fx)
@@ -401,7 +404,9 @@ static bool pr_contains(const char *haystack, size_t length, const uint8_t secre
 {
     char hex[65];
     zcl_hex_encode(secret, 32, hex);
-    return pr_find(haystack, length, hex, 64) || pr_find(haystack, length, secret, 32);
+    bool found = pr_find(haystack, length, hex, 64) || pr_find(haystack, length, secret, 32);
+    memory_cleanse(hex, sizeof(hex));
+    return found;
 }
 static bool pr_file_clean(const char *path, const uint8_t secret[32])
 {
@@ -416,6 +421,7 @@ static bool pr_file_clean(const char *path, const uint8_t secret[32])
 static int pr_no_secret_bytes(void)
 {
     int failures = 0;
+    uint8_t secret[32];
     TEST_CASE("pair_renew: no PSK bytes appear in the reply, the logs or the files it writes") {
         struct pr_fx fx;
         ASSERT(pr_fixture(&fx, 86400));
@@ -442,7 +448,7 @@ static int pr_no_secret_bytes(void)
         uint64_t now = (uint64_t)(clock_now_wall_ms() / 1000);
         ASSERT(device_pairing_psk_snapshot_acquire(&store, peer, root, now, DEVICE_PAIRING_HOST_OUTBOUND, fx.target_port, &guard, &snap));
         device_pairing_guard_release(&guard);
-        uint8_t secret[32]; memcpy(secret, snap.secret, 32);
+        memcpy(secret, snap.secret, 32);
         device_pairing_psk_snapshot_destroy(&snap); device_identity_close(&id_open);
         char err[8192]; ASSERT(pr_read(log, err, sizeof(err)));
         ASSERT(!pr_contains(wire, wrote, secret));
@@ -456,6 +462,7 @@ static int pr_no_secret_bytes(void)
         json_free(&cj); zcl_command_reply_free(&r);
         pr_close(&fx);
     } TEST_END
+    memory_cleanse(secret, sizeof(secret));
     return failures;
 }
 
@@ -704,6 +711,114 @@ static int pr_rollover_roundtrip(void)
     return failures;
 }
 
+static int pr_rollover_burned_retry(void)
+{
+    int failures = 0;
+    struct pr_fx fx = {0};
+    TEST_CASE("pair_renew: only an installed successor suppresses the previous rollover ACK") {
+        ASSERT(pr_fixture(&fx, 72 * 3600));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint64_t now = pair_now();
+        uint8_t first[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES], next[sizeof(first)];
+        size_t length = 0, next_length = 0;
+        struct pair_epoch_rollover_result original, retry;
+        ASSERT_EQ(pair_epoch_rollover_issue(&a, now, 0, false, first, sizeof(first), &length), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&a, now, first, length, &original), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(original.epoch, 2u);
+        ASSERT_EQ(pair_epoch_rollover_issue(&a, now, 0, true, next, sizeof(next), &next_length), PAIR_ROLLOVER_OK);
+
+        /* Both sides have an e3 directory, but only the receiver installs a route. */
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/r2-e3", fx.cs);
+        ASSERT(mkdir(path, 0700) == 0);
+        snprintf(path, sizeof(path), "%s/r2-e3/burned", fx.cs);
+        ASSERT(pr_write(path, "burned", 0600));
+        ASSERT_EQ(pair_dir_max(fx.cs, "r2"), 3u);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&a, now, first, length, &retry), PAIR_ROLLOVER_REPLAY);
+        ASSERT_EQ(retry.epoch, 2u);
+        ASSERT(!retry.applied && !retry.mutation_attempted);
+        ASSERT(!memcmp(retry.acknowledgement, original.acknowledgement, 32));
+        ASSERT_EQ(pair_epoch_rollover_ack_verify(&b, now, first, length, retry.acknowledgement), PAIR_ROLLOVER_OK);
+
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, first, length, &original), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_ack_commit(&b, now, first, length, retry.acknowledgement), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, next, next_length, &retry), PAIR_ROLLOVER_OK);
+        ASSERT_EQ(retry.epoch, 3u);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, first, length, &retry), PAIR_ROLLOVER_REPLAY);
+        ASSERT(!retry.applied && !retry.mutation_attempted);
+        ASSERT(!memcmp(retry.acknowledgement, (uint8_t[32]){0}, 32));
+    } TEST_END
+    pr_close(&fx);
+    return failures;
+}
+
+static int pr_rollover_full_history(void)
+{
+    int failures = 0;
+    struct pr_fx fx = {0};
+    TEST_CASE("pair_renew: recover the latest ACK past a full route list and a burned successor") {
+        ASSERT(pr_fixture(&fx, 72 * 3600));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint64_t now = pair_now();
+        uint8_t wire[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+        size_t length = 0;
+        struct pair_epoch_rollover_result original, retry;
+        const unsigned latest = PAIR_EPOCH_LIST_MAX + 1u;
+        uint8_t older[sizeof(wire)];
+        size_t older_length = 0;
+        for (unsigned epoch = 2; epoch <= latest; ++epoch) {
+            ASSERT_EQ(pair_epoch_rollover_issue(&a, now, 0, true, wire, sizeof(wire), &length), PAIR_ROLLOVER_OK);
+            ASSERT_EQ(pair_epoch_rollover_verify_apply(&a, now, wire, length, &original), PAIR_ROLLOVER_OK);
+            ASSERT_EQ(original.epoch, epoch);
+            if (epoch == latest) break;
+            if (epoch == latest - 1) {
+                memcpy(older, wire, length);
+                older_length = length;
+            }
+            struct pair_epoch_rollover_result peer;
+            ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, wire, length, &peer), PAIR_ROLLOVER_OK);
+            ASSERT_EQ(pair_epoch_rollover_ack_commit(&a, now, wire, length, peer.acknowledgement), PAIR_ROLLOVER_OK);
+            ASSERT_EQ(pair_epoch_rollover_ack_commit(&b, now, wire, length, original.acknowledgement), PAIR_ROLLOVER_OK);
+        }
+        ASSERT(memcmp(original.acknowledgement, (uint8_t[32]){0}, 32));
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/r2-e%u", fx.cs, latest + 1);
+        ASSERT(mkdir(path, 0700) == 0);
+        snprintf(path, sizeof(path), "%s/r2-e%u/burned", fx.cs, latest + 1);
+        ASSERT(pr_write(path, "burned", 0600));
+        /* Force ENOTDIR even as root while older ACKs remain available. */
+        char saved[1400];
+        snprintf(path, sizeof(path), "%s/r2-e%u", fx.cs, latest);
+        snprintf(saved, sizeof(saved), "%s/.saved-latest", fx.cs);
+        ASSERT(rename(path, saved) == 0);
+        ASSERT(pr_write(path, "blocked", 0600));
+        enum pair_epoch_rollover_status status = pair_epoch_rollover_recover(&a, now, &retry);
+        struct pair_epoch_rollover_result blocked;
+        enum pair_epoch_rollover_status verify =
+            pair_epoch_rollover_verify_apply(&a, now, older, older_length, &blocked);
+        ASSERT(unlink(path) == 0);
+        ASSERT(rename(saved, path) == 0);
+        ASSERT_EQ(verify, PAIR_ROLLOVER_STATE);
+        ASSERT_EQ(blocked.epoch, 0u);
+        ASSERT(!blocked.applied && !blocked.mutation_attempted);
+        ASSERT(!memcmp(blocked.acknowledgement, (uint8_t[32]){0}, 32));
+        ASSERT_EQ(status, PAIR_ROLLOVER_STATE);
+        ASSERT_EQ(retry.epoch, 0u);
+        ASSERT(!retry.mutation_attempted);
+        ASSERT_EQ(pair_epoch_rollover_recover(&a, now, &retry), PAIR_ROLLOVER_REPLAY);
+        ASSERT_EQ(retry.epoch, latest);
+        ASSERT(!retry.applied && !retry.mutation_attempted);
+        ASSERT(!memcmp(retry.acknowledgement, original.acknowledgement, 32));
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&a, now, wire, length, &retry), PAIR_ROLLOVER_REPLAY);
+        ASSERT_EQ(retry.epoch, latest);
+        ASSERT(!memcmp(retry.acknowledgement, original.acknowledgement, 32));
+    } TEST_END
+    pr_close(&fx);
+    return failures;
+}
+
 static int pr_rollover_not_due(void)
 {
     int failures = 0;
@@ -783,6 +898,54 @@ static int pr_rollover_expired(void)
         ASSERT(pr_epoch_revoked(&fx, 1, &c1, &h1)); ASSERT(c1 == 0 && h1 == 0);
         pr_close(&fx);
     } TEST_END
+    return failures;
+}
+
+static int pr_committed_restart(void)
+{
+    int failures = 0;
+    struct pr_fx fx = {0};
+    uint8_t wire[PAIR_EPOCH_ROLLOVER_ENVELOPE_BYTES];
+    char text[sizeof(wire) * 2 + 1];
+    TEST_CASE("pair_renew: committed stage binds the transaction and recovers after peer advance") {
+        ASSERT(pr_fixture(&fx, 72 * 3600));
+        struct pair_epoch_rollover_side a, b;
+        pr_rollover_sides(&fx, &a, &b);
+        uint64_t now = pair_now();
+        size_t length = 0;
+        struct pair_epoch_rollover_result peer, local;
+        ASSERT_EQ(pair_epoch_rollover_issue(&a, now, 0, false, wire, sizeof(wire), &length), PAIR_ROLLOVER_OK);
+        zcl_write_u32_le(wire + 300, UINT32_MAX);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, wire, length, &peer), PAIR_ROLLOVER_FORMAT);
+        ASSERT(!peer.mutation_attempted);
+        zcl_write_u32_le(wire + 300, 2);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&b, now, wire, length, &peer), PAIR_ROLLOVER_OK);
+        device_pairing_test_interrupt(11);
+        ASSERT_EQ(pair_epoch_rollover_verify_apply(&a, now, wire, length, &local), PAIR_ROLLOVER_PUBLICATION);
+        device_pairing_test_interrupt(0);
+        ASSERT(local.staging_dir[0]);
+        char path[PAIR_PATH_MAX + 32];
+        snprintf(path, sizeof(path), "%s/rollover.envelope", local.staging_dir);
+        wire[264] ^= 1;
+        zcl_hex_encode(wire, length, text);
+        ASSERT(pr_write(path, text, 0600));
+        ASSERT_EQ(pair_epoch_rollover_recover(&a, now, &local), PAIR_ROLLOVER_PUBLICATION);
+        ASSERT(!local.applied && !local.receipt_written);
+        ASSERT(!memcmp(local.acknowledgement, (uint8_t[32]){0}, 32));
+        wire[264] ^= 1;
+        zcl_hex_encode(wire, length, text);
+        ASSERT(pr_write(path, text, 0600));
+        now += PAIR_EPOCH_ROLLOVER_TRANSACTION_S + 1;
+        ASSERT_EQ(pair_epoch_rollover_recover(&a, now, &local), PAIR_ROLLOVER_OK);
+        ASSERT(local.applied && local.receipt_written);
+        ASSERT_EQ(local.epoch, 2u); ASSERT(!strcmp(local.psk_fingerprint, peer.psk_fingerprint));
+        ASSERT(!pr_exists(path)); ASSERT(pr_smoke_epoch(&fx, 2));
+        ASSERT_EQ(pair_epoch_rollover_recover(&a, now, &local), PAIR_ROLLOVER_REPLAY);
+        ASSERT(!local.applied); ASSERT_EQ(local.epoch, 2u);
+    } TEST_END
+    device_pairing_test_interrupt(0);
+    memory_cleanse(wire, sizeof(wire)); memory_cleanse(text, sizeof(text));
+    pr_close(&fx);
     return failures;
 }
 
@@ -908,10 +1071,13 @@ int test_pair_renew(void)
     failures += pr_status();
     failures += pr_bounds();
     failures += pr_rollover_roundtrip();
+    failures += pr_rollover_burned_retry();
+    failures += pr_rollover_full_history();
     failures += pr_rollover_not_due();
     failures += pr_rollover_refusals();
     failures += pr_rollover_expired();
     failures += pr_rollover_interruptions();
+    failures += pr_committed_restart();
 #endif
     return failures;
 }

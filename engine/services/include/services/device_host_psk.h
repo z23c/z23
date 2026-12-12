@@ -140,6 +140,8 @@ struct zcl_result device_host_psk_transport_eof(struct device_host_psk_session *
 void device_host_psk_fail(struct device_host_psk_session *session, enum device_host_psk_result result);
 void device_host_psk_destroy(struct device_host_psk_session *session);
 #ifdef ZCL_TESTING
+/* Isolated benchmark fixture only. Never advance a live session out of band. */
+struct zcl_result device_host_psk_test_steps(struct device_host_psk_session *session, unsigned steps);
 /* One-shot thread-local deterministic PUBLIC vector nonce / entropy refusal.
  * Never compiled into public binary; no runtime configuration counterpart. */
 void device_host_psk_test_nonce(const uint8_t nonce[32], bool refuse);
