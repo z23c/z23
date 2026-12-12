@@ -38,6 +38,7 @@
 #include "services/package_lifecycle.h"
 #include "../../../contexts/commons/services/src/package_lifecycle_internal.h"
 #include "util/spawn.h"
+#include "vcs/fastobj_carrier.h"
 #include "vcs/package_build.h"
 #include "vcs/package_deps.h"
 #include "vcs/package_install.h"
@@ -1633,7 +1634,7 @@ static bool za_publish_release(const char *zcode, const char *name,
     memcpy(rel.package_root, root, 32);
     memcpy(rel.publisher_pubkey, pk.vch, COMPRESSED_PUBLIC_KEY_SIZE);
     rel.publisher_sequence = sequence;
-    snprintf(rel.reward_address, sizeof(rel.reward_address), "t1fixture");
+    /* No reward address. The release must pass normal store replay. */
     snprintf(rel.license, sizeof(rel.license), "MIT");
     memcpy(rel.recipe_root, recipe_root, 32);
     snprintf(rel.chain_id, sizeof(rel.chain_id), "zclassic-main");
@@ -2728,6 +2729,32 @@ struct za_e2e_fix {
     struct package_lifecycle_rollback_report rb;
 };
 
+/* Create the real store layout before writing fixture releases. Recovery
+ * correctly refuses an incomplete layout containing package evidence. */
+static bool za_e2e_store_init(const char *base)
+{
+    struct vcs_package_store *store = vcs_package_store_open(
+        base, VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
+    if (!store)
+        return false;
+    vcs_package_store_close(store);
+    return true;
+}
+
+static bool za_e2e_publish_ring(const char *zcode, uint8_t root[32])
+{
+    const struct za_file ring_files[] = {
+        { "LICENSE", ZA_LICENSE },
+        { "src/ring.h", ZA_RING_H },
+        { "src/noise.h", "int noise_only(void);\n" },
+        { "src/ring.c", ZA_RING_C },
+        { "test/test_ring.c", ZA_RING_TEST },
+    };
+    return za_publish(zcode, "alice/ringbuffer", "1.0.0", 1,
+                      ring_files, 5, "src/ring.h", "src/ring.c",
+                      "test/test_ring.c", "src", root);
+}
+
 static int za_e2e_setup(struct za_e2e_fix *fx)
 {
     int failures = 0;
@@ -2735,7 +2762,7 @@ static int za_e2e_setup(struct za_e2e_fix *fx)
              (long)getpid());
     za_rm_rf(fx->base);
     snprintf(fx->zcode, sizeof(fx->zcode), "%s/zcode", fx->base);
-    if (!za_mkdir_p(fx->zcode)) {
+    if (!za_e2e_store_init(fx->base)) {
         printf("  zcode_add: cannot create the fixture datadir... FAIL\n");
         fx->aborted = true;
         return 1;
@@ -2749,16 +2776,7 @@ static int za_e2e_setup(struct za_e2e_fix *fx)
     }
 
     /* --- a package with no dependencies --------------------------------- */
-    struct za_file ring_files[] = {
-        { "LICENSE", ZA_LICENSE },
-        { "src/ring.h", ZA_RING_H },
-        { "src/noise.h", "int noise_only(void);\n" },
-        { "src/ring.c", ZA_RING_C },
-        { "test/test_ring.c", ZA_RING_TEST },
-    };
-    bool published = za_publish(fx->zcode, "alice/ringbuffer", "1.0.0", 1,
-                                ring_files, 5, "src/ring.h", "src/ring.c",
-                                "test/test_ring.c", "src", fx->ring_root);
+    bool published = za_e2e_publish_ring(fx->zcode, fx->ring_root);
     ZA_CHECK("fixture package published into the local store", published);
     if (!published) {
         za_rm_rf(fx->base);
@@ -3765,6 +3783,116 @@ static int za_e2e_receipt_and_reproduce(struct za_e2e_fix *fx)
 
 static int za_e2e_fastcache_command(const char *base, const char *fast_dir);
 
+#if !defined(_WIN32) /* Native Windows refuses fastobj transfer. */
+/* The receiver starts with its own installation and receipt. Only the
+ * candidate objects cross from the first workspace. */
+static bool za_e2e_peer_install(const struct za_e2e_fix *fx, const char *peer,
+                                const char *zcode, uint8_t install_id[32])
+{
+    uint8_t root[32];
+    if (!za_e2e_store_init(peer) || !za_e2e_publish_ring(zcode, root) ||
+        memcmp(root, fx->ring_root, 32) != 0)
+        return false;
+    struct package_lifecycle_plan_report plan;
+    struct zcl_result planned =
+        package_lifecycle_plan(peer, fx->root_hex, fx->t0, &plan);
+    if (!planned.ok || !plan.ready)
+        return false;
+    struct package_lifecycle_commit_report commit;
+    struct zcl_result installed =
+        package_lifecycle_commit(peer, plan.plan_id, fx->t0 + 1, &commit);
+    if (!installed.ok || !commit.installed || commit.step_count != 1 ||
+        !commit.steps[0].has_receipt || commit.steps[0].already_installed)
+        return false;
+    memcpy(install_id, commit.steps[0].receipt_id, 32);
+    return true;
+}
+
+static int za_e2e_fastcache_transfer(const char *base, const char *fast_dir,
+                                     const char *peer, const char *cache,
+                                     struct vcs_fastobj_carrier_stats *sent)
+{
+    int failures = 0;
+    char err[512] = {0};
+    uint8_t root[32];
+    struct vcs_fastobj_carrier_stats received = {0};
+    struct vcs_package_store *src = vcs_package_store_open(
+        base, VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
+    struct vcs_package_store *dst = vcs_package_store_open(
+        peer, VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
+    bool exported = src && vcs_fastobj_carrier_export(
+        fast_dir, src, root, sent, err, sizeof(err));
+    ZA_CHECK("export carries verified object bytes",
+             exported && sent->object_bytes > 0);
+    bool fetched = exported && dst && vcs_fastobj_carrier_fetch(
+        dst, src, root, NULL, err, sizeof(err));
+    vcs_package_store_close(src);
+    bool verified = fetched &&
+        vcs_fastobj_carrier_verify(dst, root, err, sizeof(err));
+    ZA_CHECK("store-to-store fetch verifies before populating the cache",
+             verified && !za_exists(cache));
+    bool admitted = verified && vcs_fastobj_carrier_admit(
+        cache, dst, root, &received, err, sizeof(err));
+    vcs_package_store_close(dst);
+    ZA_CHECK("receiver admits the complete object set",
+             admitted && received.entries == sent->entries &&
+                 received.object_bytes == sent->object_bytes);
+    if (err[0])
+        printf("  zcode_add: fastobj transfer failed: %s\n", err);
+    return failures;
+}
+
+static int za_e2e_fastcache_peer(const struct za_e2e_fix *fx,
+                                 const char *fast_dir, uint64_t cold_misses)
+{
+    int failures = 0;
+    char peer[4200], zcode[4300], cache[4300];
+    snprintf(peer, sizeof(peer), "%s/receiver", fx->base);
+    snprintf(zcode, sizeof(zcode), "%s/zcode", peer);
+    snprintf(cache, sizeof(cache), "%s/fastobj-repro", peer);
+    uint8_t install_id[32] = {0};
+    ZA_CHECK("receiver installs the same root in a fresh datadir",
+             za_e2e_peer_install(fx, peer, zcode, install_id));
+    if (failures)
+        return failures;
+    struct vcs_fastobj_carrier_stats sent = {0};
+    failures += za_e2e_fastcache_transfer(fx->base, fast_dir, peer, cache, &sent);
+    if (failures)
+        return failures;
+
+    char hex[65], receipt[4500];
+    za_hex(fx->repro.receipt_id, 32, hex);
+    snprintf(receipt, sizeof(receipt), "%s/receipts/%s", zcode, hex);
+    ZA_CHECK("object admission leaves the reproduction receipt absent",
+             !za_exists(receipt));
+    struct package_lifecycle_reproduce_report report = {0};
+    struct zcl_result r = package_lifecycle_reproduce(
+        peer, "alice/ringbuffer", cache, &report);
+    if (!r.ok)
+        printf("  zcode_add: receiver reproduce failed: %s\n", r.message);
+    ZA_CHECK("receiver reuses every carried object as a local candidate",
+             report.fast_cache_used && sent.entries == cold_misses &&
+                 report.fast_cache_hits == sent.entries &&
+                 report.fast_cache_misses == 0 &&
+                 report.fast_cache_reused_bytes == sent.object_bytes &&
+                 strcmp(report.fast_cache_admission, "local_candidate") == 0);
+    ZA_CHECK("receiver matches its install and files the uncached reproduction id",
+             r.ok && report.matched && report.filed && za_exists(receipt) &&
+                 memcmp(report.reference_receipt_id, install_id, 32) == 0 &&
+                 memcmp(report.receipt_id, fx->repro.receipt_id, 32) == 0 &&
+                 memcmp(report.receipt_id, install_id, 32) != 0);
+    failures += za_e2e_receipt_scan_reproduced(
+        zcode, fx->ring_root, fx->inspected_receipt.recipe_root);
+    printf("  zcode_add: receiver objects=%u reused_bytes=%llu "
+           "hits=%llu misses=%llu admission=%s\n", sent.entries,
+           (unsigned long long)report.fast_cache_reused_bytes,
+           (unsigned long long)report.fast_cache_hits,
+           (unsigned long long)report.fast_cache_misses,
+           report.fast_cache_admission);
+    return failures;
+}
+#endif
+
 static int za_e2e_fastcache_runs(struct za_e2e_fix *fx)
 {
     int failures = 0;
@@ -3809,6 +3937,9 @@ static int za_e2e_fastcache_runs(struct za_e2e_fix *fx)
                  fc2_repro.fast_cache_misses == 0 &&
                  memcmp(fc2_repro.receipt_id, repro->receipt_id, 32) == 0);
     failures += za_e2e_fastcache_command(base, fast_dir);
+#if !defined(_WIN32)
+    failures += za_e2e_fastcache_peer(fx, fast_dir, fc_repro.fast_cache_misses);
+#endif
     return failures;
 }
 
@@ -4699,7 +4830,7 @@ static int t_programs(void)
     za_rm_rf(base);
     char zcode[4200];
     snprintf(zcode, sizeof(zcode), "%s/zcode", base);
-    if (!za_mkdir_p(zcode)) {
+    if (!za_e2e_store_init(base)) {
         printf("  zcode_add: cannot create the program fixture datadir... "
                "FAIL\n");
         return 1;
