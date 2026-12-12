@@ -2701,6 +2701,63 @@ static int t_manifest_fixedpoint(void)
     return failures;
 }
 
+/* Fixed answers from the original scalar encoder. Both hash paths share
+ * the field serializer, so comparing them alone would miss a format change. */
+static bool manifest_batch_known_answers(const struct vcs_manifest *m, const uint8_t root[32])
+{
+    char hex[65];
+    zcl_hex_encode(root, 32, hex);
+    if (strcmp(hex, "395d9e91833554fdb38b7ccf06225017f2f7231945900cdf36819d58bea65663") != 0)
+        return false;
+    uint8_t *wire = NULL, digest[32];
+    size_t n = 0;
+    if (!vcs_manifest_serialize(m, &wire, &n)) return false;
+    zcl_sha3_256(wire, n, digest);
+    free(wire);
+    zcl_hex_encode(digest, 32, hex);
+    return strcmp(hex, "2389baca40a4e5c54e172b12aa30c609a82a53954d587abb0ac961c11d44dcb0") == 0;
+}
+
+static int t_manifest_entry_batches(void)
+{
+    /* 89 path bytes fit one padded entry block, 90 need a second block.
+     * Exercise a full batch on each side of the long paths and a tail. */
+    static const size_t lengths[] = {1, 89, 36, 88, 90, VCS_PATH_MAX, 4, 5, 6, 7, 8};
+    const size_t count = sizeof(lengths) / sizeof(lengths[0]);
+    struct vcs_manifest m = {0};
+    int failures = 0;
+    for (size_t i = count; i-- > 0;) {
+        char path[VCS_PATH_MAX + 1];
+        memset(path, 'a' + (int)i, lengths[i]);
+        path[lengths[i]] = 0;
+        uint8_t blob[32] = {(uint8_t)i};
+        if (!vcs_manifest_add(&m, path, 0100644u + (uint32_t)i,
+                              UINT64_C(0x0102030400000000) + i, blob))
+            break;
+    }
+    struct sha3_256_ctx tree;
+    uint8_t tag = VCS_TAG_MANIFEST, expected[32], root[32];
+    sha3_256_init(&tree);
+    sha3_256_write(&tree, &tag, 1);
+    bool ok = m.count == count;
+    for (size_t i = m.count; ok && i > 0; i--) {
+        uint8_t digest[32];
+        ok = vcs_manifest_entry_hash(&m.entries[i - 1], digest);
+        if (ok) sha3_256_write(&tree, digest, sizeof(digest));
+    }
+    sha3_256_finalize(&tree, expected);
+    VC_CHECK("manifest scalar root and serialized bytes match fixed answers",
+             ok && manifest_batch_known_answers(&m, expected));
+    VC_CHECK("reverse manifest matches scalar entries without reordering",
+             ok && vcs_manifest_tree_hash(&m, root) && !memcmp(root, expected, 32) &&
+             m.entries[0].path[0] == 'a' + (int)count - 1);
+    vcs_manifest_sort(&m);
+    VC_CHECK("ordered manifest matches scalar entries",
+             ok && vcs_manifest_tree_hash(&m, root) && !memcmp(root, expected, 32));
+    vcs_manifest_free(&m);
+    return failures;
+}
+
 static struct vcs_package_file *package_file_by_path(
     struct vcs_package_manifest *manifest, const char *path)
 {
@@ -5436,6 +5493,7 @@ int test_vcs_core(void)
     int failures = 0;
 
     failures += t_manifest_fixedpoint();
+    failures += t_manifest_entry_batches();
     failures += recipe_validation_tests();
     failures += recipe_digest_tests();
     failures += recipe_codec_tests();

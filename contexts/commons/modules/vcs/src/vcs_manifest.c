@@ -10,6 +10,7 @@
 #include "vcs_priv.h"
 #include "vcs_walk.h"
 
+#include "crypto/sha3.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -130,25 +131,51 @@ void vcs_manifest_sort(struct vcs_manifest *m)
     qsort(m->entries, m->count, sizeof(m->entries[0]), entry_cmp);
 }
 
+enum { MANIFEST_ENTRY_FIELDS = 4 + 8 + 32 };
+
+static void manifest_entry_fields(const struct vcs_entry *e, uint8_t out[MANIFEST_ENTRY_FIELDS])
+{
+    vcs_wr_u32le(out, e->mode);
+    vcs_wr_u64le(out + 4, e->size);
+    memcpy(out + 12, e->blob, 32);
+}
+
 bool vcs_manifest_entry_hash(const struct vcs_entry *e, uint8_t out[32])
 {
     if (!e || !e->path || !out)
         LOG_FAIL("vcs", "null arg to entry_hash");
     uint8_t tag = VCS_TAG_ENTRY;
-    uint8_t nul = 0;
-    uint8_t modebuf[4], sizebuf[8];
-    vcs_wr_u32le(modebuf, e->mode);
-    vcs_wr_u64le(sizebuf, e->size);
+    uint8_t fields[MANIFEST_ENTRY_FIELDS];
+    manifest_entry_fields(e, fields);
 
     struct sha3_256_ctx ctx;
     sha3_256_init(&ctx);
     sha3_256_write(&ctx, &tag, 1);
-    sha3_256_write(&ctx, (const unsigned char *)e->path, strlen(e->path));
-    sha3_256_write(&ctx, &nul, 1);
-    sha3_256_write(&ctx, modebuf, 4);
-    sha3_256_write(&ctx, sizebuf, 8);
-    sha3_256_write(&ctx, e->blob, 32);
+    sha3_256_write(&ctx, (const uint8_t *)e->path, strlen(e->path) + 1);
+    sha3_256_write(&ctx, fields, sizeof(fields));
     sha3_256_finalize(&ctx, out);
+    return true;
+}
+
+/* Keep each independent entry in one SHA3 rate block, including padding.
+ * A long path leaves the tree state untouched for the scalar path. */
+static bool manifest_hash_four(struct sha3_256_ctx *tree, const struct vcs_entry entries[4])
+{
+    uint8_t bytes[4][SHA3_256_RATE_BITS / 8 - 1], digests[4][32];
+    const uint8_t *messages[4];
+    size_t lengths[4];
+    for (size_t i = 0; i < 4; i++) {
+        if (!entries[i].path) return false;
+        size_t n = strlen(entries[i].path);
+        if (n > sizeof(bytes[i]) - 2 - MANIFEST_ENTRY_FIELDS) return false;
+        bytes[i][0] = VCS_TAG_ENTRY;
+        memcpy(bytes[i] + 1, entries[i].path, n + 1);
+        manifest_entry_fields(&entries[i], bytes[i] + 2 + n);
+        messages[i] = bytes[i];
+        lengths[i] = 2 + n + MANIFEST_ENTRY_FIELDS;
+    }
+    sha3_256_x4(messages, lengths, digests);
+    sha3_256_write(tree, (const uint8_t *)digests, sizeof(digests));
     return true;
 }
 
@@ -173,13 +200,18 @@ bool vcs_manifest_tree_hash(const struct vcs_manifest *m, uint8_t out[32])
     sha3_256_init(&ctx);
     sha3_256_write(&ctx, &tag, 1);
     bool ok = true;
-    for (size_t i = 0; i < tmp.count; i++) {
+    for (size_t i = 0; i < tmp.count;) {
+        if (tmp.count - i >= 4 && manifest_hash_four(&ctx, &tmp.entries[i])) {
+            i += 4;
+            continue;
+        }
         uint8_t eh[32];
         if (!vcs_manifest_entry_hash(&tmp.entries[i], eh)) {
             ok = false;
             break;
         }
         sha3_256_write(&ctx, eh, 32);
+        i++;
     }
     sha3_256_finalize(&ctx, out);
     free(copy);
@@ -214,7 +246,7 @@ bool vcs_manifest_serialize(const struct vcs_manifest *m, uint8_t **out,
             free(copy);
             LOG_FAIL("vcs", "bad path length in serialize");
         }
-        total += 2 + plen + 4 + 8 + 32;
+        total += 2 + plen + MANIFEST_ENTRY_FIELDS;
     }
 
     uint8_t *buf = zcl_malloc(total, "vcs_manifest_serialize");
@@ -232,12 +264,8 @@ bool vcs_manifest_serialize(const struct vcs_manifest *m, uint8_t **out,
         off += 2;
         memcpy(buf + off, ents[i].path, plen);
         off += plen;
-        vcs_wr_u32le(buf + off, ents[i].mode);
-        off += 4;
-        vcs_wr_u64le(buf + off, ents[i].size);
-        off += 8;
-        memcpy(buf + off, ents[i].blob, 32);
-        off += 32;
+        manifest_entry_fields(&ents[i], buf + off);
+        off += MANIFEST_ENTRY_FIELDS;
     }
     free(copy);
     *out = buf;
@@ -260,7 +288,7 @@ static enum manifest_entry_header_result manifest_read_entry_header(
     *off += 2;
     if (plen == 0 || plen > VCS_PATH_MAX)
         return MANIFEST_ENTRY_HEADER_BAD_PATH;
-    if (*off + plen + 4 + 8 + 32 > len)
+    if (*off + plen + MANIFEST_ENTRY_FIELDS > len)
         return MANIFEST_ENTRY_HEADER_TRUNCATED;
     *plen_out = plen;
     return MANIFEST_ENTRY_HEADER_OK;

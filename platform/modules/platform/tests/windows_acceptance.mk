@@ -1147,6 +1147,9 @@ ZCL_WINDOWS_ACCEPTANCE_vcs_windows_SOURCES := \
 	contexts/commons/modules/vcs/src/vcs_path_policy.c \
 	contexts/commons/modules/vcs/src/vcs_seal.c \
 	contexts/commons/modules/vcs/src/vcs_walk.c \
+	core/modules/crypto/src/keccak_x4.c \
+	core/modules/crypto/src/sha3_256_x4.c \
+	core/modules/crypto/src/simd_dispatch.c \
 	engine/modules/storage/src/event_log.c \
 	engine/modules/storage/src/event_log_fingerprint.c \
 	engine/modules/storage/src/event_log_pending.c \
@@ -1227,11 +1230,8 @@ ZCL_WINDOWS_ACCEPTANCE_app_share_copy_SOURCES := \
 	core/modules/core/src/random.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_KEY_EXCHANGE_SRC) \
 	$(ZCL_BOX_SIGNER_CRYPTO_SRCS) \
-	core/modules/crypto/src/keccak_x4.c \
 	core/modules/crypto/src/random_secret.c \
 	core/modules/crypto/src/sha256.c \
-	core/modules/crypto/src/sha3_256_x4.c \
-	core/modules/crypto/src/simd_dispatch.c \
 	engine/modules/kernel/src/command_registry_devagent_input.c \
 	engine/modules/kernel/src/command_registry_input_budget.c \
 	engine/modules/kernel/src/command_registry_input_types.c \
