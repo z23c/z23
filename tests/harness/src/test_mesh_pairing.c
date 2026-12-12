@@ -1643,12 +1643,51 @@ _test_next:
     return failures;
 }
 
+static int test_mesh_pairing_revoked_rerun(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0};
+    struct mesh_pairing_relay_credential credential = {0};
+    uint8_t secret[32] = {0}, hash[32];
+    const uint8_t owner[32] = {7}, peer[32] = {9};
+    TEST("mesh pairing: rejected rerun clears credentials and preserves revocation") {
+        struct db_mesh_pairing row, after;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 0, 1000, secret, hash));
+        ASSERT(!mesh_pairing_owner_invite_redeem(&ndb, secret, owner, peer, 1001,
+                                                 &row, NULL));
+        ASSERT(mesh_pairing_owner_invite_redeem(&ndb, secret, owner, peer, 1001,
+                                                &row, &credential));
+        ASSERT_EQ(mesh_pairing_service_revoke(&ndb, row.pairing_id, 1002), MESH_PAIRING_OK);
+        ASSERT(!mesh_pairing_owner_invite_redeem(&ndb, secret, owner, peer, 0,
+                                                 &after, &credential));
+        ASSERT(mesh_buffer_is(&credential, sizeof(credential), 0));
+        ASSERT(mesh_pairing_owner_invite_create(&ndb, owner, 0, 0, 1003, secret, hash));
+        ASSERT(!mesh_pairing_owner_invite_redeem(&ndb, secret, owner, peer, 1004,
+                                                 &after, &credential));
+        ASSERT(mesh_buffer_is(&credential, sizeof(credential), 0));
+        ASSERT_EQ(mesh_pairing_service_authorize_status(
+            &ndb, NULL, row.pairing_id, NULL, peer, 1005), MESH_PAIRING_ALREADY_REVOKED);
+        ASSERT(db_mesh_pairing_find(&ndb, row.pairing_id, &after));
+        ASSERT_EQ(after.revoked_at, 1002);
+        ASSERT_EQ(after.revocation_generation, 1);
+        PASS();
+    }
+_test_next:
+    memory_cleanse(secret, sizeof(secret));
+    memory_cleanse(&credential, sizeof(credential));
+    if (ndb.open)
+        node_db_close(&ndb);
+    return failures;
+}
+
 int test_mesh_pairing(void)
 {
     int failures = test_mesh_pairing_wiring_lifecycle();
     extern int mesh_invite_loopback_check(void);
     failures += mesh_invite_loopback_check();
     failures += test_mesh_owner_authority();
+    failures += test_mesh_pairing_revoked_rerun();
     failures += test_mesh_owner_relay_credential();
     failures += test_mesh_owner_invite_refusals();
     failures += test_mesh_owner_capability_separation();

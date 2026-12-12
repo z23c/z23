@@ -39,6 +39,9 @@ enum mesh_pairing_reason {
     MESH_PAIRING_AUTHORITY_CHANGED,
     MESH_PAIRING_CONFIRMATION_INVALID,
     MESH_PAIRING_PLAN_EXPIRED,
+    MESH_PAIRING_ALIAS_INVALID,
+    MESH_PAIRING_ALIAS_COLLISION,
+    MESH_PAIRING_SCOPE_MISMATCH,
 };
 
 struct mesh_pairing_public_view {
@@ -59,6 +62,7 @@ struct mesh_pairing_revoke_plan {
     uint64_t revocation_generation;
     int64_t issued_at;
     int64_t expires_at;
+    bool pairing_expired;
     char confirmation_token[MESH_PAIRING_REVOKE_TOKEN_HEX + 1];
 };
 
@@ -119,6 +123,20 @@ bool mesh_pairing_service_list_after(
     struct node_db *ndb, int64_t now, size_t skip,
     struct mesh_pairing_public_view *out, size_t max, size_t *count,
     struct db_mesh_pairing_counts *counts);
+
+/* Local lease diagnostics only. A nonzero scope requests an exact match
+ * for re-pairing. Live authorization still requires session evidence. */
+enum mesh_pairing_reason mesh_pairing_service_diagnose(
+    const struct mesh_pairing_public_view *view, int64_t now, uint64_t scope);
+
+/* Resolve only a friendly label in a healthy owner overlay snapshot.
+ * A plan requires the expected canonical ID to pin the intended peer.
+ * The returned plan and its confirmation always use the canonical ID. */
+struct mesh_overlay_table;
+enum mesh_pairing_reason mesh_pairing_service_alias_plan(
+    struct node_db *ndb, const struct mesh_overlay_table *table,
+    const char *alias, const char *expected_id, int64_t now,
+    struct mesh_pairing_revoke_plan *out);
 
 /* Revocation is a short-lived compare-and-set transaction. The confirmation
  * token binds the exact pairing, current revocation generation, issue time,

@@ -16,6 +16,7 @@
 #include "models/zid_identity.h"
 #include "net/v2_identity.h"
 #include "platform/rng.h"
+#include "services/mesh_overlay_addr.h"
 #include "util/safe_alloc.h"
 #include "validation/main_constants.h"
 
@@ -42,6 +43,9 @@ static const char *const mesh_pairing_reason_tokens[] = {
     [MESH_PAIRING_SESSION_MISMATCH] = "session_mismatch",
     [MESH_PAIRING_AUTHORITY_CHANGED] = "authority_changed",
     [MESH_PAIRING_CONFIRMATION_INVALID] = "confirmation_invalid",
+    [MESH_PAIRING_ALIAS_INVALID] = "alias_invalid",
+    [MESH_PAIRING_ALIAS_COLLISION] = "alias_collision",
+    [MESH_PAIRING_SCOPE_MISMATCH] = "scope_mismatch",
     [MESH_PAIRING_PLAN_EXPIRED] = "plan_expired",
 };
 
@@ -210,6 +214,8 @@ static enum mesh_pairing_reason mesh_pairing_existing_verdict(
 {
     if (existing->revoked_at != 0)
         return MESH_PAIRING_ALREADY_REVOKED;
+    if (next->paired_at < existing->paired_at)
+        return MESH_PAIRING_WINDOW_INVALID;
     if (!mesh_pairing_same(existing, next))
         return MESH_PAIRING_IDENTITY_COLLISION;
     if (next->paired_at >= existing->expires_at)
@@ -360,27 +366,7 @@ bool mesh_pairing_service_list(
     struct node_db *ndb, int64_t now, struct mesh_pairing_public_view *out,
     size_t max, size_t *count, struct db_mesh_pairing_counts *counts)
 {
-    if (count)
-        *count = 0;
-    if (!ndb || !ndb->open || now <= 0 || !out || max == 0 || !count ||
-        !counts)
-        return false;
-    if (max > MESH_PAIRING_LIST_MAX)
-        max = MESH_PAIRING_LIST_MAX;
-    if (!db_mesh_pairing_count_states(ndb, now, counts))
-        LOG_FAIL("mesh_pairing", "list: count states failed");
-    struct db_mesh_pairing *rows = zcl_calloc(
-        max, sizeof(*rows), "mesh_pairing.redacted_list");
-    if (!rows) {
-        LOG_ERROR("mesh_pairing", "list: allocate %zu rows failed", max);
-        return false;
-    }
-    int found = db_mesh_pairing_list(ndb, rows, max);
-    for (int i = 0; i < found; i++)
-        mesh_pairing_public_project(&rows[i], now, &out[i]);
-    free(rows);
-    *count = found > 0 ? (size_t)found : 0;
-    return true;
+    return mesh_pairing_service_list_after(ndb, now, 0, out, max, count, counts);
 }
 
 static bool mesh_pairing_list_arguments_valid(
@@ -464,15 +450,110 @@ enum mesh_pairing_reason mesh_pairing_service_revoke_plan(
         return MESH_PAIRING_NOT_FOUND;
     if (row.revoked_at != 0)
         return MESH_PAIRING_ALREADY_REVOKED;
+    if (now < row.paired_at)
+        return MESH_PAIRING_WINDOW_INVALID;
     memset(out, 0, sizeof(*out));
     memcpy(out->pairing_id, row.pairing_id, sizeof(out->pairing_id));
     out->revocation_generation = row.revocation_generation;
+    out->pairing_expired = now >= row.expires_at;
     out->issued_at = now;
     out->expires_at = now + MESH_PAIRING_REVOKE_PLAN_SECONDS;
     mesh_pairing_revoke_token(pairing_id, out->revocation_generation,
                               out->issued_at, out->expires_at,
                               out->confirmation_token);
     return MESH_PAIRING_OK;
+}
+
+enum mesh_pairing_reason mesh_pairing_service_diagnose(
+    const struct mesh_pairing_public_view *view, int64_t now, uint64_t scope)
+{
+    if (!view || now <= 0)
+        return MESH_PAIRING_BAD_ARGUMENT;
+    if (view->revoked_at)
+        return MESH_PAIRING_ALREADY_REVOKED;
+    if (now >= view->expires_at)
+        return MESH_PAIRING_EXPIRED;
+    if (now < view->paired_at)
+        return MESH_PAIRING_WINDOW_INVALID;
+    if (scope && scope != view->capability_mask)
+        return MESH_PAIRING_SCOPE_MISMATCH;
+    return MESH_PAIRING_OK;
+}
+
+static bool mesh_pairing_alias_label(const char *input,
+                                     char label[MESH_OVERLAY_ALIAS_MAX])
+{
+    if (!input)
+        return false;
+    size_t i = 0;
+    for (; i < MESH_OVERLAY_ALIAS_MAX && input[i]; i++) {
+        char c = input[i];
+        label[i] = c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+    }
+    if (i == MESH_OVERLAY_ALIAS_MAX)
+        return false;
+    label[i] = '\0';
+    return mesh_overlay_alias_valid(label) && strcmp(label, "localhost") &&
+           strcmp(label, "self") && strcmp(label, "local") &&
+           strcmp(label, "mesh") && strcmp(label, "z23");
+}
+
+static enum mesh_pairing_reason mesh_pairing_alias_find(
+    const struct mesh_overlay_table *table, const char *alias,
+    const struct mesh_overlay_entry **match)
+{
+    char label[MESH_OVERLAY_ALIAS_MAX];
+    if (!mesh_pairing_alias_label(alias, label))
+        return MESH_PAIRING_ALIAS_INVALID;
+    for (size_t i = 0; i < table->count; i++) {
+        const struct mesh_overlay_entry *entry = &table->entries[i];
+        char candidate[MESH_OVERLAY_ALIAS_MAX];
+        if (!mesh_pairing_alias_label(entry->alias, candidate) ||
+            strcmp(label, candidate) != 0)
+            continue;
+        if (*match)
+            return MESH_PAIRING_ALIAS_COLLISION;
+        *match = entry;
+    }
+    return *match ? MESH_PAIRING_OK : MESH_PAIRING_NOT_FOUND;
+}
+
+static bool mesh_pairing_alias_args_valid(
+    const struct node_db *ndb, const struct mesh_overlay_table *table,
+    const char *expected_id, int64_t now, const struct mesh_pairing_revoke_plan *out)
+{
+    return ndb && ndb->open && table && table->count <= MESH_OVERLAY_TABLE_MAX &&
+           out && now > 0 && (!expected_id || mesh_pairing_canonical_id(expected_id));
+}
+
+enum mesh_pairing_reason mesh_pairing_service_alias_plan(
+    struct node_db *ndb, const struct mesh_overlay_table *table,
+    const char *alias, const char *expected_id, int64_t now,
+    struct mesh_pairing_revoke_plan *out)
+{
+    if (!mesh_pairing_alias_args_valid(ndb, table, expected_id, now, out))
+        return MESH_PAIRING_BAD_ARGUMENT;
+    const struct mesh_overlay_entry *entry = NULL;
+    enum mesh_pairing_reason reason = mesh_pairing_alias_find(table, alias, &entry);
+    if (reason != MESH_PAIRING_OK)
+        return reason;
+    char id[MESH_PAIRING_ID_HEX + 1];
+    zcl_hex_encode(entry->pairing_id, 32, id);
+    if (expected_id && strcmp(expected_id, id))
+        return MESH_PAIRING_ALIAS_COLLISION;
+    struct db_mesh_pairing row;
+    if (!db_mesh_pairing_find(ndb, id, &row))
+        return MESH_PAIRING_NOT_FOUND;
+    if (!mesh_pairing_bytes_equal(entry->noise_pubkey, row.peer_noise_pubkey, 32))
+        return MESH_PAIRING_ALIAS_COLLISION;
+    if (row.revoked_at)
+        return MESH_PAIRING_ALREADY_REVOKED;
+    if (now >= row.expires_at)
+        return MESH_PAIRING_EXPIRED;
+    /* Preserve lookup diagnostics, but never issue a token for a mutable name alone. */
+    if (!expected_id)
+        return MESH_PAIRING_BAD_ARGUMENT;
+    return mesh_pairing_service_revoke_plan(ndb, id, now, out);
 }
 
 static bool mesh_pairing_commit_arguments_valid(
@@ -572,6 +653,8 @@ static enum mesh_pairing_reason mesh_pairing_row_gate(
         return MESH_PAIRING_ALREADY_REVOKED;
     if (now >= row->expires_at)
         return MESH_PAIRING_EXPIRED;
+    if (now < row->paired_at)
+        return MESH_PAIRING_WINDOW_INVALID;
     if (!mesh_pairing_has_capability(row, required_capability))
         return MESH_PAIRING_CAPABILITY_UNAVAILABLE;
     return MESH_PAIRING_OK;
@@ -711,6 +794,9 @@ bool mesh_pairing_owner_invite_redeem(
     int64_t now, struct db_mesh_pairing *out_record,
     struct mesh_pairing_relay_credential *credential)
 {
+    if (!credential)
+        return false;
+    memory_cleanse(credential, sizeof(*credential));
     return mesh_pairing_owner_invite_apply(ndb, invite_secret_32, local_noise_pub_32,
         peer_noise_pub_32, now, out_record, true, credential);
 }
@@ -724,8 +810,6 @@ static enum mesh_pairing_reason mesh_pairing_authorize_owner(
         required_capability != MESH_PAIRING_CAP_PRIVATE_OBJECT &&
         required_capability != MESH_PAIRING_CAP_COMPILE)
         return MESH_PAIRING_CAPABILITY_UNAVAILABLE;
-    if (now < before->paired_at)
-        return MESH_PAIRING_WINDOW_INVALID;
     enum mesh_pairing_reason gate = mesh_pairing_row_gate(before, now, required_capability);
     if (gate != MESH_PAIRING_OK)
         return gate;

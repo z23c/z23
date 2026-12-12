@@ -4,11 +4,16 @@
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "config/boot_internal.h"
+#include "config/db_service.h"
+#include "config/mesh_vpn.h"
+#include "config/runtime.h"
 #include "controllers/mesh_pairing_controller.h"
 #include "json/json.h"
 #include "models/mesh_pairing.h"
 #include "platform/time_compat.h"
 #include "services/mesh_pairing_service.h"
+#include "services/mesh_overlay_addr.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -671,6 +676,204 @@ static int mpc_revoked_plan_contract(void)
     return failures;
 }
 
+static int mpc_alias_contract(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh alias: case folding, pinned identity and stale names after revoke") {
+        struct node_db ndb = {0};
+        struct db_mesh_pairing a, b;
+        struct mesh_overlay_table names = {0};
+        struct mesh_pairing_revoke_plan plan = {0};
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(mpc_insert(&ndb, 0x21, 100, 500, &a));
+        ASSERT(mpc_insert(&ndb, 0x31, 100, 500, &b));
+        uint8_t first[32], second[32];
+        ASSERT(zcl_hex_decode_lower(a.pairing_id, first, 32));
+        ASSERT(zcl_hex_decode_lower(b.pairing_id, second, 32));
+        ASSERT(mesh_overlay_table_add(&names, first, a.peer_noise_pubkey, "Mac").ok);
+        ASSERT(!mesh_overlay_table_add(&names, second, b.peer_noise_pubkey, "mac").ok);
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mAC", a.pairing_id,
+                                                 200, &plan), MESH_PAIRING_OK);
+        ASSERT_STR_EQ(plan.pairing_id, a.pairing_id);
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", b.pairing_id,
+                                                 200, &plan), MESH_PAIRING_ALIAS_COLLISION);
+        const char *bad[] = {"", "-mac", "mac-", ".mac", "mac.", "ma\nc", "ma\x7f",
+                             "LOCALHOST", "Self", "z23", "mesh", "mac ", "mac.other",
+                             "0123456789abcdef0123456789abcdef"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+            ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, bad[i], NULL,
+                                                     200, &plan), MESH_PAIRING_ALIAS_INVALID);
+        ASSERT(mesh_overlay_table_add(&names, second, b.peer_noise_pubkey, "desk").ok);
+        memcpy(names.entries[1].alias, "MaC", 4);
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", NULL,
+                                                 200, &plan), MESH_PAIRING_ALIAS_COLLISION);
+        names.count = 1;
+        names.entries[0].noise_pubkey[0] ^= 1;
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", NULL,
+                                                 200, &plan), MESH_PAIRING_ALIAS_COLLISION);
+        names.entries[0].noise_pubkey[0] ^= 1;
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", NULL,
+                                                 200, &plan), MESH_PAIRING_BAD_ARGUMENT);
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", NULL,
+                                                 500, &plan), MESH_PAIRING_EXPIRED);
+        struct mesh_pairing_revoke_result done;
+        ASSERT_EQ(mesh_pairing_service_revoke_commit(&ndb, a.pairing_id,
+            plan.confirmation_token, 201, &done), MESH_PAIRING_OK);
+        ASSERT_EQ(mesh_pairing_service_alias_plan(&ndb, &names, "mac", NULL,
+                                                 202, &plan), MESH_PAIRING_ALREADY_REVOKED);
+        ASSERT(db_mesh_pairing_find(&ndb, b.pairing_id, &a));
+        ASSERT_EQ(a.revoked_at, 0);
+        node_db_close(&ndb);
+    } TEST_END
+    return failures;
+}
+
+static bool mpc_alias_rpc(const struct rpc_table *table, const char *id,
+                          const char *reason)
+{
+    struct json_value params = {0}, result = {0};
+    mpc_params_raw(&params, "alias", "mac", id ? "pairing_id" : NULL, id);
+    bool ok = mpc_call(table, "mesh_pairing_revoke_plan", &params, &result);
+    if (reason)
+        ok = ok && mpc_refused(&result, reason) && !json_get(&result, "confirmation") &&
+             !json_get(&result, "commit_input");
+    else
+        ok = ok && mpc_ok(&result) && mpc_str_is(&result, "pairing_id", id) &&
+             mpc_str(&result, "confirmation");
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static int mpc_deny_membership(void *ctx, int action, const char *table,
+                               const char *column, const char *db, const char *trigger)
+{
+    (void)ctx;
+    (void)column;
+    (void)db;
+    (void)trigger;
+    return action == SQLITE_READ && table && !strcmp(table, "mesh_pairings")
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int mpc_membership_failure(struct node_db *ndb, const struct rpc_table *table,
+                                  const char *id)
+{
+    int failures = 0;
+    TEST_CASE("mesh alias RPC distinguishes failed membership reads from absent names") {
+        ASSERT(mpc_alias_rpc(table, id, "not_found"));
+        ASSERT_EQ(sqlite3_set_authorizer(ndb->db, mpc_deny_membership, NULL), SQLITE_OK);
+        bool refused = mpc_alias_rpc(table, id, "persist_failed");
+        ASSERT_EQ(sqlite3_set_authorizer(ndb->db, NULL, NULL), SQLITE_OK);
+        ASSERT(refused);
+        ASSERT(mpc_alias_rpc(table, id, "not_found"));
+    } TEST_END
+    return failures;
+}
+
+static int mpc_reassigned_alias(struct node_db *ndb, const struct rpc_table *table,
+                                const char *a, const char *b, int64_t now)
+{
+    int failures = 0;
+    TEST_CASE("mesh alias RPC requires the current pairing ID after revocation and reassignment") {
+        struct db_mesh_pairing after;
+        ASSERT(mesh_vpn_set_alias(a, "mac", NULL, NULL, NULL));
+        ASSERT(mpc_alias_rpc(table, a, NULL));
+        ASSERT_EQ(mesh_pairing_service_revoke(ndb, a, now), MESH_PAIRING_OK);
+        ASSERT(mpc_alias_rpc(table, a, "not_found"));
+        ASSERT(mesh_vpn_set_alias(b, "mac", NULL, NULL, NULL));
+        ASSERT(mpc_alias_rpc(table, NULL, "bad_argument"));
+        ASSERT(mpc_alias_rpc(table, a, "alias_collision"));
+        ASSERT(mpc_alias_rpc(table, b, NULL));
+        ASSERT(db_mesh_pairing_find(ndb, b, &after));
+        ASSERT_EQ(after.revoked_at, 0);
+    } TEST_END
+    return failures;
+}
+
+static int mpc_alias_rpc_contract(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "mesh_pairing", "alias_rpc");
+    struct node_db ndb = {0};
+    struct db_service dbsvc = {.started = true, .node_db = &ndb};
+    struct app_runtime_context runtime = {.db_service = &dbsvc};
+    struct boot_svc_ctx svc = {.datadir = dir};
+    struct rpc_table table;
+    rpc_table_init(&table);
+    app_runtime_set_current(&runtime);
+    mesh_vpn_wire(&svc);
+    TEST_CASE("mesh pairing RPC with persisted overlay aliases") {
+        struct db_mesh_pairing a, b;
+        int64_t now = (int64_t)platform_time_wall_unix();
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(mpc_insert(&ndb, 0x21, now - 10, now + 3600, &a));
+        ASSERT(mpc_insert(&ndb, 0x31, now - 10, now + 3600, &b));
+        register_mesh_pairing_rpc_commands(&table, &ndb);
+        set_rpc_warmup_finished();
+        failures += mpc_membership_failure(&ndb, &table, a.pairing_id);
+        failures += mpc_reassigned_alias(&ndb, &table, a.pairing_id, b.pairing_id, now);
+    } TEST_END
+    mesh_vpn_shutdown();
+    app_runtime_set_current(NULL);
+    if (ndb.open)
+        node_db_close(&ndb);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int mpc_diagnostics_contract(void)
+{
+    int failures = 0;
+    TEST_CASE("mesh RPC: exact scope, expiry, revocation and redacted refusals") {
+        struct node_db ndb = {0};
+        struct db_mesh_pairing a, b, c, d;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        ASSERT(mpc_insert(&ndb, 0x21, 100, 200, &a));
+        ASSERT(mpc_insert(&ndb, 0x31, 100, 200, &b));
+        ASSERT_EQ(mesh_pairing_service_revoke(&ndb, b.pairing_id, 150), MESH_PAIRING_OK);
+        ASSERT(mpc_insert(&ndb, 0x41, 100, INT64_MAX, &c));
+        ASSERT(mpc_insert_cap(&ndb, 0x51, 100, INT64_MAX, 3, 1, &d));
+        struct rpc_table table;
+        rpc_table_init(&table);
+        register_mesh_pairing_rpc_commands(&table, &ndb);
+        set_rpc_warmup_finished();
+        struct json_value p = {0}, input = {0}, result = {0};
+        json_set_array(&p);
+        json_set_object(&input);
+        ASSERT(json_push_kv_int(&input, "scope_mask", 3));
+        ASSERT(json_push_back(&p, &input));
+        json_free(&input);
+        ASSERT(mpc_call(&table, "mesh_pairing_list", &p, &result));
+        ASSERT(mpc_str_is(mpc_record(&result, a.pairing_id), "reason", "expired"));
+        ASSERT(mpc_str_is(mpc_record(&result, b.pairing_id), "reason", "already_revoked"));
+        ASSERT(mpc_str_is(mpc_record(&result, d.pairing_id), "reason", "ok"));
+        const struct json_value *view = mpc_record(&result, c.pairing_id);
+        ASSERT(mpc_str_is(view, "reason", "scope_mismatch"));
+        ASSERT(mpc_int_is(view, "missing_capability_mask", 2));
+        json_free(&p);
+        json_free(&result);
+        mpc_params_raw(&p, "pairing_id", a.pairing_id, NULL, NULL);
+        ASSERT(mpc_call(&table, "mesh_pairing_revoke_plan", &p, &result));
+        ASSERT(mpc_str_is(&result, "state", "expired"));
+        json_free(&p);
+        json_free(&result);
+        mpc_params_raw(&p, "pairing_id", c.pairing_id, "confirm", "secret-marker");
+        ASSERT(mpc_call(&table, "mesh_pairing_revoke_commit", &p, &result));
+        ASSERT(mpc_refused(&result, "bad_argument"));
+        char body[1024] = {0};
+        ASSERT(json_write(&result, body, sizeof(body)) < sizeof(body));
+        ASSERT(strstr(body, "secret-marker") == NULL);
+        ASSERT(strstr(body, c.pairing_id) == NULL);
+        ASSERT(strstr(body, "Check the request") != NULL);
+        json_free(&p);
+        json_free(&result);
+        node_db_close(&ndb);
+    } TEST_END
+    return failures;
+}
+
 static int mpc_shape_contract(void)
 {
     int failures = 0;
@@ -691,5 +894,8 @@ int test_mesh_pairing_controller(void)
     failures += mpc_malformed_contract();
     failures += mpc_rpc_contract();
     failures += mpc_shape_contract();
+    failures += mpc_alias_contract();
+    failures += mpc_alias_rpc_contract();
+    failures += mpc_diagnostics_contract();
     return failures;
 }

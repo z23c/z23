@@ -712,14 +712,15 @@ void mesh_vpn_status(struct mesh_vpn_status *out)
     vpn_unlock();
 }
 
-void mesh_vpn_status_with_table(struct mesh_vpn_status *out,
+bool mesh_vpn_status_with_table(struct mesh_vpn_status *out,
                                 struct mesh_overlay_table *table)
 {
     vpn_lock();
     const char *datadir = g_vpn_svc ? g_vpn_svc->datadir : NULL;
-    (void)vpn_load_overlay_table_locked(datadir, table);
+    bool loaded = vpn_load_overlay_table_locked(datadir, table);
     vpn_fill_status_locked(out);
     vpn_unlock();
+    return loaded;
 }
 
 static bool vpn_normalize_alias(const char *raw,

@@ -77,8 +77,8 @@ void mesh_vpn_down(struct mesh_vpn_status *out);
 /* Snapshot current local overlay IP, SOCKS5 state, TUN state, and stats. */
 void mesh_vpn_status(struct mesh_vpn_status *out);
 
-/* Refresh the overlay table and snapshot its names-file status together. */
-void mesh_vpn_status_with_table(struct mesh_vpn_status *out,
+/* Return table load success and snapshot names-file status under the same lock. */
+bool mesh_vpn_status_with_table(struct mesh_vpn_status *out,
                                 struct mesh_overlay_table *table);
 
 struct mesh_vpn_peer_status {
