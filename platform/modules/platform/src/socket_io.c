@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
- * Purpose: Windows IOCP + WSABUF and POSIX poll/readv/writev implementation
+ * Purpose: Windows IOCP + WSABUF and POSIX poll/sendmsg/recvmsg implementation
  * of platform/socket_io.h. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -311,51 +311,95 @@ static int submit_vectors(zcl_sock_io_socket *sock, zcl_sock_io_op *op,
     return 0;
 }
 
-static ssize_t write_vectors(zcl_sock_io_op *op)
+static void complete_op(zcl_sock_io_loop *loop, zcl_sock_io_op *op,
+                        zcl_sock_io_completion *out, size_t bytes, int error)
 {
-    int fd = op->socket->handle;
-#if defined(__linux__)
-    sigset_t blocked, previous, pending;
-    sigemptyset(&blocked);
-    sigaddset(&blocked, SIGPIPE);
-    int error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
-    if (error) return platform_pipe_write_error(error);
-
-    ssize_t bytes = -1;
-    int saved = 0;
-    if (sigpending(&pending) == 0) {
-        bytes = writev(fd, op->vectors, op->vector_count);
-        saved = bytes < 0 ? errno : 0;
-        if (bytes < 0 && saved == EPIPE &&
-            sigismember(&pending, SIGPIPE) == 0 &&
-            !platform_pipe_drain_sigpipe(&blocked)) {
-            bytes = -1;
-            saved = EIO;
-        }
-    } else {
-        saved = errno;
-    }
-    if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0)
-        return platform_pipe_write_error(EIO);
-    errno = saved;
-    return bytes;
-#else
-    return writev(fd, op->vectors, op->vector_count);
-#endif
-}
-
-static bool process_ready(zcl_sock_io_loop *loop, zcl_sock_io_op *op,
-                          zcl_sock_io_completion *out)
-{
-    ssize_t bytes = op->events == POLLOUT ? write_vectors(op) :
-        readv(op->socket->handle, op->vectors, op->vector_count);
-    int error = bytes < 0 ? errno : 0;
-    if (error == EAGAIN || error == EWOULDBLOCK || error == EINTR) return false;
-    *out = (zcl_sock_io_completion){op, op->socket->key,
-                                    bytes < 0 ? 0 : (size_t)bytes, error};
+    *out = (zcl_sock_io_completion){op, op->socket->key, bytes, error};
     unqueue_op(loop, op);
     retire_op(op);
-    return true;
+}
+
+#if defined(__linux__)
+static unsigned prepare_io_datagrams(zcl_sock_io_op *first, struct mmsghdr *batch,
+                                  size_t limit)
+{
+    unsigned n = 0;
+    for (zcl_sock_io_op *op = first; op && n < limit && n < ZCL_SOCKET_BATCH_MAX;
+         op = op->next) {
+        if (op->socket != first->socket || op->events != first->events) break;
+        batch[n++].msg_hdr = (struct msghdr){
+            .msg_iov = op->vectors, .msg_iovlen = op->vector_count,
+        };
+    }
+    return n;
+}
+
+static size_t process_datagrams(zcl_sock_io_loop *loop, zcl_sock_io_op *first,
+                                zcl_sock_io_completion *out, size_t limit)
+{
+    struct mmsghdr batch[ZCL_SOCKET_BATCH_MAX];
+    unsigned n = prepare_io_datagrams(first, batch, limit);
+    int fd = first->socket->handle;
+    int done;
+    do {
+        done = first->events == POLLOUT ?
+            sendmmsg(fd, batch, n, MSG_DONTWAIT | MSG_NOSIGNAL) :
+            recvmmsg(fd, batch, n, MSG_DONTWAIT, NULL);
+    } while (done < 0 && errno == EINTR);
+    if (done < 0) {
+        int error = errno;
+        if (error == ENOSYS) return SIZE_MAX;
+        if (error == EAGAIN || error == EWOULDBLOCK) return 0;
+        complete_op(loop, first, out, 0, error);
+        return 1;
+    }
+    /* A positive prefix hides errno. Leave the suffix queued for the next
+     * readiness notification, including a possible per-message error. */
+    for (int i = 0; i < done; i++) {
+        zcl_sock_io_op *next = first->next;
+        int error = batch[i].msg_hdr.msg_flags & MSG_TRUNC ? EMSGSIZE : 0;
+        complete_op(loop, first, &out[i], batch[i].msg_len, error);
+        first = next;
+    }
+    return (size_t)done;
+}
+#endif
+
+static size_t process_single(zcl_sock_io_loop *loop, zcl_sock_io_op *op,
+                             zcl_sock_io_completion *out)
+{
+    struct msghdr msg = {.msg_iov = op->vectors, .msg_iovlen = op->vector_count};
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL; /* Otherwise associate_socket sets SO_NOSIGPIPE. */
+#endif
+    int fd = op->socket->handle;
+    ssize_t bytes;
+    do {
+        bytes = op->events == POLLOUT ? sendmsg(fd, &msg, flags) :
+                                       recvmsg(fd, &msg, 0);
+    } while (bytes < 0 && errno == EINTR);
+    int error = bytes < 0 ? errno : 0;
+    if (error == EAGAIN || error == EWOULDBLOCK) return 0;
+    if (bytes >= 0 && op->events == POLLIN && (msg.msg_flags & MSG_TRUNC))
+        error = EMSGSIZE;
+    complete_op(loop, op, out, bytes < 0 ? 0 : (size_t)bytes, error);
+    return 1;
+}
+
+static size_t process_ready(zcl_sock_io_loop *loop, zcl_sock_io_op *op,
+                            zcl_sock_io_completion *out, size_t limit)
+{
+#if defined(__linux__)
+    if (op->socket->datagram && limit > 1 && op->next &&
+        op->next->socket == op->socket && op->next->events == op->events) {
+        size_t done = process_datagrams(loop, op, out, limit);
+        if (done != SIZE_MAX) return done;
+    }
+#else
+    (void)limit;
+#endif
+    return process_single(loop, op, out);
 }
 
 static size_t prepare_poll(zcl_sock_io_loop *loop)
@@ -365,7 +409,7 @@ static size_t prepare_poll(zcl_sock_io_loop *loop)
     for (zcl_sock_io_op *op = loop->head; op; op = op->next)
         op->socket->poll_events = 0;
 
-    /* Only the oldest op for a socket/direction may run this turn. */
+    /* Only the oldest op for each socket/direction starts a transfer. */
     size_t nfds = 1;
     for (zcl_sock_io_op *op = loop->head; op; op = op->next) {
         if (op->socket->poll_events & op->events) continue;
@@ -398,9 +442,8 @@ static int wait_io(zcl_sock_io_loop *loop, zcl_sock_io_completion *out,
     if (loop->poll_fds[0].revents && take_wake(loop))
         out[count++] = (zcl_sock_io_completion){0};
     for (size_t i = 1; i < nfds && count < limit; i++)
-        if (loop->poll_fds[i].revents &&
-            process_ready(loop, loop->poll_ops[i - 1], &out[count]))
-            count++;
+        if (loop->poll_fds[i].revents)
+            count += process_ready(loop, loop->poll_ops[i - 1], &out[count], limit - count);
     return (int)count;
 }
 
@@ -463,6 +506,12 @@ bool zcl_sock_io_associate(zcl_sock_io_loop *loop, zcl_sock_io_socket *sock,
 {
     if (!loop || !sock || sock->loop || sock->handle == PLATFORM_SOCKET_INVALID)
         return false;
+#if defined(__linux__)
+    int type;
+    socklen_t len = sizeof(type);
+    if (getsockopt(sock->handle, SOL_SOCKET, SO_TYPE, &type, &len)) return false;
+    sock->datagram = type == SOCK_DGRAM;
+#endif
     if (!associate_socket(loop, sock->handle, key)) return false;
     sock->loop = loop;
     sock->key = key;

@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
  * Purpose: cross-platform completion/batch scatter-gather socket I/O interface
- * backed by Windows IOCP and POSIX poll/readv/writev. */
+ * backed by Windows IOCP and POSIX poll/sendmsg/recvmsg. */
 #ifndef ZCLASSIC_PLATFORM_SOCKET_IO_H
 #define ZCLASSIC_PLATFORM_SOCKET_IO_H
 
@@ -23,6 +23,9 @@ typedef struct {
     size_t pending;
 #if !defined(_WIN32)
     short poll_events;
+#if defined(__linux__)
+    bool datagram;
+#endif
 #endif
 } zcl_sock_io_socket;
 
@@ -84,7 +87,9 @@ bool zcl_sock_io_close(zcl_sock_io_socket *sock);
  * Vector descriptors are copied during submission. Their referenced storage
  * must stay live and unmodified by the caller until the op is retired.
  * Aggregate vector size must be in [1, INT_MAX]. Short transfers are
- * reported as-is. A successful zero-byte receive means EOF. */
+ * reported as-is. A successful zero-byte stream receive means EOF.
+ * On POSIX a truncated datagram completes with EMSGSIZE and the number
+ * of bytes copied. Discard that payload. */
 int zcl_sock_io_sendv(zcl_sock_io_socket *sock, zcl_sock_io_op *op,
                       const zcl_sock_io_vec *vectors, size_t count);
 int zcl_sock_io_recvv(zcl_sock_io_socket *sock, zcl_sock_io_op *op,
