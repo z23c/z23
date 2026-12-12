@@ -1162,7 +1162,9 @@ REQUIRED+=(libcrypto.a libssl.a libevent.a libevent_openssl.a libevent_pthreads.
 [[ -n "$VENDOR_TARGET" ]] || REQUIRED+=(libleveldb.a)
 REQUIRED+=(libsqlite3.a libz.a libtor_stub.a)
 case "$VENDOR_TARGET_OS" in
-    darwin|windows|android) REQUIRED+=("libsecp256k1-$VENDOR_TARGET_OS.a") ;;
+    darwin) REQUIRED+=(libsecp256k1-darwin.a) ;;
+    windows) REQUIRED+=(libsecp256k1-windows.a) ;;
+    android) REQUIRED+=(libsecp256k1-android.a) ;;
 esac
 if [[ "${1:-}" == "--check-provenance" && $# -gt 1 ]]; then
     for requested in "${@:2}"; do

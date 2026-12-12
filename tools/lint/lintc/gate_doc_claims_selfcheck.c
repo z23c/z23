@@ -22,13 +22,19 @@
 #include <stdint.h>
 #include "platform/clock.h"
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
 #include "lintc_env.h"
 #include "gate_doc_claims_priv.h"
 
 enum { ST_PATH = DC_PATH, ST_TEXT = 8192 };
 
-static int dc_st_tmpdir(char *out, size_t cap)
+static int dc_st_tmpdir(lint_fixture_dir *owned, char *out, size_t cap)
 {
+#if defined(_WIN32)
+    return lint_fixture_private_root(owned, env_or("TMPDIR", "build"),
+                                     "doc-claims-", out, cap);
+#else
+    (void)owned;
     if (ovf(snprintf(out, cap, "%s/z23-lint-doc-claims.XXXXXX",
                      env_or("TMPDIR", "/tmp")), cap))
         return 2;
@@ -37,6 +43,7 @@ static int dc_st_tmpdir(char *out, size_t cap)
         return 2;
     }
     return 0;
+#endif
 }
 
 static void dc_st_print_viol(void)
@@ -574,28 +581,29 @@ int dc_selfcheck(void)
     if (ov && ovf(snprintf(saved, sizeof saved, "%s", ov), sizeof saved))
         return 2;
     char tmp[ST_PATH], vr[ST_PATH];
-    if (dc_st_tmpdir(tmp, sizeof tmp))
+    lint_fixture_dir tmp_owner, vr_owner;
+    if (dc_st_tmpdir(&tmp_owner, tmp, sizeof tmp))
         return 2;
     int st_fail = 0;
     int orc = dc_gate_rc("check-no-utxo-projection");
     if (orc < 0) {
         fprintf(stderr, "FAIL: self-check could not resolve the oracle gate "
                 "check-no-utxo-projection\n");
-        rap_rm_rf(tmp);
+        lint_fixture_cleanup(&tmp_owner, tmp);
         return 2;
     }
     const char *gg = orc == 0 ? "gate-passes" : "gate-fails";
     const char *bg = orc == 0 ? "gate-fails" : "gate-passes";
     int rc = dc_st_claims(tmp, gg, bg);
     if (rc) {
-        rap_rm_rf(tmp);
+        lint_fixture_cleanup(&tmp_owner, tmp);
         return rc;
     }
     if (dc_st_reliance(tmp))
         st_fail = 2;
     dc_state_reset();
-    if (dc_st_tmpdir(vr, sizeof vr)) {
-        rap_rm_rf(tmp);
+    if (dc_st_tmpdir(&vr_owner, vr, sizeof vr)) {
+        lint_fixture_cleanup(&tmp_owner, tmp);
         return 2;
     }
     rc = dc_st_verdict(vr, &st_fail);
@@ -609,8 +617,8 @@ int dc_selfcheck(void)
     dc_table_override = 0;
     int restore = had_vdir ? lct_env_set("ZCL_LINT_GATES_DIR_X", saved, 1)
                            : lct_env_unset("ZCL_LINT_GATES_DIR_X");
-    rap_rm_rf(vr);
-    rap_rm_rf(tmp);
+    restore |= lint_fixture_cleanup(&vr_owner, vr);
+    restore |= lint_fixture_cleanup(&tmp_owner, tmp);
     dc_state_reset();
     dc_claim_part = DC_PART_ALL;
     return restore ? 2 : (rc ? rc : st_fail);

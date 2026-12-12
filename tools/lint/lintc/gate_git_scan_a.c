@@ -35,9 +35,7 @@
 #include "lintc_env.h"
 #include "lintc_read_regular.h"
 #include "gate_git_scan_a_priv.h"
-
 struct sr_acc { struct sr_set allowed; int tracked; };
-
 
 static void sr_del(struct sr_set *s, const char *name)
 {

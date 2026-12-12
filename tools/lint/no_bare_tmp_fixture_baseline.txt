@@ -101,7 +101,6 @@ tools/lint/lintc/gate_authority_fences.c 3
 tools/lint/lintc/gate_blocker_escape.c 1
 tools/lint/lintc/gate_build_config_selftests.c 5
 tools/lint/lintc/gate_call_presence_fences.c 2
-tools/lint/lintc/gate_command_availability_truthful.c 1
 tools/lint/lintc/gate_compile_fixture.c 1
 tools/lint/lintc/gate_controller_private_headers_workers.c 1
 tools/lint/lintc/gate_demoted_store_ratchets.c 1
@@ -132,7 +131,6 @@ tools/lint/lintc/gate_release_no_dev_symbols_selftest.c 1
 tools/lint/lintc/gate_zcc_cache_util.c 1
 tools/lint/lintc/gate_reproducible_build_diag.c 1
 tools/lint/lintc/gate_route_command_parity.c 1
-tools/lint/lintc/gate_rule_vocabulary.c 1
 tools/lint/lintc/gate_ship_remote_transaction.c 1
 tools/lint/lintc/gate_tor_full_default.c 1
 tools/lint/lintc/gate_typed_blocker_ratchets.c 1

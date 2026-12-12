@@ -104,7 +104,7 @@ static int lmo_nm_deliver(char *out, const struct platform_process_capture_resul
     return (int)r->exit_code;
 }
 
-int lmo_nm_stream(char *const argv[], int (*cb)(void *, char *), void *ctx)
+static int lmo_nm_stream_windows(char *const argv[], int (*cb)(void *, char *), void *ctx)
 {
     if (!cb || !lmo_nm_args(argv))
         return lmo_refuse("requires an explicit absolute NM and object arguments");
@@ -186,9 +186,14 @@ static int lmo_lines(FILE *f, int (*cb)(void *, char *), void *ctx)
  * non-zero cb return stops the processing and fails the call. Returns the
  * child's exit status (>= 0), or LMO_CAP_FAIL (pipe, fork, read, wait,
  * abnormal exit or callback refusal: message printed). */
+#endif
+
 int lmo_nm_stream(char *const argv[], int (*cb)(void *ctx, char *line),
                   void *ctx)
 {
+#if defined(_WIN32)
+    return lmo_nm_stream_windows(argv, cb, ctx);
+#else
     int pfd[2];
     if (pipe(pfd) != 0) {
         fprintf(stderr, "%s: pipe failed\n", k_lmo_gate);
@@ -221,5 +226,5 @@ int lmo_nm_stream(char *const argv[], int (*cb)(void *ctx, char *line),
         return LMO_CAP_FAIL;
     }
     return WEXITSTATUS(st);
-}
 #endif
+}

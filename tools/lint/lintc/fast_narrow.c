@@ -297,10 +297,11 @@ static int lint_changed_load(struct lint_changed *c, const char *path)
     }
 #if defined(_WIN32)
     int read_rc = 0;
-    while (rc == 0 && (read_rc = lint_changed_line(f, line, sizeof line)) > 0) {
+    while (rc == 0 && (read_rc = lint_changed_line(f, line, sizeof line)) > 0)
 #else
-    while (rc == 0 && getline(&line, &cap, f) >= 0) {
+    while (rc == 0 && getline(&line, &cap, f) >= 0)
 #endif
+    {
         char *copy;
         lint_changed_trim(line);
         if (line[0] == '\0')

@@ -26,19 +26,16 @@ const char *const zcl_fr_source_chain[ZCL_FR_SOURCE_CHAIN_COUNT] = {
     "platform/modules/base/src/result.c",
 };
 
-#if defined(_WIN32)
-/* The Windows receiver is cold. Reopening a pathname cannot preserve
- * the caller's retained directory descriptor across the walk. */
 int zcl_fr_open_beneath(int root_fd, const char *rel)
 {
+#if defined(_WIN32)
+    /* The Windows receiver is cold. Reopening a pathname cannot preserve
+     * the caller's retained directory descriptor across the walk. */
     (void)root_fd;
     (void)rel;
     errno = ENOSYS;
     return -1;
-}
 #else
-int zcl_fr_open_beneath(int root_fd, const char *rel)
-{
     char path[PATH_MAX];
     if (root_fd < 0 || !rel || rel[0] == '/' ||
         snprintf(path, sizeof(path), "%s", rel) >= (int)sizeof(path))
@@ -59,8 +56,10 @@ int zcl_fr_open_beneath(int root_fd, const char *rel)
     }
     if (dir >= 0) (void)close(dir);
     return -1;
+#endif
 }
 
+#if !defined(_WIN32)
 static bool frs_same(const struct stat *a, const struct stat *b)
 {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&

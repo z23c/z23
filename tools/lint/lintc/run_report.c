@@ -122,26 +122,6 @@ static bool open_gates(const char *state, char dir[LR_PATH], bool create,
     return ok;
 }
 
-void lr_prune_old_runs(const char *state_dir)
-{
-    char dir[LR_PATH];
-    struct platform_directory_transaction parent;
-    platform_directory_transaction_init(&parent);
-    if (!open_gates(state_dir, dir, false, &parent))
-        return;
-    struct dirent **names = NULL;
-    int n = lint_scan_names(dir, &names);
-    for (int i = 0; i < n; i++) {
-        const char *name = names[i]->d_name;
-        if (!strncmp(name, "run.", 4) && name[4] &&
-            name[4 + strspn(name + 4, "0123456789")] == '\0')
-            (void)remove_run(&parent, name, true);
-        free(names[i]);
-    }
-    free(names);
-    platform_directory_transaction_close(&parent);
-}
-
 /* The default CRT create can leave a file that private cleanup must refuse. */
 static bool prepare_run(const struct lr_run *r, const char *leaf)
 {
@@ -185,10 +165,30 @@ static void rm_rf(const char *path)
     (void)nftw(path, rm_cb, 16, FTW_DEPTH | FTW_PHYS);
 }
 
+#endif
+
 /* Old run dirs go by age, never "everything that is here": a live run's dir
  * must survive another run starting. */
 void lr_prune_old_runs(const char *state_dir)
 {
+#if defined(_WIN32)
+    char dir[LR_PATH];
+    struct platform_directory_transaction parent;
+    platform_directory_transaction_init(&parent);
+    if (!open_gates(state_dir, dir, false, &parent))
+        return;
+    struct dirent **names = NULL;
+    int n = lint_scan_names(dir, &names);
+    for (int i = 0; i < n; i++) {
+        const char *name = names[i]->d_name;
+        if (!strncmp(name, "run.", 4) && name[4] &&
+            name[4 + strspn(name + 4, "0123456789")] == '\0')
+            (void)remove_run(&parent, name, true);
+        free(names[i]);
+    }
+    free(names);
+    platform_directory_transaction_close(&parent);
+#else
     char dir[LR_PATH], path[LR_PATH + 300];
     struct dirent *e;
     struct stat st;
@@ -204,8 +204,8 @@ void lr_prune_old_runs(const char *state_dir)
             rm_rf(path);
     }
     (void)closedir(d);
-}
 #endif
+}
 
 #if defined(_WIN32)
 static FILE *report_stream(struct platform_directory_child *file, bool append)

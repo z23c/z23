@@ -601,48 +601,6 @@ static bool proof_resolve_pair_platform(const char *repo_root,
     return false;
 }
 
-bool zcl_dev_proof_host_toolchain_capture(void *repo_root, uint8_t roots[4][32],
-                                          char *why, size_t why_len)
-{
-    (void)repo_root;
-    if (roots) memset(roots, 0, 4 * sizeof(*roots));
-    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
-    return false;
-}
-
-bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
-                                         size_t *removed_out,
-                                         uint64_t *bytes_out, char *why,
-                                         size_t why_len)
-{
-    (void)repo_root;
-    if (removed_out) *removed_out = 0;
-    if (bytes_out) *bytes_out = 0;
-    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
-    return false;
-}
-
-bool zcl_dev_proof_select_range(const char *root, const char *base,
-                                const char *local,
-                                struct zcl_dev_proof_range_selection *out,
-                                char *why, size_t why_len)
-{
-    (void)root; (void)base; (void)local;
-    const char *reason = "windows_native_proof_worker_unavailable";
-    if (out) {
-        /* Preserve caller-owned storage and the requested selection mode. */
-        *out = (struct zcl_dev_proof_range_selection){
-            .groups = out->groups, .groups_size = out->groups_size,
-            .route_only = out->route_only, .reason = reason,
-            .changed_set_us = -1, .path_plan_us = -1, .closure_us = -1,
-            .groups_us = -1,
-        };
-        if (out->groups && out->groups_size) out->groups[0] = 0;
-    }
-    proof_why(why, why_len, reason);
-    return false;
-}
-
 static bool proof_status_read_platform(const char *repo_root,
                                        const char *local_commit,
                                        const char *remote_base,
@@ -5611,20 +5569,6 @@ bool zcl_dev_proof_build_identity_v1_capture(
     return proof_build_identity_capture(repo_root, out, NULL, why, why_len);
 }
 
-bool zcl_dev_proof_host_toolchain_capture(void *repo_root, uint8_t roots[4][32],
-                                          char *why, size_t why_len)
-{
-    struct zcl_dev_proof_build_identity_v1 id;
-    if (!repo_root || !zcl_dev_proof_build_identity_v1_capture(
-                          (const char *)repo_root, &id, why, why_len))
-        return false;
-    memcpy(roots[0], id.compiler, 32);
-    memcpy(roots[1], id.flags, 32);
-    memcpy(roots[2], id.environment, 32);
-    memcpy(roots[3], id.build_graph, 32);
-    return true;
-}
-
 bool zcl_dev_proof_build_plan_verify(
     const char *root, const struct zcl_dev_proof_build_identity_v1 *expected,
     const char *expected_mutation, char *why, size_t why_len)
@@ -7437,7 +7381,7 @@ static bool dp_generation_parent_dir(const char *root,
     return false;
 }
 
-bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
+static bool proof_generation_pool_sweep_posix(const char *repo_root,
                                          size_t *removed_out,
                                          uint64_t *bytes_out, char *why,
                                          size_t why_len)
@@ -10221,7 +10165,7 @@ static bool dp_select_plan(const char *root,
 /* The selection the proof worker would make for base..local, from the same
  * planner, widening and selector, without a proof cycle. A plan the include
  * graph cannot close selects the universal set rather than a narrowed one. */
-bool zcl_dev_proof_select_range(const char *root_in, const char *base,
+static bool proof_select_range_posix(const char *root_in, const char *base,
                                 const char *local,
                                 struct zcl_dev_proof_range_selection *out,
                                 char *why, size_t why_len)
@@ -17693,6 +17637,68 @@ static bool proof_wait_platform(const char *repo_root,
 }
 
 #endif /* _WIN32 */
+
+bool zcl_dev_proof_host_toolchain_capture(void *repo_root, uint8_t roots[4][32],
+                                          char *why, size_t why_len)
+{
+#if defined(_WIN32)
+    (void)repo_root;
+    if (roots) memset(roots, 0, 4 * sizeof(*roots));
+    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+#else
+    struct zcl_dev_proof_build_identity_v1 id;
+    if (!repo_root || !zcl_dev_proof_build_identity_v1_capture(
+                          (const char *)repo_root, &id, why, why_len))
+        return false;
+    memcpy(roots[0], id.compiler, 32);
+    memcpy(roots[1], id.flags, 32);
+    memcpy(roots[2], id.environment, 32);
+    memcpy(roots[3], id.build_graph, 32);
+    return true;
+#endif
+}
+
+bool zcl_dev_proof_generation_pool_sweep(const char *repo_root,
+                                         size_t *removed_out,
+                                         uint64_t *bytes_out, char *why,
+                                         size_t why_len)
+{
+#if defined(_WIN32)
+    (void)repo_root;
+    if (removed_out) *removed_out = 0;
+    if (bytes_out) *bytes_out = 0;
+    proof_why(why, why_len, "windows_native_proof_worker_unavailable");
+    return false;
+#else
+    return proof_generation_pool_sweep_posix(repo_root, removed_out, bytes_out, why, why_len);
+#endif
+}
+
+bool zcl_dev_proof_select_range(const char *root, const char *base,
+                                const char *local,
+                                struct zcl_dev_proof_range_selection *out,
+                                char *why, size_t why_len)
+{
+#if defined(_WIN32)
+    (void)root; (void)base; (void)local;
+    const char *reason = "windows_native_proof_worker_unavailable";
+    if (out) {
+        /* Preserve caller-owned storage and the requested selection mode. */
+        *out = (struct zcl_dev_proof_range_selection){
+            .groups = out->groups, .groups_size = out->groups_size,
+            .route_only = out->route_only, .reason = reason,
+            .changed_set_us = -1, .path_plan_us = -1, .closure_us = -1,
+            .groups_us = -1,
+        };
+        if (out->groups && out->groups_size) out->groups[0] = 0;
+    }
+    proof_why(why, why_len, reason);
+    return false;
+#else
+    return proof_select_range_posix(root, base, local, out, why, why_len);
+#endif
+}
 
 bool zcl_dev_proof_enqueue_source(const char *repo,
     const uint8_t publication_root[32], const uint8_t attachment_root[32],

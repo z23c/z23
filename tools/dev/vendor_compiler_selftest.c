@@ -1,5 +1,11 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: Exercise compiler path normalization and native machine identity. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+#if defined(_WIN32)
+#include <stdio.h>
+#else
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif
@@ -518,7 +524,13 @@ static bool source_hash_case(const char *root, unsigned rc)
     if (!run_command((char *[]){"cp", "-R", helper, cache, NULL})) return false;
     FILE *f = fopen(provenance, "a");
     if (!f) return false;
-    int n = fprintf(f, "\nvp_sha256_file() { return %u; }\n", rc);
+    /* Let compiler and archiver identity hashing reach the lock bootstrap. */
+    int n = fprintf(f,
+        "\neval \"$(declare -f vp_sha256_file | sed '1s/vp_sha256_file/fixture_sha256_file/')\"\n"
+        "vp_sha256_file() {\n"
+        "    case \"$1\" in */tools/vendor_lock.c) return %u ;; esac\n"
+        "    fixture_sha256_file \"$1\"\n"
+        "}\n", rc);
     if (n < 0 || fclose(f) != 0) return false;
     return expect_lock(root, NULL, NULL, NULL, NULL, "vendor lock source hash") &&
            run_command((char *[]){"diff", "-r", cache, helper, NULL});
@@ -825,9 +837,16 @@ static bool run_all_cases_parallel(const char *root, const char *machine)
     }
     return spawn_ok && reaped_ok && groups_gone && clean_ok;
 }
+#endif
 
 int main(int argc, char **argv)
 {
+#if defined(_WIN32)
+    (void)argc;
+    (void)argv;
+    fputs("vendor_compiler_selftest: requires POSIX process groups and waitpid\n", stderr);
+    return 2;
+#else
     if (argc != 3) {
         fprintf(stderr, "usage: vendor_compiler_selftest SANDBOX FIXTURE_MACHINE\n"
                         "Provide the isolated fixture directory and the compiler fixture's machine name.\n");
@@ -840,4 +859,5 @@ int main(int argc, char **argv)
     if (!run_all_cases_parallel(argv[1], argv[2])) return 1;
     puts("vendor_compiler_selftest: PASS");
     return 0;
+#endif
 }

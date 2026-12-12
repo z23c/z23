@@ -65,8 +65,31 @@ static void lsc_handler(int sig)
     lsc_record(sig);
 }
 
+#else
+
+static volatile sig_atomic_t lsc_seen;
+
+static const int lsc_signals[] = { SIGINT, SIGTERM, SIGHUP };
+
+static void lsc_handler(int sig)
+{
+    lsc_seen = (sig_atomic_t)sig;
+}
+
+static void lsc_mask(int how)
+{
+    sigset_t set;
+    sigemptyset(&set);
+    for (size_t i = 0; i < sizeof lsc_signals / sizeof lsc_signals[0]; i++)
+        sigaddset(&set, lsc_signals[i]);
+    sigprocmask(how, &set, NULL);
+}
+
+#endif
+
 int lsc_install(void)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
     unsigned old = atomic_fetch_or(&lsc_state, LSC_ACTIVE | LSC_BLOCKED);
     void (*prior[LSC_COUNT])(int);
     size_t i = 0;
@@ -90,64 +113,7 @@ int lsc_install(void)
     else if (!(old & LSC_BLOCKED))
         lsc_unblock();
     return -1;
-}
-
-void lsc_unblock(void)
-{
-    unsigned old = atomic_load(&lsc_state);
-    while (old & LSC_BLOCKED) {
-        unsigned deferred = (old >> LSC_SHIFT) & LSC_BYTE;
-        unsigned next = (old & LSC_ACTIVE) | (deferred ? deferred : old & LSC_BYTE);
-        if (atomic_compare_exchange_weak(&lsc_state, &old, next))
-            break;
-    }
-}
-
-void lsc_block(void)
-{
-    atomic_fetch_or(&lsc_state, LSC_BLOCKED);
-}
-
-int lsc_pending(void)
-{
-    return (int)(atomic_load(&lsc_state) & LSC_BYTE);
-}
-
-void lsc_reset_in_child(void)
-{
-    unsigned old = atomic_fetch_and(&lsc_state, LSC_BYTE);
-    for (size_t i = 0; i < LSC_COUNT; i++)
-        if (signal(lsc_signals[i], SIG_DFL) == SIG_ERR)
-            _Exit(2);
-    if ((old & LSC_ACTIVE) && !SetConsoleCtrlHandler(lsc_console, FALSE))
-        _Exit(2);
-    unsigned deferred = (old >> LSC_SHIFT) & LSC_BYTE;
-    if (deferred && raise((int)deferred) != 0)
-        _Exit(2);
-}
-
 #else
-
-static volatile sig_atomic_t lsc_seen;
-
-static const int lsc_signals[] = { SIGINT, SIGTERM, SIGHUP };
-
-static void lsc_handler(int sig)
-{
-    lsc_seen = (sig_atomic_t)sig;
-}
-
-static void lsc_mask(int how)
-{
-    sigset_t set;
-    sigemptyset(&set);
-    for (size_t i = 0; i < sizeof lsc_signals / sizeof lsc_signals[0]; i++)
-        sigaddset(&set, lsc_signals[i]);
-    sigprocmask(how, &set, NULL);
-}
-
-int lsc_install(void)
-{
     struct sigaction sa = { .sa_handler = lsc_handler, .sa_flags = 0 };
     sigemptyset(&sa.sa_mask);
     lsc_mask(SIG_BLOCK);
@@ -157,33 +123,62 @@ int lsc_install(void)
             return -1;
     }
     return 0;
+#endif
 }
 
 void lsc_unblock(void)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    unsigned old = atomic_load(&lsc_state);
+    while (old & LSC_BLOCKED) {
+        unsigned deferred = (old >> LSC_SHIFT) & LSC_BYTE;
+        unsigned next = (old & LSC_ACTIVE) | (deferred ? deferred : old & LSC_BYTE);
+        if (atomic_compare_exchange_weak(&lsc_state, &old, next))
+            break;
+    }
+#else
     lsc_mask(SIG_UNBLOCK);
+#endif
 }
 
 void lsc_block(void)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    atomic_fetch_or(&lsc_state, LSC_BLOCKED);
+#else
     lsc_mask(SIG_BLOCK);
+#endif
 }
 
 int lsc_pending(void)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return (int)(atomic_load(&lsc_state) & LSC_BYTE);
+#else
     return (int)lsc_seen;
+#endif
 }
 
 void lsc_reset_in_child(void)
 {
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    unsigned old = atomic_fetch_and(&lsc_state, LSC_BYTE);
+    for (size_t i = 0; i < LSC_COUNT; i++)
+        if (signal(lsc_signals[i], SIG_DFL) == SIG_ERR)
+            _Exit(2);
+    if ((old & LSC_ACTIVE) && !SetConsoleCtrlHandler(lsc_console, FALSE))
+        _Exit(2);
+    unsigned deferred = (old >> LSC_SHIFT) & LSC_BYTE;
+    if (deferred && raise((int)deferred) != 0)
+        _Exit(2);
+#else
     struct sigaction sa = { .sa_handler = SIG_DFL };
     sigemptyset(&sa.sa_mask);
     for (size_t i = 0; i < sizeof lsc_signals / sizeof lsc_signals[0]; i++)
         sigaction(lsc_signals[i], &sa, NULL);
     lsc_mask(SIG_UNBLOCK);
-}
-
 #endif
+}
 
 void lsc_finish(int sig)
 {

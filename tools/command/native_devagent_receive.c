@@ -247,8 +247,8 @@
 #include "command/native_fleet_presence.h"
 #include "dev/test_group_catalog.h"
 
+#include "base/frame.h"
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
@@ -801,7 +801,8 @@ static bool rcv_ws_flag_ok(const char *s);
 
 /* Git writes UTF-8 pathnames. Observe one regular file, from size through
  * the last byte, without reopening its path or following a reparse leaf. */
-static unsigned char *rcv_git_read(const char *path, size_t limit, size_t *n)
+static unsigned char *rcv_git_read(const char *path, size_t limit, size_t *n,
+                                   struct zcl_frame *scratch)
 {
     struct platform_positioned_file f;
     struct platform_positioned_file_snapshot a, b;
@@ -813,16 +814,14 @@ static unsigned char *rcv_git_read(const char *path, size_t limit, size_t *n)
     unsigned char *buf = NULL;
     if (platform_positioned_file_open(&f, path) &&
         platform_positioned_file_snapshot(&f, &a) && a.size && a.size <= limit)
-        buf = zcl_malloc((size_t)a.size, "devagent_receive.git_metadata");
+        buf = zcl_frame_alloc(scratch, (size_t)a.size, "devagent_receive.git_metadata");
     bool ok = buf && platform_positioned_file_read(&f, buf, (size_t)a.size, 0) == (int64_t)a.size &&
               platform_positioned_file_snapshot(&f, &b) &&
               platform_positioned_file_snapshot_equal(&a, &b);
     platform_positioned_file_close(&f);
     platform_directory_path_pin_close(&pin);
-    if (!ok) {
-        free(buf);
+    if (!ok)
         return NULL;
-    }
     *n = (size_t)a.size;
     return buf;
 }
@@ -838,24 +837,20 @@ static bool rcv_git_admin(const char *base, const char *value, char *out, size_t
            zcl_path_join(joined, sizeof(joined), base, value) &&
            platform_directory_canonical_real(joined, out, cap);
 }
-#endif
-
-#if defined(_WIN32)
 static bool rcv_win_read_line(const char *path, char *out, size_t cap)
 {
+    struct zcl_frame scratch = {0};
     size_t n;
-    unsigned char *text = rcv_git_read(path, cap - 1, &n);
-    if (!text)
-        return false;
-    if (n && text[n - 1] == '\n') --n;
-    if (n && text[n - 1] == '\r') --n;
+    unsigned char *text = rcv_git_read(path, cap - 1, &n, &scratch);
+    if (text && n && text[n - 1] == '\n') --n;
+    if (text && n && text[n - 1] == '\r') --n;
     bool ok = n && !memchr(text, 0, n) && !memchr(text, '\n', n) &&
               !memchr(text, '\r', n) && text[n - 1] != ' ' && text[n - 1] != '\t';
     if (ok) {
         memcpy(out, text, n);
         out[n] = '\0';
     }
-    free(text);
+    zcl_frame_free(&scratch);
     return ok;
 }
 #endif
@@ -1228,10 +1223,11 @@ static bool rcv_idx_walk(const unsigned char *buf, size_t n, uint32_t ver,
 /* Read the whole index once. A v4 index is refused rather than misread: its
  * names are prefix-compressed, and a reader that guessed would report a
  * short file list, which here would mean calling a dirty tree clean. */
-static unsigned char *rcv_idx_load(const char *path, size_t *out_n)
+static unsigned char *rcv_idx_load(const char *path, size_t *out_n,
+                                   struct zcl_frame *scratch)
 {
 #if defined(_WIN32)
-    return rcv_git_read(path, RCV_INDEX_BYTES_MAX, out_n);
+    return rcv_git_read(path, RCV_INDEX_BYTES_MAX, out_n, scratch);
 #else
     unsigned char *buf;
     struct stat st;
@@ -1240,14 +1236,12 @@ static unsigned char *rcv_idx_load(const char *path, size_t *out_n)
     if (stat(path, &st) != 0 || st.st_size <= 0 ||
         (unsigned long long)st.st_size > RCV_INDEX_BYTES_MAX)
         return NULL;
-    buf = zcl_malloc((size_t)st.st_size, "devagent_receive.git_index");
+    buf = zcl_frame_alloc(scratch, (size_t)st.st_size, "devagent_receive.git_index");
     if (!buf)
         return NULL;
     f = fopen(path, "rb");
-    if (!f) {
-        free(buf);
+    if (!f)
         return NULL;
-    }
     *out_n = fread(buf, 1, (size_t)st.st_size, f);
     (void)fclose(f);
     return buf;
@@ -1263,16 +1257,15 @@ static void rcv_idx_scan(const char *gitdir, const char *ws,
     uint32_t ver;
     if (!zcl_path_join(path, sizeof(path), gitdir, "index"))
         return;
-    buf = rcv_idx_load(path, &n);
-    if (!buf)
-        return;
-    ver = (n >= 32u && memcmp(buf, "DIRC", 4) == 0) ? zcl_read_u32_be(buf + 4)
-                                                    : 0u;
+    struct zcl_frame scratch = {0};
+    buf = rcv_idx_load(path, &n, &scratch);
+    ver = (buf && n >= 32u && memcmp(buf, "DIRC", 4) == 0)
+              ? zcl_read_u32_be(buf + 4) : 0u;
     if ((ver == 2u || ver == 3u) && !rcv_idx_walk(buf, n - 20u, ver, ws, w)) {
         w->dirty = -1;
         w->tree[0] = '\0';
     }
-    free(buf);
+    zcl_frame_free(&scratch);
 }
 
 bool zcl_devagent_workspace_observe(const char *dir, bool scan_tracked,

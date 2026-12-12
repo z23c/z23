@@ -1113,6 +1113,7 @@ static int clock_env_script(const char *cpath, const char *script, const char *b
         "cc -std=c23 -ffunction-sections -fdata-sections %s "
         "-Dgetenv=clock_env_get -Dsetenv=clock_env_set -Dunsetenv=clock_env_unset "
         "-Itools/lint/lintc -Iplatform/modules/base/include "
+        "-Iplatform/modules/platform/include "
         "'%s' tools/lint/lintc/gate_tree_walk.c tools/lint/lintc/lib.c "
         "-o '%s' >/dev/null 2>&1\nexec '%s' >/dev/null 2>&1\n",
         linker, cpath, binary, binary) < 0;

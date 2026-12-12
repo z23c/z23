@@ -49,9 +49,7 @@
 #include "lintc_env.h"
 #include "lintc_scan.h"
 #include "lintc_read_regular.h"
-#if defined(_WIN32)
 #include "lintc_denied_fixture.h"
-#endif
 
 enum { NCS_MAX = 1024, NCS_LINE = 8192 };
 
@@ -344,10 +342,11 @@ static int ncs_load_list(struct ncs_set *b, const char *path, FILE *err)
     if (!f) {
 #if defined(_WIN32)
         enum lint_path_kind kind;
-        if (!lint_path_classify(path, &kind) || errno != ENOENT) {
+        bool unreadable = !lint_path_classify(path, &kind) || errno != ENOENT;
 #else
-        if (errno != ENOENT) {
+        bool unreadable = errno != ENOENT;
 #endif
+        if (unreadable) {
             fprintf(err, "check-no-new-coordination-shell: cannot read %s\n",
                     path);
             return 2;
@@ -768,6 +767,23 @@ static int ncs_st_cases(const char *root)
     return bad;
 }
 
+static int ncs_st_tmpdir(lint_fixture_dir *owned, const char *base,
+                         char *root, size_t cap, int *made_base)
+{
+#if defined(_WIN32)
+    *made_base = 0;
+    return lint_fixture_private_root(owned, base, "ncs-", root, cap);
+#else
+    (void)owned;
+    if (ovf(snprintf(root, cap, "%s/z23-lint-ncs-XXXXXX", base), cap))
+        return 2;
+    *made_base = mkdir(base, 0700) == 0;
+    if (!mkdtemp(root))
+        return die("z23-lint: mkdtemp failed: %s\n", root);
+    return 0;
+#endif
+}
+
 int check_no_new_coordination_shell_selftest(void)
 {
     char old_prod[64];
@@ -776,27 +792,22 @@ int check_no_new_coordination_shell_selftest(void)
         return 2;
     if (lct_env_unset("ZCL_LINT_PRODUCTION_SCAN"))
         return 2;
-    const char *td = env_or("TMPDIR", "test-tmp");
-    char tmpl[4096];
-    if (ovf(snprintf(tmpl, sizeof tmpl, "%s/z23-lint-ncs-XXXXXX", td),
-            sizeof tmpl)) {
-        ncs_env_restore(old_prod, had_prod);
-        return 2;
-    }
 #if defined(_WIN32)
-    int made_td = lint_fixture_mkdir(td) == 0;
+    const char *td = env_or("TMPDIR", "build");
 #else
-    int made_td = mkdir(td, 0700) == 0;
+    const char *td = env_or("TMPDIR", "test-tmp");
 #endif
-    char *root = mkdtemp(tmpl);
-    if (!root) {
+    char root[4096];
+    lint_fixture_dir owned;
+    int made_td = 0;
+    if (ncs_st_tmpdir(&owned, td, root, sizeof root, &made_td)) {
         if (made_td)
             (void)rmdir(td);
         ncs_env_restore(old_prod, had_prod);
-        return die("z23-lint: mkdtemp failed: %s\n", tmpl);
+        return 2;
     }
     int bad = ncs_st_cases(root);
-    if (rap_rm_rf(root) != 0) {
+    if (lint_fixture_cleanup(&owned, root) != 0) {
         fprintf(stderr, "check_no_new_coordination_shell selftest: cannot "
                         "remove sandbox %s\n", root);
         bad = 1;

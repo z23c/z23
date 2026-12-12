@@ -400,11 +400,12 @@ static int lmg_object_directory(const struct lmg_req *req, struct lmg_objs *o,
 #if defined(_WIN32)
     int present = lmg_present(o->dir, LINT_PATH_DIRECTORY);
     if (present < 0) return LMG_ERROR;
-    if (!present) {
+    bool missing = !present;
 #else
     struct stat st;
-    if (stat(o->dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    bool missing = stat(o->dir, &st) != 0 || !S_ISDIR(st.st_mode);
 #endif
+    if (missing) {
         if (diag)
             fprintf(diag, "module-linkgraph: object dir not found: %s\n",
                     o->dir_rel);
