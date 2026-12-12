@@ -389,6 +389,8 @@ bool vcs_dist_wire_req_inflate(const struct vcs_dist_wire_mesh_req *mesh,
                                      mesh->req.preproc_sha3);
 }
 
+enum { DW_RESP_ELAPSED_OFFSET = 20u };
+
 bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,
                                uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -411,7 +413,7 @@ bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,
     zcl_write_u32_le(out + 8, ver);
     zcl_write_u32_le(out + 12, resp->status);
     zcl_write_u32_le(out + 16, (uint32_t)resp->exit_code);
-    zcl_write_u64_le(out + 20, resp->elapsed_ms);
+    zcl_write_u64_le(out + DW_RESP_ELAPSED_OFFSET, resp->elapsed_ms);
     zcl_write_u32_le(out + 28, resp->confinement_mask);
     zcl_write_u32_le(out + 32, resp->obj_len);
     zcl_write_u32_le(out + 36, resp->stderr_len);
@@ -427,6 +429,26 @@ bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,
     if (resp->stderr_len)
         memcpy(out + off, resp->stderr_bytes, resp->stderr_len);
     *out_len = total;
+    return true;
+}
+
+bool vcs_dist_wire_resp_encode_with_cache(const struct vcs_dist_wire_resp *resp,
+                                         uint8_t *out, size_t out_cap,
+                                         size_t *out_len, uint8_t *cache_out)
+{
+    if (cache_out && (!resp || cache_out == out ||
+                      resp->status != VCS_DIST_STATUS_OK || resp->exit_code != 0 ||
+                      !resp->confinement_mask ||
+                      !dw_all_zero(resp->worker_pubkey, sizeof(resp->worker_pubkey)) ||
+                      !dw_all_zero(resp->signature, sizeof(resp->signature))))
+        return false;
+    if (!vcs_dist_wire_resp_encode(resp, out, out_cap, out_len))
+        return false;
+    if (cache_out) {
+        /* Only the freshly encoded payload digests are reused. */
+        memcpy(cache_out, out, *out_len);
+        zcl_write_u64_le(cache_out + DW_RESP_ELAPSED_OFFSET, 0);
+    }
     return true;
 }
 
@@ -448,7 +470,7 @@ bool vcs_dist_wire_resp_decode(const uint8_t *buf, size_t len,
     out->version = VCS_DIST_WIRE_VERSION;
     out->status = zcl_read_u32_le(buf + 12);
     out->exit_code = (int32_t)zcl_read_u32_le(buf + 16);
-    out->elapsed_ms = zcl_read_u64_le(buf + 20);
+    out->elapsed_ms = zcl_read_u64_le(buf + DW_RESP_ELAPSED_OFFSET);
     out->confinement_mask = zcl_read_u32_le(buf + 28);
     out->obj_len = obj_len;
     out->stderr_len = stderr_len;

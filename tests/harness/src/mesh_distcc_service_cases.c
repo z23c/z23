@@ -566,6 +566,34 @@ static int distcc_test_refusals(struct distcc_loop_env *e)
     memset(host_fp, 0x33, sizeof(host_fp));
     mesh_distcc_test_set_toolchain_fp(host_fp);
 
+    TEST("mesh_distcc: only unsigned confined successes permit a cache copy") {
+        struct vcs_dist_wire_resp r = {
+            .version = VCS_DIST_WIRE_VERSION,
+            .status = VCS_DIST_STATUS_OK,
+            .elapsed_ms = 7,
+        };
+        uint8_t live[VCS_DIST_WIRE_RESP_HDR_LEN], cached[sizeof(live)];
+        size_t len = 0;
+        ASSERT(vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, NULL));
+        ASSERT(!vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, cached));
+        r.confinement_mask = VCS_DIST_CONFINE_NO_NET;
+        r.worker_pubkey[0] = 1;
+        ASSERT(!vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, cached));
+        r.worker_pubkey[0] = 0;
+        r.signature[0] = 1;
+        ASSERT(!vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, cached));
+        r.signature[0] = 0;
+        r.exit_code = 1;
+        ASSERT(!vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, cached));
+        r.exit_code = 0;
+        ASSERT(!vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, live));
+        ASSERT(vcs_dist_wire_resp_encode_with_cache(&r, live, sizeof(live), &len, cached));
+        ASSERT_EQ(len, sizeof(live));
+        ASSERT(vcs_dist_wire_resp_decode(live, len, &r) && r.elapsed_ms == 7);
+        ASSERT(vcs_dist_wire_resp_decode(cached, len, &r) && r.elapsed_ms == 0);
+        PASS();
+    }
+
     TEST("mesh_distcc: c23cc OPEN denies unpaired, revoked, status-only and shell-only peers before probes") {
         uint8_t unknown[32] = { 0x29 };
         struct db_mesh_pairing revoked = {
@@ -820,6 +848,16 @@ static int distcc_test_confined_parity(struct distcc_loop_env *e,
         ASSERT(memcmp(resp2.obj_bytes, resp.obj_bytes, resp.obj_len) == 0);
         ASSERT_EQ(resp2.stderr_len, resp.stderr_len);
         ASSERT(memcmp(resp2.stderr_bytes, resp.stderr_bytes, resp.stderr_len) == 0);
+        ASSERT(resp.elapsed_ms > 0);
+        struct vcs_dist_wire_resp expected = resp;
+        expected.elapsed_ms = 0;
+        uint8_t *reference = zcl_malloc(rlen, "distcc_cached_reference");
+        ASSERT(reference != NULL);
+        size_t reference_len = 0;
+        ASSERT(vcs_dist_wire_resp_encode(&expected, reference, rlen, &reference_len));
+        ASSERT_EQ(rlen2, reference_len);
+        ASSERT(memcmp(rbuf2, reference, reference_len) == 0);
+        free(reference);
         free(rbuf2);
         free(rbuf);
         PASS();

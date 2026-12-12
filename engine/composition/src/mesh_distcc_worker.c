@@ -234,6 +234,7 @@ static enum vcs_dist_wire_status mdw_classify_error(const char *diag,
 static bool mdw_encode_ok_resp(const uint8_t *obj, size_t obj_len,
                                const uint8_t *err, size_t err_len,
                                uint64_t elapsed_ms, uint32_t confinement_mask,
+                               const uint8_t *cache_key,
                                uint8_t **wire_out, size_t *wire_len_out)
 {
     struct vcs_dist_wire_resp resp;
@@ -254,13 +255,19 @@ static bool mdw_encode_ok_resp(const uint8_t *obj, size_t obj_len,
     uint8_t *wire = zcl_malloc(need, "mesh_distcc_ok_resp");
     if (!wire)
         return false;
+    uint8_t *cached = NULL;
+    if (cache_key && confinement_mask && need <= MESH_DISTCC_CACHE_MAX_ITEM_BYTES)
+        cached = zcl_malloc(need, "mesh_distcc_ok_resp");
     size_t encoded = 0;
-    if (!vcs_dist_wire_resp_encode(&resp, wire, need, &encoded)) {
+    if (!vcs_dist_wire_resp_encode_with_cache(&resp, wire, need, &encoded, cached)) {
+        free(cached);
         free(wire);
         return false;
     }
     *wire_out = wire;
     *wire_len_out = encoded;
+    if (cached)
+        mesh_distcc_cache_store(cache_key, cached, encoded);
     return true;
 }
 
@@ -355,15 +362,8 @@ static bool mdw_handle_compile_ok(const char *unit_o, const char *err_f,
                                &err_bytes, &err_len)) {
         uint32_t mask = mdw_parse_confinement(diag);
         ok = mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
-                                elapsed_ms, mask, wire_out, wire_len_out);
-        if (ok && have_key && mask != 0 &&
-            *wire_len_out <= MESH_DISTCC_CACHE_MAX_ITEM_BYTES) {
-            uint8_t *cw = NULL;
-            size_t clen = 0;
-            if (mdw_encode_ok_resp(obj, obj_len, err_bytes, err_len,
-                                   0u, mask, &cw, &clen))
-                mesh_distcc_cache_store(cache_key, cw, clen);
-        }
+                                elapsed_ms, mask, have_key ? cache_key : NULL,
+                                wire_out, wire_len_out);
     } else {
         ok = mesh_distcc_encode_status_resp(
             VCS_DIST_STATUS_INTERNAL_ERROR, -1, elapsed_ms,

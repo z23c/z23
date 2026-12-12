@@ -148,6 +148,12 @@ bool vcs_dist_wire_req_inflate(const struct vcs_dist_wire_mesh_req *mesh,
 /* Encode/decode raw v1 response frames with identical fail-closed rules. */
 bool vcs_dist_wire_resp_encode(const struct vcs_dist_wire_resp *resp,
                                uint8_t *out, size_t out_cap, size_t *out_len);
+/* Optional cache_out is a separate buffer of the same capacity as out.
+ * For unsigned, confined successes only, it receives the same encoded
+ * response with elapsed_ms zeroed. The worker decides cache eligibility. */
+bool vcs_dist_wire_resp_encode_with_cache(const struct vcs_dist_wire_resp *resp,
+                                         uint8_t *out, size_t out_cap,
+                                         size_t *out_len, uint8_t *cache_out);
 bool vcs_dist_wire_resp_decode(const uint8_t *buf, size_t len,
                                struct vcs_dist_wire_resp *out);
 
