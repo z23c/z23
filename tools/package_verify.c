@@ -1564,6 +1564,7 @@ static void pv_san_detail_from_stderr(const char *prefix,
 
 struct pv_compile_args {
     const char *argv[PV_COMPILE_ARGV_CAP];
+    const char *output;
     char source_prefix_map[4300];
     char arch_flag[PV_COMPILE_ARCH_BYTES]; /* architecture flag(s) */
     char deployment_flag[64]; /* platform release floor, when required */
@@ -1721,7 +1722,8 @@ static size_t pv_compile_argv(struct pv_compile_args *store,
     store->argv[n++] = "-c";
     store->argv[n++] = src_file;
     store->argv[n++] = "-o";
-    store->argv[n++] = obj_file;
+    store->output = obj_file;
+    store->argv[n++] = store->output;
     store->argv[n] = NULL;
     return n;
 }
@@ -2490,15 +2492,36 @@ static bool pv_plan_toolchain_json(struct json_value *root,
     return ok;
 }
 
-/* The 5 per-TU scratch paths the plan probes read/write under build_root. */
+static bool pv_object_path_unused(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+/* The plain gcc lane's real -o is also in the plan and fast-object key.
+ * Keep it independent of recipe order. The path digest bounds the filename,
+ * while -c still names the full source. Only a build has an ordinal slot. */
+static bool pv_gcc_tu_output(const char *build_root, const char *rel, bool test,
+                             const char *ordinal, char output[4400])
+{
+    uint8_t digest[32];
+    char hex[65];
+    sha3_256((const uint8_t *)rel, strlen(rel), digest);
+    zcl_hex_encode(digest, sizeof(digest), hex);
+    int n = snprintf(output, 4400, "%s/gcc_0_%s_%s.o", build_root,
+                     test ? "test" : "src", hex);
+    return n > 0 && n < 4400 &&
+        (!ordinal || (pv_object_path_unused(output) && pv_object_path_unused(ordinal)));
+}
+
+/* Plan the real object name. Only the probe scratch paths are ordinal. */
 static bool pv_plan_tu_paths(struct pv_plan_ctx *ctx, size_t si,
                              const char *rel, char src_file[4300],
                              char obj_file[4400], char dpath[4400],
                              char ipath[4400], char mpath[4400])
 {
     if (snprintf(src_file, 4300, "%s/%s", ctx->src_root, rel) >= 4300 ||
-        snprintf(obj_file, 4400, "%s/plan_%zu.o", ctx->build_root, si) >=
-            4400 ||
+        !pv_gcc_tu_output(ctx->build_root, rel, false, NULL, obj_file) ||
         snprintf(dpath, 4400, "%s/plan_%zu.d", ctx->build_root, si) >=
             4400 ||
         snprintf(ipath, 4400, "%s/plan_%zu.i", ctx->build_root, si) >=
@@ -6123,6 +6146,17 @@ static int pv_fast_cache_check_hit(
     return PV_CONTINUE;
 }
 
+/* Real compiles finish in the private build directory before publication.
+ * Hits already occupy the link/archive slot and can be cache hardlinks. */
+static bool pv_finish_object(const char *output, const char *ordinal)
+{
+    if (strcmp(output, ordinal) == 0) return true;
+    struct stat st;
+    return lstat(output, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_nlink == 1 && st.st_size > 0 && pv_object_path_unused(ordinal) &&
+        rename(output, ordinal) == 0;
+}
+
 static int pv_run_and_finish_compile(
     bool from_cache, const struct pv_compile_args *args,
     const char *build_root, const struct os_sandbox_rlimits *compile_limits,
@@ -6168,6 +6202,9 @@ static int pv_run_and_finish_compile(
         *build_fail_code = VCS_PACKAGE_ATTEST_DETAIL_COMPILE_ERROR;
         pv_detail_from_stderr(fail_prefix, pr.stderr_buf, build_fail_detail,
                               (VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u));
+    } else if (!from_cache && !pv_finish_object(args->output, obj_file)) {
+        fprintf(stderr, "%s: cannot install compiled object for %s\n", PV_LOG, rel);
+        return 5;
     } else if (fast_eligible && !from_cache) {
         char ferr[240];
         if (!pv_fast_cache_store(
@@ -6198,6 +6235,7 @@ static int pv_compile_one_source_set(
     const char *const compile_env[], uint8_t *build_fail_code,
     char build_fail_detail[], bool *cc_ok)
 {
+            const bool plain_gcc = strcmp(cc_id, "gcc") == 0 && !sanitize;
             const size_t total_sources =
                 recipe->sources.count +
                 (have_tests ? recipe->test_sources.count : 0);
@@ -6211,9 +6249,15 @@ static int pv_compile_one_source_set(
                 snprintf(src_file, sizeof(src_file), "%s/%s", src_root, rel);
                 snprintf(obj_file, sizeof(obj_file),
                          "%s/%s_%d_%zu.o", build_root, cc_id, variant, si);
+                char stage[4400];
+                if (plain_gcc && !pv_gcc_tu_output(build_root, rel,
+                        si >= recipe->sources.count, obj_file, stage)) {
+                    fprintf(stderr, "%s: unavailable object path for %s\n", PV_LOG, rel);
+                    return 5;
+                }
                 struct pv_compile_args *args = pv_compile_args_create(
                     cc, sanitize, standard_profile, recipe, src_root,
-                    emit_deps, emit_dep_count, src_file, obj_file);
+                    emit_deps, emit_dep_count, src_file, plain_gcc ? stage : obj_file);
                 if (!args) return 5;
                 /* Per-TU object cache: only the plain gcc variant of a
                  * recipe or test source is eligible (the plan's preprocess probes
@@ -6221,8 +6265,7 @@ static int pv_compile_one_source_set(
                  * always rebuilt). Compare the attestation id, not the
                  * executable path — the secure lane invokes the compiler
                  * by its absolute path (VCS_BUILD_COMPILER_V1). */
-                bool fast_eligible = fast_cache_dir &&
-                    strcmp(cc_id, "gcc") == 0 && !sanitize;
+                bool fast_eligible = fast_cache_dir && plain_gcc;
                 /* Plans cover library sources only. Test sources must
                  * discover their own closure, even when a plan exists. */
                 bool source_plan = plan_preproc_valid &&

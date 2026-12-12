@@ -7117,11 +7117,12 @@ static bool zv_include_recipe_defines(struct vcs_package_recipe *recipe, bool bo
 }
 
 static bool zv_include_write_recipe(const char *store, size_t count,
-                                    bool boundary, uint8_t root[32])
+                                    bool boundary, bool insert, uint8_t root[32])
 {
     struct vcs_package_recipe recipe;
     vcs_package_recipe_init(&recipe);
-    bool ok = vcs_package_recipe_add_source(&recipe, "src/value.c", NULL) &&
+    bool ok = (!insert || vcs_package_recipe_add_source(&recipe, "src/offset.c", NULL)) &&
+        vcs_package_recipe_add_source(&recipe, "src/value.c", NULL) &&
         vcs_package_recipe_add_test_source(&recipe, "test/test_value.c", NULL) &&
         vcs_package_recipe_add_library(&recipe, VCS_PACKAGE_RECIPE_LIB_LIBC, NULL) &&
         zv_include_recipe_dirs(&recipe, count) &&
@@ -7173,7 +7174,7 @@ static int zv_include_case(size_t count)
     snprintf(work, sizeof(work), "%s/work", base);
     uint8_t package_root[32] = {0}, recipe_root[32] = {0}, release_id[32] = {0};
     bool fixture = zv_include_write_manifest(store, count, package_root) &&
-        zv_include_write_recipe(store, count, false, recipe_root) &&
+        zv_include_write_recipe(store, count, false, false, recipe_root) &&
         zv_fixture_write_release(store, package_root, recipe_root, release_id) &&
         zv_write_key_file(key, 0x22, 0600) && zv_mkdir_p(work);
     ZV_CHECK("includes: canonical package and recipe publish", fixture);
@@ -7233,16 +7234,23 @@ static bool zv_include_candidate_scan(const char *scan)
     return ok;
 }
 
-static bool zv_include_candidate_prepare(const char *base,
+static bool zv_include_candidate_prepare(const char *base, bool insert,
                                          struct zv_include_candidate *candidate)
 {
     char scan[4400], objects[4400], recipes[4400], hex[65];
     snprintf(scan, sizeof(scan), "%s/scan", base);
     snprintf(objects, sizeof(objects), "%s/objects", base);
     snprintf(recipes, sizeof(recipes), "%s/recipes", base);
-    snprintf(candidate->source, sizeof(candidate->source), "%s/source", base);
+    snprintf(candidate->source, sizeof(candidate->source), "%s/source%s", base,
+             insert ? "-shifted" : "");
     snprintf(candidate->cache, sizeof(candidate->cache), "%s/cache", base);
-    bool ok = zv_include_candidate_scan(scan);
+    /* Insert one earlier library unit into the scan. Both original files
+     * shift ordinal in the recipe, but their immutable inputs stay put. */
+    bool ok = insert ? zv_include_local_file(scan, "src/offset.c",
+        "/* Copyright 2026 Rhett Creighton - Apache License 2.0 */\n"
+        "#include <closure_value.h>\n"
+        "int closure_offset(int x) { return x - CLOSURE_VALUE; }\n")
+        : zv_include_candidate_scan(scan);
     uint8_t checked[32];
     ok = ok && zv_mkdir_p(objects) && zv_mkdir_p(candidate->source) &&
          vcs_tree_capture_into(scan, objects, candidate->root) == VCS_OK &&
@@ -7252,7 +7260,7 @@ static bool zv_include_candidate_prepare(const char *base,
          memcmp(checked, candidate->root, 32) == 0 &&
          zv_fixture_make_dirs(recipes) &&
          zv_include_write_recipe(recipes, VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST,
-                                  true, candidate->recipe_root);
+                                  true, insert, candidate->recipe_root);
     zv_hex_enc(candidate->recipe_root, 32, hex);
     int n = snprintf(candidate->recipe, sizeof(candidate->recipe),
                      "%s/recipes/%s", recipes, hex);
@@ -7272,10 +7280,11 @@ static int zv_include_candidate_run(const struct zv_include_candidate *candidate
         "--work=", "--plan=", "--fast-cache=", "--lock-root=",
     };
     const char *values[] = {candidate->source, candidate->recipe, emit,
-                            work, plan, candidate->cache, lock};
+                            work, plan, plan ? candidate->cache : NULL, lock};
     const char *argv[14] = {ZV_VERIFIER_BIN, root};
     size_t count = 2;
     for (size_t i = 0; i < 7u; i++) {
+        if (!values[i]) continue;
         int n = snprintf(args[i], sizeof(args[i]), "%s%s", prefixes[i], values[i]);
         if (n < 0 || (size_t)n >= sizeof(args[i])) return -1;
         argv[count++] = args[i];
@@ -7300,9 +7309,16 @@ static bool zv_include_read_json(const char *path, struct json_value *json)
     return ok;
 }
 
-static bool zv_include_argv_complete(const struct json_value *argv)
+static bool zv_include_argv_complete(const struct json_value *argv, const char *source)
 {
-    size_t includes = 0, defines = 0;
+    if (!source) return false;
+    uint8_t digest[32];
+    char hex[65], output[96];
+    sha3_256((const uint8_t *)source, strlen(source), digest);
+    zv_hex_enc(digest, 32, hex);
+    snprintf(output, sizeof(output), "@build/gcc_0_%s_%s.o",
+             strncmp(source, "test/", 5u) == 0 ? "test" : "src", hex);
+    size_t includes = 0, defines = 0, outputs = 0;
     for (size_t i = 0; i < json_size(argv); i++) {
         const char *arg = json_get_str(json_at(argv, i));
         if (!arg) return false;
@@ -7313,26 +7329,22 @@ static bool zv_include_argv_complete(const struct json_value *argv)
         } else if (strncmp(arg, "-DCLOSURE_D", 11) == 0) {
             snprintf(expected, sizeof(expected), "-DCLOSURE_D%03zu=1", defines++);
             if (strcmp(arg, expected) != 0) return false;
+        } else if (strcmp(arg, "-o") == 0) {
+            if (++i >= json_size(argv)) return false;
+            const char *path = json_get_str(json_at(argv, i));
+            if (!path || strcmp(path, output) != 0) return false;
+            outputs++;
         }
     }
-    return includes == VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST && defines == 64u;
+    return includes == VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST && defines == 64u &&
+           outputs == 1u;
 }
 
-static bool zv_include_plan_complete(const struct json_value *plan,
-                                     const struct zv_include_candidate *candidate)
+static bool zv_include_plan_unit(const struct json_value *tu, const char *source)
 {
     char hex[65];
-    zv_hex_enc(candidate->root, 32, hex);
-    if (!zv_str_is(plan, "package_root", hex)) return false;
-    zv_hex_enc(candidate->recipe_root, 32, hex);
-    if (!zv_str_is(plan, "recipe_root", hex)) return false;
-    zv_hex_enc(candidate->lock_root, 32, hex);
-    if (!zv_str_is(plan, "lock_root", hex)) return false;
-    const struct json_value *tus = json_get(plan, "translation_units");
-    const struct json_value *tu = json_at(tus, 0);
-    if (!zv_str_is(plan, "schema", "zcl.dep_plan.v1") || json_size(tus) != 1u ||
-        !zv_str_is(tu, "source", "src/value.c") ||
-        !zv_include_argv_complete(json_get(tu, "argv"))) return false;
+    if (!zv_str_is(tu, "source", source) ||
+        !zv_include_argv_complete(json_get(tu, "argv"), source)) return false;
     struct sha3_256_ctx ctx;
     uint8_t hash[32];
     sha3_256_init(&ctx);
@@ -7353,31 +7365,39 @@ static bool zv_include_plan_complete(const struct json_value *plan,
     return matches == 1u;
 }
 
-static bool zv_include_plan_sidecar(const struct json_value *plan,
+static bool zv_include_plan_complete(const struct json_value *plan,
+                                     const struct zv_include_candidate *candidate,
+                                     bool insert)
+{
+    char hex[65];
+    zv_hex_enc(candidate->root, 32, hex);
+    if (!zv_str_is(plan, "package_root", hex)) return false;
+    zv_hex_enc(candidate->recipe_root, 32, hex);
+    if (!zv_str_is(plan, "recipe_root", hex)) return false;
+    zv_hex_enc(candidate->lock_root, 32, hex);
+    if (!zv_str_is(plan, "lock_root", hex)) return false;
+    const struct json_value *tus = json_get(plan, "translation_units");
+    return zv_str_is(plan, "schema", "zcl.dep_plan.v1") &&
+        json_size(tus) == (insert ? 2u : 1u) &&
+        (!insert || zv_include_plan_unit(json_at(tus, 0), "src/offset.c")) &&
+        zv_include_plan_unit(json_at(tus, insert ? 1u : 0u), "src/value.c");
+}
+
+static bool zv_include_plan_sidecar(const struct json_value *tu,
                                     const struct json_value *sidecar)
 {
-    const struct json_value *tu = json_at(json_get(plan, "translation_units"), 0);
     const struct json_value *kc = json_get(sidecar, "key_components");
     const char *preproc = json_get_str(json_get(json_get(tu, "preprocessed"), "sha3"));
     if (!preproc || !zv_str_is(kc, "preprocessed_sha3", preproc)) return false;
     const struct json_value *left = json_get(tu, "argv");
     const struct json_value *right = json_get(kc, "argv");
     if (json_size(left) != json_size(right)) return false;
-    size_t output = 0;
     for (size_t i = 0; i < json_size(left); i++) {
         const char *a = json_get_str(json_at(left, i));
         const char *b = json_get_str(json_at(right, i));
-        if (!a || !b) return false;
-        if (strcmp(a, "-o") == 0) {
-            if (strcmp(b, "-o") != 0 || ++i >= json_size(left)) return false;
-            a = json_get_str(json_at(left, i));
-            b = json_get_str(json_at(right, i));
-            if (!a || !b || strcmp(a, "@build/plan_0.o") != 0 ||
-                strcmp(b, "@build/gcc_0_0.o") != 0) return false;
-            output++;
-        } else if (strcmp(a, b) != 0) return false;
+        if (!a || !b || strcmp(a, b) != 0) return false;
     }
-    return output == 1u;
+    return true;
 }
 
 static bool zv_include_cache_contents(const char *object, const char *key,
@@ -7393,12 +7413,13 @@ static bool zv_include_cache_contents(const char *object, const char *key,
         bytes > 0 && json_get_int(json_get(json, "object_bytes")) == (int64_t)bytes &&
         zv_str_is(json, "admission", "local_candidate") &&
         zpr_cache_policy_bound(json) &&
-        zv_include_argv_complete(json_get(json_get(json, "key_components"), "argv"));
+        zv_include_argv_complete(json_get(json_get(json, "key_components"), "argv"),
+                                 json_get_str(json_get(json, "source")));
 }
 
 static bool zv_include_cache_entry(const char *cache, const char *key,
                                     const struct json_value *plan,
-                                    uint8_t hashes[2][32], bool seen[2])
+                                    uint8_t hashes[3][32], bool seen[3])
 {
     char object[4600], side[4600];
     if (!vcs_fastobj_cache_paths(cache, key, object, sizeof(object), side, sizeof(side)))
@@ -7411,10 +7432,12 @@ static bool zv_include_cache_entry(const char *cache, const char *key,
     json_init(&json);
     bool ok = zv_read_file(side, wire, 256u * 1024u, &len) &&
         zv_include_cache_contents(object, key, wire, len, &json, observed);
-    const char *source = json_get_str(json_get(&json, "source"));
-    size_t slot = source && strcmp(source, "src/value.c") == 0 ? 0u : 1u;
-    ok = ok && source && (slot == 0u || strcmp(source, "test/test_value.c") == 0) &&
-         !seen[slot] && (slot != 0u || zv_include_plan_sidecar(plan, &json));
+    const struct json_value *tus = json_get(plan, "translation_units");
+    size_t slot = zv_str_is(&json, "source", "src/value.c") ? 0u :
+                  zv_str_is(&json, "source", "test/test_value.c") ? 1u : 2u;
+    size_t index = slot == 0u && json_size(tus) == 2u ? 1u : 0u;
+    ok = ok && (slot != 2u || zv_str_is(&json, "source", "src/offset.c")) &&
+         !seen[slot] && (slot == 1u || zv_include_plan_sidecar(json_at(tus, index), &json));
     if (ok) {
         seen[slot] = true;
         memcpy(hashes[slot], observed, 32);
@@ -7426,7 +7449,7 @@ static bool zv_include_cache_entry(const char *cache, const char *key,
 
 static bool zv_include_cache_shard(const char *root, const char *name,
                                     const char *cache, const struct json_value *plan,
-                                    uint8_t hashes[2][32], bool seen[2])
+                                    uint8_t hashes[3][32], bool seen[3])
 {
     char shard[4600];
     int n = snprintf(shard, sizeof(shard), "%s/%s", root, name);
@@ -7448,13 +7471,13 @@ static bool zv_include_cache_shard(const char *root, const char *name,
 }
 
 static bool zv_include_cache_objects(const char *cache, const struct json_value *plan,
-                                      uint8_t hashes[2][32])
+                                      uint8_t hashes[3][32])
 {
     char root[4500];
     snprintf(root, sizeof(root), "%s/objects", cache);
     DIR *dirs = opendir(root);
     if (!dirs) return false;
-    bool ok = true, seen[2] = {false, false};
+    bool ok = true, seen[3] = {false};
     struct dirent *dir;
     while (ok && (dir = readdir(dirs)) != NULL) {
         if (strcmp(dir->d_name, ".") == 0 || strcmp(dir->d_name, "..") == 0) continue;
@@ -7462,7 +7485,21 @@ static bool zv_include_cache_objects(const char *cache, const struct json_value 
         ok = zv_include_cache_shard(root, dir->d_name, cache, plan, hashes, seen);
     }
     if (closedir(dirs) != 0) ok = false;
-    return ok && seen[0] && seen[1];
+    return ok && seen[0] && seen[1] &&
+        seen[2] == (json_size(json_get(plan, "translation_units")) == 2u);
+}
+
+static bool zv_include_archive(const char *emit, const struct vcs_package_build_receipt *receipt,
+                               uint8_t archive[32])
+{
+    const struct vcs_package_build_output *output =
+        zv_output_named(receipt, "lib/libincludeclosure.a");
+    char path[4600];
+    int n = snprintf(path, sizeof(path), "%s/lib/libincludeclosure.a", emit);
+    uint64_t bytes = 0;
+    return receipt->output_count == 1u && output &&
+        n >= 0 && (size_t)n < sizeof(path) && zv_sha3_file(path, archive, &bytes) &&
+        bytes > 0 && bytes == output->bytes && memcmp(archive, output->sha3, 32) == 0;
 }
 
 static bool zv_include_candidate_receipt(const char *emit,
@@ -7470,61 +7507,93 @@ static bool zv_include_candidate_receipt(const char *emit,
                                          uint8_t archive[32])
 {
     struct vcs_package_build_receipt receipt;
-    if (!zv_read_receipt(emit, &receipt)) return false;
-    const struct vcs_package_build_output *output =
-        zv_output_named(&receipt, "lib/libincludeclosure.a");
-    char path[4600];
-    int n = snprintf(path, sizeof(path), "%s/lib/libincludeclosure.a", emit);
-    uint64_t bytes = 0;
-    return receipt.result_class == VCS_PACKAGE_BUILD_RESULT_TEST_PASS &&
+    return zv_read_receipt(emit, &receipt) &&
+        receipt.result_class == VCS_PACKAGE_BUILD_RESULT_TEST_PASS &&
         receipt.isolation == VCS_PACKAGE_BUILD_ISOLATION_FULL &&
         receipt.test_ran && receipt.test_exit_code == 0 &&
         memcmp(receipt.package_root, candidate->root, 32) == 0 &&
         memcmp(receipt.recipe_root, candidate->recipe_root, 32) == 0 &&
-        memcmp(receipt.lock_root, candidate->lock_root, 32) == 0 && output &&
-        n >= 0 && (size_t)n < sizeof(path) && zv_sha3_file(path, archive, &bytes) &&
-        bytes > 0 && bytes == output->bytes && memcmp(archive, output->sha3, 32) == 0;
+        memcmp(receipt.lock_root, candidate->lock_root, 32) == 0 &&
+        zv_include_archive(emit, &receipt, archive);
 }
 
-static bool zv_include_cache_counts(const char *out, bool warm)
+enum zv_include_phase { ZV_COLD, ZV_WARM, ZV_SHIFTED, ZV_UNCACHED };
+
+struct zv_include_result {
+    uint8_t archive[32], objects[3][32];
+    unsigned tests;
+};
+
+static bool zv_include_cache_counts(const char *out, enum zv_include_phase phase)
 {
-    const char *counts = warm ? "hits=2 misses=0 reused_bytes=" : "hits=0 misses=2 reused_bytes=0";
     const char *stats = strstr(out, "zbuild-package-fast-cache=v1 ");
+    if (phase == ZV_UNCACHED) return !stats;
+    const char *counts = phase == ZV_COLD ? "hits=0 misses=2 reused_bytes=0" :
+                         phase == ZV_WARM ? "hits=2 misses=0 reused_bytes=" :
+                                            "hits=2 misses=1 reused_bytes=";
     unsigned long long hits = 0, misses = 0, reused = 0;
     bool parsed = stats && sscanf(stats, "zbuild-package-fast-cache=v1 hits=%llu misses=%llu reused_bytes=%llu",
                                   &hits, &misses, &reused) == 3;
-    return parsed && strstr(stats, counts) != NULL && hits == (warm ? 2u : 0u) &&
-        misses == (warm ? 0u : 2u) && (warm ? reused > 0 : reused == 0);
+    return parsed && strstr(stats, counts) != NULL && hits == (phase == ZV_COLD ? 0u : 2u) &&
+        misses == (phase == ZV_COLD ? 2u : phase == ZV_WARM ? 0u : 1u) &&
+        (phase == ZV_COLD ? reused == 0 : reused > 0);
 }
 
 static int zv_include_candidate_phase(const char *base,
                                        const struct zv_include_candidate *candidate,
-                                       bool warm, uint8_t archive[32], uint8_t objects[2][32])
+                                       enum zv_include_phase phase, struct zv_include_result *result)
 {
     int failures = 0;
-    char emit[4400], work[4400], plan[4400], out[2048];
-    snprintf(emit, sizeof(emit), "%s/emit-%s", base, warm ? "warm" : "cold");
-    snprintf(work, sizeof(work), "%s/work-%s", base, warm ? "warm" : "cold");
-    snprintf(plan, sizeof(plan), "%s/plan-%s.json", base, warm ? "warm" : "cold");
+    static const char *const names[] = {"cold", "warm", "shifted", "uncached"};
+    char emit[4400], work[4400], plan[4400], out[2048] = {0};
+    snprintf(emit, sizeof(emit), "%s/emit-%s", base, names[phase]);
+    snprintf(work, sizeof(work), "%s/work-%s", base, names[phase]);
+    snprintf(plan, sizeof(plan), "%s/plan-%s.json", base, names[phase]);
     bool dirs = zv_mkdir_p(work);
     ZV_CHECK("include cache: isolated work parent", dirs);
     if (!dirs) return failures;
-    int rc = zv_include_candidate_run(candidate, emit, work, plan, out, sizeof(out));
-    printf("  zcode_verify: include cache warm=%d rc=%d out=%s\n", warm, rc, out);
-    ZV_CHECK("include cache: actual cold/warm reuse counts",
-             rc == 0 && zv_include_cache_counts(out, warm));
+    int rc = zv_include_candidate_run(candidate, emit, work,
+        phase == ZV_UNCACHED ? NULL : plan, out, sizeof(out));
+    printf("  zcode_verify: include cache %s rc=%d out=%s\n", names[phase], rc, out);
+    ZV_CHECK("include cache: exact reuse counts", rc == 0 && zv_include_cache_counts(out, phase));
+    const char *tests = strstr(out, " test_processes=");
+    ZV_CHECK("include cache: plain compiler tests plus sanitizer run", tests &&
+             sscanf(tests, " test_processes=%u", &result->tests) == 1 &&
+             (result->tests == 2u || result->tests == 3u));
     ZV_CHECK("include cache: bound TEST_PASS receipt and archive bytes",
-             zv_include_candidate_receipt(emit, candidate, archive));
+             zv_include_candidate_receipt(emit, candidate, result->archive));
+    ZV_CHECK("include cache: verifier work cleanup", zv_dir_is_empty(work));
+    if (phase == ZV_UNCACHED) return failures;
     struct json_value json;
     json_init(&json);
     bool read = zv_include_read_json(plan, &json);
     ZV_CHECK("include cache: all arguments and exact last header", read &&
-             zv_include_plan_complete(&json, candidate));
-    ZV_CHECK("include cache: both verified sidecars and object bytes", read &&
-             zv_include_cache_objects(candidate->cache, &json, objects));
+             zv_include_plan_complete(&json, candidate, phase == ZV_SHIFTED));
+    ZV_CHECK("include cache: verified sidecars and object bytes", read &&
+             zv_include_cache_objects(candidate->cache, &json, result->objects));
     json_free(&json);
-    ZV_CHECK("include cache: verifier work cleanup", zv_dir_is_empty(work));
     return failures;
+}
+
+static bool zv_include_same_output(const char *base, const char *name)
+{
+    char path[4500];
+    snprintf(path, sizeof(path), "%s/emit-shifted/%s", base, name);
+    FILE *cached = fopen(path, "rb");
+    snprintf(path, sizeof(path), "%s/emit-uncached/%s", base, name);
+    FILE *plain = fopen(path, "rb");
+    bool same = cached && plain;
+    while (same) {
+        int a = fgetc(cached), b = fgetc(plain);
+        same = a == b;
+        if (a == EOF) {
+            same = same && feof(cached) && feof(plain) && !ferror(cached) && !ferror(plain);
+            break;
+        }
+    }
+    if (cached) fclose(cached);
+    if (plain) fclose(plain);
+    return same;
 }
 
 static int zv_include_candidate_case(void)
@@ -7533,16 +7602,30 @@ static int zv_include_candidate_case(void)
     char base[4096];
     if (!test_mkdtemp(base, sizeof(base), "zv_include_cache")) return 1;
     struct zv_include_candidate candidate = {0};
-    bool ready = zv_include_candidate_prepare(base, &candidate);
+    bool ready = zv_include_candidate_prepare(base, false, &candidate);
     ZV_CHECK("include cache: independently checked immutable fixture tree", ready);
     if (ready) {
-        uint8_t cold_archive[32] = {0}, warm_archive[32] = {0};
-        uint8_t cold_objects[2][32] = {{0}}, warm_objects[2][32] = {{0}};
-        failures += zv_include_candidate_phase(base, &candidate, false, cold_archive, cold_objects);
-        failures += zv_include_candidate_phase(base, &candidate, true, warm_archive, warm_objects);
+        struct zv_include_result cold = {0}, warm = {0}, shifted = {0}, plain = {0};
+        failures += zv_include_candidate_phase(base, &candidate, ZV_COLD, &cold);
+        failures += zv_include_candidate_phase(base, &candidate, ZV_WARM, &warm);
         ZV_CHECK("include cache: cold/warm archive and object byte identity",
-                 memcmp(cold_archive, warm_archive, 32) == 0 &&
-                 memcmp(cold_objects, warm_objects, sizeof(cold_objects)) == 0);
+                 memcmp(cold.archive, warm.archive, 32) == 0 &&
+                 memcmp(cold.objects, warm.objects, sizeof(cold.objects)) == 0);
+        bool inserted = zv_include_candidate_prepare(base, true, &candidate);
+        ZV_CHECK("include cache: earlier library source captured and checked", inserted);
+        if (inserted) {
+            failures += zv_include_candidate_phase(base, &candidate, ZV_SHIFTED, &shifted);
+            failures += zv_include_candidate_phase(base, &candidate, ZV_UNCACHED, &plain);
+            ZV_CHECK("include cache: both original objects survive insertion",
+                     memcmp(cold.objects, shifted.objects, 2u * 32u) == 0);
+            ZV_CHECK("include cache: all test variants retained",
+                     cold.tests == warm.tests && cold.tests == shifted.tests &&
+                     cold.tests == plain.tests);
+            ZV_CHECK("include cache: exact archive and report match uncached build",
+                     memcmp(cold.archive, shifted.archive, 32) != 0 &&
+                     zv_include_same_output(base, "lib/libincludeclosure.a") &&
+                     zv_include_same_output(base, "build-report"));
+        }
     }
     ZV_CHECK("include cache: isolated fixture cleanup", test_rm_rf_recursive(base) == 0);
     return failures;
