@@ -968,6 +968,7 @@ static void pk_need_text(const char *full, char *out, size_t cap)
 static void pk_group_add(struct pk_run *run, const char *raw,
                          struct json_value *ids)
 {
+    if (!ids && run->f.group_inventory_truncated) return;
     char full[ZCL_TEST_GROUP_FULL_MAX];
     if (!zcl_test_group_resolve_exact(raw, full)) {
         run->f.test_guidance_incomplete = true;
@@ -975,10 +976,16 @@ static void pk_group_add(struct pk_run *run, const char *raw,
                  "group %s resolves to one registered test group", raw);
         return;
     }
-    code_push_line(ids, full);
-    for (int i = 0; i < run->f.ngroup; i++)
-        if (strcmp(run->f.group[i].id, full) == 0)
-            return;
+    if (ids) code_push_line(ids, full);
+    for (int i = 0; i < run->f.ngroup; i++) {
+        struct pk_group_line *g = &run->f.group[i];
+        if (strcmp(g->id, full) != 0) continue;
+        /* A prefixless plan can also select declared family members.
+         * Keep it even if the exact primary was seen first. */
+        if (strcmp(raw, full) != 0)
+            (void)snprintf(g->plan, sizeof(g->plan), "%s", raw);
+        return;
+    }
     if (run->f.ngroup >= PK_GROUPS_MAX) {
         run->f.group_inventory_truncated = true;
         run->f.test_guidance_incomplete = true;
@@ -1007,12 +1014,15 @@ static void pk_do_tests(struct pk_run *run, const char *path, int index)
                        ? acc->groups_len : (size_t)CODE_TESTS_CAP;
     bool truncated = shown < acc->groups_len || acc->groups_lost;
     bool matched = acc->shared_rule_hits > 0;
-    if (!matched || !shown || truncated || acc->referrer_read_failed)
+    if (!matched || !shown || acc->groups_lost || acc->referrer_read_failed)
         run->f.test_guidance_incomplete = true;
     for (size_t i = 0; i < shown; i++) {
         code_push_line(&raw, acc->groups[i]);
         pk_group_add(run, acc->groups[i], &ids);
     }
+    /* The per-file display cap does not limit the packet's gate inventory. */
+    for (size_t i = shown; i < acc->groups_len; i++)
+        pk_group_add(run, acc->groups[i], NULL);
     if (!route) route = "make_lint_gates";
     pk_group_add(run, route, &ids);
     (void)json_push_kv_str(&o, "file", path);

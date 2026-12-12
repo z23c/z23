@@ -783,6 +783,14 @@ static int test_code_packet_markdown_fields(void)
         ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
         ASSERT(strstr(gates[0], "test_make_lint_gates_heavy_03") != NULL);
         ASSERT(strstr(gates[0], "ONLY=test_make_lint_gates,") != NULL);
+        char family[PK_GATE_LEN];
+        (void)snprintf(family, sizeof(family), "%s", gates[0]);
+        facts.ngroup = 2;
+        (void)snprintf(facts.group[1].plan, sizeof(facts.group[1].plan),
+                       "%s", "test_make_lint_gates_heavy_03");
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[0], family);
+        facts.ngroup = 1;
         (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
                        "%s", "test_make_lint_gates");
         ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
@@ -1792,6 +1800,42 @@ static int test_code_packet_root_routes(void)
     return failures;
 }
 
+static int test_code_packet_group_spelling(void)
+{
+    int failures = 0;
+    TEST("code_packet: short execution names resolve to the same exact groups") {
+        struct pk_facts facts = {0};
+        char gates[PK_GATES][PK_GATE_LEN];
+        const char *prefix = "devbuild --wait make -j8 t-fast-exact ONLY=";
+        size_t len = strlen(prefix);
+        for (size_t i = 0; i < zcl_test_group_catalog_count() && len < PK_GATE_LEN; i++) {
+            const char *id = zcl_test_group_catalog_at(i);
+            if (strlen(id) < 40 || strlen(id) >= 64) continue;
+            ASSERT(facts.ngroup < PK_GROUPS_MAX);
+            len += strlen(id) + (facts.ngroup > 0);
+            struct pk_group_line *g = &facts.group[facts.ngroup++];
+            (void)snprintf(g->plan, sizeof(g->plan), "%s", id);
+        }
+        ASSERT(len >= PK_GATE_LEN);
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT(strncmp(gates[0], prefix, strlen(prefix)) == 0);
+        char *token = gates[0] + strlen(prefix);
+        for (int i = 0; i < facts.ngroup; i++) {
+            char resolved[ZCL_TEST_GROUP_FULL_MAX];
+            char *comma = strchr(token, ',');
+            ASSERT((comma != NULL) == (i + 1 < facts.ngroup));
+            if (comma) *comma = '\0';
+            ASSERT(zcl_test_group_resolve_exact(token, resolved));
+            ASSERT_STR_EQ(resolved, facts.group[i].plan);
+            if (comma) token = comma + 1;
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool pkt_same_value(const struct json_value *a, const struct json_value *b);
+
 static int test_code_packet_group_inventory_bound(void)
 {
     int failures = 0;
@@ -1813,8 +1857,61 @@ static int test_code_packet_group_inventory_bound(void)
             ASSERT(n > 0 && (size_t)n < sizeof(body));
             ASSERT(pkt_write(path, body));
         }
+        /* The tools rule adds make_lint_gates. The first 13 harness literals
+         * also name this tool, and the sorted final referrer is a family. */
+        ASSERT(pkt_write("tools/packet_probe_alpha.c", "int packet_probe_alpha(void) { return 0; }\n"));
+        ASSERT(pkt_write("tools/packet_probe_alpha.h", "int packet_probe_alpha(void);\n"));
+        ASSERT(pkt_write("build/obj/packet_probe_alpha.d",
+                         "build/obj/packet_probe_alpha.o: tools/packet_probe_alpha.c tools/packet_probe_alpha.h\n"));
+        ASSERT(pkt_write("tests/harness/src/test_zcode_package_dev.c",
+                         "const char *s = \"packet_probe_alpha\";\n"));
         ASSERT(pkt_index_build());
-        struct zcl_command_reply reply;
+        struct zcl_command_reply reply, replay;
+        struct json_value input;
+        json_init(&input);
+        const char *text = "{\"goal\":\"Display cap\",\"files\":[\"tools/packet_probe_alpha.c\"],\"max_lines\":20}";
+        ASSERT(json_read(&input, text, strlen(text)));
+        pkt_run_cursor(PKT_FIX, &input, 0, "packet-v1", &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *context = json_get(&reply.data, "context");
+        const struct json_value *row = json_at(json_get(context, "tests"), 0);
+        ASSERT_EQ(json_size(json_get(row, "test_groups")), 12u);
+        ASSERT_EQ(json_size(json_get(row, "groups")), 13u); /* shown plus route */
+        ASSERT_EQ(json_get_int(json_get(row, "test_groups_retained_count")), 15);
+        ASSERT(json_get_bool(json_get(row, "test_groups_truncated")));
+        ASSERT(!json_get_bool(json_get(row, "groups_lost")));
+        ASSERT(!json_get_bool(json_get(&reply.data, "dependencies_incomplete")));
+        ASSERT(!json_get_bool(json_get(&reply.data, "group_inventory_truncated")));
+        ASSERT(!json_get_bool(json_get(&reply.data, "test_guidance_incomplete")));
+        const struct json_value *gates = json_get(&reply.data, "gates");
+        ASSERT_EQ(json_size(gates), 2u);
+        const char *gate = json_get_str(json_at(gates, 0));
+        const char *prefix = "devbuild --wait make -j8 t-fast-exact ONLY=";
+        ASSERT(gate && strncmp(gate, prefix, strlen(prefix)) == 0);
+        char family[PK_GATE_LEN];
+        ASSERT(zcl_test_group_family_csv("make_lint_gates", family, sizeof(family)));
+        ASSERT(strncmp(gate + strlen(prefix), family, strlen(family)) == 0);
+        for (size_t i = 0; i < 13; ++i) {
+            char token[ZCL_TEST_GROUP_FULL_MAX + 2];
+            (void)snprintf(token, sizeof(token), ",%s,", zcl_test_group_catalog_at(i));
+            ASSERT(strstr(gate, token) != NULL);
+        }
+        ASSERT(zcl_test_group_family_csv("zcode_package_dev", family, sizeof(family)));
+        ASSERT(strstr(gate, family) != NULL);
+        ASSERT_STR_EQ(json_get_str(json_at(gates, 1)),
+                      "devbuild --wait make lint-fast-preflight # conservative for C sources");
+        const char *cursor = json_get_str(json_get(&reply.data, "packet_cursor"));
+        ASSERT(cursor && strlen(cursor) == 64);
+        pkt_run_cursor(PKT_FIX, &input, 0, cursor, &replay);
+        ASSERT(replay.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_get_bool(json_get(&replay.data, "context_unchanged")));
+        ASSERT(!json_get(&replay.data, "context"));
+        ASSERT(!json_get_bool(json_get(&replay.data, "test_guidance_incomplete")));
+        ASSERT(pkt_same_value(gates, json_get(&replay.data, "gates")));
+        zcl_command_reply_free(&replay);
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+
         pkt_call("Bounded groups", NULL, 0, paths, 3, 20, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(json_get_bool(json_get(pkt_first(&reply, "tests"), "test_groups_truncated")));
@@ -1824,6 +1921,9 @@ static int test_code_packet_group_inventory_bound(void)
         ASSERT(!json_get_bool(json_get(first, "groups_lost")));
         ASSERT(json_get_bool(json_get(&reply.data, "group_inventory_truncated")));
         ASSERT(json_get_bool(json_get(&reply.data, "test_guidance_incomplete")));
+        gates = json_get(&reply.data, "gates");
+        ASSERT_STR_EQ(json_get_str(json_at(gates, json_size(gates) - 1)),
+                      "devbuild --wait make test-parallel");
         ASSERT(strstr(pkt_md(&reply), "Test guidance is incomplete") != NULL);
         zcl_command_reply_free(&reply);
         PASS();
@@ -2468,6 +2568,7 @@ int test_code_packet(void)
     failures += test_code_packet_batch_fallback();
     failures += test_code_packet_partial_routes();
     failures += test_code_packet_root_routes();
+    failures += test_code_packet_group_spelling();
     failures += test_code_packet_group_inventory_bound();
     failures += test_code_packet_exact_name();
     failures += test_code_packet_exact_capped();

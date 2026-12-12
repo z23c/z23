@@ -46,19 +46,55 @@ const char *pk_size_class(int max_dependents)
     return "L";
 }
 
-static bool pk_focused_gate(const struct pk_facts *f, char *out)
+struct pk_gate_csv {
+    char *out;
+    size_t cap;
+    size_t used;
+    bool compact;
+};
+
+/* A shard can also be the primary of another plan. */
+static bool pk_gate_contains(const char *csv, const char *id)
+{
+    size_t n = strlen(id);
+    while (*csv) {
+        size_t len = strcspn(csv, ",");
+        if (len == n && memcmp(csv, id, n) == 0) return true;
+        csv += len;
+        if (*csv) csv++;
+    }
+    return false;
+}
+
+/* Both targets resolve ONLY as exact execution IDs. Shorten after family
+ * expansion, and only when the catalog recovers the same member. */
+static bool pk_gate_member(const char *id, void *opaque)
+{
+    struct pk_gate_csv *csv = opaque;
+    char full[ZCL_TEST_GROUP_FULL_MAX];
+    if (csv->compact &&
+        (!strncmp(id, "test_", 5) || !strncmp(id, "spec_", 5)) &&
+        zcl_test_group_resolve_exact(id + 5, full) && !strcmp(id, full))
+        id += 5;
+    if (pk_gate_contains(csv->out, id)) return true;
+    int n = snprintf(csv->out + csv->used, csv->cap - csv->used,
+                     "%s%s", csv->used ? "," : "", id);
+    if (n < 0 || (size_t)n >= csv->cap - csv->used) return false;
+    csv->used += (size_t)n;
+    return true;
+}
+
+static bool pk_focused_gate(const struct pk_facts *f, char *out, bool compact)
 {
     int prefix = snprintf(out, PK_GATE_LEN, "devbuild --wait make -j8 %s ONLY=",
                           f->auto_seed ? "agent-verify" : "t-fast-exact");
     if (prefix < 0 || prefix >= PK_GATE_LEN) return false;
-    size_t used = (size_t)prefix;
+    struct pk_gate_csv csv = {out + prefix, PK_GATE_LEN - (size_t)prefix, 0, compact};
     for (int i = 0; i < f->ngroup; i++) {
-        if (i) out[used++] = ',';
-        if (!zcl_test_group_family_csv(f->group[i].plan, out + used, PK_GATE_LEN - used))
+        if (!zcl_test_group_family_expand(f->group[i].plan, pk_gate_member, &csv))
             return false;
-        used += strlen(out + used);
     }
-    return true;
+    return csv.used > 0;
 }
 
 static bool pk_needs_preflight(const struct pk_facts *f)
@@ -82,7 +118,8 @@ size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
     bool preflight = pk_needs_preflight(f);
     bool verify = false;
     if (f->ngroup > 0) {
-        verify = !pk_focused_gate(f, out[n]);
+        verify = !pk_focused_gate(f, out[n], false) &&
+                 !pk_focused_gate(f, out[n], true);
         if (verify)
             (void)snprintf(out[n], PK_GATE_LEN,
                            "devbuild --wait make -j8 agent-verify ONLY=@changed");
