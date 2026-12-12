@@ -330,6 +330,9 @@ static bool drain_until(struct mesh_terminal_worker *w, const char *needle,
     return strstr(rolling, needle) != NULL;
 }
 
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
 static bool wait_exit(struct mesh_terminal_worker *w, int timeout_seconds)
 {
     time_t deadline = platform_time_wall_time_t() + timeout_seconds;
@@ -608,6 +611,57 @@ static int test_mesh_terminal_shell_path_table(void)
 
 #if defined(__APPLE__)
 
+/* Seatbelt grants one image and denies forks. Run ls directly so a shell
+ * failing to launch it cannot count as a refused directory listing. */
+static bool macos_worker_exits(const char *const argv[], int expected)
+{
+    struct mesh_terminal_worker_config cfg;
+    struct mesh_terminal_worker w;
+    live_config(&cfg);
+    cfg.shell_path = argv[0];
+    cfg.argv = argv;
+    if (!mesh_terminal_worker_spawn(&cfg, platform_time_wall_time_t(), &w).ok)
+        return false;
+    bool ok = wait_exit(&w, 5) &&
+              w.close_reason == MESH_TERMINAL_CLOSE_WORKER_EXITED &&
+              w.term_signal == 0 && w.exit_code == expected;
+    mesh_terminal_worker_kill(&w);
+    return ok;
+}
+
+static bool macos_read_denied(const char *path)
+{
+    /* A successful open must fail the test even if read encounters EOF. */
+    const char *const argv[] = {
+        "/bin/sh", "-c", "{ read -r line; exit 0; } < \"$1\"; exit 42",
+        "sh", path, NULL
+    };
+    return access(path, R_OK) == 0 && macos_worker_exits(argv, 42);
+}
+
+static int macos_seatbelt_access(void)
+{
+    const char *const local[] = { "/bin/ls", ".", NULL };
+    const char *const root[] = { "/bin/ls", "/", NULL };
+    int failures = check(0, macos_worker_exits(local, 0),
+                         "Seatbelt allows /bin/ls .");
+    failures = check(failures, macos_worker_exits(root, 1),
+                     "Seatbelt refuses /bin/ls /");
+    failures = check(failures, macos_read_denied("/etc/hosts"),
+                     "Seatbelt refuses reading /etc/hosts");
+
+    char sibling[sizeof(g_dir) + sizeof(".XXXXXX")];
+    snprintf(sibling, sizeof(sibling), "%s.XXXXXX", g_dir);
+    int fd = mkstemp(sibling);
+    if (fd < 0)
+        return check(failures, false, "create Seatbelt sibling file");
+    bool written = write(fd, "outside\n", 8) == 8;
+    int closed = close(fd);
+    failures = check(failures, written && closed == 0 && macos_read_denied(sibling),
+                     "Seatbelt refuses reading a workdir sibling");
+    return check(failures, unlink(sibling) == 0, "remove Seatbelt sibling file");
+}
+
 static bool macos_read_terminal_marker(struct mesh_terminal_worker *w)
 {
     char screen[2048] = {0};
@@ -630,7 +684,10 @@ static bool macos_read_terminal_marker(struct mesh_terminal_worker *w)
 
 static int test_mesh_terminal_worker_platform_arm(void)
 {
-    test_make_tmpdir(g_dir, sizeof(g_dir), "mesh_terminal_worker", "seatbelt");
+    /* A lane's test-tmp can be inside .z23, which must stay denied. */
+    snprintf(g_dir, sizeof(g_dir), "/private/tmp/z23-terminal.XXXXXX");
+    if (!mkdtemp(g_dir))
+        return check(0, false, "create private Seatbelt workspace");
     snprintf(g_fbsh, sizeof(g_fbsh), "/bin/sh");
     struct mesh_terminal_worker_config cfg;
     struct mesh_terminal_worker w;
@@ -639,15 +696,24 @@ static int test_mesh_terminal_worker_platform_arm(void)
         &cfg, platform_time_wall_time_t(), &w);
     int failures = check(0, started.ok, "Seatbelt PTY shell starts");
     if (started.ok) {
-        static const uint8_t command[] = "printf '%s-%s\\n' seatbelt pty-ok\n";
+        /* Use builtins only. The profile admits one image and no forks.
+         * Check the first root glob before any other shell access to /. */
+        static const uint8_t command[] =
+            "set -- /*; [ \"$1\" = '/*' ] && "
+            "! read -r line < /etc/passwd && "
+            "set -- /usr/lib/* && [ \"$1\" = '/usr/lib/*' ] && "
+            ": > workdir-marker && set -- * && "
+            "[ \"$#\" = 1 ] && [ \"$1\" = workdir-marker ] && "
+            "printf '%s-%s\\n' seatbelt pty-ok\n";
         struct zcl_result sent = mesh_terminal_worker_input(
             &w, command, sizeof(command) - 1, platform_time_wall_time_t());
         failures = check(failures, sent.ok && macos_read_terminal_marker(&w),
-                         "Seatbelt PTY delivers shell output");
+                         "Seatbelt PTY lists workdir but refuses root, library listing and passwd");
         mesh_terminal_worker_kill(&w);
     } else {
         printf("mesh_terminal_worker: %s\n", started.message);
     }
+    failures += macos_seatbelt_access();
     test_rm_rf_recursive(g_dir);
     return failures;
 }

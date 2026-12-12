@@ -21,6 +21,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#include <sys/utsname.h>
+#endif
 #include <sys/wait.h>
 #include <termios.h> /* struct winsize */
 #include <unistd.h>
@@ -258,19 +261,81 @@ static bool tw_reset_caught_signals(void)
     return true;
 }
 
-/* The child half of spawn: never returns; stages failures by name. */
-static void tw_confine(const struct mesh_terminal_worker_config *cfg,
-                       const char *slave_path, int stage_fd)
-{
 #if defined(__APPLE__)
-    char cwd[1024], binary[1024], policy[5120];
+/* Apple's /bin/sh dispatches to one system shell. Resolve that choice
+ * before confinement so the profile and exec name just one image. */
+static const char *tw_macos_image(const char *path)
+{
+    if (strcmp(path, "/bin/sh") != 0)
+        return path;
+    char selected[1024];
+    if (!realpath("/private/var/select/sh", selected))
+        return errno == ENOENT ? "/bin/bash" : NULL;
+    if (!strcmp(selected, "/bin/bash")) return "/bin/bash";
+    if (!strcmp(selected, "/bin/dash")) return "/bin/dash";
+    if (!strcmp(selected, "/bin/zsh")) return "/bin/zsh";
+    return NULL;
+}
+
+/* A loader that skips the anchor open would leave it for the program.
+ * Limit the exception to the system images and release qualified on arm64. */
+static bool tw_macos_needs_anchor(const char *binary)
+{
+    struct utsname host;
+    return uname(&host) == 0 && !strcmp(host.machine, "arm64") &&
+           !strcmp(host.release, "25.0.0") &&
+           (!strcmp(binary, "/bin/bash") || !strcmp(binary, "/bin/dash") ||
+            !strcmp(binary, "/bin/zsh") || !strcmp(binary, "/bin/ls"));
+}
+
+/* A runtime tree cannot also be a writable terminal workspace. */
+static bool tw_macos_runtime_dir(const char *cwd)
+{
+    static const char *const roots[] = {
+        "/usr/lib", "/System/Library", "/usr/share/terminfo"
+    };
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; ++i) {
+        size_t len = strlen(roots[i]);
+        if (!strncmp(cwd, roots[i], len) && (cwd[len] == '/' || !cwd[len]))
+            return true;
+    }
+    return false;
+}
+#endif
+
+/* Return the one image granted by the child's policy. */
+static const char *tw_confine(const struct mesh_terminal_worker_config *cfg,
+                              const char *slave_path, int stage_fd)
+{
+    const char *image = tw_binary(cfg);
+#if defined(__APPLE__)
+    /* On Darwin 25.0.0 libignition consumes this one root open before the
+     * platform image runs. Never offer it to a custom loader. Keep runtime
+     * files readable without making their parent directories listable. */
+    static const char bootstrap[] =
+        "(allow file-read-data (with enable-state-flag \"dyld-root\")"
+        " (require-all (process-attribute is-platform-binary)"
+        " (literal \"/\") (vnode-type DIRECTORY)"
+        " (require-not (state-flag \"dyld-root\"))))";
+    static const char directories[] =
+        "(deny file-read-data (require-all (vnode-type DIRECTORY)"
+        " (require-any (subpath \"/usr/lib\") (subpath \"/System/Library\")"
+        " (subpath \"/usr/share/terminfo\"))))"
+        "(deny syscall-unix (syscall-number SYS_searchfs))";
+    enum { base_capacity = 5120 };
+    char cwd[1024], binary[1024], policy[base_capacity + sizeof bootstrap + sizeof directories];
     struct stat st;
-    if (!getcwd(cwd, sizeof(cwd)) || !realpath(tw_binary(cfg), binary) ||
+    image = tw_macos_image(image);
+    if (!image || !getcwd(cwd, sizeof(cwd)) || tw_macos_runtime_dir(cwd) ||
+        !realpath(image, binary) ||
         stat(binary, &st) != 0 || !S_ISREG(st.st_mode) ||
         (st.st_mode & (S_ISUID | S_ISGID)) ||
-        !os_sandbox_terminal_seatbelt_profile(policy, sizeof(policy), cwd,
-                                             binary, slave_path) ||
-        !os_sandbox_terminal_seatbelt_enter(policy).ok)
+        !os_sandbox_terminal_seatbelt_profile(policy, base_capacity, cwd, binary, slave_path))
+        tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
+    memcpy(policy + strlen(policy), directories, sizeof directories);
+    if (tw_macos_needs_anchor(binary))
+        memcpy(policy + strlen(policy), bootstrap, sizeof bootstrap);
+    if (!os_sandbox_terminal_seatbelt_enter(policy).ok)
         tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
 #else
     (void)slave_path;
@@ -285,6 +350,7 @@ static void tw_confine(const struct mesh_terminal_worker_config *cfg,
     if (!os_sandbox_enter(&profile).ok)
         tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
 #endif
+    return image;
 }
 
 static void tw_child(const struct mesh_terminal_worker_config *cfg,
@@ -303,7 +369,7 @@ static void tw_child(const struct mesh_terminal_worker_config *cfg,
         tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
 
     if (chdir(cfg->workdir) < 0) tw_fail(stage_fd, TW_STAGE_CHDIR, 126);
-    tw_confine(cfg, slave_path, stage_fd);
+    const char *image = tw_confine(cfg, slave_path, stage_fd);
 
     /* Deliberately minimal environment: no PATH to leak a search order,
      * HOME/PWD pinned to the grant so no rc file outside it is read. */
@@ -315,7 +381,7 @@ static void tw_child(const struct mesh_terminal_worker_config *cfg,
     char *const *exec_argv = cfg->argv ? (char *const *)cfg->argv : default_argv;
     if (sigprocmask(SIG_SETMASK, original_mask, NULL) != 0)
         tw_fail(stage_fd, TW_STAGE_CONFINEMENT, 126);
-    execve(tw_binary(cfg), exec_argv, envp);
+    execve(image, exec_argv, envp);
 
     tw_fail(stage_fd, TW_STAGE_EXEC, 127);
 }

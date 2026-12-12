@@ -874,6 +874,11 @@ static int gl_case_udp_short_batch(void)
             net.ctx, loopback, g_relay.port, datagrams, 3);
         ASSERT_EQ(result.count, 1u);
         ASSERT(result.too_large);
+#if defined(__APPLE__)
+        /* Darwin can return EMSGSIZE before loopback queues the prefix.
+         * Check readiness before the single nonblocking batch receive. */
+        ASSERT_EQ(platform_socket_wait_readable((platform_socket_t)g_relay.socket, 1000), 1);
+#endif
         struct gamelink_rx_datagram received[3];
         ASSERT_EQ(net.batch->recv(net.ctx, received, 3), 1u);
         ASSERT_EQ(received[0].len, 1u);
