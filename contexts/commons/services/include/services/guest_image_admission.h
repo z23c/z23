@@ -5,6 +5,13 @@
 #include "base/result.h"
 #include "vcs/guest_image_observation.h"
 struct guest_image_admission;
+/* Stable refusal codes. Only the independent grant knows signer trust. */
+enum guest_image_refusal {
+    GIA_INPUT = -1, GIA_GRANT = -2, GIA_BUDGET = -3, GIA_READ = -4,
+    GIA_OVERSIZED = -5, GIA_TRUNCATED = -6, GIA_ADDRESS = -7,
+    GIA_RECORD = -8, GIA_SHA256 = -9, GIA_ALLOCATION = -10,
+    GIA_VERSION = -11, GIA_ARCH = -12, GIA_FORMAT = -13
+};
 /* Null observation is the pre-read root-only check. Later checks bind the
  * decoded statement. The owner independently fixes purpose/revision/image;
  * unsigned metadata never grants execution. Callback/context outlive handle. */

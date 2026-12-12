@@ -5,6 +5,9 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha256.h"
+#include "platform/atomic_link.h"
+#include "platform/os_proc.h"
+#include "platform/time_compat.h"
 #include "platform/positioned_file.h"
 #include "platform/private_directory.h"
 #include "services/guest_image_admission.h"
@@ -610,9 +613,180 @@ static int gia_evidence_refusal_controls(void)
     } _test_next:;
     return failures;
 }
+enum { GIA_SAMPLE_BYTES = 4096, GIA_RUNS = 256 };
+
+static bool gia_refused(const char *repo, struct gia_test_policy *p, int expected)
+{
+    struct guest_image_admission *h = NULL;
+    struct zcl_result r = guest_image_admission_open(repo, p->root, GIA_SAMPLE_BYTES,
+                                                    UINT64_MAX, gia_test_grant, p, &h);
+    bool refused = !r.ok && r.code == expected && h == NULL;
+    guest_image_admission_close(&h);
+    return refused;
+}
+
+static int gia_record_controls(const char *repo, const struct vcs_guest_image_observation *o,
+                               struct gia_test_policy p)
+{
+    int failures = 0;
+    TEST("authenticated record fields, independent digest and grant refusals") {
+        uint8_t wire[VCS_GUEST_IMAGE_WIRE_BYTES];
+        const int reasons[] = {GIA_VERSION, GIA_FORMAT, GIA_ARCH};
+        for (size_t i = 0; i < 3; ++i) {
+            ASSERT(vcs_guest_image_observation_encode(o, wire));
+            wire[8 + i] = 2;
+            ASSERT(vcs_object_put(repo, wire, sizeof wire, VCS_TAG_BLOB, p.root));
+            ASSERT(gia_refused(repo, &p, reasons[i]));
+        }
+        ASSERT(vcs_guest_image_observation_encode(o, wire));
+        memset(wire + 48, 0, 32);
+        ASSERT(vcs_object_put(repo, wire, sizeof wire, VCS_TAG_BLOB, p.root));
+        ASSERT(gia_refused(repo, &p, GIA_RECORD));
+        ASSERT(vcs_guest_image_observation_encode(o, wire));
+        wire[48] ^= 1;
+        ASSERT(vcs_object_put(repo, wire, sizeof wire, VCS_TAG_BLOB, p.root));
+        ASSERT(gia_refused(repo, &p, GIA_GRANT));
+        p.digest[0] ^= 1;
+        ASSERT(gia_refused(repo, &p, GIA_SHA256));
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
+static bool gia_repeat_refusal(const char *repo, struct gia_test_policy p, int expected)
+{
+    size_t before, after;
+    if (!os_proc_open_fd_count(&before)) return false;
+    for (unsigned i = 0; i < GIA_RUNS; ++i) {
+        if (!gia_refused(repo, &p, expected)) return false;
+    }
+    return os_proc_open_fd_count(&after) && before == after;
+}
+
+static int gia_file_controls(const char *repo, const struct vcs_guest_image_observation *o,
+                             struct gia_test_policy p)
+{
+    int failures = 0;
+    TEST("missing, tampered, short and oversized CAS payloads fail closed without leaking descriptors") {
+        uint8_t data[GIA_SAMPLE_BYTES + 1] = {1};
+        const int reasons[] = {GIA_TRUNCATED, GIA_ADDRESS, GIA_OVERSIZED};
+        for (size_t i = 0; i < 3; ++i) {
+            struct vcs_guest_image_observation changed = *o;
+            changed.image.root[0] ^= (uint8_t)(i + 1);
+            uint8_t wire[VCS_GUEST_IMAGE_WIRE_BYTES];
+            ASSERT(vcs_guest_image_observation_encode(&changed, wire));
+            ASSERT(vcs_object_put(repo, wire, sizeof wire, VCS_TAG_BLOB, p.root));
+            ASSERT(gia_repeat_refusal(repo, p, GIA_READ));
+            ASSERT(vcs_object_put_addressed(repo, changed.image.root, data, GIA_SAMPLE_BYTES - 1 + i));
+            ASSERT(gia_repeat_refusal(repo, p, reasons[i]));
+        }
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
+#ifndef _WIN32
+static int gia_link_controls(const char *repo, struct gia_test_policy p)
+{
+    int failures = 0;
+    TEST("linked CAS directories and objects are refused even with identical bytes") {
+        char path[900], moved[900];
+        int n = snprintf(path, sizeof path, "%s/.zvcs/objects", repo);
+        ASSERT(n > 0 && (size_t)n < sizeof path);
+        n = snprintf(moved, sizeof moved, "%s/.zvcs/original", repo);
+        ASSERT(n > 0 && (size_t)n < sizeof moved);
+        ASSERT_EQ(rename(path, moved), 0);
+        ASSERT_EQ(platform_atomic_symlink("original", path), 0);
+        ASSERT(gia_refused(repo, &p, GIA_READ));
+        ASSERT_EQ(remove(path), 0);
+        ASSERT_EQ(rename(moved, path), 0);
+        char hex[65];
+        zcl_hex_encode(p.root, 32, hex);
+        n = snprintf(path, sizeof path, "%s/.zvcs/objects/%.2s/%s", repo, hex, hex + 2);
+        ASSERT(n > 0 && (size_t)n < sizeof path);
+        n = snprintf(moved, sizeof moved, "%s/.zvcs/objects/%.2s/original", repo, hex);
+        ASSERT(n > 0 && (size_t)n < sizeof moved);
+        ASSERT_EQ(rename(path, moved), 0);
+        ASSERT_EQ(symlink("original", path), 0);
+        ASSERT(gia_refused(repo, &p, GIA_READ));
+        ASSERT_EQ(remove(path), 0);
+        ASSERT_EQ(link(moved, path), 0);
+        struct stat st;
+        ASSERT_EQ(stat(path, &st), 0);
+        ASSERT(st.st_nlink > 1);
+        ASSERT(gia_refused(repo, &p, GIA_READ));
+        ASSERT_EQ(remove(path), 0);
+        ASSERT(platform_private_directory_create(path));
+        ASSERT(gia_refused(repo, &p, GIA_READ));
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+#endif
+
+static int gia_repeat_controls(const char *repo, struct gia_test_policy p)
+{
+    int failures = 0;
+    struct guest_image_admission *h = NULL;
+    TEST("fixed 4 KiB admission and late revocation preserve descriptor count") {
+        size_t before, after;
+        ASSERT(os_proc_open_fd_count(&before));
+        int64_t start = platform_time_monotonic_us();
+        for (unsigned i = 0; i < GIA_RUNS; ++i) {
+            ASSERT(guest_image_admission_open(repo, p.root, GIA_SAMPLE_BYTES, UINT64_MAX,
+                                              gia_test_grant, &p, &h).ok);
+            guest_image_admission_close(&h);
+        }
+        int64_t elapsed = platform_time_monotonic_us() - start;
+        ASSERT_EQ(p.calls, 3u * GIA_RUNS);
+        printf("guest_image_admission bytes=%u runs=%u %.3f us/admission (open+close)\n",
+               (unsigned)GIA_SAMPLE_BYTES, (unsigned)GIA_RUNS, (double)elapsed / GIA_RUNS);
+        p.refuse_at = 3;
+        for (unsigned i = 0; i < GIA_RUNS; ++i) {
+            p.calls = 0;
+            ASSERT(gia_refused(repo, &p, GIA_GRANT));
+            ASSERT_EQ(p.calls, 3u);
+        }
+        ASSERT(os_proc_open_fd_count(&after));
+        ASSERT_EQ(before, after);
+        PASS();
+    }
+_test_next:
+    guest_image_admission_close(&h);
+    return failures;
+}
+
+static int gia_local_controls(void)
+{
+    int failures = 0;
+    char repo[768];
+    test_make_tmpdir(repo, sizeof repo, "guest_image_admission", "local");
+    struct gia_test_policy p = {.enabled = true};
+    struct vcs_guest_image_observation o;
+    uint8_t image[GIA_SAMPLE_BYTES] = {0};
+    TEST("local copied image fixture requires no external kernel") {
+        ASSERT(gia_test_stage(repo, image, sizeof image, &o, p.root));
+        memcpy(p.digest, o.image_sha256, sizeof p.digest);
+        PASS();
+    }
+    failures += gia_repeat_controls(repo, p);
+    failures += gia_record_controls(repo, &o, p);
+    failures += gia_file_controls(repo, &o, p);
+#ifndef _WIN32
+    failures += gia_link_controls(repo, p);
+#endif
+_test_next:
+    test_rm_rf_recursive(repo);
+    return failures;
+}
+
 int test_guest_image_admission(void)
 {
     int failures = gia_codec_controls() + gia_pq_controls();
+    failures += gia_local_controls();
     failures += gia_combined_metadata_controls() + gia_evidence_refusal_controls();
     const char *path = getenv("ZCL_TEST_PUBLIC_GUEST_IMAGE_KERNEL");
     uint8_t *image = NULL; size_t bytes = 0;
