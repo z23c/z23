@@ -4,6 +4,7 @@
 #include "vcs/package_mapping.h"
 
 #include "base/bytes.h"
+#include "vcs/package_content.h"
 #include "vcs/package_manifest.h"
 #include "vcs/vcs.h"
 #include "vcs/vcs_index.h"
@@ -153,14 +154,8 @@ static bool blob_map_build(
                             "vcs.package.new_map_hashes");
         ok = hashes != NULL;
     }
-    for (uint32_t i = 0; ok && i < chunks; i++) {
-        size_t off = (size_t)i * VCS_PACKAGE_CHUNK_BYTES;
-        size_t take = len - off;
-        if (take > VCS_PACKAGE_CHUNK_BYTES) take = VCS_PACKAGE_CHUNK_BYTES;
-        ok = vcs_package_chunk_hash(bytes + off, take, hashes + i * 32u);
-    }
-    ok = ok && blob_map_serialize(blob_root, size, hashes, chunks,
-                                  &wire, &wire_len) &&
+    ok = ok && vcs_package_content_hash_chunks(bytes, len, hashes, chunks) &&
+        blob_map_serialize(blob_root, size, hashes, chunks, &wire, &wire_len) &&
         vcs_object_put_repair(repo_root, wire, wire_len,
                               VCS_TAG_PACKAGE_BLOB_MAP,
                               mapping_root, NULL);

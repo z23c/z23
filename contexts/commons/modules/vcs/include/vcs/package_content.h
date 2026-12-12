@@ -7,6 +7,11 @@
 #include "vcs/package_manifest.h"
 #include "vcs/package_store.h"
 
+/* Write exactly chunk_count ordered SHA3-256 digests into chunk_count * 32
+ * bytes of separate storage. Empty input has no chunk and needs no storage. */
+bool vcs_package_content_hash_chunks(const uint8_t *bytes, size_t bytes_len,
+                                     uint8_t *hashes, uint32_t chunk_count);
+
 /* Derive canonical content.v2 chunk hashes and add one file to a manifest.
  * This creates no alternate manifest or object identity. */
 bool vcs_package_content_add_file(struct vcs_package_manifest *manifest,

@@ -4,6 +4,7 @@
 #include "vcs/package_content.h"
 #include "package_store_priv.h"
 
+#include "crypto/sha3.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
@@ -11,6 +12,41 @@
 #include <string.h>
 
 #define CONTENT_LOG "vcs.package.content"
+
+bool vcs_package_content_hash_chunks(const uint8_t *bytes, size_t bytes_len,
+                                     uint8_t *hashes, uint32_t chunk_count)
+{
+    const size_t width = VCS_PACKAGE_CHUNK_BYTES;
+    size_t expected = bytes_len ? 1u + (bytes_len - 1u) / width : 0u;
+    if (chunk_count != expected || chunk_count > VCS_PACKAGE_MAX_TOTAL_CHUNKS ||
+        (chunk_count && (!bytes || !hashes)))
+        LOG_FAIL(CONTENT_LOG, "invalid chunk inventory for %zu bytes", bytes_len);
+
+    /* Each chunk is an independent message. Only the last can be short.
+     * The shared SHA3 dispatch also supplies the portable scalar fallback. */
+    while (chunk_count >= 4u) {
+        size_t take = bytes_len < 4u * width ? bytes_len : 4u * width;
+        const uint8_t *parts[4] = {bytes, bytes + width, bytes + 2u * width,
+                                   bytes + 3u * width};
+        const size_t sizes[4] = {width, width, width, take - 3u * width};
+        uint8_t batch[4][32];
+        sha3_256_x4(parts, sizes, batch);
+        memcpy(hashes, batch, sizeof(batch));
+        hashes += sizeof(batch);
+        bytes += take;
+        bytes_len -= take;
+        chunk_count -= 4u;
+    }
+    while (bytes_len) {
+        size_t take = bytes_len < width ? bytes_len : width;
+        if (!vcs_package_chunk_hash(bytes, take, hashes))
+            return false;
+        hashes += 32u;
+        bytes += take;
+        bytes_len -= take;
+    }
+    return true;
+}
 
 bool vcs_package_content_add_file(struct vcs_package_manifest *manifest,
                                   const char *path, uint32_t mode,
@@ -25,17 +61,8 @@ bool vcs_package_content_add_file(struct vcs_package_manifest *manifest,
         zcl_malloc((size_t)chunks * 32u, "vcs.package.content_hashes");
     if (chunks != 0 && !hashes)
         return false;
-    bool ok = true;
-    for (uint32_t i = 0; ok && i < chunks; i++) {
-        size_t offset = (size_t)i * VCS_PACKAGE_CHUNK_BYTES;
-        size_t take = bytes_len - offset;
-        if (take > VCS_PACKAGE_CHUNK_BYTES)
-            take = VCS_PACKAGE_CHUNK_BYTES;
-        ok = vcs_package_chunk_hash(bytes + offset, take,
-                                    hashes + (size_t)i * 32u);
-    }
-    ok = ok && vcs_package_manifest_add(manifest, path, mode, bytes_len,
-                                        hashes, chunks);
+    bool ok = vcs_package_content_hash_chunks(bytes, bytes_len, hashes, chunks) &&
+        vcs_package_manifest_add(manifest, path, mode, bytes_len, hashes, chunks);
     free(hashes);
     return ok;
 }

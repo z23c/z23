@@ -8,6 +8,7 @@
 
 #include "vcs/bundle_carry.h"
 
+#include "vcs/package_content.h"
 #include "vcs/package_manifest.h"
 #include "vcs/package_store.h"
 
@@ -84,13 +85,9 @@ static enum vcs_bundle_result bundle_build_manifest(
     if (chunks > VCS_BUNDLE_MAX_CHUNKS)
         return VCS_BUNDLE_ERR_TOO_LARGE;
     uint8_t hashes[VCS_BUNDLE_MAX_CHUNKS * 32u];
-    for (uint32_t i = 0; i < chunks; i++) {
-        if (!vcs_package_chunk_hash(bytes + (size_t)i * VCS_PACKAGE_CHUNK_BYTES,
-                                    bundle_chunk_len(len, i),
-                                    hashes + (size_t)i * 32u))
-            LOG_RETURN(VCS_BUNDLE_ERR_MANIFEST, BUNDLE_LOG,
-                       "chunk %u hash of %zu bundle bytes failed", i, len);
-    }
+    if (!vcs_package_content_hash_chunks(bytes, len, hashes, chunks))
+        LOG_RETURN(VCS_BUNDLE_ERR_MANIFEST, BUNDLE_LOG,
+                   "chunk hashing failed for %zu bundle bytes", len);
     if (!vcs_package_manifest_add(out, VCS_BUNDLE_PATH,
                                   VCS_PACKAGE_MODE_FILE, (uint64_t)len,
                                   hashes, chunks)) {

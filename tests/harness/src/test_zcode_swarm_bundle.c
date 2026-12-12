@@ -26,6 +26,7 @@
 #include "util/util.h"
 #include "vcs/blob_store.h"
 #include "vcs/bundle_carry.h"
+#include "vcs/package_content.h"
 #include "vcs/package_public_shape.h"
 #include "../../../contexts/commons/modules/vcs/src/package_swarm_priv.h"
 #include "vcs/package_store.h"
@@ -577,6 +578,38 @@ static int bundle_case_served_receipt(void)
     ParseParameters(1, reset);
     SetDataDir("");
     bundle_pair_close(&p);
+    return failures;
+}
+
+static int bundle_case_chunk_hashes(void)
+{
+    int failures = 0;
+    const size_t width = VCS_PACKAGE_CHUNK_BYTES;
+    const size_t len = 4u * width + 137u;
+    uint8_t *bytes = malloc(len);
+    if (!bytes)
+        return 1;
+    bundle_fill(bytes, len);
+    uint8_t hashes[5 * 32], expected[5 * 32];
+    SW_CHECK("bundle: empty input has no chunks",
+             vcs_package_content_hash_chunks(NULL, 0, NULL, 0));
+    SW_CHECK("bundle: reject an inconsistent chunk count or missing storage",
+             !vcs_package_content_hash_chunks(bytes, len, hashes, 4) &&
+             !vcs_package_content_hash_chunks(bytes, 3 * width, hashes, 4) &&
+             !vcs_package_content_hash_chunks(NULL, len, hashes, 5) &&
+             !vcs_package_content_hash_chunks(bytes, len, NULL, 5));
+    bool ok = true;
+    for (size_t i = 0; i < 4; i++)
+        ok = ok && vcs_package_chunk_hash(bytes + i * width, width, expected + i * 32);
+    SW_CHECK("bundle: complete batch and short tail match ordered scalar hashes",
+             ok && vcs_package_chunk_hash(bytes + 4 * width, 137, expected + 4 * 32) &&
+             vcs_package_content_hash_chunks(bytes, len, hashes, 5) &&
+             memcmp(hashes, expected, sizeof(expected)) == 0);
+    SW_CHECK("bundle: one byte in the fourth lane matches the scalar hash",
+             ok && vcs_package_chunk_hash(bytes + 3 * width, 1, expected + 3 * 32) &&
+             vcs_package_content_hash_chunks(bytes, 3 * width + 1, hashes, 4) &&
+             memcmp(hashes, expected, 4 * 32) == 0);
+    free(bytes);
     return failures;
 }
 
@@ -2574,6 +2607,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_direct_noise_peers();
     failures += bundle_case_multi_peer_swarm();
     failures += bundle_case_served_receipt();
+    failures += bundle_case_chunk_hashes();
     failures += bundle_case_roundtrip("1 B", "b1", 1u);
     failures += bundle_case_roundtrip("1 MiB + 1 B", "b2",
                                       (size_t)VCS_PACKAGE_CHUNK_BYTES + 1u);
