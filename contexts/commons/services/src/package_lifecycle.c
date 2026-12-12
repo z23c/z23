@@ -513,18 +513,22 @@ struct zcl_result package_lifecycle_receipt_read(
 
 /* ── plan ───────────────────────────────────────────────────────────── */
 
+static struct zcl_result pkgl_installed_inspect(
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    struct package_lifecycle_step *out, bool *installed_out);
+
 // long-function-ok:one-plan-derivation — resolving the target, locking the
 // DAG, surveying every node and stamping the expiry are one derivation; a
 // caller must never be able to obtain a plan whose steps were surveyed
 // against a different lock than the one it commits to.
-static void pkgl_plan_installed(const char *datadir,
+static void pkgl_plan_installed(const struct pkgl_ctx *ctx,
                                struct vcs_package_plan_step *step,
                                struct package_lifecycle_plan_report *out)
 {
-    struct package_lifecycle_step inspected;
+    struct package_lifecycle_step inspected = {0};
     bool installed = false;
-    struct zcl_result result = package_lifecycle_installed_inspect(
-        datadir, step->root, &inspected, &installed);
+    struct zcl_result result = pkgl_installed_inspect(
+        ctx, step->root, &inspected, &installed);
     if (result.ok && installed && inspected.receipt_reused) {
         step->state = VCS_PACKAGE_LIFECYCLE_INSTALLED;
         return;
@@ -594,13 +598,12 @@ static struct zcl_result pkgl_plan_fill_step(
 }
 
 static void pkgl_plan_classify_step(const struct pkgl_ctx *ctx,
-                                    const char *datadir,
                                     const struct vcs_package_lock_node *n,
                                     struct vcs_package_plan_step *s,
                                     struct package_lifecycle_plan_report *out)
 {
     if (s->installed) {
-        pkgl_plan_installed(datadir, s, out);
+        pkgl_plan_installed(ctx, s, out);
     } else if (!s->complete) {
         /* Honest phase boundary: this layer does not fetch. */
         s->state = VCS_PACKAGE_LIFECYCLE_FETCHING;
@@ -626,8 +629,7 @@ static void pkgl_plan_classify_step(const struct pkgl_ctx *ctx,
 }
 
 static struct zcl_result pkgl_plan_survey_steps(
-    struct pkgl_ctx *ctx, const char *datadir,
-    const struct vcs_package_lock *lock,
+    struct pkgl_ctx *ctx, const struct vcs_package_lock *lock,
     struct package_lifecycle_plan_report *out)
 {
     for (size_t i = 0; i < lock->count; i++) {
@@ -640,7 +642,7 @@ static struct zcl_result pkgl_plan_survey_steps(
             pkgl_ctx_close(ctx);
             return r;
         }
-        pkgl_plan_classify_step(ctx, datadir, n, s, out);
+        pkgl_plan_classify_step(ctx, n, s, out);
     }
     return ZCL_OK;
 }
@@ -708,7 +710,7 @@ struct zcl_result package_lifecycle_plan(
                                               &lock, out);
     if (!r.ok)
         return r;
-    r = pkgl_plan_survey_steps(&ctx, datadir, &lock, out);
+    r = pkgl_plan_survey_steps(&ctx, &lock, out);
     if (!r.ok)
         return r;
     return pkgl_plan_validate_write(&ctx, out);
@@ -889,39 +891,35 @@ struct zcl_result package_lifecycle_declared_output_host_executable(
     return pkgl_declared_host_executable(handle);
 }
 
-struct zcl_result package_lifecycle_installed_inspect(
-    const char *datadir, const uint8_t root[32],
+/* Borrow the plan's release table. Each step still checks its own lock,
+ * publisher policy, receipt and installed bytes. Commit opens a new view. */
+static struct zcl_result pkgl_installed_inspect(
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
     struct package_lifecycle_step *out, bool *installed_out)
 {
-    if (!datadir || !root || !out || !installed_out)
-        return ZCL_ERR(-1, "datadir, root, output and installed flag are required");
-    memset(out, 0, sizeof(*out));
-    *installed_out = false;
-    struct pkgl_ctx ctx;
-    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
     const struct vcs_package_release *release =
-        pkgl_release_for_root(&ctx, root);
+        pkgl_release_for_root(ctx, root);
     struct zcl_result result = release
         ? ZCL_OK : ZCL_ERR(-1, "no release names the inspected package root");
     if (result.ok)
-        result = pkgl_verify_pq_release(&ctx, root, out->rule, sizeof(out->rule));
+        result = pkgl_verify_pq_release(ctx, root, out->rule, sizeof(out->rule));
     char installed[PKGL_PATH_MAX];
     bool present = false;
     if (result.ok)
-        result = pkgl_installed_dir(&ctx, root, installed, sizeof(installed));
+        result = pkgl_installed_dir(ctx, root, installed, sizeof(installed));
     if (result.ok)
         result = pkgl_exists(installed, &present);
     if (result.ok && present) {
         struct vcs_package_lock lock;
         uint8_t lock_root[32];
-        result = pkgl_lock_for(&ctx, root, &lock, lock_root);
+        result = pkgl_lock_for(ctx, root, &lock, lock_root);
         uint8_t deps[VCS_PACKAGE_BUILD_MAX_DEPS][32];
         size_t dep_count = 0;
         if (result.ok)
-            result = pkgl_direct_deps(&ctx, root, deps, &dep_count);
+            result = pkgl_direct_deps(ctx, root, deps, &dep_count);
         if (result.ok)
             result = pkgl_verify_installed_receipt(
-                &ctx, root, release, lock_root,
+                ctx, root, release, lock_root,
                 (const uint8_t (*)[32])deps, dep_count, out);
         if (result.ok) {
             memcpy(out->root, root, 32);
@@ -933,6 +931,20 @@ struct zcl_result package_lifecycle_installed_inspect(
             *installed_out = true;
         }
     }
+    return result;
+}
+
+struct zcl_result package_lifecycle_installed_inspect(
+    const char *datadir, const uint8_t root[32],
+    struct package_lifecycle_step *out, bool *installed_out)
+{
+    if (!datadir || !root || !out || !installed_out)
+        return ZCL_ERR(-1, "datadir, root, output and installed flag are required");
+    memset(out, 0, sizeof(*out));
+    *installed_out = false;
+    struct pkgl_ctx ctx;
+    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    struct zcl_result result = pkgl_installed_inspect(&ctx, root, out, installed_out);
     pkgl_ctx_close(&ctx);
     return result;
 }

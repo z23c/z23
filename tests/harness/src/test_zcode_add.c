@@ -164,6 +164,16 @@ static DIR *za_pkgl_opendir(const char *path)
     return opendir(path);
 }
 
+/* Count the twin's actual release table opens, including nested inspections. */
+static _Thread_local size_t za_ctx_opens;
+
+static struct zcl_result za_counted_ctx_open(struct pkgl_ctx *ctx,
+                                              const char *datadir)
+{
+    za_ctx_opens++;
+    return pkgl_ctx_open(ctx, datadir);
+}
+
 #define pkgl_worker_path_for_executable za_retained_twin_pkgl_worker_path_for_executable
 #define pkgl_worker_path za_retained_twin_pkgl_worker_path
 #define pkgl_installed_evidence za_retained_twin_pkgl_installed_evidence
@@ -284,7 +294,9 @@ struct zcl_result package_lifecycle_active(
 #include "../../../contexts/commons/services/src/package_lifecycle_install.c"
 #undef pkgl_parent_shape
 #define opendir za_pkgl_opendir
+#define pkgl_ctx_open za_counted_ctx_open
 #include "../../../contexts/commons/services/src/package_lifecycle.c"
+#undef pkgl_ctx_open
 #undef opendir
 #undef platform_positioned_file_read
 #undef pkgl_worker_path_for_executable
@@ -2490,6 +2502,25 @@ static int za_e2e_reproduce_identity(const struct za_e2e_env *env,
     return failures;
 }
 
+static int za_installed_pair_plan(const char *base, const char *root_hex,
+                                  int64_t now)
+{
+    int failures = 0;
+    struct package_lifecycle_plan_report named, exact;
+    za_ctx_opens = 0;
+    struct zcl_result planned = za_retained_twin_package_lifecycle_plan(
+        base, "alice/queue", now, &named);
+    ZA_CHECK("one release table serves both installed steps",
+             planned.ok && za_ctx_opens == 1 && named.ready &&
+                 named.plan.step_count == 2 && named.plan.steps[0].installed &&
+                 named.plan.steps[1].installed);
+    struct zcl_result repeated = package_lifecycle_plan(base, root_hex, now, &exact);
+    ZA_CHECK("the installed pair has the same exact plan by name and by root",
+             repeated.ok && exact.ready &&
+                 memcmp(named.plan_id, exact.plan_id, 32) == 0);
+    return failures;
+}
+
 static int za_e2e_dependent_package(const struct za_e2e_env *env)
 {
     int failures = 0;
@@ -2550,6 +2581,7 @@ static int za_e2e_dependent_package(const struct za_e2e_env *env)
                  qcommit.steps[0].has_receipt &&
                  qcommit.steps[0].receipt_reused &&
                  memcmp(qcommit.steps[0].receipt_id, ring_receipt, 32) == 0);
+    failures += za_installed_pair_plan(base, q_hex, t0 + 7);
     return failures;
 }
 
