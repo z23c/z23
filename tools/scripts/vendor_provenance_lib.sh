@@ -228,7 +228,7 @@ vp_cache_restore() {
     members="$(LC_ALL=C tar -tf "$dir/bundle.tar")" || return 1
     members="$(printf '%s\n' "$members" | LC_ALL=C awk '
         { sub(/\r$/, "") }
-        !/^(lib|include)\/[a-zA-Z0-9_./-]+$/ || /(^|\/)\.\.?(\/|$)/ || seen[$0]++ { exit 1 }
+        !/^(lib|include)\/[a-zA-Z0-9_.\/-]+$/ || /(^|\/)\.\.?(\/|$)/ || seen[$0]++ { exit 1 }
         { print }
     ')" || return 1
     # A regular file list only. Never follow an archived link during restore.
