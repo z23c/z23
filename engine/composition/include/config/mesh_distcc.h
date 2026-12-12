@@ -122,6 +122,7 @@ struct mesh_distcc_worker_stats {
     uint64_t cache_misses;
     uint64_t cache_bytes;
     uint64_t admit_busy;
+    uint64_t single_flight_coalesced;
     uint32_t cache_entries;
 };
 void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out);
@@ -136,6 +137,12 @@ void mesh_distcc_test_set_toolchain_fp(const uint8_t fp[32]);
 void mesh_distcc_test_clear_toolchain_fp(void);
 void mesh_distcc_test_reset_toolchain_cache(void);
 void mesh_distcc_test_set_verifier_path(const char *path);
+#if !defined(_WIN32)
+void mesh_distcc_test_pause_flight_leaders(bool paused);
+void mesh_distcc_test_release_flight_leader(void);
+bool mesh_distcc_test_wait_flights(uint32_t leaders, uint32_t subscribers,
+                                    uint32_t timeout_ms);
+#endif
 void mesh_distcc_test_set_admit_policy(const char *admit_dir,
                                        uint32_t max_slots);
 void mesh_distcc_test_tick(void);

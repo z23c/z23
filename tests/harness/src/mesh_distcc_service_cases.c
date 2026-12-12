@@ -1016,10 +1016,10 @@ _test_next:
 
 #if !defined(_WIN32)
 static struct mesh_distcc_session *distcc_worker_session(const uint8_t *wire,
-                                                         size_t len)
+                                                         size_t len,
+                                                         const uint8_t origin[32])
 {
-    struct mesh_distcc_session *s =
-        mesh_distcc_session_new(MESH_DISTCC_ROLE_SERVER, 1u);
+    struct mesh_distcc_session *s = mesh_distcc_server_session_new(origin);
     if (!s)
         return NULL;
     s->in_buf = zcl_malloc(len, "distcc_worker_test_request");
@@ -1044,6 +1044,7 @@ static int distcc_test_worker_concurrency(struct distcc_loop_env *e)
 {
     int failures = 0;
     struct mesh_distcc_session *jobs[33] = {0};
+    const uint8_t origin[32] = {0};
     uint8_t *warm = NULL;
     TEST("mesh_distcc worker: 32 concurrent cache hits and HOST_BUSY at 33") {
         static const char flags[] = "-std=c23\n-O2\n-g0\n-fno-ident\n";
@@ -1068,7 +1069,7 @@ static int distcc_test_worker_concurrency(struct distcc_loop_env *e)
         mesh_distcc_worker_get_stats(&before);
         mesh_distcc_test_pause_workers(true);
         for (size_t i = 0; i < 33u; i++) {
-            jobs[i] = distcc_worker_session(wire, wire_len);
+            jobs[i] = distcc_worker_session(wire, wire_len, origin);
             ASSERT(jobs[i]);
             ASSERT_EQ(mesh_distcc_worker_dispatch(jobs[i]), i < 32u);
         }
@@ -1088,6 +1089,164 @@ _test_next:
     for (size_t i = 0; i < 33u; i++)
         mesh_distcc_session_unref(jobs[i]);
     free(warm);
+    return failures;
+}
+
+static bool distcc_start_flight(struct mesh_distcc_session **job,
+                                const struct vcs_dist_wire_req *req,
+                                enum vcs_dist_wire_req_mode mode,
+                                uint8_t origin_tag)
+{
+    uint8_t wire[512], origin[32] = {origin_tag};
+    size_t len = 0;
+    if (!vcs_dist_wire_mesh_req_encode(req, mode, wire, sizeof(wire), &len))
+        return false;
+    *job = distcc_worker_session(wire, len, origin);
+    return *job && mesh_distcc_worker_dispatch(*job);
+}
+
+static bool distcc_finish_flights(struct mesh_distcc_session **jobs, size_t count,
+                                  uint32_t leaders, uint32_t status, bool identical)
+{
+    if (!mesh_distcc_test_wait_flights(leaders, (uint32_t)count - leaders, 5000u))
+        return false;
+    mesh_distcc_test_pause_flight_leaders(false);
+    if (!mesh_distcc_worker_wait_idle(5000u))
+        return false;
+    bool ok = mesh_distcc_test_wait_flights(0, 0, 0);
+    for (size_t i = 0; i < count; i++) {
+        struct mesh_distcc_session *s = jobs[i];
+        ok = ok && distcc_worker_status(s, status);
+        if (identical)
+            ok = ok && s->out_len == jobs[0]->out_len &&
+                 memcmp(s->out_buf, jobs[0]->out_buf, s->out_len) == 0;
+    }
+    return ok;
+}
+
+static void distcc_release_flights(struct mesh_distcc_session **jobs, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        mesh_distcc_session_unref(jobs[i]);
+        jobs[i] = NULL;
+    }
+}
+
+static int distcc_test_single_flight(const char *dir)
+{
+    static const char script[] =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "dir=${0%/*}\n"
+        "printf x >> \"$dir/flight-count\"\n"
+        "if [ -f \"$dir/flight-fail\" ]; then exit 1; fi\n"
+        "/bin/cat \"$dir/parity_local.o\" > \"${3#--zbuild-tu-output=}\"\n"
+        "printf 'zbuild-tu-ok=1 rlimits=1\\n'\n";
+    uint8_t flags[] = "-std=c23\n-O2\n";
+    uint8_t source[] = "int single_flight_fixture(void){return 1;}\n";
+    struct vcs_dist_wire_req req = {
+        .flags_len = sizeof(flags) - 1u, .flags_bytes = flags,
+        .preproc_len = sizeof(source) - 1u, .preproc_bytes = source,
+        .toolchain_fp = {0x23},
+    };
+    struct mesh_distcc_session *jobs[MESH_DISTCC_MAX_INFLIGHT] = {0};
+    char verifier[320], count_path[320], fail_path[320], admit[320], object[320];
+    snprintf(verifier, sizeof(verifier), "%s/flight-verifier", dir);
+    snprintf(count_path, sizeof(count_path), "%s/flight-count", dir);
+    snprintf(fail_path, sizeof(fail_path), "%s/flight-fail", dir);
+    snprintf(admit, sizeof(admit), "%s/flight-admit", dir);
+    snprintf(object, sizeof(object), "%s/parity_local.o", dir);
+    uint8_t *object_bytes = NULL;
+    size_t object_len = 0;
+    struct mesh_distcc_worker_stats before, after;
+    struct stat count;
+    int failures = 0;
+    TEST("mesh_distcc worker: cold single-flight, identity isolation and failure recovery") {
+        mesh_distcc_worker_shutdown();
+        ASSERT(distcc_read_file_all(object, &object_bytes, &object_len));
+        ASSERT(distcc_write_file_all(verifier, (const uint8_t *)script, sizeof(script) - 1u));
+        ASSERT(chmod(verifier, 0700) == 0);
+        mesh_distcc_test_set_toolchain_fp(req.toolchain_fp);
+        mesh_distcc_test_set_verifier_path(verifier);
+        mesh_distcc_test_set_admit_policy(admit, 1u);
+        mesh_distcc_worker_get_stats(&before);
+        mesh_distcc_test_pause_flight_leaders(true);
+        for (size_t i = 0; i < MESH_DISTCC_MAX_INFLIGHT; i++)
+            ASSERT(distcc_start_flight(&jobs[i], &req, VCS_DIST_REQ_ZLIB, 1));
+        ASSERT(distcc_finish_flights(jobs, MESH_DISTCC_MAX_INFLIGHT, 1,
+                                     VCS_DIST_STATUS_OK, true));
+        struct vcs_dist_wire_resp resp;
+        ASSERT(vcs_dist_wire_resp_decode(jobs[0]->out_buf, jobs[0]->out_len, &resp));
+        ASSERT(resp.obj_len == object_len &&
+               memcmp(resp.obj_bytes, object_bytes, object_len) == 0);
+        ASSERT(stat(count_path, &count) == 0 && count.st_size == 1);
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.single_flight_coalesced, 31u);
+        ASSERT_EQ(after.admit_busy, before.admit_busy);
+        printf("\n    32 identical requests, exec_count=1, single_flight_coalesced=31, 32 byte-identical object responses\n  ");
+        distcc_release_flights(jobs, MESH_DISTCC_MAX_INFLIGHT);
+
+        /* Register every independent leader before allowing any compile. */
+        mesh_distcc_test_set_verifier_path(verifier);
+        mesh_distcc_test_pause_flight_leaders(true);
+        ASSERT(distcc_start_flight(&jobs[0], &req, VCS_DIST_REQ_ZLIB, 1));
+        source[sizeof(source) - 5u] = '2';
+        ASSERT(distcc_start_flight(&jobs[1], &req, VCS_DIST_REQ_ZLIB, 1));
+        source[sizeof(source) - 5u] = '1';
+        flags[11] = '0';
+        ASSERT(distcc_start_flight(&jobs[2], &req, VCS_DIST_REQ_ZLIB, 1));
+        flags[11] = '2';
+        ASSERT(distcc_start_flight(&jobs[3], &req, VCS_DIST_REQ_ZLIB, 2));
+        ASSERT(distcc_start_flight(&jobs[4], &req, VCS_DIST_REQ_RAW, 1));
+        ASSERT(distcc_start_flight(&jobs[5], &req, VCS_DIST_REQ_RAW, 2));
+        ASSERT(mesh_distcc_test_wait_flights(6, 0, 5000u));
+        req.toolchain_fp[0] ^= 1u;
+        mesh_distcc_test_set_toolchain_fp(req.toolchain_fp);
+        ASSERT(distcc_start_flight(&jobs[6], &req, VCS_DIST_REQ_ZLIB, 1));
+        ASSERT(mesh_distcc_test_wait_flights(7, 0, 5000u));
+        for (uint32_t remaining = 7; remaining > 0; remaining--) {
+            mesh_distcc_test_release_flight_leader();
+            ASSERT(mesh_distcc_test_wait_flights(remaining - 1u, 0, 5000u));
+        }
+        ASSERT(mesh_distcc_worker_wait_idle(5000u));
+        for (size_t i = 0; i < 7u; i++)
+            ASSERT(distcc_worker_status(jobs[i], VCS_DIST_STATUS_OK));
+        ASSERT(stat(count_path, &count) == 0 && count.st_size == 8);
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.single_flight_coalesced, 31u);
+        printf("  source byte, compiler flag, authenticated origin (v1 and v2), protocol version, and toolchain fingerprint each executed separately, exec_count=8, single_flight_coalesced=31\n");
+        distcc_release_flights(jobs, 7);
+
+        /* A failed leader shares its error, then the same key can execute. */
+        mesh_distcc_test_set_verifier_path(verifier);
+        ASSERT(distcc_write_file_all(fail_path, (const uint8_t *)"fail", 4u));
+        mesh_distcc_test_pause_flight_leaders(true);
+        ASSERT(distcc_start_flight(&jobs[0], &req, VCS_DIST_REQ_ZLIB, 1));
+        ASSERT(distcc_start_flight(&jobs[1], &req, VCS_DIST_REQ_ZLIB, 1));
+        ASSERT(distcc_finish_flights(jobs, 2, 1, VCS_DIST_STATUS_COMPILE_FAILED, true));
+        ASSERT(stat(count_path, &count) == 0 && count.st_size == 9);
+        distcc_release_flights(jobs, 2);
+        ASSERT(unlink(fail_path) == 0);
+        ASSERT(distcc_start_flight(&jobs[0], &req, VCS_DIST_REQ_ZLIB, 1));
+        ASSERT(mesh_distcc_worker_wait_idle(5000u));
+        ASSERT(distcc_worker_status(jobs[0], VCS_DIST_STATUS_OK));
+        ASSERT(stat(count_path, &count) == 0 && count.st_size == 10);
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.single_flight_coalesced, 31u);
+        printf("  failed leader and subscriber received identical errors, exec_count=9, fresh successful retry exec_count=10\n  ");
+        mesh_distcc_worker_shutdown();
+        mesh_distcc_worker_get_stats(&after);
+        ASSERT_EQ(after.single_flight_coalesced, 0u);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_test_pause_flight_leaders(false);
+    (void)mesh_distcc_worker_wait_idle(5000u);
+    distcc_release_flights(jobs, MESH_DISTCC_MAX_INFLIGHT);
+    mesh_distcc_test_set_admit_policy(NULL, 0u);
+    mesh_distcc_test_set_verifier_path(NULL);
+    mesh_distcc_test_clear_toolchain_fp();
+    free(object_bytes);
     return failures;
 }
 
@@ -1506,6 +1665,7 @@ int mesh_distcc_test_service_cases(void)
     failures += distcc_test_host_admit(&env, dir);
 #if !defined(_WIN32)
     failures += distcc_test_worker_concurrency(&env);
+    failures += distcc_test_single_flight(dir);
 #endif
     failures += distcc_test_disk_cache_and_yield(&env, dir);
     distcc_loop_close(&env);

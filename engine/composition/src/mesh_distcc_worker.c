@@ -13,6 +13,7 @@
 #include "platform/os_proc.h"
 #include "platform/temp_directory.h"
 #include "sha3/sha3.h"
+#include "util/log_macros.h"
 #include "util/spawn.h"
 #include "util/thread_registry.h"
 
@@ -32,9 +33,29 @@ static zcl_once_t g_worker_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_worker_mu;
 static zcl_cond_t g_worker_cv;
 static uint32_t g_inflight = 0;
+#if !defined(_WIN32) && !defined(__APPLE__)
+static bool g_monotonic_cv;
+#endif
 
 #if !defined(_WIN32)
 static uint64_t g_admit_busy = 0;
+static uint64_t g_single_flight_coalesced;
+static uint64_t g_flight_generation;
+static uint32_t g_compile_active;
+
+/* Each live slot has one reference per attached worker. The published wire
+ * stays immutable until the last reference is released. */
+struct mdw_flight {
+    uint8_t key[32];
+    uint8_t origin[32];
+    uint32_t version;
+    uint32_t refs;
+    bool done;
+    bool ok;
+    uint8_t *wire;
+    size_t wire_len;
+};
+static struct mdw_flight g_flights[MESH_DISTCC_MAX_INFLIGHT];
 #endif
 
 #ifdef ZCL_TESTING
@@ -43,18 +64,76 @@ static char g_verifier_override[4096];
 static char g_admit_dir_override[4096];
 static uint32_t g_admit_max_slots_override = 0;
 static bool g_workers_paused;
+static bool g_flight_leaders_paused;
+static uint32_t g_flight_leader_permits;
 #endif
 #endif
 
 static void mdw_once_init(void)
 {
     zcl_mutex_init(&g_worker_mu);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        g_monotonic_cv = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                         pthread_cond_init(&g_worker_cv, &attr) == 0;
+        pthread_condattr_destroy(&attr);
+    }
+    if (g_monotonic_cv)
+        return;
+    LOG_ERROR("mesh.distcc", "cannot initialize monotonic worker waits");
+#endif
     zcl_cond_init(&g_worker_cv);
 }
 
 void mesh_distcc_worker_init(void)
 {
     (void)zcl_once_call(&g_worker_once, mdw_once_init);
+}
+
+static int64_t mdw_wait_clock_ms(void)
+{
+#if defined(_WIN32)
+    return clock_now_monotonic_raw_us() / 1000;
+#else
+    struct timespec now;
+    /* Match the kernel's timed wait even when the application clock is virtual. */
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) // platform-ok: kernel condition wait clock
+        return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+#endif
+}
+
+static bool mdw_wait_until_locked(int64_t deadline_ms)
+{
+    int64_t now = mdw_wait_clock_ms();
+    int64_t remaining_ms = deadline_ms - now;
+    if (now < 0 || remaining_ms <= 0)
+        return false;
+#if defined(_WIN32)
+    return mesh_distcc_cond_wait_ms(&g_worker_cv, &g_worker_mu,
+                                     (uint32_t)remaining_ms);
+#elif defined(__APPLE__)
+    struct timespec remaining = {
+        .tv_sec = (time_t)(remaining_ms / 1000),
+        .tv_nsec = (long)((remaining_ms % 1000) * 1000000),
+    };
+    return pthread_cond_timedwait_relative_np(&g_worker_cv, &g_worker_mu,
+                                              &remaining) == 0;
+#else
+    if (g_monotonic_cv) {
+        struct timespec deadline = {
+            .tv_sec = (time_t)(deadline_ms / 1000),
+            .tv_nsec = (long)((deadline_ms % 1000) * 1000000),
+        };
+        return pthread_cond_timedwait(&g_worker_cv, &g_worker_mu,
+                                      &deadline) == 0;
+    }
+    uint32_t wait_ms = remaining_ms > (int64_t)UINT32_MAX
+                           ? UINT32_MAX
+                           : (uint32_t)remaining_ms;
+    return mesh_distcc_cond_wait_ms(&g_worker_cv, &g_worker_mu, wait_ms);
+#endif
 }
 
 void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out)
@@ -68,6 +147,7 @@ void mesh_distcc_worker_get_stats(struct mesh_distcc_worker_stats *out)
     mesh_distcc_worker_init();
     zcl_mutex_lock(&g_worker_mu);
     out->admit_busy = g_admit_busy;
+    out->single_flight_coalesced = g_single_flight_coalesced;
     zcl_mutex_unlock(&g_worker_mu);
 #endif
 }
@@ -406,7 +486,8 @@ static bool mdw_fallback_has_slot(void)
 {
     uint32_t cpus = platform_available_cpu_count();
     zcl_mutex_lock(&g_worker_mu);
-    bool ok = g_inflight <= MDW_ADMIT_FALLBACK_SLOTS && g_inflight <= cpus;
+    bool ok = g_compile_active <= MDW_ADMIT_FALLBACK_SLOTS &&
+              g_compile_active <= cpus;
     zcl_mutex_unlock(&g_worker_mu);
     return ok;
 }
@@ -517,41 +598,115 @@ static void mdw_origin_cache_key(const uint8_t origin[32],
     zcl_sha3_256(input, sizeof(input), out_key);
 }
 
-static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
-                             const uint8_t origin[32],
-                             const uint8_t canonical_flags_sha3[32],
-                             const char *driver,
-                             uint8_t **wire_out, size_t *wire_len_out)
+static struct mdw_flight *mdw_find_flight_locked(const uint8_t key[32],
+                                                const uint8_t origin[32],
+                                                uint32_t version, bool *leader)
 {
-    if (req->preproc_len == 0)
-        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
-                                              (const uint8_t *)"empty input",
-                                              11u, wire_out, wire_len_out);
-    uint8_t cache_key[32] = {0}, legacy_key[32];
-    bool have_key = mdw_compute_cache_key(req, canonical_flags_sha3, legacy_key);
-    bool v2 = req->version == VCS_DIST_WIRE_MESH_VERSION;
-    if (have_key) {
-        if (v2)
-            mdw_origin_cache_key(origin, legacy_key, cache_key);
-        else
-            memcpy(cache_key, legacy_key, sizeof(cache_key));
-        if (mesh_distcc_cache_lookup(cache_key, wire_out, wire_len_out))
-            return true;
-    }
-    if (probe)
-        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_CACHE_MISS, 0, 0,
-                                              NULL, 0, wire_out, wire_len_out);
-    /* A full upload proved possession of the TU. It can reuse an older
-     * unscoped entry and seed the authenticated origin's next probe. */
-    if (v2 && have_key && mesh_distcc_cache_lookup_legacy(legacy_key, wire_out,
-                                                     wire_len_out)) {
-        uint8_t *copy = zcl_malloc(*wire_len_out, "mesh_distcc_legacy_cache");
-        if (copy) {
-            memcpy(copy, *wire_out, *wire_len_out);
-            mesh_distcc_cache_store(cache_key, copy, *wire_len_out);
+    struct mdw_flight *empty = NULL;
+    for (size_t i = 0; i < MESH_DISTCC_MAX_INFLIGHT; i++) {
+        struct mdw_flight *flight = &g_flights[i];
+        if (!flight->refs) {
+            empty = flight;
+            continue;
         }
-        return true;
+        /* Legacy cache keys are unscoped. Flights always enforce origin and
+         * protocol equality independently of the persistent cache format. */
+        if (!flight->done && flight->version == version &&
+            memcmp(flight->key, key, 32u) == 0 &&
+            memcmp(flight->origin, origin, 32u) == 0) {
+            flight->refs++;
+            return flight;
+        }
     }
+    if (empty) {
+        *empty = (struct mdw_flight){.refs = 1u, .version = version};
+        memcpy(empty->key, key, 32u);
+        memcpy(empty->origin, origin, 32u);
+        *leader = true;
+    }
+    return empty;
+}
+
+static uint8_t *mdw_detach_flight_locked(struct mdw_flight *flight)
+{
+    if (--flight->refs != 0)
+        return NULL;
+    uint8_t *wire = flight->wire;
+    *flight = (struct mdw_flight){0};
+    return wire;
+}
+
+static bool mdw_copy_flight_response(struct mdw_flight *flight, bool subscriber,
+                                     uint8_t **wire_out, size_t *wire_len_out)
+{
+    /* Our reference keeps this immutable memory alive outside the lock. */
+    size_t len = flight->wire_len;
+    uint8_t *copy = NULL;
+    if (flight->wire && len) {
+        copy = zcl_malloc(len, "mesh_distcc_flight_response");
+        if (copy)
+            memcpy(copy, flight->wire, len);
+    }
+    zcl_mutex_lock(&g_worker_mu);
+    if (copy && subscriber && flight->ok)
+        g_single_flight_coalesced++;
+    uint8_t *released = mdw_detach_flight_locked(flight);
+    zcl_mutex_unlock(&g_worker_mu);
+    free(released);
+    if (!copy)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_INTERNAL_ERROR,
+                                              -1, 0, NULL, 0, wire_out, wire_len_out);
+    *wire_out = copy;
+    *wire_len_out = len;
+    return true;
+}
+
+static bool mdw_subscribe(struct mdw_flight *flight,
+                          uint8_t **wire_out, size_t *wire_len_out)
+{
+    int64_t deadline = mdw_wait_clock_ms() + MESH_DISTCC_COMPILE_TIMEOUT_MS;
+    zcl_mutex_lock(&g_worker_mu);
+    while (!flight->done && mdw_wait_until_locked(deadline)) {}
+    bool done = flight->done;
+    uint8_t *released = done ? NULL : mdw_detach_flight_locked(flight);
+    zcl_mutex_unlock(&g_worker_mu);
+    free(released);
+    if (done)
+        return mdw_copy_flight_response(flight, true, wire_out, wire_len_out);
+    return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_HOST_BUSY, -1, 0,
+                                          NULL, 0, wire_out, wire_len_out);
+}
+
+static bool mdw_publish_flight(struct mdw_flight *flight, bool encoded,
+                               uint8_t **wire_out, size_t *wire_len_out)
+{
+    bool verified = encoded && *wire_out && *wire_len_out >= VCS_DIST_WIRE_RESP_HDR_LEN &&
+                    zcl_read_u32_le(*wire_out + 12) == VCS_DIST_STATUS_OK;
+    zcl_mutex_lock(&g_worker_mu);
+    if (verified)
+        g_flight_generation++;
+    bool shared = flight->refs > 1u;
+    if (shared) {
+        flight->wire = *wire_out;
+        flight->wire_len = *wire_len_out;
+        flight->ok = verified;
+        flight->done = true;
+    } else {
+        *flight = (struct mdw_flight){0};
+    }
+    zcl_cond_broadcast(&g_worker_cv);
+    zcl_mutex_unlock(&g_worker_mu);
+    if (!shared)
+        return encoded;
+    *wire_out = NULL;
+    *wire_len_out = 0;
+    return mdw_copy_flight_response(flight, false, wire_out, wire_len_out);
+}
+
+static bool mdw_execute_compile(const struct vcs_dist_wire_req *req,
+                                const uint8_t *cache_key, const char *driver,
+                                uint8_t **wire_out, size_t *wire_len_out)
+{
     char verifier[4096];
     if (!mdw_find_verifier(verifier))
         return mesh_distcc_encode_status_resp(
@@ -583,10 +738,112 @@ static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
     }
 
     bool ok = mdw_run_spawn(verifier, unit_i, flags_f, unit_o, err_f, driver,
-                            have_key, cache_key, &lease, wire_out,
+                            cache_key != NULL, cache_key, &lease, wire_out,
                             wire_len_out);
     mdw_cleanup_work(work_dir, in_dir, out_dir, unit_i, flags_f, unit_o, err_f);
     return ok;
+}
+
+static bool mdw_compile_leader(const struct vcs_dist_wire_req *req,
+                               const uint8_t *cache_key, const char *driver,
+                               uint8_t **wire_out, size_t *wire_len_out)
+{
+    zcl_mutex_lock(&g_worker_mu);
+#ifdef ZCL_TESTING
+    while (g_flight_leaders_paused && g_flight_leader_permits == 0)
+        zcl_cond_wait(&g_worker_cv, &g_worker_mu);
+    if (g_flight_leaders_paused)
+        g_flight_leader_permits--;
+#endif
+    g_compile_active++;
+    zcl_mutex_unlock(&g_worker_mu);
+    bool ok = mdw_execute_compile(req, cache_key, driver, wire_out, wire_len_out);
+    zcl_mutex_lock(&g_worker_mu);
+    g_compile_active--;
+    zcl_mutex_unlock(&g_worker_mu);
+    return ok;
+}
+
+static bool mdw_reuse_legacy(const uint8_t legacy_key[32],
+                              const uint8_t cache_key[32],
+                              uint8_t **wire_out, size_t *wire_len_out)
+{
+    /* A full upload proved possession of the TU. It can reuse an older
+     * unscoped entry and seed the authenticated origin's next probe. */
+    if (!mesh_distcc_cache_lookup_legacy(legacy_key, wire_out, wire_len_out))
+        return false;
+    uint8_t *copy = zcl_malloc(*wire_len_out, "mesh_distcc_legacy_cache");
+    if (copy) {
+        memcpy(copy, *wire_out, *wire_len_out);
+        mesh_distcc_cache_store(cache_key, copy, *wire_len_out);
+    }
+    return true;
+}
+
+static bool mdw_run_flight(const struct vcs_dist_wire_req *req,
+                           const uint8_t cache_key[32], const uint8_t origin[32],
+                           uint64_t generation, const char *driver,
+                           uint8_t **wire_out, size_t *wire_len_out)
+{
+    bool leader = false;
+    zcl_mutex_lock(&g_worker_mu);
+    struct mdw_flight *flight =
+        mdw_find_flight_locked(cache_key, origin, req->version, &leader);
+    bool cache_advanced = generation != g_flight_generation;
+#ifdef ZCL_TESTING
+    zcl_cond_broadcast(&g_worker_cv);
+#endif
+    zcl_mutex_unlock(&g_worker_mu);
+    if (!flight)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_HOST_BUSY, -1, 0,
+                                              NULL, 0, wire_out, wire_len_out);
+    if (!leader)
+        return mdw_subscribe(flight, wire_out, wire_len_out);
+
+    /* A previous leader may have populated this origin-scoped v2 cache key
+     * between our initial miss and claiming the flight. Only v2 keys carry
+     * per-origin scoping; v1 keys never take this generation recheck. */
+    bool encoded = cache_advanced &&
+                   req->version == VCS_DIST_WIRE_MESH_VERSION &&
+                   mesh_distcc_cache_lookup_legacy(cache_key, wire_out, wire_len_out);
+    if (!encoded)
+        encoded = mdw_compile_leader(req, cache_key, driver, wire_out, wire_len_out);
+    return mdw_publish_flight(flight, encoded, wire_out, wire_len_out);
+}
+
+static bool mdw_run_confined(const struct vcs_dist_wire_req *req, bool probe,
+                             const uint8_t origin[32],
+                             const uint8_t canonical_flags_sha3[32],
+                             const char *driver,
+                             uint8_t **wire_out, size_t *wire_len_out)
+{
+    if (req->preproc_len == 0)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_MALFORMED, -1, 0,
+                                              (const uint8_t *)"empty input",
+                                              11u, wire_out, wire_len_out);
+    uint8_t cache_key[32], legacy_key[32];
+    bool have_key = mdw_compute_cache_key(req, canonical_flags_sha3, legacy_key);
+    bool v2 = req->version == VCS_DIST_WIRE_MESH_VERSION;
+    zcl_mutex_lock(&g_worker_mu);
+    uint64_t generation = g_flight_generation;
+    zcl_mutex_unlock(&g_worker_mu);
+    if (have_key) {
+        if (v2)
+            mdw_origin_cache_key(origin, legacy_key, cache_key);
+        else
+            memcpy(cache_key, legacy_key, sizeof(cache_key));
+        if (mesh_distcc_cache_lookup(cache_key, wire_out, wire_len_out))
+            return true;
+    }
+    if (probe)
+        return mesh_distcc_encode_status_resp(VCS_DIST_STATUS_CACHE_MISS, 0, 0,
+                                              NULL, 0, wire_out, wire_len_out);
+    if (!have_key)
+        return mdw_compile_leader(req, NULL, driver, wire_out, wire_len_out);
+    if (v2 && mdw_reuse_legacy(legacy_key, cache_key, wire_out, wire_len_out))
+        return true;
+    return mdw_run_flight(req, cache_key, origin, generation, driver,
+                          wire_out, wire_len_out);
 }
 
 static void *mdw_thread_main(void *arg)
@@ -748,39 +1005,93 @@ bool mesh_distcc_worker_dispatch(struct mesh_distcc_session *s)
 bool mesh_distcc_worker_wait_idle(uint32_t timeout_ms)
 {
     mesh_distcc_worker_init();
-    int64_t deadline_ms = platform_time_monotonic_ms() + (int64_t)timeout_ms;
+    int64_t deadline_ms = mdw_wait_clock_ms() + (int64_t)timeout_ms;
     zcl_mutex_lock(&g_worker_mu);
-    while (g_inflight > 0) {
-        int64_t now_ms = platform_time_monotonic_ms();
-        if (now_ms >= deadline_ms) {
-            zcl_mutex_unlock(&g_worker_mu);
-            return false;
-        }
-        uint32_t rem = (uint32_t)(deadline_ms - now_ms);
-        (void)mesh_distcc_cond_wait_ms(&g_worker_cv, &g_worker_mu, rem);
-    }
+    while (g_inflight > 0 && mdw_wait_until_locked(deadline_ms)) {}
+    bool idle = g_inflight == 0;
     zcl_mutex_unlock(&g_worker_mu);
-    return true;
+    return idle;
 }
 
 void mesh_distcc_worker_shutdown(void)
 {
-    (void)mesh_distcc_worker_wait_idle(5000u);
     mesh_distcc_worker_init();
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    zcl_mutex_lock(&g_worker_mu);
+    g_flight_leaders_paused = false;
+    g_flight_leader_permits = 0;
+    zcl_cond_broadcast(&g_worker_cv);
+    zcl_mutex_unlock(&g_worker_mu);
+#endif
+    bool idle = mesh_distcc_worker_wait_idle(5000u);
     mesh_distcc_cache_clear_all();
     zcl_mutex_lock(&g_worker_mu);
 #if !defined(_WIN32)
     g_admit_busy = 0;
+    g_single_flight_coalesced = 0;
+    bool flights_empty = true;
+    for (size_t i = 0; i < MESH_DISTCC_MAX_INFLIGHT; i++)
+        flights_empty = flights_empty && g_flights[i].refs == 0;
 #endif
 #if defined(ZCL_TESTING) && !defined(_WIN32)
     g_admit_dir_override[0] = '\0';
     g_admit_max_slots_override = 0;
 #endif
     zcl_mutex_unlock(&g_worker_mu);
+    if (!idle)
+        LOG_ERROR("mesh.distcc", "compile workers did not drain before shutdown");
+#if !defined(_WIN32)
+    else if (!flights_empty)
+        LOG_ERROR("mesh.distcc", "flight slots still occupied after worker drain");
+#endif
 }
 
 #ifdef ZCL_TESTING
 #if !defined(_WIN32)
+void mesh_distcc_test_pause_flight_leaders(bool paused)
+{
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    g_flight_leaders_paused = paused;
+    g_flight_leader_permits = 0;
+    zcl_cond_broadcast(&g_worker_cv);
+    zcl_mutex_unlock(&g_worker_mu);
+}
+
+void mesh_distcc_test_release_flight_leader(void)
+{
+    mesh_distcc_worker_init();
+    zcl_mutex_lock(&g_worker_mu);
+    g_flight_leader_permits++;
+    zcl_cond_broadcast(&g_worker_cv);
+    zcl_mutex_unlock(&g_worker_mu);
+}
+
+static bool mdw_flights_match_locked(uint32_t leaders, uint32_t subscribers)
+{
+    uint32_t active = 0, waiting = 0;
+    for (size_t i = 0; i < MESH_DISTCC_MAX_INFLIGHT; i++) {
+        if (g_flights[i].refs) {
+            active++;
+            waiting += g_flights[i].refs - 1u;
+        }
+    }
+    return active == leaders && waiting == subscribers;
+}
+
+bool mesh_distcc_test_wait_flights(uint32_t leaders, uint32_t subscribers,
+                                    uint32_t timeout_ms)
+{
+    mesh_distcc_worker_init();
+    int64_t deadline = mdw_wait_clock_ms() + timeout_ms;
+    zcl_mutex_lock(&g_worker_mu);
+    bool match = mdw_flights_match_locked(leaders, subscribers);
+    while (!match && mdw_wait_until_locked(deadline))
+        match = mdw_flights_match_locked(leaders, subscribers);
+    zcl_mutex_unlock(&g_worker_mu);
+    return match;
+}
+
 void mesh_distcc_test_pause_workers(bool paused)
 {
     mesh_distcc_worker_init();
