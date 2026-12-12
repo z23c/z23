@@ -15,8 +15,8 @@ struct vcs_service_book;
 struct vcs_swarm_engine;
 struct vcs_swarm_receipt_session;
 
-/* True if the payload was a ZSID identity or ZSR1 receipt (consumed,
- * never forwarded to the frozen swarm codec). */
+/* Consume ineligible traffic and reserved ZSID/ZSR1 frames, including
+ * malformed lengths. Only eligible, unrelated frames reach the swarm codec. */
 bool boot_zcode_swarm_receipt_frame(
     struct msg_processor *mp, struct p2p_node *node,
     struct vcs_swarm_engine *engine, struct vcs_service_book *book,

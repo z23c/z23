@@ -31,6 +31,8 @@ bool boot_zcode_swarm_add_peer(
 void boot_zcode_swarm_sync_membership(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct vcs_zcode_work_node *work);
+bool boot_zcode_swarm_send_checked(struct msg_processor *mp, struct p2p_node *node,
+                                   const uint8_t *frame, size_t frame_len);
 void boot_zcode_swarm_send(struct msg_processor *mp, struct p2p_node *node,
                            const uint8_t *frame, size_t frame_len);
 enum peer_offence boot_zcode_swarm_offence(enum vcs_swarm_penalty penalty);

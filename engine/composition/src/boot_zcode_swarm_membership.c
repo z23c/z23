@@ -31,7 +31,7 @@
 
 uint64_t boot_zcode_swarm_peer_id(const struct p2p_node *node)
 {
-    return (uint64_t)node->id + 1u;
+    return node && node->id >= 0 ? (uint64_t)node->id + 1u : 0;
 }
 
 static unsigned char s_session_salt[16];
@@ -67,7 +67,9 @@ static void boot_zcode_swarm_key_hash(const char *domain,
  * entry a previous run wrote for the same small node id). */
 bool boot_zcode_swarm_peer_key(const struct p2p_node *node, uint8_t out[33])
 {
-    if (node && node->inbound &&
+    if (!out || !boot_zcode_swarm_peer_id(node) || atomic_load(&node->disconnect))
+        return false;
+    if (node->inbound &&
         net_addr_is_operator_local(&node->addr.svc.addr)) {
         struct noise_transport_snapshot snap;
         if (node->transport &&
@@ -94,6 +96,8 @@ bool boot_zcode_swarm_peer_key(const struct p2p_node *node, uint8_t out[33])
 
 bool boot_zcode_swarm_eligible(const struct p2p_node *node)
 {
+    if (!boot_zcode_swarm_peer_id(node))
+        return false;
     enum peer_state st = atomic_load(&node->state);
     return st >= PEER_HANDSHAKE_COMPLETE && st <= PEER_SNAPSHOT_RECEIVING &&
            !atomic_load(&node->disconnect) && !node->is_feeler &&
@@ -105,9 +109,15 @@ static bool swarm_add_snapshot_peer(
     uint64_t peer, const uint8_t key[33], bool announce_complete)
 {
     bool known = vcs_swarm_engine_peer_known(engine, peer);
-    if (!vcs_swarm_engine_peer_add(engine, peer, key) ||
-        !vcs_zcode_work_node_peer_add(work, peer))
+    if (!vcs_swarm_engine_peer_add(engine, peer, key))
         return false;
+    if (!vcs_zcode_work_node_peer_add(work, peer)) {
+        if (!known) {
+            vcs_swarm_engine_peer_drop(engine, peer);
+            boot_zcode_swarm_receipt_peer_drop(peer);
+        }
+        return false;
+    }
     if (!known || announce_complete)
         (void)vcs_swarm_engine_announce_to(engine, peer);
     return true;
@@ -129,7 +139,6 @@ bool boot_zcode_swarm_add_peer(
 struct swarm_membership_peer {
     uint64_t id;
     uint8_t key[33];
-    bool live;
     bool keyed;
 };
 
@@ -159,7 +168,6 @@ static size_t swarm_membership_snapshot(
         if (slot == known + VCS_SWARM_MAX_PEERS)
             continue;
         peers[slot].id = id;
-        peers[slot].live = true;
         peers[slot].keyed = boot_zcode_swarm_peer_key(node, peers[slot].key);
         if (slot == count && peers[slot].keyed)
             count++;
@@ -182,7 +190,7 @@ void boot_zcode_swarm_sync_membership(
     struct swarm_membership_peer peers[2 * VCS_SWARM_MAX_PEERS] = {0};
     size_t count = swarm_membership_snapshot(nm, ids, known, peers);
     for (size_t i = 0; i < known; i++) {
-        if (peers[i].live)
+        if (peers[i].keyed)
             continue;
         vcs_swarm_engine_peer_drop(engine, ids[i]);
         vcs_zcode_work_node_peer_drop(work, ids[i]);
@@ -194,21 +202,30 @@ void boot_zcode_swarm_sync_membership(
                                           peers[i].key, true);
 }
 
-void boot_zcode_swarm_send(struct msg_processor *mp, struct p2p_node *node,
-                           const uint8_t *frame, size_t frame_len)
+bool boot_zcode_swarm_send_checked(struct msg_processor *mp, struct p2p_node *node,
+                                   const uint8_t *frame, size_t frame_len)
 {
     if (!p2p_node_begin_message(node, "zpkgswm",
                                 mp->params->pchMessageStart)) {
         LOG_ERROR("net.zcode_swarm", "Could not prepare a package-sharing "
                   "message for peer %lld; check the peer connection",
                   (long long)node->id);
-        return;
+        return false;
     }
     p2p_node_write_message_data(node, frame, frame_len);
-    if (!p2p_node_end_message(node))
+    if (!p2p_node_end_message(node)) {
         LOG_ERROR("net.zcode_swarm", "Could not queue a package-sharing "
                   "message for peer %lld; check the peer connection",
                   (long long)node->id);
+        return false;
+    }
+    return true;
+}
+
+void boot_zcode_swarm_send(struct msg_processor *mp, struct p2p_node *node,
+                           const uint8_t *frame, size_t frame_len)
+{
+    (void)boot_zcode_swarm_send_checked(mp, node, frame, frame_len);
 }
 
 enum peer_offence boot_zcode_swarm_offence(enum vcs_swarm_penalty penalty)
