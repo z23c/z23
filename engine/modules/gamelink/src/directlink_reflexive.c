@@ -53,11 +53,16 @@ bool directlink_reflexive_observe(struct directlink_reflexive *state,
 {
     if (!state || !peer || !observed || (unsigned)scope >= DIRECTLINK_SCOPE_COUNT)
         return false;
+    if (now_ms < 0 || (observed->proto != DIRECTLINK_PROTO_UDP &&
+                       observed->proto != DIRECTLINK_PROTO_TCP))
+        return false;
     if (observed->addr.port == 0 ||
         directlink_addr_classify(&observed->addr) == DIRECTLINK_ADDR_INVALID ||
         directlink_addr_classify(&observed->addr) == DIRECTLINK_ADDR_LOOPBACK)
         return false;
     struct directlink_reflexive_slot *s = pick_slot(state, peer, observed->proto);
+    if (s->used && now_ms < s->at_ms)
+        return false;
     s->used = true;
     s->proto = observed->proto;
     memcpy(s->peer, peer, 32);

@@ -87,24 +87,25 @@ void directlink_punch_revoke(struct directlink_punch *p)
     }
 }
 
-static void send_datagram(struct directlink_punch *p,
+static bool send_datagram(struct directlink_punch *p,
                           const struct directlink_addr *to, uint8_t type,
                           uint32_t seq)
 {
     if (!punch_policy_allows(p)) {
         directlink_punch_revoke(p);
-        return;
+        return false;
     }
     uint8_t wire[DIRECTLINK_PROBE_BYTES];
     if (!probe_build(p, type, seq, wire) ||
         !p->ops.send(p->ops.ctx, to, wire, sizeof wire)) {
         p->stats.send_failures++;
-        return;
+        return false;
     }
     if (type == PROBE_TYPE_PROBE)
         p->stats.probes_sent++;
     else
         p->stats.replies_sent++;
+    return true;
 }
 
 static bool remote_valid(const struct directlink_punch_config *cfg)
@@ -174,7 +175,14 @@ bool directlink_punch_start(struct directlink_punch *punch,
     punch->ops = *ops;
     punch->cfg = *cfg;
     apply_defaults(&punch->cfg);
-    punch->start_at_ms = ops->now_ms(ops->ctx) + punch->cfg.start_delay_ms;
+    int64_t now = ops->now_ms(ops->ctx);
+    if (now < 0 || now > INT64_MAX - DIRECTLINK_OFFER_DELAY_MAX_MS -
+            (DIRECTLINK_PUNCH_ROUNDS_MAX + 1) * DIRECTLINK_PUNCH_INTERVAL_MAX_MS -
+            DIRECTLINK_PUNCH_GRACE_MAX_MS) {
+        directlink_punch_revoke(punch);
+        return false;
+    }
+    punch->start_at_ms = now + punch->cfg.start_delay_ms;
     punch->next_send_ms = punch->start_at_ms;
     punch->deadline_ms = punch->start_at_ms +
                          (int64_t)punch->cfg.max_rounds * punch->cfg.interval_ms +
@@ -183,13 +191,34 @@ bool directlink_punch_start(struct directlink_punch *punch,
     return true;
 }
 
-static void send_round(struct directlink_punch *p)
+static void probe_target(struct directlink_punch *p, size_t slot,
+                         const struct directlink_addr *to, int64_t now)
 {
-    for (size_t i = 0; i < p->cfg.remote_count; i++)
-        send_datagram(p, &p->cfg.remote[i], PROBE_TYPE_PROBE, p->next_seq++);
-    for (size_t i = 0; i < p->learned_count; i++)
-        send_datagram(p, &p->learned[i], PROBE_TYPE_PROBE, p->next_seq++);
-    p->round++;
+    uint32_t seq = p->next_seq++;
+    if (send_datagram(p, to, PROBE_TYPE_PROBE, seq)) {
+        p->elapsed_ms[seq] = (uint32_t)(now - p->start_at_ms);
+        p->target_plus_one[seq] = (uint8_t)(slot + 1);
+    }
+}
+
+/* A new mapping can use its first turn on the next tick. Port changes
+ * inherit both the pacing clock and the attempt count of the host. */
+static void probe_learned(struct directlink_punch *p, int64_t now)
+{
+    for (size_t i = 0; i < p->learned_count; i++) {
+        if (now < p->learned_due[i] || p->learned_attempts[i] >= p->round)
+            continue;
+        probe_target(p, p->cfg.remote_count + i, &p->learned[i], now);
+        p->learned_attempts[i]++;
+        p->learned_due[i] = now + p->cfg.interval_ms;
+    }
+}
+
+static void finish_selection(struct directlink_punch *p, int64_t now)
+{
+    p->state = DIRECTLINK_PUNCH_SUCCEEDED;
+    p->outcome = DIRECTLINK_OUTCOME_DIRECT;
+    p->finished_ms = now;
 }
 
 void directlink_punch_tick(struct directlink_punch *p)
@@ -202,6 +231,11 @@ void directlink_punch_tick(struct directlink_punch *p)
         return;
     }
     int64_t now = p->ops.now_ms(p->ops.ctx);
+    if (p->verified) {
+        if (now >= p->select_at_ms)
+            finish_selection(p, now);
+        return;
+    }
     if (now >= p->deadline_ms) {
         p->state = DIRECTLINK_PUNCH_FAILED;
         p->outcome = DIRECTLINK_OUTCOME_FALLBACK_TO_ONION;
@@ -212,9 +246,13 @@ void directlink_punch_tick(struct directlink_punch *p)
         p->state = DIRECTLINK_PUNCH_PROBING;
     if (p->state == DIRECTLINK_PUNCH_PROBING && p->round < p->cfg.max_rounds &&
         now >= p->next_send_ms) {
-        send_round(p);
+        for (size_t i = 0; i < p->cfg.remote_count; i++)
+            probe_target(p, i, &p->cfg.remote[i], now);
+        p->round++;
         p->next_send_ms = now + p->cfg.interval_ms;
     }
+    if (p->state == DIRECTLINK_PUNCH_PROBING)
+        probe_learned(p, now);
 }
 
 struct probe_view {
@@ -270,26 +308,81 @@ static bool source_allowed(const struct directlink_punch *p,
 /* A valid probe from an address outside the target lists becomes a target
  * while the punch is still running. Loopback sources are never learned. */
 static void learn_source(struct directlink_punch *p,
-                         const struct directlink_addr *from)
+                         const struct directlink_addr *from, uint32_t seq)
 {
-    if ((p->state != DIRECTLINK_PUNCH_WAITING &&
-         p->state != DIRECTLINK_PUNCH_PROBING) ||
-        p->learned_count >= DIRECTLINK_PUNCH_LEARNED_MAX)
+    if (p->state == DIRECTLINK_PUNCH_SUCCEEDED || p->verified)
         return;
     for (size_t i = 0; i < p->cfg.remote_count; i++)
         if (directlink_addr_equal(from, &p->cfg.remote[i]))
             return;
-    for (size_t i = 0; i < p->learned_count; i++)
-        if (directlink_addr_equal(from, &p->learned[i]))
-            return;
-    p->learned[p->learned_count++] = *from;
-    p->stats.learned++;
+    size_t i = 0;
+    while (i < p->learned_count && !directlink_addr_same_host(from, &p->learned[i]))
+        i++;
+    if (i == DIRECTLINK_PUNCH_LEARNED_MAX)
+        return;
+    if (i == p->learned_count) {
+        p->learned_count++;
+        p->stats.learned++;
+    } else if (seq <= p->learned_seq[i]) {
+        return;
+    }
+    p->learned_seq[i] = seq;
+    if (!directlink_addr_equal(from, &p->learned[i])) {
+        p->learned[i] = *from;
+        p->learned_first[i] = p->next_seq;
+    }
+}
+
+static const struct directlink_addr *pending_target(
+    const struct directlink_punch *p, uint32_t seq)
+{
+    if (seq >= p->next_seq || !p->target_plus_one[seq])
+        return NULL;
+    size_t slot = p->target_plus_one[seq] - 1u;
+    if (slot < p->cfg.remote_count)
+        return &p->cfg.remote[slot];
+    slot -= p->cfg.remote_count;
+    return seq >= p->learned_first[slot] ? &p->learned[slot] : NULL;
+}
+
+/* Same-tick sends cannot beat the first arrival. Only wait for a different
+ * outstanding path whose current age is below the best measured RTT. */
+static bool can_improve(const struct directlink_punch *p, int64_t now)
+{
+    for (uint32_t n = p->next_seq; n > 0; n--) {
+        uint32_t seq = n - 1;
+        if (now - p->start_at_ms - p->elapsed_ms[seq] >= p->best_rtt_ms)
+            continue;
+        const struct directlink_addr *to = pending_target(p, seq);
+        if (to && !directlink_addr_equal(to, &p->working))
+            return true;
+    }
+    return false;
+}
+
+static void rank_reply(struct directlink_punch *p,
+                       const struct directlink_addr *from, int64_t now, int64_t rtt)
+{
+    if (!p->verified) {
+        p->select_at_ms = now + DIRECTLINK_PUNCH_INTERVAL_MIN_MS;
+        if (p->select_at_ms > p->deadline_ms)
+            p->select_at_ms = p->deadline_ms;
+    }
+    if (!p->verified || rtt < p->best_rtt_ms) {
+        p->working = *from;
+        p->best_rtt_ms = rtt;
+        p->verified = true;
+    }
+    if (!can_improve(p, now))
+        finish_selection(p, now);
 }
 
 static void accept_reply(struct directlink_punch *p,
                          const struct directlink_addr *from, uint32_t seq)
 {
-    if (p->state != DIRECTLINK_PUNCH_PROBING || seq >= p->next_seq) {
+    const struct directlink_addr *to = pending_target(p, seq);
+    if (p->state != DIRECTLINK_PUNCH_PROBING || !to ||
+        !directlink_addr_equal(to, from)) {
         p->stats.dropped_unsolicited++;
         return;
     }
@@ -297,10 +390,15 @@ static void accept_reply(struct directlink_punch *p,
         p->stats.dropped_source++;
         return;
     }
-    p->working = *from;
-    p->state = DIRECTLINK_PUNCH_SUCCEEDED;
-    p->outcome = DIRECTLINK_OUTCOME_DIRECT;
-    p->finished_ms = p->ops.now_ms(p->ops.ctx);
+    int64_t now = p->ops.now_ms(p->ops.ctx);
+    int64_t sent = p->start_at_ms + p->elapsed_ms[seq];
+    if (now < sent || now >= p->deadline_ms ||
+        (p->verified && now >= p->select_at_ms)) {
+        p->stats.dropped_unsolicited++;
+        return;
+    }
+    p->target_plus_one[seq] = 0;
+    rank_reply(p, from, now, now - sent);
 }
 
 static void answer_probe(struct directlink_punch *p,
@@ -314,8 +412,15 @@ static void answer_probe(struct directlink_punch *p,
         p->stats.dropped_budget++;
         return;
     }
+    uint8_t mask = (uint8_t)(1u << (seq % 8u));
+    if (seq >= DIRECTLINK_PUNCH_PROBES_MAX || (p->seen[seq / 8u] & mask)) {
+        p->stats.dropped_unsolicited++;
+        return;
+    }
+    p->seen[seq / 8u] |= mask;
     send_datagram(p, from, PROBE_TYPE_REPLY, seq);
-    learn_source(p, from);
+    if (!p->revoked)
+        learn_source(p, from, seq);
 }
 
 void directlink_punch_on_datagram(struct directlink_punch *p,
@@ -330,6 +435,8 @@ void directlink_punch_on_datagram(struct directlink_punch *p,
         directlink_punch_revoke(p);
         return;
     }
+    if (p->ops.now_ms(p->ops.ctx) >= p->deadline_ms)
+        return;
     struct probe_view view;
     if (!probe_accept(p, bytes, len, &view))
         return;
@@ -342,7 +449,8 @@ void directlink_punch_on_datagram(struct directlink_punch *p,
 bool directlink_punch_result(const struct directlink_punch *p,
                              struct directlink_addr *remote)
 {
-    if (!p || !remote || p->outcome != DIRECTLINK_OUTCOME_DIRECT)
+    if (!p || !remote || p->outcome != DIRECTLINK_OUTCOME_DIRECT ||
+        !punch_policy_allows(p))
         return false;
     *remote = p->working;
     return true;

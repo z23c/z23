@@ -2,8 +2,8 @@
  *
  * directlink punch state machine: after both peers hold each other's
  * candidate lists (directlink_offer.h), probe every remote candidate at a
- * paced interval, answer valid probes, and report the first remote address
- * that returned a valid reply, or a fallback to the onion path.
+ * paced interval, answer valid probes, and report the lowest-RTT address
+ * verified during selection, or a fallback to the onion path.
  *
  * Pure logic. The machine opens no socket and reads no clock: time and
  * datagram transmission come from the injected ops table, received datagrams
@@ -28,8 +28,9 @@
  * address that was not in the candidate list is answered and the address is
  * added to the probe targets (at most DIRECTLINK_PUNCH_LEARNED_MAX), so a
  * peer behind a symmetric mapping is reached on the port it really uses. The
- * MAC, not the advertised list, authenticates the path (peer-reflexive
- * discovery).
+ * peer must echo a successful probe from its exact destination (peer-reflexive
+ * discovery). Use a fresh session and key per attempt. Only when a later
+ * send could beat the first reply do we wait up to 20 ms for a better RTT.
  *
  * Failure is expected and cheap: a punch that does not complete within its
  * deadline reports DIRECTLINK_OUTCOME_FALLBACK_TO_ONION and never counts
@@ -63,6 +64,9 @@
 #define DIRECTLINK_PUNCH_ROUNDS_MAX 100u
 #define DIRECTLINK_PUNCH_GRACE_MAX_MS 10000
 #define DIRECTLINK_PUNCH_REPLY_BUDGET 256u
+#define DIRECTLINK_PUNCH_PROBES_MAX \
+    ((DIRECTLINK_OFFER_CANDIDATES_MAX + DIRECTLINK_PUNCH_LEARNED_MAX) * \
+     DIRECTLINK_PUNCH_ROUNDS_MAX)
 
 /* Injected effects. `send` returns true when the datagram was handed to the
  * network; `now_ms` is a monotonic millisecond clock. */
@@ -139,6 +143,17 @@ struct directlink_punch {
     int64_t finished_ms;
     uint32_t round;
     uint32_t next_seq;
+    /* Indexed by wire sequence. Zero target means failed or consumed. */
+    uint32_t elapsed_ms[DIRECTLINK_PUNCH_PROBES_MAX];
+    uint8_t target_plus_one[DIRECTLINK_PUNCH_PROBES_MAX];
+    uint8_t seen[(DIRECTLINK_PUNCH_PROBES_MAX + 7u) / 8u];
+    uint32_t learned_seq[DIRECTLINK_PUNCH_LEARNED_MAX];
+    uint32_t learned_first[DIRECTLINK_PUNCH_LEARNED_MAX];
+    int64_t learned_due[DIRECTLINK_PUNCH_LEARNED_MAX];
+    uint32_t learned_attempts[DIRECTLINK_PUNCH_LEARNED_MAX];
+    int64_t best_rtt_ms;
+    int64_t select_at_ms;
+    bool verified;
     bool revoked;
     struct directlink_punch_stats stats;
 };

@@ -9,6 +9,7 @@
 
 #include "crypto/hmac_sha3.h"
 #include "gamelink/directlink_punch.h"
+#include "gamelink/directlink_reflexive.h"
 #include "net/netbase.h"
 #include "test/directlink_netsim.h"
 
@@ -726,9 +727,185 @@ static int dlp_case_onion_only_and_revoke(void)
     return failures;
 }
 
+static int dlp_case_rank_retries(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: a late first-round reply loses to a faster retry") {
+        struct tctx t = {0};
+        struct directlink_punch_ops ops = {tctx_send, tctx_now, &t};
+        struct directlink_punch_config c = base_config(false);
+        c.remote[1] = ns_ip4(45, 20, 113, 21, 40001);
+        c.remote_count = 2;
+        struct directlink_punch p;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        t.now = 100;
+        directlink_punch_tick(&p);
+        t.now = 110;
+        feed(&p, &c.remote[0], 2, 0);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_PENDING);
+        ASSERT_EQ(p.best_rtt_ms, 110);
+        struct directlink_punch timeout = p;
+        t.now = 120;
+        feed(&p, &c.remote[1], 2, 3);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_DIRECT);
+        ASSERT(directlink_addr_equal(&p.working, &c.remote[1]));
+        ASSERT_EQ(p.best_rtt_ms, 20);
+        ASSERT_EQ(p.finished_ms, 120);
+        ASSERT_EQ(p.stats.probes_sent, 4u);
+        t.now = 130;
+        directlink_punch_tick(&timeout);
+        ASSERT_EQ(timeout.outcome, DIRECTLINK_OUTCOME_DIRECT);
+        ASSERT_EQ(timeout.best_rtt_ms, 110);
+        ASSERT_EQ(t.sent, 4u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlp_case_port_churn(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: learned ports recover on the next tick and share pacing") {
+        struct tctx t = {0};
+        struct directlink_punch_ops ops = {tctx_send, tctx_now, &t};
+        struct directlink_punch_config c = base_config(false);
+        struct directlink_punch p;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        struct directlink_addr port = c.remote[0];
+        port.port++;
+        t.now = 10;
+        feed(&p, &port, 1, 0);
+        directlink_punch_tick(&p);
+        ASSERT_EQ(p.stats.probes_sent, 2u);
+        struct directlink_punch fast = p;
+        t.now = 30;
+        feed(&fast, &port, 2, 1);
+        ASSERT_EQ(fast.outcome, DIRECTLINK_OUTCOME_DIRECT);
+        ASSERT_EQ(fast.finished_ms, 30);
+        ASSERT_EQ(fast.best_rtt_ms, 20);
+        struct directlink_addr stale = port;
+        for (uint32_t i = 2; i <= 8; i++) {
+            port.port++;
+            feed(&p, &port, 1, i);
+            directlink_punch_tick(&p);
+        }
+        feed(&p, &stale, 1, 1);
+        feed(&p, &stale, 2, 1);
+        feed(&p, &port, 2, 1);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_PENDING);
+        ASSERT_EQ(p.learned_count, 1u);
+        ASSERT(directlink_addr_equal(&p.learned[0], &port));
+        ASSERT_EQ(p.stats.probes_sent, 2u);
+        t.now = 100;
+        directlink_punch_tick(&p);
+        ASSERT_EQ(p.stats.probes_sent, 3u);
+        t.now = 110;
+        directlink_punch_tick(&p);
+        t.now = 130;
+        feed(&p, &port, 2, 3);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_DIRECT);
+        ASSERT(directlink_addr_equal(&p.working, &port));
+        ASSERT_EQ(p.stats.probes_sent, 4u);
+    } TEST_END;
+    return failures;
+}
+
+static bool dlp_send_failed(void *ctx, const struct directlink_addr *to,
+                            const uint8_t *bytes, size_t len)
+{
+    (void)tctx_send(ctx, to, bytes, len);
+    return false;
+}
+
+static int dlp_case_bound_replies(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: failed sends, wrong ports, replays and expired replies fail closed") {
+        struct tctx t = {0};
+        struct directlink_punch_ops ops = {dlp_send_failed, tctx_now, &t};
+        struct directlink_punch_config c = base_config(false);
+        struct directlink_punch p;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        feed(&p, &c.remote[0], 2, 0);
+        ASSERT_EQ(p.stats.send_failures, 1u);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_PENDING);
+        ops.send = tctx_send;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        directlink_punch_tick(&p);
+        struct directlink_addr other = c.remote[0];
+        other.port++;
+        feed(&p, &other, 2, 0);
+        forge(&p, 1, 0, k_session, 0, 0, &other);
+        feed(&p, &c.remote[0], 1, 0);
+        for (uint32_t i = 0; i < DIRECTLINK_PUNCH_REPLY_BUDGET; i++)
+            feed(&p, &other, 1, 0);
+        ASSERT_EQ(p.stats.dropped_mac, 1u);
+        ASSERT_EQ(p.stats.replies_sent, 1u);
+        ASSERT_EQ(p.learned_count, 0u);
+        for (uint32_t i = 1; i <= DIRECTLINK_PUNCH_REPLY_BUDGET; i++)
+            feed(&p, &c.remote[0], 1, i);
+        ASSERT_EQ(p.stats.replies_sent, DIRECTLINK_PUNCH_REPLY_BUDGET);
+        ASSERT_EQ(p.stats.dropped_budget, 1u);
+        t.now = p.deadline_ms;
+        feed(&p, &c.remote[0], 2, 0);
+        directlink_punch_tick(&p);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_FALLBACK_TO_ONION);
+    } TEST_END;
+    return failures;
+}
+
+static int dlp_case_private_wait(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: Tor-only before first tick suppresses authenticated discovery") {
+        struct tctx t = {0};
+        struct directlink_punch_ops ops = {tctx_send, tctx_now, &t};
+        struct directlink_punch_config c = base_config(false);
+        struct directlink_punch p;
+        ASSERT(directlink_punch_start(&p, &ops, &c));
+        netbase_set_onlynet_onion(true);
+        feed(&p, &c.remote[0], 1, 0);
+        directlink_punch_tick(&p);
+        ASSERT_EQ(t.sent, 0u);
+        ASSERT_EQ(p.outcome, DIRECTLINK_OUTCOME_FALLBACK_TO_ONION);
+    } TEST_END;
+    netbase_set_onlynet_onion(false);
+    return failures;
+}
+
+static int dlp_case_observation_age(void)
+{
+    int failures = 0;
+    TEST_CASE("punch: stale reports cannot replace a newer reflexive mapping") {
+        struct directlink_reflexive r;
+        directlink_reflexive_init(&r, 100);
+        struct directlink_observed o = {DIRECTLINK_PROTO_UDP, base_config(false).remote[0]};
+        uint8_t a[32] = {1}, b[32] = {2};
+        enum directlink_scope scope = DIRECTLINK_SCOPE_INTRA_FLEET;
+        ASSERT(directlink_reflexive_observe(&r, a, scope, &o, 10));
+        ASSERT(directlink_reflexive_observe(&r, b, scope, &o, 10));
+        o.addr.port++;
+        ASSERT(!directlink_reflexive_observe(&r, a, scope, &o, 9));
+        struct directlink_reflexive_report report;
+        directlink_reflexive_evaluate(&r, o.proto, 10, NULL, 0, &report);
+        ASSERT(report.address_trusted);
+        ASSERT_EQ(report.address.port, 40000);
+        directlink_reflexive_evaluate(&r, o.proto, 111, NULL, 0, &report);
+        ASSERT(!report.address_trusted);
+    } TEST_END;
+    return failures;
+}
+
 int test_directlink_punch(void)
 {
     int failures = 0;
+    failures += dlp_case_rank_retries();
+    failures += dlp_case_port_churn();
+    failures += dlp_case_bound_replies();
+    failures += dlp_case_private_wait();
+    failures += dlp_case_observation_age();
     failures += dlp_case_cone_cone();
     failures += dlp_case_restricted();
     failures += dlp_case_open_restricted();
