@@ -250,7 +250,11 @@ int nak_filesystem_selftest(void)
 {
     char dir[] = "./test-tmp/nak-open.XXXXXX";
     char path[256], child[256], missing[256], quoted[8192];
+#if defined(_WIN32)
+    if (csr_mkdirs("./test-tmp")) return 2;
+#else
     if (mkdir("./test-tmp", 0755) != 0 && errno != EEXIST) return 2;
+#endif
     if (!mkdtemp(dir)) return 2;
     int rc = nak_paths(dir, path, child, missing, quoted, sizeof quoted);
     if (!rc) rc = nak_file_checks(quoted, path);

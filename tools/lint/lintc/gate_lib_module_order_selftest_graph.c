@@ -20,6 +20,8 @@
 #include <unistd.h>
 #include "base/serialize_le.h"
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_stream.h"
 #include "gate_lib_module_order_graph.h"
 #include "gate_lib_module_order_priv.h"
 
@@ -104,12 +106,34 @@ static int lmsg_write_obj(const char *path, const char *def,
 {
     static unsigned char img[LMSG_IMG];
     size_t n = lmsg_image(img, def, undef, nundef);
-    FILE *f = fopen(path, "wb");
+    FILE *f = lint_fixture_output(path, false);
     if (!f)
         return die("z23-lint: cannot write %s\n", path);
     int bad = fwrite(img, 1, n, f) != n;
     bad |= fclose(f) != 0;
     return bad ? die("z23-lint: cannot write %s\n", path) : 0;
+}
+
+/* Only the suffix below the owned fixture is created here. Sibling modules
+ * share their lib/ directory, which must remain private on Windows. */
+static int lmsg_mkdirs(const char *base, char *path)
+{
+#if defined(_WIN32)
+    for (char *p = path + strlen(base) + 1; ; p++) {
+        if (*p && *p != '/')
+            continue;
+        char saved = *p;
+        *p = '\0';
+        if (!platform_private_directory_ensure(path))
+            return die("z23-lint: cannot create private fixture %s\n", path);
+        if (!saved)
+            return 0;
+        *p = saved;
+    }
+#else
+    (void)base;
+    return csr_mkdirs(path);
+#endif
 }
 
 /* Lays down lib/<mod>/src/<mod>.o under dir: it defines def_<mod> and
@@ -132,7 +156,7 @@ static int lmsg_module(const char *dir, const char *mod,
         ovf(snprintf(path, sizeof path, "%s/%s.o", sub, mod), sizeof path) ||
         ovf(snprintf(def, sizeof def, "def_%s", mod), sizeof def))
         return 2;
-    int rc = csr_mkdirs(sub);
+    int rc = lmsg_mkdirs(dir, sub);
     return rc ? rc : lmsg_write_obj(path, def, undef, nto);
 }
 
@@ -184,12 +208,14 @@ static int lmsg_report(int mode, const char *root, const char *objroot,
                        char *buf, size_t cap)
 {
     struct lmg_req rq = { mode, root, NULL, objroot };
-    FILE *f = fmemopen(buf, cap, "w");
+    memset(buf, 0, cap);
+    FILE *f = lintc_tmpfile();
     if (!f)
         return -1;
-    memset(buf, 0, cap);
     int rc = lmg_run(&rq, f, NULL);
-    fclose(f);
+    size_t n;
+    if (lintc_close_report(f, buf, cap, &n) || memchr(buf, '\0', n))
+        return -1;
     return rc;
 }
 
@@ -218,8 +244,41 @@ static int lmsg_source(const char *root, const char *mod)
         ovf(snprintf(path, sizeof path, "%s/%s.c", dir, mod), sizeof path) ||
         ovf(snprintf(text, sizeof text, "int def_%s;\n", mod), sizeof text))
         return 2;
-    int rc = csr_mkdirs(dir);
-    return rc ? rc : csr_write(path, text);
+    int rc = lmsg_mkdirs(root, dir);
+    return rc ? rc : lint_fixture_write(path, text);
+}
+
+/* Pin the old epoch to Unix time 1000. Directory transactions do not grant
+ * FILE_WRITE_ATTRIBUTES. Check the extra handle against the retained one
+ * before setting either timestamp. */
+static bool lmsg_backdate(const char *old)
+{
+#if defined(_WIN32)
+    lint_fixture_dir dir;
+    wchar_t wide[32768];
+    platform_directory_transaction_init(&dir);
+    if (!platform_windows_wide_path(old, wide) ||
+        !platform_directory_transaction_open_confined(&dir, old))
+        return false;
+    HANDLE h = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    lint_fixture_dir writable = { (uintptr_t)h };
+    struct platform_directory_identity a, b;
+    const SYSTEMTIME then = { .wYear = 1970, .wMonth = 1, .wDay = 1,
+                              .wMinute = 16, .wSecond = 40 };
+    FILETIME ft;
+    bool ok = platform_directory_transaction_identity(&dir, &a) &&
+              platform_directory_transaction_identity(&writable, &b) &&
+              a.volume == b.volume && a.file_low == b.file_low &&
+              a.file_high == b.file_high && SystemTimeToFileTime(&then, &ft) &&
+              SetFileTime(h, NULL, &ft, &ft);
+    platform_directory_transaction_close(&dir);
+    return h != INVALID_HANDLE_VALUE && CloseHandle(h) && ok;
+#else
+    struct timeval tv[2] = { { 1000, 0 }, { 1000, 0 } };
+    return utimes(old, tv) == 0;
+#endif
 }
 
 /* Two epochs (the newer one wins) plus an object whose source is gone. */
@@ -231,21 +290,24 @@ static int lmsg_tree(const char *root)
         ovf(snprintf(cur, sizeof cur, "%s/build/obj/epochs/new", root),
             sizeof cur))
         return 2;
-    int rc = csr_mkdirs(old) || csr_mkdirs(cur);
+    int rc = lmsg_mkdirs(root, old) || lmsg_mkdirs(root, cur);
     rc = rc ? rc : lmos_write_graph(old, "zeta>alpha");
     rc = rc ? rc : lmos_write_graph(cur, "alpha>beta;beta>alpha;gone>alpha");
     rc = rc ? rc : lmsg_source(root, "alpha");
     rc = rc ? rc : lmsg_source(root, "beta");
     if (rc)
         return rc;
-    struct timeval tv[2] = { { 1000, 0 }, { 1000, 0 } };
-    if (utimes(old, tv) != 0)
+    if (!lmsg_backdate(old))
         return die("z23-lint: cannot set mtime on %s\n", old);
     return 0;
 }
 
 int lmos_graph_selftest(const char *root)
 {
+#if defined(_WIN32)
+    if (!platform_private_directory_create(root))
+        return die("z23-lint: cannot create graph fixture %s\n", root);
+#endif
     int rc = lmsg_tree(root);
     if (rc)
         return rc;

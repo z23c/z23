@@ -20,7 +20,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lint_narrow_hook.h"
+#include "lintc_denied_fixture.h"
 #include "lintc_env.h"
+#include "lintc_stream.h"
 #include "lintc_text.h"
 #include "gate_lib_module_order_priv.h"
 
@@ -74,7 +77,7 @@ static int lmos_write_def(const char *root, const char *extra)
                      "LIB_MODULE(\"beta\")\n"
                      "%s", extra), sizeof text))
         return 2;
-    return csr_write(path, text);
+    return lint_fixture_write(path, text);
 }
 
 static int lmos_write_baseline(const char *root, const char *body)
@@ -84,11 +87,10 @@ static int lmos_write_baseline(const char *root, const char *body)
                      "%s/tools/scripts/lib_module_order_baseline.txt", root),
              sizeof path))
         return 2;
-    return csr_write(path, body);
+    return lint_fixture_write(path, body);
 }
 
 
-/* Lays down the static fixture: Makefile, module dirs, def, stub tool. */
 /* Points the shared repo-shape reader at the fixture so the declared-set
  * check reads the fixture's module dirs, Makefile and .def, not the lane's. */
 static int lmos_point_repo_shape(const char *root)
@@ -109,6 +111,10 @@ static int lmos_point_repo_shape(const char *root)
 static int lmos_fixture(const char *root)
 {
     static const char *const dirs[] = {
+#if defined(_WIN32)
+        "core", "core/fixture", "core/fixture/modules", "contexts", "build",
+        "engine", "engine/composition", "tools", "tools/scripts",
+#endif
         "core/fixture/modules/alpha", "core/fixture/modules/beta",
         "contexts/wallet",
         "build/obj",
@@ -118,13 +124,18 @@ static int lmos_fixture(const char *root)
         if (ovf(snprintf(path, sizeof path, "%s/%s", root, dirs[i]),
                  sizeof path))
             return 2;
+#if defined(_WIN32)
+        if (!platform_private_directory_create(path))
+            return die("z23-lint: cannot create private fixture %s\n", path);
+#else
         int rc = csr_mkdirs(path);
         if (rc)
             return rc;
+#endif
     }
     if (ovf(snprintf(path, sizeof path, "%s/Makefile", root), sizeof path))
         return 2;
-    int rc = csr_write(path, "PRODUCT_CONTEXTS = wallet\nAPP_DIRS = app\n");
+    int rc = lint_fixture_write(path, "PRODUCT_CONTEXTS = wallet\nAPP_DIRS = app\n");
     if (rc)
         return rc;
     rc = lmos_write_def(root, "");
@@ -143,13 +154,26 @@ static int lmos_arm(const char *root, const struct lmos_case *c)
     char dir[LMOS_PATH];
     if (ovf(snprintf(dir, sizeof dir, "%s/build/obj", root), sizeof dir))
         return 2;
-    rap_rm_rf(dir);
+#if defined(_WIN32)
+    /* Each case starts empty. Remove all cases together via the retained root. */
+    char fresh[LMOS_PATH];
+    if (!platform_temp_directory_create_under(dir, "case-", fresh, sizeof fresh))
+        return die("z23-lint: cannot create object fixture under %s\n", dir);
+    for (char *p = fresh; *p; p++)
+        if (*p == '\\') *p = '/';
+    if (c->edges && lmos_write_graph(fresh, c->edges))
+        return 2;
+    return lct_env_set("ZCL_LINKGRAPH_OBJ_DIR", fresh, 1) != 0 ? 2 : 0;
+#else
+    if (rap_rm_rf(dir))
+        return 2;
     int rc = csr_mkdirs(dir);
     if (rc == 0 && c->edges)
         rc = lmos_write_graph(dir, c->edges);
     if (rc)
         return rc;
     return lct_env_set("ZCL_LINKGRAPH_OBJ_DIR", dir, 1) != 0 ? 2 : 0;
+#endif
 }
 
 static int lmos_run_case_in(const char *root, const struct lmos_case *c);
@@ -158,6 +182,10 @@ static int lmos_run_case_in(const char *root, const struct lmos_case *c);
  * tree and tool relative to the working directory, as the shell did. */
 static int lmos_run_case(const char *root, const struct lmos_case *c)
 {
+#if defined(_WIN32)
+    /* All fixture paths and the selected nm image are absolute. */
+    return lmos_run_case_in(root, c);
+#else
     char saved[LMOS_PATH];
     if (!getcwd(saved, sizeof saved) || chdir(root) != 0) {
         fputs("check_lib_module_order selftest: cannot enter fixture\n",
@@ -171,6 +199,7 @@ static int lmos_run_case(const char *root, const struct lmos_case *c)
         return 2;
     }
     return rc;
+#endif
 }
 
 /* Runs one case; returns 0 when the gate answered as expected. */
@@ -187,11 +216,10 @@ static int lmos_run_case_in(const char *root, const struct lmos_case *c)
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = lmo_check_root(root, sink);
-    rewind(sink);
     char buf[LMOS_TEXT];
-    size_t n = fread(buf, 1, sizeof buf - 1, sink);
-    buf[n] = '\0';
-    fclose(sink);
+    size_t n;
+    if (lintc_close_report(sink, buf, sizeof buf, &n) || memchr(buf, '\0', n))
+        return die("z23-lint: incomplete module-order report\n", "");
     if (got != c->want) {
         fprintf(stderr, "check_lib_module_order selftest: %s: want rc=%d "
                 "got rc=%d\n", c->name, c->want, got);
@@ -213,13 +241,9 @@ static int lmos_run_case_in(const char *root, const struct lmos_case *c)
     return 0;
 }
 
-int check_lib_module_order_selftest(void)
+static int lmos_cases(const char *root)
 {
-    char root[LMOS_PATH];
-    int rc = lct_scratch_dir(root, sizeof root, "lib-module-order");
-    if (rc)
-        return rc;
-    rc = lmos_fixture(root);
+    int rc = lmos_fixture(root);
     int bad = 0;
     if (rc == 0)
         for (size_t i = 0; i < sizeof k_lmos_cases / sizeof k_lmos_cases[0];
@@ -227,7 +251,8 @@ int check_lib_module_order_selftest(void)
             bad |= lmos_run_case(root, &k_lmos_cases[i]) != 0;
     else
         bad = 1;
-    (void)lct_env_unset("ZCL_LINKGRAPH_OBJ_DIR");
+    if (lct_env_unset("ZCL_LINKGRAPH_OBJ_DIR"))
+        return 2;
     if (rc == 0) {
         char sub[LMOS_PATH];
         if (ovf(snprintf(sub, sizeof sub, "%s/graphfix", root), sizeof sub))
@@ -235,7 +260,35 @@ int check_lib_module_order_selftest(void)
         else
             bad |= lmos_graph_selftest(sub) != 0;
     }
-    rap_rm_rf(root);
+    return bad;
+}
+
+int check_lib_module_order_selftest(void)
+{
+    static const char *const keys[] = {
+        "ZCL_REPO_SHAPE_ROOT", "ZCL_REPO_SHAPE_MAKEFILE",
+        "ZCL_REPO_SHAPE_MODULE_DEF", "ZCL_LINKGRAPH_OBJ_DIR", NULL
+    };
+    enum { N = sizeof keys / sizeof keys[0] - 1 };
+    char *saved[N], root[LMOS_PATH];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    char base[4096];
+    int rc = lct_scratch_base(base, sizeof base);
+    if (!rc)
+        rc = lint_fixture_private_root(&owned, base, "module-order-", root, sizeof root);
+#else
+    int rc = lct_scratch_dir(root, sizeof root, "lib-module-order");
+#endif
+    if (rc)
+        return rc;
+    int bad = lint_narrow_env_save(keys, saved, N);
+    if (!bad) {
+        bad = lmos_cases(root);
+        bad |= lint_narrow_env_restore(keys, saved, N);
+    }
+    if (lint_fixture_cleanup(&owned, root))
+        return 2;
     if (bad)
         fputs("FAIL: check_lib_module_order selftest\n", stderr);
     return st_ok(bad, "check-lib-module-order selftest: OK\n");

@@ -17,6 +17,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
+#include "platform/directory_compat.h"
+#include "platform/os_proc.h"
 #include "platform/path_compat.h"
 #else
 #include <sys/wait.h>
@@ -1455,8 +1457,45 @@ int sh_single_quote(const char *in, char *out, size_t cap)
  * directory part; a bare name (found via PATH) is refused. No /proc read. */
 const char *g_lint_argv0;
 
+#if defined(_WIN32)
+/* Callers use both UTF-8 platform paths and narrow chdir/fopen. Never
+ * let those select different trees. Reject dot components before the
+ * directory port normalizes them and walks the real ancestors. */
+static bool lint_windows_absolute(char *path)
+{
+    if (!platform_path_drive_absolute(path) || !path[3] ||
+        strchr(path + 2, ':') || !lint_path_spelling_ok(path))
+        return false;
+    bool utf8 = (AreFileApisANSI() ? GetACP() : GetOEMCP()) == CP_UTF8;
+    for (char *p = path; *p; p++) {
+        if (!utf8 && (unsigned char)*p >= 128)
+            return false;
+        if (*p == '\\') *p = '/';
+    }
+    return !strstr(path, "//") && !strstr(path, "/./") &&
+           !strstr(path, "/../") && path[strlen(path) - 1] != '.';
+}
+#endif
+
 int lint_self_exe(char *buf, size_t cap)
 {
+#if defined(_WIN32)
+    char image[4096];
+    enum lint_path_kind kind;
+    if (!os_proc_exe_path(image, sizeof image) || !lint_windows_absolute(image))
+        return die("z23-lint: cannot resolve executable path\n", "");
+    char *leaf = strrchr(image, '/');
+    if (!leaf || leaf == image + 2 || !leaf[1])
+        return die("z23-lint: cannot resolve executable path\n", "");
+    *leaf++ = '\0';
+    if (!platform_directory_canonical_real(image, buf, cap))
+        return die("z23-lint: cannot resolve executable directory\n", "");
+    size_t n = strlen(buf);
+    if (ovf(snprintf(buf + n, cap - n, "/%s", leaf), cap - n) ||
+        !lint_windows_absolute(buf) || lint_path_classify(buf, &kind) ||
+        kind != LINT_PATH_REGULAR)
+        return die("z23-lint: cannot resolve executable path\n", "");
+#else
     const char *a0 = g_lint_argv0;
     const char *slash = a0 ? strrchr(a0, '/') : NULL;
     char dir[4096], here[4096], there[4096];
@@ -1475,6 +1514,7 @@ int lint_self_exe(char *buf, size_t cap)
     int n = snprintf(buf, cap, "%s/%s", there, slash + 1);
     if (n < 0 || (size_t)n >= cap)
         return die("z23-lint: cannot resolve executable path\n", "");
+#endif
     return 0;
 }
 
@@ -1549,6 +1589,21 @@ int lint_mkdtemp(char *out, size_t cap, const char *tag)
 int cic_repo_root(char *buf, size_t cap)
 {
     const char *ov = getenv("ZCL_LINT_REPO_ROOT");
+#if defined(_WIN32)
+    /* A lossy narrow environment value must not name a different root.
+     * Only a genuinely absent override permits image-relative discovery. */
+    wchar_t wide[4096];
+    char path[4096];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(L"ZCL_LINT_REPO_ROOT", wide, 4096);
+    if (ov || n || GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+        if (!ov || !n || n >= 4096 || !platform_windows_copy_utf8(wide, path, sizeof path) ||
+            strcmp(ov, path) || !lint_windows_absolute(path) ||
+            !platform_directory_canonical_real(path, buf, cap) || !lint_windows_absolute(buf))
+            return die("z23-lint: ZCL_LINT_REPO_ROOT must be an absolute directory\n", "");
+        return 0;
+    }
+#else
     if (ov) {
         if (ov[0] != '/')
             return die("z23-lint: ZCL_LINT_REPO_ROOT must be an absolute directory\n", "");
@@ -1557,6 +1612,7 @@ int cic_repo_root(char *buf, size_t cap)
             return die("z23-lint: ZCL_LINT_REPO_ROOT too long\n", "");
         return 0;
     }
+#endif
     if (lint_self_exe(buf, cap))
         return 2;
     /* $ROOT/build/bin/z23-lint → $ROOT (executable dir, then two parents). */
@@ -1564,6 +1620,11 @@ int cic_repo_root(char *buf, size_t cap)
         char *slash = strrchr(buf, '/');
         if (!slash || slash == buf)
             return die("z23-lint: cannot resolve executable path\n", "");
+#if defined(_WIN32)
+        if (slash == buf + 2 || (i == 1 && strcmp(slash + 1, "bin")) ||
+            (i == 2 && strcmp(slash + 1, "build")))
+            return die("z23-lint: executable is outside build/bin\n", "");
+#endif
         *slash = '\0';
     }
     return 0;

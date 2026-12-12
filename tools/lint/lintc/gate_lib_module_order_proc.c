@@ -14,12 +14,117 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#if defined(_WIN32)
+#include <limits.h>
+#include "base/safe_alloc.h"
+#include "lintc_read_regular.h"
+#include "platform/directory_transaction.h"
+#include "platform/path_compat.h"
+#include "platform/positioned_file.h"
+#include "platform/process_lifecycle.h"
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 #include "gate_lib_module_order_priv.h"
 
 static const char k_lmo_gate[] = "check_lib_module_order";
 
+#if defined(_WIN32)
+/* One bounded batch. Only the operator's explicit NM image is eligible.
+ * Don't search PATH, accept drive-relative spellings or silently run a
+ * different executable after a lossy narrow environment conversion. */
+enum { LMO_NM_BYTES = 32 * 1024 * 1024, LMO_NM_MS = 30000 };
+
+static int lmo_refuse(const char *why)
+{
+    fprintf(stderr, "%s: nm %s\n", k_lmo_gate, why);
+    return LMO_CAP_FAIL;
+}
+
+static bool lmo_nm_args(char *const argv[])
+{
+    if (!argv || !argv[0] || !platform_path_drive_absolute(argv[0]) ||
+        !lint_path_spelling_ok(argv[0]) || strpbrk(argv[0] + 2, ":\"\r\n") ||
+        !argv[1] || strcmp(argv[1], "-A") || !argv[2] || strcmp(argv[2], "-g") ||
+        !argv[3] || strcmp(argv[3], "--") || !argv[4])
+        return false;
+    /* Binutils expands response files before processing the -- separator. */
+    for (size_t i = 4; argv[i]; ++i)
+        if (!argv[i][0] || argv[i][0] == '@' || strpbrk(argv[i], "\"\r\n"))
+            return false;
+    wchar_t configured[32768], supplied[32768];
+    DWORD n = GetEnvironmentVariableW(L"NM", configured, 32768);
+    return n && n < 32768 &&
+           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, argv[0], -1,
+                               supplied, 32768) && !wcscmp(configured, supplied);
+}
+
+/* Deliver mutable lines only after both pipes and the owned job have
+ * drained. Preserve a final unterminated line. A warning on exit zero
+ * (in particular, an unavailable LTO plugin) cannot certify a graph. */
+static int lmo_nm_deliver(char *out, const struct platform_process_capture_result *r,
+                          const struct platform_process_evidence *e,
+                          int (*cb)(void *, char *), void *ctx)
+{
+    if (r->timed_out || r->output_truncated || !r->job.valid ||
+        !e->stdout_complete || !e->stderr_complete ||
+        e->stdout_observed > LMO_NM_BYTES || r->exit_code > INT_MAX)
+        return lmo_refuse("capture incomplete or abnormal");
+    if (!r->exit_code && e->stderr_observed)
+        return lmo_refuse("emitted diagnostics; verify the object format and LTO plugin");
+    size_t n = (size_t)e->stdout_observed;
+    if (memchr(out, '\0', n))
+        return lmo_refuse("output contains NUL");
+    out[n] = '\0';
+    for (char *p = out; p < out + n;) {
+        char *lf = memchr(p, '\n', (size_t)(out + n - p));
+        if (lf) {
+            *lf = '\0';
+            if (lf > p && lf[-1] == '\r') lf[-1] = '\0';
+        }
+        if (cb(ctx, p))
+            return lmo_refuse("line rejected by graph reader");
+        if (!lf) break;
+        p = lf + 1;
+    }
+    return (int)r->exit_code;
+}
+
+int lmo_nm_stream(char *const argv[], int (*cb)(void *, char *), void *ctx)
+{
+    if (!cb || !lmo_nm_args(argv))
+        return lmo_refuse("requires an explicit absolute NM and object arguments");
+
+    /* The path pin denies replacement of every component. Keep the separate
+     * no-follow reader open through capture to deny writes to the image. */
+    struct platform_directory_path_pin pin = {0};
+    if (!platform_directory_path_pin_observe_file(argv[0], &pin))
+        return lmo_refuse("cannot pin executable");
+    FILE *lock = lintc_read_regular(argv[0]);
+    struct platform_positioned_file image;
+    platform_positioned_file_init(&image);
+    bool valid = lock && platform_positioned_file_open(&image, argv[0]) &&
+                 platform_positioned_file_is_executable(&image);
+    platform_positioned_file_close(&image);
+
+    static const char *const env[] = { "LANG=C", "LC_ALL=C", "MSYS=noglob", NULL };
+    struct platform_process_options options = {
+        .image = argv[0], .argv = (const char *const *)argv, .env = env
+    };
+    struct platform_process_capture_result result = {0};
+    struct platform_process_evidence evidence = {0};
+    char *out = valid ? zcl_malloc(LMO_NM_BYTES + 1, "lint-nm-output") : NULL;
+    bool ok = out && platform_process_capture_evidence(
+        &options, out, LMO_NM_BYTES + 1, LMO_NM_MS, &result, &evidence);
+    if (lock && fclose(lock)) ok = false;
+    platform_directory_path_pin_close(&pin);
+    int rc = ok ? lmo_nm_deliver(out, &result, &evidence, cb, ctx)
+                : lmo_refuse("cannot verify image or capture output");
+    free(out);
+    return rc;
+}
+#else
 /* Child side: stdout to wfd, stderr to /dev/null, then exec. */
 static void lmo_child(char *const argv[], int rfd, int wfd)
 {
@@ -104,3 +209,4 @@ int lmo_nm_stream(char *const argv[], int (*cb)(void *ctx, char *line),
     }
     return WEXITSTATUS(st);
 }
+#endif

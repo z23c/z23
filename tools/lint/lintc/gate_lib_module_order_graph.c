@@ -27,6 +27,9 @@
 #include "lintc_text.h"
 #include "gate_lib_module_order_graph.h"
 #include "gate_lib_module_order_priv.h"
+#if defined(_WIN32)
+#include "platform/path_compat.h"
+#endif
 
 enum { LMG_BATCH = 256, LMG_GROUP = 320 };
 
@@ -52,7 +55,14 @@ struct lmg_graph {
     size_t nref, cref;
 };
 
-struct lmg_scan { struct lmg_graph *g; size_t skip; };
+struct lmg_scan {
+    struct lmg_graph *g;
+    size_t skip;
+#if defined(_WIN32)
+    char *const *objects;
+    size_t count, last;
+#endif
+};
 
 static const char *lmg_str(const struct lmg_pool *p, int id)
 {
@@ -217,6 +227,10 @@ static int lmg_fields(char *body, const char **type, const char **sym)
 {
     const char *tok[3] = { NULL, NULL, NULL };
     int nt = lmg_split(body, tok);
+#if defined(_WIN32)
+    if (nt > 3 || (nt == 3 && strspn(tok[0], "0123456789abcdefABCDEF") != strlen(tok[0])))
+        return 0;
+#endif
     if (nt >= 3) {
         *type = tok[1];
         *sym = tok[2];
@@ -254,21 +268,58 @@ static void lmg_define(struct lmg_graph *g, int sym, int mod)
         g->syms.flag[sym] = 1;
 }
 
+#if defined(_WIN32)
+/* nm -A repeats the exact argument on every symbol. Match only objects
+ * from this batch, usually the same one as the preceding line. */
+static bool lmg_batch_member(struct lmg_scan *sc, const char *path)
+{
+    if (!strcmp(path, sc->objects[sc->last]))
+        return true;
+    for (size_t i = 0; i < sc->count; i++) {
+        if (!strcmp(path, sc->objects[i])) {
+            sc->last = i;
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 /* One nm -A line "<objpath>:<addr-or-blanks> <type> <symbol>". */
 static int lmg_line(void *vctx, char *line)
 {
     struct lmg_scan *sc = vctx;
     struct lmg_graph *g = sc->g;
+#if defined(_WIN32)
+    /* A drive colon belongs to the path. The field separator follows
+     * the entire object name, including any spaces. */
+    char *colon = strchr(line + (platform_path_drive_absolute(line) ? 2 : 0), ':');
+    if (!colon || (size_t)(colon - line) <= sc->skip)
+        return -1;
+    *colon = '\0';
+    if (!lmg_batch_member(sc, line))
+        return -1;
+#else
     char *colon = strchr(line, ':');
+#endif
     const char *type, *sym;
+#if defined(_WIN32)
+    if (!lmg_fields(colon + 1, &type, &sym) || strlen(type) != 1)
+        return -1;
+#else
     if (!colon || !lmg_fields(colon + 1, &type, &sym))
         return 0;
     *colon = '\0';
+#endif
     size_t ol = strlen(line);
     char src[4096], grp[LMG_GROUP];
     int n = snprintf(src, sizeof src, "%s", line + (ol < sc->skip ? ol : sc->skip));
     if (n < 0 || (size_t)n >= sizeof src)
         return -1;
+#if defined(_WIN32)
+    for (char *p = src; *p; p++)
+        if (*p == '\\') *p = '/';
+#endif
     if (n >= 2 && strcmp(src + n - 2, ".o") == 0)
         src[n - 1] = 'c';
     int gl = lmg_group(src, grp, sizeof grp);
@@ -284,29 +335,64 @@ static int lmg_line(void *vctx, char *line)
     return fid < 0 ? -1 : lmg_ref_push(g, mod, sid, fid);
 }
 
-/* Runs nm over every object in batches; 0 ok, LMG_NONE when nm is absent,
- * LMG_ERROR otherwise (message on diag). */
+/* Run nm over every object. POSIX retains the optional PATH lookup.
+ * On Windows a missing or invalid explicit tool fails the measurement. */
 static int lmg_scan(struct lmg_graph *g, const struct lmg_objs *o, FILE *diag)
 {
     const char *nm = getenv("NM");
+#if defined(_WIN32)
+    if (!nm || !platform_path_drive_absolute(nm) || strchr(nm, '"')) {
+        if (diag) fputs("module-linkgraph: set NM to the absolute path of nm.exe\n", diag);
+        return LMG_ERROR;
+    }
+#else
     if (!nm || !*nm)
         nm = "nm";
-    struct lmg_scan sc = { g, strlen(o->dir) + 1 };
+#endif
+    struct lmg_scan sc = { .g = g, .skip = strlen(o->dir) + 1 };
     char *argv[LMG_BATCH + 5];
-    for (size_t i = 0; i < o->n; i += LMG_BATCH) {
+    for (size_t i = 0; i < o->n;) {
         size_t k = 0;
         argv[k++] = (char *)nm;
         argv[k++] = (char *)"-A";
         argv[k++] = (char *)"-g";
         argv[k++] = (char *)"--";
-        for (size_t j = i; j < o->n && j < i + LMG_BATCH; j++)
-            argv[k++] = o->path[j];
+#if defined(_WIN32)
+        /* UTF-8 byte counts bound the UTF-16 units for these filenames.
+         * Reserve the NUL, quotes and separators. The platform port owns
+         * actual quoting. Neither a tool nor an object ends in a slash. */
+        size_t left = 32767u - sizeof(" -A -g --") - 2u;
+        if (strlen(nm) >= left)
+            return LMG_ERROR;
+        left -= strlen(nm);
+        sc.objects = o->path + i;
+        sc.last = 0;
+#endif
+        size_t first = i;
+        while (i < o->n && i - first < LMG_BATCH) {
+#if defined(_WIN32)
+            size_t cost = strlen(o->path[i]) + 3;
+            if (cost > left)
+                break;
+            left -= cost;
+#endif
+            argv[k++] = o->path[i++];
+        }
+#if defined(_WIN32)
+        sc.count = i - first;
+        if (!sc.count) {
+            if (diag) fputs("module-linkgraph: object exceeds Windows argument limit\n", diag);
+            return LMG_ERROR;
+        }
+#endif
         argv[k] = NULL;
         int rc = lmo_nm_stream(argv, lmg_line, &sc);
+#if !defined(_WIN32)
         if (rc == 127 && diag)
             fprintf(diag, "module-linkgraph: '%s' not found on PATH\n", nm);
         if (rc == 127)
             return LMG_NONE;
+#endif
         if (rc != 0 && diag)
             fprintf(diag, "module-linkgraph: %s failed (status %d)\n", nm, rc);
         if (rc != 0)

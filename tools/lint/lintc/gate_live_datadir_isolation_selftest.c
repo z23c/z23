@@ -133,8 +133,12 @@ static int ldi_scratch_dir(char *dir, size_t cap)
 {
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !tmp[0]) {
+#if defined(_WIN32)
+        if (csr_mkdirs("./test-tmp")) return 2;
+#else
         if (mkdir("./test-tmp", 0755) && errno != EEXIST)
             return die("z23-lint: cannot create ./test-tmp\n", "");
+#endif
         tmp = "./test-tmp";
     }
     if (ovf(snprintf(dir, cap, "%s/z23-ldi-selftest.XXXXXX", tmp), cap)) return 2;

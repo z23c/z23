@@ -18,6 +18,13 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_env.h"
+#include "lint_narrow_hook.h"
+#if defined(_WIN32)
+#include "platform/os_proc.h"
+#include "platform/process_lifecycle.h"
+#endif
 #include "gate_telemetry_ontology_priv.h"
 
 enum { TOS_PATH = 768, TOS_TEXT = 1024, TOS_CAP = 262144 };
@@ -45,13 +52,51 @@ static void tos_dump(void)
     }
 }
 
-/* Runs the gate in-process with NAME=VALUE overrides (NULL = none), merged
- * streams, and checks rc plus an output substring. */
+#if defined(_WIN32)
+/* UCRT deletes a variable assigned "" in-process. Supply NAME= at startup
+ * to test the real gate's distinction between an empty and absent manifest.
+ * The ordinary gate command cannot recursively invoke this selftest. */
+static int tos_empty_manifest(void)
+{
+    char image[4096], out[128];
+    if (!os_proc_exe_path(image, sizeof image))
+        return die("z23-lint: cannot resolve self for telemetry test\n", "");
+    const char *args[] = { image, "check-telemetry-ontology", NULL };
+    const char *env[] = { "ZCL_TELEMETRY_SCAN_MANIFEST=", NULL };
+    struct platform_process_options opts = { .image = image, .argv = args, .env = env };
+    struct platform_process_capture_result result = {0};
+    struct platform_process_evidence ev = {0};
+    bool captured = platform_process_capture_evidence(
+        &opts, out, sizeof out, 10000, &result, &ev);
+    if (!captured || result.timed_out || result.output_truncated || result.exit_code != 2
+        || !ev.stdout_complete || !ev.stderr_complete || ev.stdout_observed
+        || ev.stderr_observed != ev.stderr_len || ev.stderr_len > sizeof ev.stderr_tail
+        || memchr(ev.stderr_tail, 0, ev.stderr_len)) {
+        fprintf(stderr, "z23-lint: empty telemetry manifest refusal unverified "
+                "(capture=%d timeout=%d truncated=%d exit=0x%08lx)\n",
+                (int)captured, (int)result.timed_out, (int)result.output_truncated,
+                (unsigned long)result.exit_code);
+        return 2;
+    }
+    memcpy(g_tos_cap, ev.stderr_tail, ev.stderr_len);
+    g_tos_cap[ev.stderr_len] = '\0';
+    const char *msg = TO_GATE ": FATAL — required input missing or unreadable: ";
+    size_t n = strlen(msg);
+    if (strncmp(g_tos_cap, msg, n) ||
+        (strcmp(g_tos_cap + n, "\n") && strcmp(g_tos_cap + n, "\r\n")))
+        return die("z23-lint: unexpected empty telemetry manifest diagnostic\n", "");
+    puts("  ok  3 hollow scan manifest (rc=2)");
+    return 0;
+}
+#endif
+
+/* Run the gate with NAME=VALUE overrides and check both status and text. */
 static int tos_run(const char *label, int want, const char *sub,
                    const char *e1, const char *e2)
 {
     for (int i = 0; k_tos_env[i]; i++)
-        unsetenv(k_tos_env[i]);
+        if (lct_env_unset(k_tos_env[i]))
+            return die("z23-lint: cannot clear telemetry selftest environment\n", "");
     const char *es[2] = { e1, e2 };
     for (int i = 0; i < 2; i++) {
         if (!es[i])
@@ -65,16 +110,22 @@ static int tos_run(const char *label, int want, const char *sub,
             return die("z23-lint: bad selftest env pair %s\n", es[i]);
         memcpy(name, es[i], n);
         name[n] = '\0';
-        setenv(name, eq + 1, 1);
+        if (lct_env_set(name, eq + 1, 1))
+            return die("z23-lint: cannot set telemetry selftest environment\n", "");
     }
     FILE *f = lintc_tmpfile();
     if (!f)
         return die("z23-lint: tmpfile failed\n", "");
     int got = to_check(f, f);
-    rewind(f);
+    if (ferror(f) || fflush(f) || fseek(f, 0, SEEK_SET)) {
+        fclose(f);
+        return die("z23-lint: cannot rewind telemetry test output\n", "");
+    }
     size_t n = fread(g_tos_cap, 1, sizeof g_tos_cap - 1, f);
     g_tos_cap[n] = '\0';
-    fclose(f);
+    int bad = ferror(f) || !feof(f) || memchr(g_tos_cap, '\0', n);
+    if (fclose(f) || bad)
+        return die("z23-lint: incomplete telemetry selftest output\n", "");
     if (got != want) {
         fprintf(stderr,
                 "check_telemetry_ontology --selftest: FAIL — %s: rc=%d want=%d\n",
@@ -95,7 +146,17 @@ static int tos_run(const char *label, int want, const char *sub,
 
 static int tos_write(const char *path, const char *text)
 {
-    return csr_write(path, text) ? 2 : 0;
+    return lint_fixture_write(path, text) ? 2 : 0;
+}
+
+static int tos_dir(const char *dir)
+{
+#if defined(_WIN32)
+    return platform_private_directory_ensure(dir) ? 0
+        : die("z23-lint: cannot prepare telemetry fixture %s\n", dir);
+#else
+    return csr_mkdirs(dir);
+#endif
 }
 
 static int tos_table(const char *path, const char *dom, const char *grp,
@@ -126,7 +187,7 @@ static int tos_extra(const char *path, const char *def, int minrows)
 
 static int tos_make_fill(const char *dir, const char *dom)
 {
-    if (csr_mkdirs(dir))
+    if (tos_dir(dir))
         return 2;
     char path[TOS_PATH], text[512];
     if (ovf(snprintf(path, sizeof path, "%s/%s_telemetry_fill.c", dir, dom),
@@ -166,14 +227,15 @@ static int tos_copy_line(void *v, const char *line, size_t len)
 
 static int tos_copy_tu(const char *dst, int mode)
 {
-    FILE *out = fopen(dst, "w");
+    FILE *out = lint_fixture_output(dst, false);
     if (!out)
         return die("z23-lint: cannot write selftest fixture %s\n", dst);
     struct tos_copy_ctx c = { out, mode };
     int rc = to_each_line(
         "platform/modules/util/src/telemetry_ontology.c", NULL,
         tos_copy_line, &c);
-    fclose(out);
+    if (ferror(out)) rc = 2;
+    if (fclose(out)) rc = 2;
     return rc ? 2 : 0;
 }
 
@@ -206,7 +268,7 @@ static int tos_case_json(const char *td)
         ovf(snprintf(env, sizeof env, "ZCL_TELEMETRY_FILL_SCAN_ROOTS=%s", dir),
             sizeof env))
         return 2;
-    if (csr_mkdirs(dir) ||
+    if (tos_dir(dir) ||
         tos_write(path,
                   "bool runtime_dump_state_fill(struct runtime_snapshot *snap)\n"
                   "{\n"
@@ -263,8 +325,12 @@ static int tos_matrix_a(const char *td)
                    "runtime|values.fixture_group.leaf_that_ships_with_no_meaning",
                    "ZCL_TELEMETRY_SCAN_EXTRA_MANIFEST=tools/lint/fixtures/telemetry_scan_extra.txt",
                    NULL);
+#if defined(_WIN32)
+    bad |= tos_empty_manifest();
+#else
     bad |= tos_run("3 hollow scan manifest", 2, "FATAL",
                    "ZCL_TELEMETRY_SCAN_MANIFEST=", NULL);
+#endif
     bad |= tos_case_table(td, "bogus_leaf", "4 TL_LEAF with no ontology row",
                           "runtime", "not_a_registered_leaf", TOS_MEANS, 1, 1,
                           "runtime|values.meta.not_a_registered_leaf");
@@ -304,15 +370,35 @@ int check_telemetry_ontology_selftest(void)
 {
     const char *base = env_or("TMPDIR", "test-tmp");
     char td[TOS_PATH];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    if (lint_fixture_private_root(&owned, base, "tele-onto-", td, sizeof td))
+        return 2;
+    /* Manifest tokens are whitespace-delimited. '#' begins a comment. */
+    if (strpbrk(td, " \t\r\n#")) {
+        if (lint_fixture_cleanup(&owned, td))
+            return 2;
+        return die("z23-lint: telemetry manifest requires a fixture path "
+                   "without whitespace or '#'\n", "");
+    }
+#else
     if (csr_mkdirs(base) != 0
         || ovf(snprintf(td, sizeof td, "%s/z23-lint-tele-onto.XXXXXX", base),
             sizeof td))
         return 2;
     if (!mkdtemp(td))
         return die("z23-lint: mkdtemp failed for selftest scratch\n", "");
-    int bad = tos_matrix_a(td);
-    bad |= tos_matrix_b(td);
-    rap_rm_rf(td);
+#endif
+    enum { N = sizeof k_tos_env / sizeof k_tos_env[0] - 1 };
+    char *saved[N];
+    int bad = lint_narrow_env_save(k_tos_env, saved, N);
+    if (!bad) {
+        bad = tos_matrix_a(td);
+        bad |= tos_matrix_b(td);
+        bad |= lint_narrow_env_restore(k_tos_env, saved, N);
+    }
+    if (lint_fixture_cleanup(&owned, td))
+        return 2;
     if (bad) {
         fputs("check_telemetry_ontology: --selftest FAILED\n", stderr);
         return 1;

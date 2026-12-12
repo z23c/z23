@@ -61,6 +61,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
+#include "lint_narrow_hook.h"
+#if defined(_WIN32)
+#include "base/safe_alloc.h"
+#include "platform/positioned_file.h"
+#endif
 
 static const char k_pgc_name[] = "check_stable_publish_containment";
 
@@ -194,7 +203,20 @@ static int pgc_fatal(struct pgc_acc *a, const char *fmt, ...)
 static int pgc_resolve_scanner(struct pgc_acc *a)
 {
     const char *ov = getenv("ZCL_CONTAINMENT_GREP");
-    if (ov && ov[0] && access(ov, X_OK) != 0)
+    if (!ov || !*ov)
+        return 0;
+#if defined(_WIN32)
+    /* The CRT's access() does not check whether a file is executable. */
+    struct platform_positioned_file file;
+    platform_positioned_file_init(&file);
+    bool executable = lint_path_spelling_ok(ov) &&
+        platform_positioned_file_open(&file, ov) &&
+        platform_positioned_file_is_executable(&file);
+    platform_positioned_file_close(&file);
+    if (!executable)
+#else
+    if (access(ov, X_OK) != 0)
+#endif
         return pgc_fatal(a, "FAIL: stable-publish containment cannot scan "
                          "(grep missing/unexecutable)\n");
     return 0;
@@ -249,17 +271,59 @@ static int pgc_record_hit(struct pgc_acc *a, const char *rel, int lineno,
     return pgc_push(&a->hits, rec);
 }
 
-static int pgc_scan_line(struct pgc_acc *a, const char *rel, int lineno,
-                         char *line)
+/* 1 complete line, 0 clean EOF, -1 unreadable. The shared UCRT getline
+ * exits 2 on read errors; this gate must distinguish a broken scan (3)
+ * from a positive containment violation (2). Preserve its 16 MiB limit. */
+static int pgc_next(FILE *f, char **line, size_t *cap)
 {
-    size_t n = strlen(line);
-    if (n > 0 && line[n - 1] == '\n')
-        line[n - 1] = '\0';
-    if (regexec(a->combined, line, 0, NULL, 0) != 0)
+#if defined(_WIN32)
+    enum { max_record = 16 * 1024 * 1024 };
+    size_t n = 0;
+    for (;;) {
+        int c = fgetc(f);
+        if (c == EOF) {
+            if (ferror(f) || !feof(f)) return -1;
+            if (!n) return 0;
+            break;
+        }
+        if (!c || n == max_record) return -1;
+        if (n + 2 > *cap) {
+            size_t next = *cap ? *cap * 2 : 256;
+            if (next > max_record + 1) next = max_record + 1;
+            char *p = zcl_realloc(*line, next, "lint-publish-line");
+            if (!p) return -1;
+            *line = p;
+            *cap = next;
+        }
+        (*line)[n++] = (char)c;
+        if (c == '\n') break;
+    }
+#else
+    ssize_t len = getline(line, cap, f);
+    if (len < 0) return feof(f) && !ferror(f) ? 0 : -1;
+    size_t n = (size_t)len;
+    if (memchr(*line, '\0', n)) return -1;
+#endif
+    if (n && (*line)[n - 1] == '\n') {
+        n--;
+#if defined(_WIN32)
+        if (n && (*line)[n - 1] == '\r') n--;
+#endif
+    }
+    (*line)[n] = '\0';
+    return 1;
+}
+
+static int pgc_scan_line(struct pgc_acc *a, const char *rel, int lineno,
+                         const char *line)
+{
+    const regex_t *re = strcmp(rel, k_pgc_transfer_exempt) == 0
+        ? a->publish : a->combined;
+    int match = regexec(re, line, 0, NULL, 0);
+    if (match == REG_NOMATCH)
         return 0;
-    if (strcmp(rel, k_pgc_transfer_exempt) == 0
-        && regexec(a->publish, line, 0, NULL, 0) != 0)
-        return 0; /* host-to-host transfer inside the exempt path: drop */
+    if (match)
+        return pgc_fatal(a, "FAIL: containment regex failed on %s\n", rel);
     return pgc_record_hit(a, rel, lineno, line);
 }
 
@@ -267,27 +331,22 @@ static int pgc_scan_file(struct pgc_acc *a, const char *full, const char *rel)
 {
     if (pgc_is_self(rel))
         return 0;
-    FILE *f = fopen(full, "r");
+    FILE *f = lintc_read_regular(full);
     if (!f)
         return pgc_fatal(a, "FAIL: stable-publish containment scan error "
                          "(native scanner): cannot open %s\n", rel);
     char *line = NULL;
     size_t cap = 0;
-    ssize_t nread;
-    int lineno = 0, rc = 0;
-    while (rc == 0 && (nread = getline(&line, &cap, f)) >= 0) {
-        lineno++;
-        rc = pgc_scan_line(a, rel, lineno, line);
+    int lineno = 0, rc = 0, status;
+    while ((status = pgc_next(f, &line, &cap)) > 0) {
+        rc = pgc_scan_line(a, rel, ++lineno, line);
+        if (rc) break;
     }
-    int ferr = ferror(f);
     free(line);
-    fclose(f);
-    if (rc)
-        return rc;
-    if (ferr)
+    if (fclose(f) || status < 0)
         return pgc_fatal(a, "FAIL: stable-publish containment scan error "
                          "(native scanner): cannot read %s\n", rel);
-    return 0;
+    return rc;
 }
 
 static int pgc_walk_dir(struct pgc_acc *a, const char *dir,
@@ -303,12 +362,21 @@ static int pgc_walk_entry(struct pgc_acc *a, const char *dir,
                    : snprintf(rel, sizeof rel, "%s", name),
                sizeof rel))
         return 2;
-    struct stat st;
-    if (lstat(full, &st) != 0)
-        return 0; /* vanished mid-walk: not an error, matches find's own */
-    if (S_ISDIR(st.st_mode))
+    enum lint_path_kind kind;
+    if (lint_path_classify(full, &kind)) {
+#if defined(_WIN32)
+        return pgc_fatal(a, "FAIL: cannot inspect %s\n", rel);
+#else
+        return 0; /* vanished mid-walk: matches the original find lane */
+#endif
+    }
+#if defined(_WIN32)
+    if (kind != LINT_PATH_DIRECTORY && kind != LINT_PATH_REGULAR)
+        return pgc_fatal(a, "FAIL: unsupported containment entry %s\n", rel);
+#endif
+    if (kind == LINT_PATH_DIRECTORY)
         return pgc_excluded_dir(name) ? 0 : pgc_walk_dir(a, full, rel);
-    if (S_ISREG(st.st_mode) && pgc_matches_glob(name))
+    if (kind == LINT_PATH_REGULAR && pgc_matches_glob(name))
         return pgc_scan_file(a, full, rel);
     return 0;
 }
@@ -317,10 +385,12 @@ static int pgc_walk_dir(struct pgc_acc *a, const char *dir,
                         const char *reldir)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0) {
+#if !defined(_WIN32)
         if (errno == ENOENT)
             return 0;
+#endif
         return pgc_fatal(a, "FAIL: stable-publish containment scan error "
                          "(native scanner): cannot read directory %s\n",
                          reldir[0] ? reldir : ".");
@@ -347,11 +417,20 @@ static int pgc_scan_roots(struct pgc_acc *a, const char *root)
         if (ovf(snprintf(full, sizeof full, "%s/%s", root, k_pgc_roots[i]),
                 sizeof full))
             return 2;
-        struct stat st;
-        if (lstat(full, &st) != 0)
+        enum lint_path_kind kind;
+        if (lint_path_classify(full, &kind)) {
+#if defined(_WIN32)
+            if (errno != ENOENT)
+                return pgc_fatal(a, "FAIL: cannot inspect %s\n", full);
+#endif
             continue;
+        }
+#if defined(_WIN32)
+        if (kind != LINT_PATH_DIRECTORY && kind != LINT_PATH_REGULAR)
+            return pgc_fatal(a, "FAIL: unsupported containment root %s\n", full);
+#endif
         nfound++;
-        rc = S_ISDIR(st.st_mode)
+        rc = kind == LINT_PATH_DIRECTORY
             ? pgc_walk_dir(a, full, k_pgc_roots[i])
             : pgc_scan_file(a, full, k_pgc_roots[i]);
     }
@@ -362,150 +441,95 @@ static int pgc_scan_roots(struct pgc_acc *a, const char *root)
                          "scannable roots\n");
     return 0;
 }
-static int pgc_file_contains(const char *path, const char *needle)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 0;
-    char *line = NULL;
-    size_t cap = 0;
-    int found = 0;
-    while (!found && getline(&line, &cap, f) >= 0)
-        found = strstr(line, needle) != NULL;
-    free(line);
-    fclose(f);
-    return found;
-}
 
-/* Builds root/suffix into path and reports: -1 overflow, 0 absent/not a
- * regular file, 1 present. Shared by the three known-entrypoint checks,
- * each of which is a no-op when its own subject file does not exist. */
-static int pgc_stat_exists(const char *root, const char *suffix, char *path,
-                           size_t cap)
-{
-    if (ovf(snprintf(path, cap, "%s/%s", root, suffix), cap))
-        return -1;
-    struct stat st;
-    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
-}
+/* Keep the literal presence tests and the anchored recipe checks in one
+ * read of the Makefile. An unreadable input must not count as absent. */
+struct pgc_targets {
+    int has_release, seen_release, need_recipe, bad_recipe;
+    int has_bootstrap, seen_bootstrap, in_bootstrap, refused;
+};
 
-static int pgc_check_release_sh(const char *root, FILE *err)
+static void pgc_make_line(struct pgc_targets *t, const char *line)
 {
-    char path[PGC_PATH];
-    int e = pgc_stat_exists(root, "tools/dev/release_containment.c", path,
-                            sizeof path);
-    if (e <= 0)
-        return e < 0 ? 2 : 0;
-    if (pgc_file_contains(path,
-            "REFUSING: stable release build/package/sign/publish is "
-            "contained"))
-        return 0;
-    fputs("FAIL: tools/dev/release_containment.c is not hard-contained\n", err);
-    return 2;
-}
-
-/* Every "release:" line must name only the containment tool, and the next
- * line must run that tool. A tree with no such line is not this check's. */
-static int pgc_release_target_ok(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 1; /* no Makefile at all: the caller already gated on that */
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int seen = 0, bad = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n')
-            line[n - 1] = '\0';
-        if (strncmp(line, "release:", 8) != 0)
-            continue;
-        seen = 1;
-        if (strcmp(line, "release: $(BIN_DIR)/release") != 0)
-            bad = 1;
-        ssize_t n2 = getline(&line, &cap, f);
-        if (n2 <= 0) {
-            bad = 1;
-            break;
-        }
-        if (n2 > 0 && line[n2 - 1] == '\n')
-            line[n2 - 1] = '\0';
+    if (strstr(line, "release:"))
+        t->has_release = 1;
+    if (t->need_recipe) {
+        t->need_recipe = 0;
         if (strcmp(line, "\t@$(BIN_DIR)/release") != 0)
-            bad = 1;
+            t->bad_recipe = 1;
+    } else if (!strncmp(line, "release:", 8)) {
+        t->seen_release = t->need_recipe = 1;
+        if (strcmp(line, "release: $(BIN_DIR)/release") != 0)
+            t->bad_recipe = 1;
     }
-    free(line);
-    fclose(f);
-    return seen && !bad;
+    if (strstr(line, "bootstrap-publish:"))
+        t->has_bootstrap = 1;
+    if (!strncmp(line, "bootstrap-publish:", 18)) {
+        t->in_bootstrap = t->seen_bootstrap = 1;
+    } else if (t->in_bootstrap && line[0] == '\t') {
+        if (strstr(line, "REFUSING"))
+            t->refused = 1;
+    } else
+        t->in_bootstrap = 0;
 }
 
-static int pgc_check_release_target(const char *root, FILE *err)
+static int pgc_check_known_file(const char *root, const char *rel,
+                                int makefile, FILE *err)
 {
     char path[PGC_PATH];
-    int e = pgc_stat_exists(root, "Makefile", path, sizeof path);
-    if (e <= 0)
-        return e < 0 ? 2 : 0;
-    if (!pgc_file_contains(path, "release:"))
-        return 0; /* no ^release: line at all: nothing to check */
-    if (pgc_release_target_ok(path))
+    if (ovf(snprintf(path, sizeof path, "%s/%s", root, rel), sizeof path))
+        return 3;
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind)) {
+        if (errno == ENOENT) return 0;
+        goto unreadable;
+    }
+    if (kind != LINT_PATH_REGULAR) goto unreadable;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
-    fputs("FAIL: make release does not run the contained "
-          "release tool\n", err);
-    return 2;
-}
-
-/* Port of the shell's awk state machine: SOME recipe line (tab-prefixed)
- * within the bootstrap-publish: target must contain "REFUSING". */
-static int pgc_bootstrap_publish_ok(const char *path)
-{
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return 1;
+#endif
+    FILE *f = lintc_read_regular(path);
+    if (!f) goto unreadable;
     char *line = NULL;
     size_t cap = 0;
-    ssize_t n;
-    int seen = 0, in_target = 0, refused = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n')
-            line[n - 1] = '\0';
-        if (strncmp(line, "bootstrap-publish:", 18) == 0) {
-            in_target = 1;
-            seen = 1;
-            continue;
-        }
-        if (in_target && line[0] == '\t') {
-            if (strstr(line, "REFUSING"))
-                refused = 1;
-        } else if (in_target) {
-            in_target = 0;
-        }
+    struct pgc_targets t = {0};
+    int status, contained = 0;
+    while ((status = pgc_next(f, &line, &cap)) > 0) {
+        if (makefile)
+            pgc_make_line(&t, line);
+        else if (strstr(line, "REFUSING: stable release build/package/sign/publish is "
+                              "contained"))
+            contained = 1;
     }
     free(line);
-    fclose(f);
-    return seen && refused;
-}
+    if (fclose(f) || status < 0) goto unreadable;
+    if (!makefile && !contained) {
+        fputs("FAIL: tools/dev/release_containment.c is not hard-contained\n", err);
+        return 2;
+    }
+    if (t.has_release && (!t.seen_release || t.need_recipe || t.bad_recipe)) {
+        fputs("FAIL: make release does not run the contained "
+              "release tool\n", err);
+        return 2;
+    }
+    if (t.has_bootstrap && (!t.seen_bootstrap || !t.refused)) {
+        fputs("FAIL: bootstrap-publish is not hard-contained\n", err);
+        return 2;
+    }
+    return 0;
 
-static int pgc_check_bootstrap_publish(const char *root, FILE *err)
-{
-    char path[PGC_PATH];
-    int e = pgc_stat_exists(root, "Makefile", path, sizeof path);
-    if (e <= 0)
-        return e < 0 ? 2 : 0;
-    if (!pgc_file_contains(path, "bootstrap-publish:"))
-        return 0;
-    if (pgc_bootstrap_publish_ok(path))
-        return 0;
-    fputs("FAIL: bootstrap-publish is not hard-contained\n", err);
-    return 2;
+unreadable:
+    fprintf(err, "FAIL: stable-publish containment cannot read %s\n", rel);
+    return 3;
 }
 
 static int pgc_known_entrypoints(const char *root, FILE *err)
 {
-    int rc = pgc_check_release_sh(root, err);
-    if (rc == 0)
-        rc = pgc_check_release_target(root, err);
-    if (rc == 0)
-        rc = pgc_check_bootstrap_publish(root, err);
-    return rc;
+    int rc = pgc_check_known_file(root, "tools/dev/release_containment.c", 0, err);
+    return rc ? rc : pgc_check_known_file(root, "Makefile", 1, err);
 }
 
 static int pgc_check_root(const char *root, FILE *out, FILE *err)
@@ -565,26 +589,57 @@ static int pgc_run_check(const char *root, int *code)
     return 0;
 }
 
-static int pgc_bad_fixture(const char *name, const char *rel,
-                           const char *body)
+/* Every case owns a distinct root. Windows cleanup requires private
+ * creation for each directory and file, including nested fixtures. */
+static int pgc_fixture_write(const char *root, const char *rel, const char *body)
 {
-    char root[256], path[PGC_PATH];
-    if (ovf(snprintf(root, sizeof root, "test-tmp/pgc_bad_%s", name),
-            sizeof root))
-        return 2;
+    char path[PGC_PATH];
     if (ovf(snprintf(path, sizeof path, "%s/%s", root, rel), sizeof path))
         return 2;
-    int rc = csr_write(path, body);
-    int code = 0;
-    if (rc == 0)
+#if defined(_WIN32)
+    for (char *p = path + strlen(root) + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (!platform_private_directory_create(path))
+            return die("z23-lint: cannot create private fixture %s\n", path);
+        *p = '/';
+    }
+#endif
+    return lint_fixture_write(path, body);
+}
+
+static int pgc_fixture(const char *name, const char *rel,
+                       const char *body, int want)
+{
+    lint_fixture_dir owned;
+    char root[PGC_PATH];
+#if defined(_WIN32)
+    if (lint_fixture_private_root(&owned, "test-tmp", "pgc-", root, sizeof root))
+        return 2;
+#else
+    strcpy(root, "test-tmp/pgc.XXXXXX");
+    if (csr_mkdirs("test-tmp") || !mkdtemp(root))
+        return die("z23-lint: cannot create fixture %s\n", root);
+#endif
+    int rc = 0, code = 0;
+    if (want != 2)
+        rc = pgc_fixture_write(root, "Makefile", "safe:\n\t@echo local-only\n");
+    if (!rc && rel)
+        rc = pgc_fixture_write(root, rel, body);
+    if (!rc && want == 3) {
+        char path[PGC_PATH];
+        if (ovf(snprintf(path, sizeof path, "%s/missing.exe", root), sizeof path)
+            || lct_env_set("ZCL_CONTAINMENT_GREP", path, 1))
+            rc = 2;
+    }
+    if (!rc)
         rc = pgc_run_check(root, &code);
-    if (rc == 0 && code == 0) {
-        fprintf(stderr, "FAIL: stable-publish %s fixture did not trip\n",
-                name);
+    if (!rc && code != want) {
+        fprintf(stderr, "FAIL: stable-publish %s fixture returned %d, expected %d\n",
+                name, code, want);
         rc = 2;
     }
-    (void)rap_rm_rf(root);
-    return rc;
+    return lint_fixture_cleanup(&owned, root) ? 2 : rc;
 }
 
 struct pgc_bad_case { const char *name, *rel, *body; };
@@ -596,9 +651,9 @@ static const struct pgc_bad_case k_pgc_bad_cases[] = {
       "uses: softprops/action-gh-release@deadbeef\n" },
     { "service", "deploy/publish.service",
       "ExecStart=scp artifact host:/stable/releases/\n" },
-    { "json", "config/release.json",
+    { "json", "tools/config/release.json",
       "{\"command\":[\"gh\",\"release\",\"upload\",\"v1\",\"artifact\"]}\n" },
-    { "toml", "config/release.toml",
+    { "toml", "tools/config/release.toml",
       "command = \"aws s3 cp artifact s3://stable/releases/\"\n" },
     { "extensionless", "Dockerfile", "RUN gh release create forbidden\n" },
     { "transfer-elsewhere", "tools/other_deploy.sh",
@@ -608,67 +663,26 @@ static const struct pgc_bad_case k_pgc_bad_cases[] = {
       "aws s3 cp artifact s3://stable/releases/\n" },
 };
 
-static int pgc_selftest_bad_cases(void)
+static int pgc_selftest_cases(void)
 {
-    int rc = 0;
+    static const char *const names[] = { "ZCL_CONTAINMENT_GREP", NULL };
+    char *saved[1];
+    if (lint_narrow_env_save(names, saved, 1))
+        return die("z23-lint: cannot save %s\n", names[0]);
+    int rc = lint_narrow_env_clear(names, 1) ? 2 : 0;
     for (size_t i = 0; rc == 0
              && i < sizeof k_pgc_bad_cases / sizeof k_pgc_bad_cases[0]; i++) {
         const struct pgc_bad_case *c = &k_pgc_bad_cases[i];
-        rc = pgc_bad_fixture(c->name, c->rel ? c->rel : k_pgc_transfer_exempt,
-                             c->body);
+        rc = pgc_fixture(c->name, c->rel ? c->rel : k_pgc_transfer_exempt,
+                         c->body, 2);
     }
-    return rc;
-}
-
-static int pgc_write_safe_makefile(const char *root)
-{
-    char path[PGC_PATH];
-    if (ovf(snprintf(path, sizeof path, "%s/Makefile", root), sizeof path))
-        return 2;
-    return csr_write(path, "safe:\n\t@echo local-only\n");
-}
-
-static int pgc_selftest_clean_case(void)
-{
-    static const char root[] = "test-tmp/pgc_clean";
-    char path[PGC_PATH];
-    int rc = pgc_write_safe_makefile(root);
-    if (rc == 0
-        && ovf(snprintf(path, sizeof path, "%s/%s", root,
-                        k_pgc_transfer_exempt), sizeof path))
-        rc = 2;
-    if (rc == 0)
-        rc = csr_write(path,
-                "scp -q \"$CANDIDATE\" \"$REMOTE_HOST:${svc_bin}.incoming\"\n");
-    int code = 0;
-    if (rc == 0)
-        rc = pgc_run_check(root, &code);
-    if (rc == 0 && code != 0) {
-        fputs("FAIL: stable-publish containment clean fixture failed\n",
-              stderr);
-        rc = 2;
-    }
-    (void)rap_rm_rf(root);
-    return rc;
-}
-
-static int pgc_selftest_scanner_case(void)
-{
-    static const char root[] = "test-tmp/pgc_clean_scan";
-    int rc = pgc_write_safe_makefile(root);
-    if (rc == 0
-        && setenv("ZCL_CONTAINMENT_GREP", "/definitely/missing/grep", 1) != 0)
-        rc = die("z23-lint: setenv failed\n", "");
-    int code = 0;
-    if (rc == 0)
-        rc = pgc_run_check(root, &code);
-    if (rc == 0 && code == 0) {
-        fputs("FAIL: missing scanner fixture failed open\n", stderr);
-        rc = 2;
-    }
-    if (unsetenv("ZCL_CONTAINMENT_GREP") != 0 && rc == 0)
-        rc = die("z23-lint: setenv failed\n", "");
-    (void)rap_rm_rf(root);
+    if (!rc)
+        rc = pgc_fixture("clean", k_pgc_transfer_exempt,
+                         "scp -q \"$CANDIDATE\" \"$REMOTE_HOST:${svc_bin}.incoming\"\n", 0);
+    if (!rc)
+        rc = pgc_fixture("missing scanner", NULL, NULL, 3);
+    if (lint_narrow_env_restore(names, saved, 1))
+        return die("z23-lint: cannot restore %s\n", names[0]);
     return rc;
 }
 
@@ -681,11 +695,7 @@ int check_stable_publish_containment_selftest(void)
     if (rc == 0)
         rc = pgc_regex_ensure();
     if (rc == 0)
-        rc = pgc_selftest_bad_cases();
-    if (rc == 0)
-        rc = pgc_selftest_clean_case();
-    if (rc == 0)
-        rc = pgc_selftest_scanner_case();
+        rc = pgc_selftest_cases();
     if (g_pgc_re_ok)
         pgc_regex_drop();
     if (rc != 0) {

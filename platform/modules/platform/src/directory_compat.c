@@ -129,15 +129,20 @@ static directory_query_fn directory_query_resolve(void)
     return query;
 }
 
-static void windows_ticks_split(LONGLONG ticks, int64_t *seconds,
-                                uint32_t *nanoseconds)
+static bool windows_ticks_split(LONGLONG ticks, bool directory,
+                                int64_t *seconds, uint32_t *nanoseconds)
 {
     const uint64_t epoch = UINT64_C(116444736000000000);
+    if (directory && ticks < 0) return false;
     uint64_t value = (uint64_t)ticks;
     *seconds = value >= epoch
         ? (int64_t)((value - epoch) / UINT64_C(10000000))
         : -(int64_t)((epoch - value) / UINT64_C(10000000));
     *nanoseconds = (uint32_t)(value % UINT64_C(10000000)) * 100u;
+    /* Directory times use floor seconds for ordering across 1970.
+     * Leave existing regular-file freshness keys byte-for-byte intact. */
+    if (directory && value < epoch && *nanoseconds) --*seconds;
+    return true;
 }
 
 static char *wide_span_to_utf8(const wchar_t *name, size_t chars)
@@ -476,21 +481,19 @@ static bool windows_append_directory_record(
         char *name = wide_span_to_utf8(
             entry->FileName, name_bytes / sizeof(wchar_t));
         struct platform_directory_entry snapshot = {
-            .snapshot_valid = true,
-            .size = (uint64_t)entry->EndOfFile.QuadPart,
+            .size = is_directory ? 0 : (uint64_t)entry->EndOfFile.QuadPart,
             .volume = root_info->dwVolumeSerialNumber,
             .file_low = (uint64_t)entry->FileId.QuadPart,
             .file_high = 0,
         };
-        windows_ticks_split(entry->LastWriteTime.QuadPart,
-                            &snapshot.modified_seconds,
-                            &snapshot.modified_nanoseconds);
-        windows_ticks_split(entry->ChangeTime.QuadPart,
-                             &snapshot.changed_seconds,
-                             &snapshot.changed_nanoseconds);
-        if (!name || !append_entry(selected, name,
-                                     is_directory ? NULL
-                                                  : &snapshot)) {
+        snapshot.snapshot_valid =
+            windows_ticks_split(entry->LastWriteTime.QuadPart, is_directory,
+                                &snapshot.modified_seconds,
+                                &snapshot.modified_nanoseconds) &&
+            windows_ticks_split(entry->ChangeTime.QuadPart, is_directory,
+                                &snapshot.changed_seconds,
+                                &snapshot.changed_nanoseconds);
+        if (!name || !append_entry(selected, name, &snapshot)) {
             ok = false;
             *failure = "append directory record";
             *failure_information = information;

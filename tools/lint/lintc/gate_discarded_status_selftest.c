@@ -16,6 +16,9 @@
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lint_narrow_hook.h"
+#include "lintc_denied_fixture.h"
+#include "platform/environment_compat.h"
 #include "gate_discarded_status_priv.h"
 
 static const char k_cdss_gate[] = "check_discarded_status";
@@ -173,9 +176,13 @@ static int cdss_guards(void)
 
 /* ── fixture tree and case runner ──────────────────────────────────── */
 
-static int cdss_scratch(char *out, size_t cap)
+static int cdss_scratch(lint_fixture_dir *owned, char *out, size_t cap)
 {
     const char *td = env_or("TMPDIR", "test-tmp");
+#if defined(_WIN32)
+    return lint_fixture_private_root(owned, td, "discarded-status-", out, cap);
+#else
+    (void)owned;
     if (ovf(snprintf(out, cap, "%s/z23-lint-discarded-status.XXXXXX", td),
             cap))
         return 2;
@@ -186,26 +193,19 @@ static int cdss_scratch(char *out, size_t cap)
         return 2;
     }
     return 0;
+#endif
 }
 
-static int cdss_case(const char *root, const struct cdss_case *c)
+static int cdss_case(const char *path, const struct cdss_case *c)
 {
-    char dir[CDS_PATH], path[CDS_PATH];
     char files[1][CDS_PATH];
     static struct cds_rows rows;
     int rc, viol;
-    if (ovf(snprintf(dir, sizeof dir, "%s/sh", root), sizeof dir))
+    if (ovf(snprintf(files[0], CDS_PATH, "%s", path), CDS_PATH))
         return 2;
-    rc = csr_mkdirs(dir);
+    rc = lint_fixture_write(path, c->body);
     if (rc)
         return rc;
-    if (ovf(snprintf(path, sizeof path, "%s/sandbox_probe.sh", dir),
-            sizeof path))
-        return 2;
-    rc = csr_write(path, c->body);
-    if (rc)
-        return rc;
-    strcpy(files[0], path);
     rc = cds_scan_list(files, 1, &rows);
     if (rc)
         return rc;
@@ -248,27 +248,38 @@ static int cdss_self_check(void)
  * atoi's 0, which would pass it. A whole number is honored as written. */
 static int cdss_floor_cases(const char *root)
 {
-    static const char *const junk[] = { "x", "1x", "99999999999", "-3",
-                                        "1 ", "1.0" };
+    static const char *const keys[] = { "ZCL_DISCARD_GATE_SCAN_GLOB",
+                                        "ZCL_DISCARD_GATE_FILE_FLOOR", NULL };
+    static const struct { const char *value; int floor; } cases[] = {
+        { NULL, 1 }, { "x", 1 }, { "1x", 1 }, { "99999999999", 1 },
+        { "-3", 1 }, { "1 ", 1 }, { "1.0", 1 }, { "0", 0 }
+    };
     char glob[CDS_PATH], files[1][CDS_PATH];
-    size_t n;
-    int fl, rc, i, bad = 0;
+    char *saved[2];
     if (ovf(snprintf(glob, sizeof glob, "%s/nope-*.sh", root), sizeof glob))
         return 2;
-    setenv("ZCL_DISCARD_GATE_SCAN_GLOB", glob, 1);
-    unsetenv("ZCL_DISCARD_GATE_FILE_FLOOR");
-    rc = cds_files_collect(files, 1, &n, &fl);
-    bad |= rc != 2 || n != 0 || fl != 1;
-    for (i = 0; i < (int)(sizeof junk / sizeof junk[0]); i++) {
-        setenv("ZCL_DISCARD_GATE_FILE_FLOOR", junk[i], 1);
-        rc = cds_files_collect(files, 1, &n, &fl);
-        bad |= rc != 2 || n != 0 || fl != 1;
+    if (lint_narrow_env_save(keys, saved, 2))
+        return cdss_fail("cannot save scan environment");
+    int bad = 0;
+    int env_error = lint_narrow_env_clear(keys, 2) ||
+                    platform_environment_set(keys[0], glob, 1);
+    /* Run the unset case first, immediately after clearing both keys. */
+    for (size_t i = 0; !env_error && i < sizeof cases / sizeof cases[0]; ++i) {
+        const char *v = cases[i].value;
+        if (v && platform_environment_set(keys[1], v, 1)) {
+            env_error = 1;
+            break;
+        }
+        size_t n = 1;
+        int fl = -1;
+        int rc = cds_files_collect(files, 1, &n, &fl);
+        int want = cases[i].floor;
+        bad |= rc != (want ? 2 : 0) || n != 0 || fl != want;
     }
-    setenv("ZCL_DISCARD_GATE_FILE_FLOOR", "0", 1);
-    rc = cds_files_collect(files, 1, &n, &fl);
-    bad |= rc != 0 || fl != 0;
-    unsetenv("ZCL_DISCARD_GATE_SCAN_GLOB");
-    unsetenv("ZCL_DISCARD_GATE_FILE_FLOOR");
+    if (lint_narrow_env_restore(keys, saved, 2))
+        return cdss_fail("cannot restore scan environment");
+    if (env_error)
+        return cdss_fail("cannot set scan environment");
     if (bad)
         return cdss_fail("a floor that is not a whole non-negative number was "
                          "not the glob default of 1");
@@ -277,31 +288,40 @@ static int cdss_floor_cases(const char *root)
     return 0;
 }
 
+static int cdss_cases(const char *root)
+{
+    char dir[CDS_PATH], path[CDS_PATH];
+    if (cdss_guards() ||
+        ovf(snprintf(dir, sizeof dir, "%s/sh", root), sizeof dir) ||
+        ovf(snprintf(path, sizeof path, "%s/sandbox_probe.sh", dir),
+            sizeof path))
+        return 2;
+#if defined(_WIN32)
+    if (!platform_private_directory_create(dir))
+        return die("z23-lint: cannot create %s\n", dir);
+#else
+    if (csr_mkdirs(dir))
+        return 2;
+#endif
+    for (size_t i = 0; i < sizeof k_cdss_cases / sizeof k_cdss_cases[0]; i++) {
+        int rc = cdss_case(path, &k_cdss_cases[i]);
+        if (rc)
+            return rc;
+    }
+    return cdss_self_check() ? 2 : cdss_floor_cases(root);
+}
+
 int check_discarded_status_selftest(void)
 {
     char root[CDS_PATH];
-    size_t i;
-    if (cdss_scratch(root, sizeof root))
+    lint_fixture_dir owned;
+    if (cdss_scratch(&owned, root, sizeof root))
         return 2;
-    if (cdss_guards()) {
-        rap_rm_rf(root);
+    int rc = cdss_cases(root);
+    if (lint_fixture_cleanup(&owned, root))
         return 2;
-    }
-    for (i = 0; i < sizeof k_cdss_cases / sizeof k_cdss_cases[0]; i++) {
-        int rc = cdss_case(root, &k_cdss_cases[i]);
-        if (rc) {
-            rap_rm_rf(root);
-            return rc;
-        }
-    }
-    if (cdss_self_check()) {
-        rap_rm_rf(root);
-        return 2;
-    }
-    if (cdss_floor_cases(root)) {
-        rap_rm_rf(root);
-        return 2;
-    }
+    if (rc)
+        return rc;
     printf("[%s] SELFTEST PASS (a bare '! cmd' under set -e and a "
            "pipefail-less 'make | tail' both fail, including the reindented "
            "spelling; refute(), if/while/until !, '! .. ||', '! .. &&', a "
@@ -309,6 +329,5 @@ int check_discarded_status_selftest(void)
            "no-errexit script and a pipefail script are all clean; this gate "
            "is clean)\n",
            k_cdss_gate);
-    rap_rm_rf(root);
     return 0;
 }

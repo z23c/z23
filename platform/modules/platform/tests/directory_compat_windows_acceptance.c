@@ -116,6 +116,24 @@ static int check_regular_file(const char *root, const wchar_t *plain_wide,
     return 0;
 }
 
+/* One FILETIME tick before 1970 is second -1 plus 999999900 ns. */
+static int set_directory_stamp(const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return fail("open directory for timestamp");
+    ULARGE_INTEGER tick = { .QuadPart = UINT64_C(116444736000000000) - 1 };
+    FILETIME stamp = { tick.LowPart, tick.HighPart };
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(h, &info) &&
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        SetFileTime(h, NULL, NULL, &stamp);
+    if (!CloseHandle(h) || !ok) return fail("set directory timestamp");
+    return 0;
+}
+
 static int check_combined_children(const char *root,
                                     BY_HANDLE_FILE_INFORMATION info,
                                     uint64_t file_id)
@@ -125,8 +143,13 @@ static int check_combined_children(const char *root,
     if (!platform_directory_list_children_sorted(
             root, &combined_directories, &combined_files))
         return fail("single-pass child enumeration");
+    int rc = 0;
     if (combined_directories.count != 2 ||
         strcmp(combined_directories.entries[0].name, "20260101_000000") ||
+        !combined_directories.entries[0].snapshot_valid ||
+        combined_directories.entries[0].modified_seconds != -1 ||
+        combined_directories.entries[0].modified_nanoseconds != 999999900u ||
+        !combined_directories.entries[1].snapshot_valid ||
         strcmp(combined_directories.entries[1].name,
                "20260101_000002-\xE9\x9B\xAA") ||
         combined_files.count != 1 ||
@@ -135,11 +158,11 @@ static int check_combined_children(const char *root,
         combined_files.entries[0].size != 3 ||
         combined_files.entries[0].volume != info.dwVolumeSerialNumber ||
         combined_files.entries[0].file_low != file_id)
-        return fail("single-pass sorted child filtering");
+        rc = fail("single-pass sorted child filtering and timestamps");
     platform_directory_list_free(&combined_directories);
     platform_directory_list_free(&combined_files);
 
-    return 0;
+    return rc;
 }
 
 static int create_root(wchar_t *root_wide, char *root, int capacity)
@@ -169,6 +192,7 @@ int main(void)
                    "/20260101_000002-\xE9\x9B\xAA") ||
         !join_path(plain, sizeof(plain), root, "/plain-file") ||
         !platform_directory_ensure(unicode, 0700) ||
+        platform_directory_create(alpha, 0700) != 0 ||
         !platform_directory_ensure(alpha, 0700))
         return fail("child creation");
     HANDLE file;
@@ -190,17 +214,19 @@ int main(void)
     if (!join_path(link, sizeof(link), root, "/20260101_000001"))
         return fail("link path");
     MultiByteToWideChar(CP_UTF8, 0, link, -1, link_wide, 4 * MAX_PATH);
-    MultiByteToWideChar(CP_UTF8, 0, alpha, -1, alpha_wide, 4 * MAX_PATH);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, alpha, -1,
+                             alpha_wide, 4 * MAX_PATH))
+        return fail("directory path conversion");
     bool made_link = CreateSymbolicLinkW(link_wide, alpha_wide,
                                          SYMBOLIC_LINK_FLAG_DIRECTORY |
                                          SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != 0;
 
     BY_HANDLE_FILE_INFORMATION info = {0};
     uint64_t file_id = 0;
-    if (check_directories(root, unicode, link, made_link) ||
-        check_regular_file(root, plain_wide, &info, &file_id) ||
-        check_combined_children(root, info, file_id))
-        return 1;
+    int rc = check_directories(root, unicode, link, made_link) ||
+             check_regular_file(root, plain_wide, &info, &file_id) ||
+             set_directory_stamp(alpha_wide) ||
+             check_combined_children(root, info, file_id);
 
     if (made_link) RemoveDirectoryW(link_wide);
     DeleteFileW(plain_wide);
@@ -209,6 +235,7 @@ int main(void)
     RemoveDirectoryW(unicode_wide);
     RemoveDirectoryW(alpha_wide);
     RemoveDirectoryW(root_wide);
+    if (rc) return 1;
     puts("directory_compat_acceptance: PASS");
     return 0;
 }

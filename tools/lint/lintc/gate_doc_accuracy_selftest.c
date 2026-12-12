@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_denied_fixture.h"
 #include "lintc_text.h"
 #include "gate_doc_accuracy_priv.h"
 
@@ -62,7 +63,7 @@ static int das_write_make(const char *root)
     char path[DAS_PATH];
     if (ovf(snprintf(path, sizeof path, "%s/Makefile", root), sizeof path))
         return 2;
-    return csr_write(path, k_das_make);
+    return lint_fixture_write(path, k_das_make);
 }
 
 static int das_write_doc(const char *root, const char *tokens, int markers)
@@ -82,7 +83,7 @@ static int das_write_doc(const char *root, const char *tokens, int markers)
                      "No marker block in this variant.\n");
     if (ovf(n, sizeof text))
         return 2;
-    return csr_write(path, text);
+    return lint_fixture_write(path, text);
 }
 
 static int das_write_claim(const char *root, const char *claim)
@@ -91,17 +92,32 @@ static int das_write_claim(const char *root, const char *claim)
     if (ovf(snprintf(path, sizeof path, "%s/docs/claims.md", root),
              sizeof path))
         return 2;
-    return csr_write(path, claim[0] ? claim : "no claims here\n");
+    return lint_fixture_write(path, claim[0] ? claim : "no claims here\n");
 }
+
+#if defined(_WIN32)
+static int das_private_dir(const char *root, const char *rel)
+{
+    char path[DAS_PATH];
+    if (ovf(snprintf(path, sizeof path, "%s/%s", root, rel), sizeof path))
+        return 2;
+    return platform_private_directory_create(path)
+        ? 0 : die("check_doc_accuracy selftest: cannot mkdir %s\n", path);
+}
+#endif
 
 static int das_fillers(const char *root)
 {
+#if defined(_WIN32)
+    if (das_private_dir(root, "docs/fill"))
+        return 2;
+#endif
     for (int i = 0; i < DAS_FILLERS; i++) {
         char path[DAS_PATH];
         if (ovf(snprintf(path, sizeof path, "%s/docs/fill/f%03d.md", root, i),
                  sizeof path))
             return 2;
-        int rc = csr_write(path, "filler prose\n");
+        int rc = lint_fixture_write(path, "filler prose\n");
         if (rc)
             return rc;
     }
@@ -115,7 +131,7 @@ static int das_run_case(const char *root, const struct das_case *c)
     if (c->drop_make) {
         if (ovf(snprintf(path, sizeof path, "%s/Makefile", root), sizeof path))
             return 2;
-        (void)unlink(path);
+        rc = lint_fixture_unlink(path, false);
     } else {
         rc = das_write_make(root);
     }
@@ -129,7 +145,8 @@ static int das_run_case(const char *root, const struct das_case *c)
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");
     int got = da_check_root(root, sink);
-    fclose(sink);
+    if (fclose(sink) != 0)
+        return die("z23-lint: cannot close doc accuracy output\n", "");
     if (got != c->want) {
         fprintf(stderr, "check_doc_accuracy selftest: %s: want rc=%d "
                 "got rc=%d\n", c->name, c->want, got);
@@ -140,15 +157,27 @@ static int das_run_case(const char *root, const struct das_case *c)
 }
 
 /* A scratch root with an empty .git (pins the find lane). */
-static int das_root(char *root, const char *leaf)
+static int das_root(lint_fixture_dir *owned, char *root, const char *leaf)
 {
-    char gitdir[DAS_PATH];
     root[0] = '\0';
+#if defined(_WIN32)
+    char base[4096];
+    int rc = lct_scratch_base(base, sizeof base);
+    if (!rc)
+        rc = lint_fixture_private_root(owned, base, leaf, root, DAS_PATH);
+#else
+    (void)owned;
     int rc = lct_scratch_dir(root, DAS_PATH, leaf);
+#endif
     if (rc) {
-        root[0] = '\0'; /* nothing was created: callers skip cleanup */
+        root[0] = '\0'; /* no owned root to clean */
         return rc;
     }
+#if defined(_WIN32)
+    return das_private_dir(root, ".git") || das_private_dir(root, "docs")
+        ? 2 : 0;
+#else
+    char gitdir[DAS_PATH];
     if (ovf(snprintf(gitdir, sizeof gitdir, "%s/.git", root), sizeof gitdir))
         return 2;
     if (mkdir(gitdir, 0755) != 0) {
@@ -157,6 +186,7 @@ static int das_root(char *root, const char *leaf)
         return 2;
     }
     return 0;
+#endif
 }
 
 /* Without the fillers the scan set is two docs: refused (rc 2), not clean. */
@@ -165,30 +195,30 @@ static int das_floor_case(void)
     static const struct das_case floor = {
         "scan set under the floor fails closed", NULL, 1, "", 0, 2 };
     char root[DAS_PATH] = "";
-    int rc = das_root(root, "doc-accuracy-floor");
+    lint_fixture_dir owned;
+    int rc = das_root(&owned, root, "doc-accuracy-floor");
     if (rc == 0)
         rc = das_run_case(root, &floor);
-    if (root[0])
-        rap_rm_rf(root);
+    if (root[0] && lint_fixture_cleanup(&owned, root))
+        return 2;
     return rc;
 }
 
 int check_doc_accuracy_selftest(void)
 {
     char root[DAS_PATH] = "";
-    int rc = das_root(root, "doc-accuracy");
+    lint_fixture_dir owned;
+    int rc = das_root(&owned, root, "doc-accuracy");
     if (rc == 0)
         rc = das_fillers(root);
-    if (rc) {
-        if (root[0])
-            rap_rm_rf(root);
-        return rc;
-    }
     int bad = 0;
-    for (size_t i = 0; i < sizeof k_das_cases / sizeof k_das_cases[0]; i++)
-        bad |= das_run_case(root, &k_das_cases[i]) != 0;
-    if (root[0])
-        rap_rm_rf(root);
+    if (!rc)
+        for (size_t i = 0; i < sizeof k_das_cases / sizeof k_das_cases[0]; i++)
+            bad |= das_run_case(root, &k_das_cases[i]) != 0;
+    if (root[0] && lint_fixture_cleanup(&owned, root))
+        return 2;
+    if (rc)
+        return rc;
     bad |= das_floor_case() != 0;
     if (bad)
         fputs("FAIL: check_doc_accuracy selftest\n", stderr);
