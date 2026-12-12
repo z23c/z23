@@ -2,6 +2,9 @@
  * purpose: The closed S4 benchmark/reproduction executor (see the header
  *          for the contract: observation, never truth; registry fixed
  *          actions only; confinement or refusal). */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "services/zcode_benchmark_executor.h"
 #if !defined(_WIN32)
 #include "base/bytes.h"
@@ -173,7 +176,6 @@ struct exec_run_job {
     uint64_t measured;
     int sample_fd;     /* pre-opened pipe write end */
     struct exec_resource_limits limits;
-    const char *bench_dir;
 };
 /* Child-side entry. Only async-safe-ish calls after fork; the payload is
  * inherited across fork and the samples leave over the pre-opened pipe
@@ -187,6 +189,7 @@ static bool exec_child_flush(int fd, const uint8_t *buf, size_t len)
     size_t done = 0;
     while (done < len) {
         ssize_t w = write(fd, buf + done, len - done);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         done += (size_t)w;
     }
@@ -195,7 +198,7 @@ static bool exec_child_flush(int fd, const uint8_t *buf, size_t len)
 static void exec_runner_child(const struct exec_run_job *job)
 {
     struct os_sandbox_path_rule rules[] = {
-        { .path = job->bench_dir, .allow_read = true },
+        { .path = ".", .allow_read = true },
     };
     struct os_sandbox_profile profile =
         os_sandbox_session_child_profile(rules, 1);
@@ -203,14 +206,7 @@ static void exec_runner_child(const struct exec_run_job *job)
     profile.rlimits.cpu_seconds = job->limits.cpu_seconds;
     profile.rlimits.nproc = 1;
     profile.rlimits.fsize_bytes = 1024u * 1024u;
-    /* KEEP the parent's nofile: the child inherits every parent fd across
-     * fork and os_sandbox_enter applies rlimits BEFORE creating the
-     * Landlock ruleset fd, so the session default (16) fails EMFILE under
-     * any real parent (sqlite + pipes alone exceed it). The confinement
-     * boundary is Landlock + seccomp + the cpu/memory/timeout policy, not
-     * the fd ceiling. */
-    profile.rlimits.nofile = OS_SANDBOX_RLIMIT_KEEP;
-    if (!os_sandbox_enter(&profile).ok)
+    if (!os_sandbox_enter(&profile).ok || !os_sandbox_active())
         _exit(70);
     volatile uint8_t sink = 0;
     uint8_t digest[32];
@@ -248,64 +244,55 @@ static void exec_runner_child(const struct exec_run_job *job)
         _exit(72);
     _exit(0);
 }
-/* Store one received chunk into the parent buffer. got counts every byte
- * received, stored or not, so an overlong child is seen as overflow. */
-static void exec_runner_store(uint8_t *buf, size_t expect, size_t *got,
-                              const uint8_t *chunk, ssize_t r)
+/* Require EOF after the exact frame. An extra byte or I/O error is never
+ * a complete frame, even if all expected bytes arrived first. */
+static int exec_poll_pipe(int fd, int64_t deadline)
 {
-    for (ssize_t i = 0; i < r; i++) {
-        if (*got < expect) buf[*got] = chunk[i];
-        (*got)++;
+    for (;;) {
+        int64_t ns = deadline - clock_now_monotonic_ns();
+        if (ns <= 0) return 0;
+        int64_t ms = 1 + (ns - 1) / 1000000;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, ms > INT32_MAX ? INT32_MAX : (int)ms);
+        if (pr && !(pr < 0 && errno == EINTR)) return pr;
     }
 }
-/* Collect the child's bytes while it runs (a large sample count exceeds
- * the pipe buffer, so reading only after waitpid would deadlock), with
- * the wall-clock deadline armed on the reads too: a child that hangs
- * without writing dies by the same timeout as one that hangs
- * computing. */
-/* Returns true when the deadline expired first. */
 static bool exec_runner_collect(int fd, uint8_t *buf, size_t expect,
                                 int64_t deadline, size_t *got)
 {
-    bool eof = false, timed_out = false;
-    while (!eof && !timed_out && *got <= expect) {
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int64_t remain_ms = (deadline - clock_now_monotonic_ns()) / 1000000;
-        if (remain_ms <= 0) { timed_out = true; break; }
-        int pr = poll(&pfd, 1, remain_ms > INT32_MAX ? INT32_MAX : (int)remain_ms);
-        if (pr < 0 && errno == EINTR) continue;
+    for (;;) {
+        int pr = exec_poll_pipe(fd, deadline);
+        if (!pr) return false;
         if (pr < 0) break;
-        if (pr == 0) { timed_out = true; break; }
-        uint8_t chunk[8192];
-        ssize_t r = read(fd, chunk, sizeof(chunk));
+        uint8_t extra;
+        bool full = *got == expect;
+        ssize_t r = full ? read(fd, &extra, 1) : read(fd, buf + *got, expect - *got);
         if (r < 0 && errno == EINTR) continue;
-        if (r == 0) { eof = true; break; }
-        if (r < 0) break;
-        exec_runner_store(buf, expect, got, chunk, r);
+        if (!r) return true;
+        if (r < 0 || full) break;
+        *got += (size_t)r;
     }
-    return timed_out;
+    *got = SIZE_MAX;
+    return true;
 }
-/* Kill the child and reap it; its verdict is discarded on this path. */
-static void exec_runner_kill(pid_t pid, int *status)
+
+/* A zero deadline selects the canary budget. Never decode a missing
+ * wait status. The child may still be setting up its group at expiry. */
+struct zcl_result zcode_bench_wait(pid_t pid, int64_t deadline, int *status)
 {
-    kill(pid, SIGKILL);
-    (void)waitpid(pid, status, 0);
-}
-/* Wait for the child until the deadline. Returns false when the deadline
- * passed first: the child has then been killed and reaped. */
-static bool exec_runner_reap(pid_t pid, int64_t deadline, int *status)
-{
+    if (!deadline) deadline = clock_now_monotonic_ns() + 2000000000LL;
     for (;;) {
         pid_t w = waitpid(pid, status, WNOHANG);
-        if (w == pid) break;
-        if (w < 0 && errno != EINTR) break;
-        if (clock_now_monotonic_ns() > deadline) {
-            exec_runner_kill(pid, status);
-            return false;
-        }
+        if (w == pid) return ZCL_OK;
+        if (w < 0 && errno != EINTR)
+            return ZCL_ERR(-1, "executor-run-wait-failed");
+        if (clock_now_monotonic_ns() >= deadline) break;
         platform_sleep_ms(1);
     }
-    return true;
+    if (kill(-pid, SIGKILL) != 0) (void)kill(pid, SIGKILL);
+    while (waitpid(pid, status, 0) < 0)
+        if (errno != EINTR) return ZCL_ERR(-1, "executor-run-wait-failed");
+    return ZCL_ERR(-1, "executor-run-timeout");
 }
 /* Judge the child's exit and the byte count, then decode the samples. */
 static struct zcl_result exec_runner_verdict(int status, size_t got,
@@ -336,10 +323,27 @@ static struct zcl_result exec_runner_verdict(int status, size_t got,
     free(buf);
     return ZCL_OK;
 }
+struct zcl_result zcode_bench_receive(pid_t pid, int fd, int64_t deadline,
+                                      uint64_t measured, uint64_t *samples)
+{
+    size_t expect = 8u * (size_t)measured + 1u;
+    uint8_t *buf = zcl_malloc(expect, "zcode.bench.pipe");
+    size_t got = 0;
+    bool collected = buf && exec_runner_collect(fd, buf, expect, deadline, &got);
+    close(fd);
+    int status = 0;
+    struct zcl_result waited = zcode_bench_wait(pid, collected ? deadline : -1, &status);
+    if (!waited.ok || !collected) {
+        free(buf);
+        if (!waited.ok) return waited;
+        return ZCL_ERR(-1, "executor-run-incomplete");
+    }
+    return exec_runner_verdict(status, got, expect, buf, measured, samples);
+}
 /* Parent side: fork the confined child, collect exactly 8*measured+1
  * bytes, enforce the wall-clock timeout, and report the child verdict.
  * samples must point at a parent buffer of `measured` entries. */
-static struct zcl_result exec_runner_fork(const char *bench_dir,
+static struct zcl_result exec_runner_fork(int dir,
                                           const uint8_t *payload,
                                           size_t payload_len,
                                           uint64_t warmup, uint64_t measured,
@@ -347,12 +351,17 @@ static struct zcl_result exec_runner_fork(const char *bench_dir,
                                           uint64_t *samples)
 {
     int fds[2];
+    pid_t parent = getpid();
+#if defined(__linux__)
+    if (pipe2(fds, O_CLOEXEC) != 0)
+#else
     if (pipe(fds) != 0)
+#endif
         return ZCL_ERR(-1, "executor-run-pipe-failed");
     struct exec_run_job job = {
         .payload = payload, .payload_len = payload_len,
         .warmup = warmup, .measured = measured, .sample_fd = fds[1],
-        .limits = *limits, .bench_dir = bench_dir,
+        .limits = *limits,
     };
     pid_t pid = fork();
     if (pid < 0) {
@@ -361,35 +370,15 @@ static struct zcl_result exec_runner_fork(const char *bench_dir,
         return ZCL_ERR(-1, "executor-run-fork-failed");
     }
     if (pid == 0) {
-        close(fds[0]);
+        if (!zcode_bench_child_init(dir, fds[1], parent)) _exit(71);
         exec_runner_child(&job);
         _exit(71); /* unreachable: the child always _exit()s */
     }
     close(fds[1]);
-    size_t expect = 8u * (size_t)measured + 1u;
-    uint8_t *buf = zcl_malloc(expect, "zcode.bench.pipe");
-    const int64_t deadline =
-        clock_now_monotonic_ns() + (int64_t)limits->timeout_s * 1000000000ll;
-    size_t got = 0;
-    bool timed_out = false;
-    if (buf)
-        timed_out = exec_runner_collect(fds[0], buf, expect, deadline, &got);
-    close(fds[0]);
-    int status = 0;
-    if (timed_out)
-        exec_runner_kill(pid, &status);
-    else if (!exec_runner_reap(pid, deadline, &status))
-        timed_out = true;
-    if (timed_out) {
-        free(buf);
-        return ZCL_ERR(-1, "executor-run-timeout");
-    }
-    return exec_runner_verdict(status, got, expect, buf, measured, samples);
+    int64_t deadline = clock_now_monotonic_ns() +
+        (int64_t)limits->timeout_s * 1000000000LL;
+    return zcode_bench_receive(pid, fds[0], deadline, measured, samples);
 }
-
-/* The sandbox canary self-check (zcode_benchmark_executor_sandbox_selfcheck
- * and its escape-suite probes) lives in
- * engine/services/src/zcode_benchmark_sandbox_selfcheck.c. */
 
 /* ── shared run context ──────────────────────────────────────────────── */
 struct exec_context {
@@ -690,23 +679,24 @@ static struct zcl_result exec_run_prepare(
  * fixed action under the kind's fixed resource policy. */
 static struct zcl_result exec_run_confine(
     const struct zcode_benchmark_execute_request *req, struct exec_context *ctx,
-    char *bench_dir, size_t cap)
+    int *dir)
 {
+    char bench_dir[EXEC_PATH_MAX];
+    size_t cap = sizeof(bench_dir);
     int n = snprintf(bench_dir, cap, "%s/.zvcs/bench", req->workspace);
     if (n <= 0 || (size_t)n >= cap) {
         exec_context_free(ctx);
         return ZCL_ERR(-1, "executor-bench-dir-invalid");
     }
-    if (mkdir(bench_dir, 0700) != 0 && errno != EEXIST) {
+    *dir = zcode_bench_open_dir(bench_dir, true);
+    if (*dir < 0) {
         exec_context_free(ctx);
         return ZCL_ERR(-1, "executor-bench-dir-failed");
     }
-    struct zcl_result (*selfcheck)(const char *) =
-        req->hooks && req->hooks->sandbox_selfcheck
-            ? req->hooks->sandbox_selfcheck
-            : zcode_benchmark_executor_sandbox_selfcheck;
-    struct zcl_result check = selfcheck(bench_dir);
+    struct zcl_result check = req->hooks && req->hooks->sandbox_selfcheck
+        ? req->hooks->sandbox_selfcheck(bench_dir) : zcode_bench_check_dir(*dir);
     if (!check.ok) {
+        close(*dir);
         exec_context_free(ctx);
         return ZCL_ERR(-1, "executor-sandbox-selfcheck-failed: %s",
                        check.message);
@@ -722,7 +712,7 @@ static uint8_t exec_run_status(const struct exec_context *ctx)
 /* Allocate the sample buffer and run the confined child into it. The
  * fixed kind's resource policy is applied first. Every failure releases
  * the context before its error is built. */
-static struct zcl_result exec_run_sample(const char *bench_dir, bool is_repro,
+static struct zcl_result exec_run_sample(int dir, bool is_repro,
                                          struct exec_context *ctx,
                                          uint64_t **samples)
 {
@@ -748,7 +738,7 @@ static struct zcl_result exec_run_sample(const char *bench_dir, bool is_repro,
         return ZCL_ERR(-1, "executor-samples-alloc-failed");
     }
     struct zcl_result ran = exec_runner_fork(
-        bench_dir, ctx->workload.payload, (size_t)ctx->workload.payload_len,
+        dir, ctx->workload.payload, (size_t)ctx->workload.payload_len,
         ctx->method.warmup_samples, measured, &limits, buf);
     if (!ran.ok) {
         /* Crash discipline: nothing was stored, nothing is admitted. */
@@ -1141,14 +1131,14 @@ struct zcl_result zcode_benchmark_executor_run(
         exec_run_prepare(req, is_repro, orig, &ctx, action_root, out);
     if (!prepared.ok)
         return prepared;
-    char bench_dir[EXEC_PATH_MAX];
-    struct zcl_result confined =
-        exec_run_confine(req, &ctx, bench_dir, sizeof(bench_dir));
+    int dir = -1;
+    struct zcl_result confined = exec_run_confine(req, &ctx, &dir);
     if (!confined.ok)
         return confined;
     uint64_t *samples = NULL;
     struct zcl_result ran =
-        exec_run_sample(bench_dir, is_repro, &ctx, &samples);
+        exec_run_sample(dir, is_repro, &ctx, &samples);
+    close(dir);
     if (!ran.ok)
         return ran;
     return exec_run_finish(req, is_repro, orig, &ctx, action_root, samples,

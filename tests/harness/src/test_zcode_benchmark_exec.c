@@ -40,6 +40,9 @@
  * confined children exercise the real os_sandbox backend (Landlock +
  * seccomp + rlimits), never a mock. */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "test/test_core.h"
 
 #include "base/hex.h"
@@ -1806,6 +1809,331 @@ static int test_zbex_reproduction(void)
     return failures;
 }
 
+#if !defined(__APPLE__)
+#include "../../../contexts/commons/services/src/zcode_benchmark_executor_internal.h"
+#include "platform/clock.h"
+
+enum zbex_mode { ZBEX_SEND, ZBEX_STOP, ZBEX_DIE, ZBEX_REAP };
+
+static void zbex_send_frame(int fd, int extra, pid_t parent, size_t bytes,
+                            enum zbex_mode mode)
+{
+    if (!zcode_bench_child_init(extra, fd, parent)) _exit(31);
+    if (fcntl(extra, F_GETFD) != -1 || errno != EBADF) _exit(32);
+    if (mode == ZBEX_STOP) for (;;) pause();
+    uint8_t frame[10] = {42};
+    if (write(fd, frame, bytes) != (ssize_t)bytes) _exit(33);
+    if (mode == ZBEX_DIE) (void)kill(getpid(), SIGKILL);
+    _exit(0);
+}
+
+static bool zbex_released(pid_t pid, int fd)
+{
+    int status;
+    if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) return false;
+    if (waitpid(pid, &status, WNOHANG) != -1 || errno != ECHILD) return false;
+    return kill(-pid, 0) == -1 && errno == ESRCH;
+}
+
+static bool zbex_frame(size_t bytes, enum zbex_mode mode, const char *error)
+{
+    int fds[2];
+    int dir = open(".", O_DIRECTORY | O_RDONLY);
+    if (dir < 0) return false;
+    if (pipe(fds)) { close(dir); return false; }
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (!pid) zbex_send_frame(fds[1], dir, parent, bytes, mode);
+    close(dir);
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return false; }
+    int status;
+    if (mode == ZBEX_REAP && waitpid(pid, &status, 0) != pid) {
+        close(fds[0]);
+        return false;
+    }
+    int64_t deadline = clock_now_monotonic_ns() +
+        (mode == ZBEX_STOP ? 20000000LL : 2000000000LL);
+    uint64_t sample = 99;
+    struct zcl_result r = zcode_bench_receive(pid, fds[0], deadline, 1, &sample);
+    if (!zbex_released(pid, fds[0])) return false;
+    if (!error) return r.ok && sample == 42;
+    return !r.ok && strstr(r.message, error) && sample == 99;
+}
+
+static int test_zbex_frames(void)
+{
+    int failures = 0;
+    TEST("zcode_benchmark_exec: exact frame, known exit, timeout and reap") {
+        ASSERT(zbex_frame(9, ZBEX_SEND, NULL));
+        ASSERT(zbex_frame(8, ZBEX_SEND, "protocol-error"));
+        ASSERT(zbex_frame(10, ZBEX_SEND, "protocol-error"));
+        ASSERT(zbex_frame(9, ZBEX_REAP, "wait-failed"));
+        ASSERT(zbex_frame(9, ZBEX_DIE, "child-killed"));
+        ASSERT(zbex_frame(0, ZBEX_STOP, "run-timeout"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool zbex_fd_closed(int fd)
+{
+    return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+}
+
+static void zbex_check_child_fds(int dir, const int pipe_fds[2], int extra,
+                                 int low_report, pid_t parent)
+{
+    int report = pipe_fds[1];
+    if (low_report >= 0) {
+        if (dup2(report, low_report) != low_report) _exit(40);
+        report = low_report;
+    }
+    if (!zcode_bench_child_init(dir, report, parent)) _exit(41);
+    if (!zbex_fd_closed(extra) || !zbex_fd_closed(dir) ||
+        !zbex_fd_closed(pipe_fds[0])) _exit(42);
+    if (report != pipe_fds[1] && !zbex_fd_closed(pipe_fds[1])) _exit(43);
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd)
+        if (fd != report && !zbex_fd_closed(fd)) _exit(44);
+    const uint8_t frame[9] = {42};
+    _exit(write(report, frame, sizeof(frame)) == (ssize_t)sizeof(frame) ? 0 : 45);
+}
+
+static bool zbex_pipe_above_stdio(int fds[2])
+{
+    int original[2];
+    if (pipe(original) != 0) return false;
+    fds[0] = fcntl(original[0], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    fds[1] = fcntl(original[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    close(original[0]);
+    close(original[1]);
+    if (fds[0] >= 0 && fds[1] >= 0) return true;
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    return false;
+}
+
+static bool zbex_child_fds(int low_report)
+{
+    int source = open(".", O_DIRECTORY | O_RDONLY);
+    if (source < 0) return false;
+    int dir = fcntl(source, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    close(source);
+    if (dir < 0) return false;
+    int fds[2];
+    if (!zbex_pipe_above_stdio(fds)) { close(dir); return false; }
+    int extra = fcntl(fds[0], F_DUPFD, 64);
+    pid_t parent = getpid();
+    pid_t pid = extra < 0 ? -1 : fork();
+    if (pid == 0) zbex_check_child_fds(dir, fds, extra, low_report, parent);
+    if (extra >= 0) close(extra);
+    close(dir);
+    close(fds[1]);
+    if (pid < 0) { close(fds[0]); return false; }
+    int status = 0;
+    struct zcl_result waited = zcode_bench_wait(pid, 0, &status);
+    const uint8_t expected[9] = {42};
+    uint8_t frame[sizeof(expected)];
+    ssize_t bytes = waited.ok ? read(fds[0], frame, sizeof(frame)) : -1;
+    close(fds[0]);
+    return waited.ok && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        bytes == (ssize_t)sizeof(frame) &&
+        memcmp(frame, expected, sizeof(frame)) == 0 &&
+        zbex_released(pid, fds[0]);
+}
+
+static int test_zbex_child_fds(void)
+{
+    int failures = 0;
+    TEST("zcode_benchmark_exec: inherited FDs scrubbed, including low slots") {
+        ASSERT(zbex_child_fds(-1));
+        ASSERT(zbex_child_fds(STDIN_FILENO));
+        ASSERT(zbex_child_fds(STDOUT_FILENO));
+        ASSERT(zbex_child_fds(STDERR_FILENO));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool zbex_tmpfile_refused;
+static bool zbex_replacement_preserved;
+
+static int zbex_unsupported_tmpfile(int dir, const char *name, int flags, ...)
+{
+    (void)dir;
+    (void)name;
+    (void)flags;
+    zbex_tmpfile_refused = true;
+    errno = EOPNOTSUPP;
+    return -1;
+}
+
+static int zbex_remove_replaced_probe(int dir, const char *name, int flags)
+{
+    if (flags != AT_REMOVEDIR || unlinkat(dir, name, AT_REMOVEDIR) != 0)
+        return -1;
+    int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    ssize_t written = write(fd, "kept", 4);
+    close(fd);
+    int removed = unlinkat(dir, name, flags);
+    int remove_error = errno;
+    char content[5];
+    fd = openat(dir, name, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    ssize_t length = read(fd, content, sizeof(content));
+    close(fd);
+    int cleaned = unlinkat(dir, name, 0);
+    zbex_replacement_preserved = written == 4 && removed == -1 &&
+        remove_error == ENOTDIR && length == 4 &&
+        memcmp(content, "kept", 4) == 0 && cleaned == 0;
+    return removed;
+}
+
+static int zbex_check_fallback(const char *bench_dir,
+                              int (*remove_probe)(int, const char *, int))
+{
+    char collision[64];
+    snprintf(collision, sizeof(collision), ".zcode-canary-%ld-0", (long)getpid());
+    int fd = open(collision, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return 46;
+    ssize_t written = write(fd, "kept", 4);
+    close(fd);
+    if (written != 4) return 47;
+    int code = zcode_bench_canary_fs(bench_dir, zbex_unsupported_tmpfile,
+                                    remove_probe);
+#ifdef O_TMPFILE
+    if (!zbex_tmpfile_refused) code = 48;
+#endif
+    fd = open(collision, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 49;
+    char content[5];
+    ssize_t length = read(fd, content, sizeof(content));
+    close(fd);
+    if (unlinkat(AT_FDCWD, collision, 0) != 0) return 50;
+    if (length != 4 || memcmp(content, "kept", 4) != 0) return 51;
+    return code;
+}
+
+static int zbex_fallback_canary(const char *bench_dir)
+{
+    return zbex_check_fallback(bench_dir, unlinkat);
+}
+
+static int zbex_replaced_canary(const char *bench_dir)
+{
+    int code = zbex_check_fallback(bench_dir, zbex_remove_replaced_probe);
+    return code == 72 && zbex_replacement_preserved ? 0 : 52;
+}
+
+static int test_zbex_fallback(void)
+{
+    int failures = 0;
+    TEST("zcode_benchmark_exec: unsupported O_TMPFILE preserves collision and replacement") {
+        char path[] = "test-tmp/zcode-benchmark-canary-XXXXXX";
+        ASSERT(mkdtemp(path) != NULL);
+        int dir = zcode_bench_open_dir(path, false);
+        ASSERT(dir >= 0);
+        int status = 0;
+        struct zcl_result result = zcode_bench_run_canary(
+            dir, zbex_fallback_canary, 0, &status);
+        int replaced_status = 0;
+        struct zcl_result replaced = zcode_bench_run_canary(
+            dir, zbex_replaced_canary, 0, &replaced_status);
+        close(dir);
+        int removed = rmdir(path); /* The fixture must contain zero entries. */
+        ASSERT(result.ok);
+        ASSERT(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+        ASSERT(replaced.ok);
+        ASSERT(WIFEXITED(replaced_status));
+        ASSERT_EQ(WEXITSTATUS(replaced_status), 0);
+        ASSERT_EQ(removed, 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zbex_stall_canary(const char *bench_dir)
+{
+    (void)bench_dir;
+    raise(SIGSTOP);
+    return 56;
+}
+
+/* The outer canary isolates waitpid(-1) from any harness children and bounds
+ * the test if the inner timeout ever stops working. */
+static int zbex_timeout_supervisor(const char *bench_dir)
+{
+    int dir = zcode_bench_open_dir(bench_dir, false);
+    if (dir < 0) return 52;
+    int status = 0;
+    int64_t deadline = clock_now_monotonic_ns() + 20000000LL;
+    struct zcl_result result = zcode_bench_run_canary(
+        dir, zbex_stall_canary, deadline, &status);
+    close(dir);
+    if (result.ok || strcmp(result.message, "executor-run-timeout")) return 53;
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 54;
+    if (waitpid(-1, &status, WNOHANG) != -1 || errno != ECHILD) return 55;
+    return 0;
+}
+
+static int test_zbex_canary_timeout(void)
+{
+    int failures = 0;
+    TEST("zcode_benchmark_exec: stalled canary times out, is killed and reaped") {
+        int dir = zcode_bench_open_dir(".", false);
+        ASSERT(dir >= 0);
+        int status = 0;
+        struct zcl_result result = zcode_bench_run_canary(
+            dir, zbex_timeout_supervisor, 0, &status);
+        close(dir);
+        ASSERT(result.ok);
+        ASSERT(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_zbex_probe(void)
+{
+    int failures = 0;
+    TEST("zcode_benchmark_exec: pinned directory, anonymous probe and setup cost") {
+        struct node_db ndb = {0};
+        char dir[ZBEX_DIR_CAP], probe[ZBEX_DIR_CAP + 40], path[ZBEX_DIR_CAP + 40];
+        ASSERT(zbex_setup(&ndb, dir, sizeof(dir)));
+        snprintf(probe, sizeof(probe), "%s/selfcheck.probe", dir);
+        int fd = open(probe, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        ASSERT(fd >= 0);
+        close(fd);
+        ASSERT(!zcode_benchmark_executor_sandbox_selfcheck(probe).ok);
+        snprintf(path, sizeof(path), "%s/.zvcs/..", dir);
+        ASSERT(!zcode_benchmark_executor_sandbox_selfcheck(path).ok);
+        snprintf(path, sizeof(path), "%s/alias", dir);
+        ASSERT(symlink(".", path) == 0);
+        ASSERT(!zcode_benchmark_executor_sandbox_selfcheck(path).ok);
+        snprintf(path, sizeof(path), "%s/alias/.zvcs", dir);
+        ASSERT(!zcode_benchmark_executor_sandbox_selfcheck(path).ok);
+        ASSERT(zcode_benchmark_executor_sandbox_selfcheck(dir).ok);
+        struct stat st;
+        ASSERT(lstat(probe, &st) == 0 && S_ISREG(st.st_mode));
+        ASSERT(unlink(probe) == 0 && symlink(".", probe) == 0);
+        enum { runs = 10 };
+        int64_t start = clock_now_monotonic_ns();
+        for (int i = 0; i < runs; ++i)
+            ASSERT(zcode_benchmark_executor_sandbox_selfcheck(dir).ok);
+        int64_t elapsed = clock_now_monotonic_ns() - start;
+        printf("benchmark selfcheck: %lld us/run (%d runs)\n",
+               (long long)(elapsed / (1000 * runs)), runs);
+        ASSERT(lstat(probe, &st) == 0 && S_ISLNK(st.st_mode));
+        zbex_teardown(&ndb, dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 static int test_zcode_benchmark_exec_platform_arm(void)
 {
 #if defined(__APPLE__)
@@ -1830,6 +2158,11 @@ static int test_zcode_benchmark_exec_platform_arm(void)
     return failures;
 #else
     int failures = 0;
+    failures += test_zbex_frames();
+    failures += test_zbex_child_fds();
+    failures += test_zbex_fallback();
+    failures += test_zbex_canary_timeout();
+    failures += test_zbex_probe();
     failures += test_zbex_codec_kats();
     failures += test_zbex_execute_happy();
     failures += test_zbex_tamper_rejected();

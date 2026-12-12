@@ -1,17 +1,26 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * Purpose: the S4 benchmark executor's private cross-TU bound — the path
- * buffer size its confined-run and sandbox-canary paths share.
- *
- * zcode_benchmark_executor.c owns the confined run, admission, and receipt
- * verification; zcode_benchmark_sandbox_selfcheck.c owns the escape-suite
- * canaries. The split happened when the combined file passed its shape
- * ceiling. Nothing outside those two translation units may include this
- * header — the public contract is services/zcode_benchmark_executor.h.
- */
+ * Private helpers shared by the confined runner and its canaries. */
 
 #ifndef ZCL_SERVICES_ZCODE_BENCHMARK_EXECUTOR_INTERNAL_H
 #define ZCL_SERVICES_ZCODE_BENCHMARK_EXECUTOR_INTERNAL_H
+
+#include <sys/types.h>
+#include <stdint.h>
+
+/* Consumes the read end and reaps the child on every path. */
+struct zcl_result zcode_bench_receive(pid_t pid, int fd, int64_t deadline,
+                                      uint64_t measured, uint64_t *samples);
+int zcode_bench_open_dir(const char *path, bool create);
+bool zcode_bench_child_init(int dir, int report, pid_t parent);
+typedef int (*zcode_bench_canary_fn)(const char *);
+struct zcl_result zcode_bench_run_canary(int dir, zcode_bench_canary_fn fn,
+                                         int64_t deadline, int *status);
+int zcode_bench_canary_fs(const char *bench_dir,
+                         int (*open_tmp)(int, const char *, int, ...),
+                         int (*remove_probe)(int, const char *, int));
+struct zcl_result zcode_bench_check_dir(int dir);
+struct zcl_result zcode_bench_wait(pid_t pid, int64_t deadline, int *status);
 
 #define EXEC_PATH_MAX 4096
 
