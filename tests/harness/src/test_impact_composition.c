@@ -2477,6 +2477,10 @@ static int test_ic_land_path_floors(void)
               "mesh_distcc" },
             { "engine/composition/src/mesh_distcc_ipc_dispatch.c", "mesh_distcc" },
             { "tests/harness/src/mesh_distcc_service_cases.c", "mesh_distcc" },
+            { "engine/composition/include/config/mesh_relay.h", "mesh_distcc" },
+            { "engine/composition/src/mesh_relay.c", "mesh_distcc" },
+            { "engine/composition/src/mesh_relay_endpoint.c", "mesh_distcc" },
+            { "engine/composition/src/mesh_relay_internal.h", "mesh_distcc" },
         };
         struct zcl_devloop_plan plan;
         for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
