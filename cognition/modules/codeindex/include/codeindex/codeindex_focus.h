@@ -27,6 +27,7 @@ enum {
     SPECIALIST_FOCUS_ISSUE_CAP = 64,
     SPECIALIST_FOCUS_HIT_CAP = 16,
     SPECIALIST_FOCUS_WORK_CAP = 512,
+    SPECIALIST_FOCUS_PAGE = 64,
     SPECIALIST_NAME_MAX = 32,
     SPECIALIST_PATH_MAX = 256,
     SPECIALIST_REASON_MAX = 384,
@@ -87,6 +88,14 @@ typedef size_t (*specialist_focus_route_fn)(const char *path,
                                             char (*out)[SPECIALIST_GROUP_MAX],
                                             size_t cap, void *user);
 
+/* prepare may share work across the next count calls to route. The paths
+ * belong to the current page and are visited in the order supplied. */
+struct specialist_focus_router {
+    specialist_focus_route_fn route;
+    void (*prepare)(const char *const *paths, size_t count, void *user);
+    void *user;
+};
+
 const struct specialist *specialist_table(size_t *count);
 const struct specialist *specialist_find(const char *name);
 bool specialist_path_in_territory(const struct specialist *spec,
@@ -130,5 +139,11 @@ int specialist_focus_rank(struct codeindex *ci,
                           specialist_focus_route_fn route, void *route_user,
                           struct specialist_focus_hit *out, int cap,
                           bool *truncated);
+
+int specialist_focus_rank_with_router(
+    struct codeindex *ci, const struct specialist *spec,
+    const struct specialist_focus_evidence *ev,
+    const struct specialist_focus_router *router,
+    struct specialist_focus_hit *out, int cap, bool *truncated);
 
 #endif /* ZCL_CODEINDEX_FOCUS_H */

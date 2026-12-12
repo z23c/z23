@@ -40,35 +40,66 @@ static void focus_push_str(struct json_value *arr, const char *s)
 struct focus_route_context {
     const char *root;
     bool has_failed_groups;
+    struct zcl_command_reply *reply;
+    struct agent_impact_acc *page;
+    bool risks[SPECIALIST_FOCUS_PAGE];
+    size_t next, count;
 };
 
-static size_t focus_route(const char *path,
-                          char (*out)[SPECIALIST_GROUP_MAX], size_t cap,
-                          void *user)
+/* Keep one page of accumulators per request. A failed batch can have
+ * partial results. Publish none of it and route this page individually. */
+static void focus_prepare(const char *const *paths, size_t count, void *user)
 {
-    const struct focus_route_context *ctx = user;
-    struct agent_impact_acc acc;
-    bool crisk = zcl_native_code_collect_at(ctx->root, path, &acc,
-                                            !ctx->has_failed_groups);
-    if (acc.shared_rule_hits == 0 && !crisk)
+    struct focus_route_context *ctx = user;
+    ctx->next = ctx->count = 0;
+    if (count < 2 || count > SPECIALIST_FOCUS_PAGE)
+        return;
+    if (!ctx->page)
+        ctx->page = zcl_frame_calloc(&ctx->reply->scratch, SPECIALIST_FOCUS_PAGE,
+                                      sizeof(*ctx->page), "code_focus_routes");
+    const char *routes[SPECIALIST_FOCUS_PAGE];
+    if (ctx->page && zcl_native_code_routes_many_at(
+            ctx->root, paths, count, ctx->page, routes, ctx->risks))
+        ctx->count = count;
+}
+
+static size_t focus_groups(const struct agent_impact_acc *acc, bool crisk,
+                           char (*out)[SPECIALIST_GROUP_MAX], size_t cap)
+{
+    if (acc->shared_rule_hits == 0 && !crisk)
         return 0;
     size_t n = 0;
     if (crisk && n < cap)
         (void)snprintf(out[n++], SPECIALIST_GROUP_MAX, "%s",
                        "consensus_parity");
-    for (size_t i = 0; i < acc.groups_len && n < cap; i++) {
+    for (size_t i = 0; i < acc->groups_len && n < cap; i++) {
         bool dup = false;
         for (size_t j = 0; j < n; j++) {
-            if (strcmp(out[j], acc.groups[i]) == 0) {
+            if (strcmp(out[j], acc->groups[i]) == 0) {
                 dup = true;
                 break;
             }
         }
         if (!dup)
             (void)snprintf(out[n++], SPECIALIST_GROUP_MAX, "%s",
-                           acc.groups[i]);
+                           acc->groups[i]);
     }
     return n;
+}
+
+static size_t focus_route(const char *path,
+                          char (*out)[SPECIALIST_GROUP_MAX], size_t cap,
+                          void *user)
+{
+    struct focus_route_context *ctx = user;
+    if (ctx->next < ctx->count) {
+        size_t i = ctx->next++;
+        return focus_groups(&ctx->page[i], ctx->risks[i], out, cap);
+    }
+    struct agent_impact_acc acc;
+    bool crisk = zcl_native_code_collect_at(ctx->root, path, &acc,
+                                            !ctx->has_failed_groups);
+    return focus_groups(&acc, crisk, out, cap);
 }
 
 static void focus_append(char *dst, size_t cap, size_t *off,
@@ -288,9 +319,15 @@ void zcl_native_handle_code_focus(const struct zcl_command_request *request,
 
     struct specialist_focus_hit hits[SPECIALIST_FOCUS_HIT_CAP];
     bool truncated = false;
-    struct focus_route_context route_ctx = {root, ev.failed_count > 0};
-    int n = specialist_focus_rank(ci, spec, &ev, focus_route, &route_ctx, hits,
-                                  SPECIALIST_FOCUS_HIT_CAP, &truncated);
+    struct focus_route_context route_ctx = {
+        .root = root, .has_failed_groups = ev.failed_count > 0, .reply = reply,
+    };
+    const struct specialist_focus_router router = {
+        .route = focus_route, .user = &route_ctx,
+        .prepare = route_ctx.has_failed_groups ? focus_prepare : NULL,
+    };
+    int n = specialist_focus_rank_with_router(ci, spec, &ev, &router, hits,
+                                              SPECIALIST_FOCUS_HIT_CAP, &truncated);
     codeindex_close(ci);
     if (n < 0) {
         LOG_ERROR(CF_TAG, "FOCUS_RANK: ranking failed for %s", name);

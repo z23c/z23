@@ -32,7 +32,6 @@
 /* Full-suite timing includes input keys and metadata for every test group. */
 #define FOCUS_TIMING_CAP (4u * 1024u * 1024u)
 #define FOCUS_GIT_CAP (256u * 1024u)
-#define FOCUS_PAGE 64
 #define FOCUS_ROUTE_CAP 12
 #define FOCUS_OWNED_GATE_CAP 4
 #define FOCUS_TEST_LAST_RUN ".cache/test-timing/last-run.json"
@@ -850,8 +849,7 @@ static void focus_keep_top(struct specialist_focus_hit *work, int *nwork,
 struct focus_rank {
     const struct specialist *spec;
     const struct specialist_focus_evidence *ev;
-    specialist_focus_route_fn route;
-    void *route_user;
+    const struct specialist_focus_router *router;
     size_t gate_fails;
     char owned_gates[FOCUS_OWNED_GATE_CAP][SPECIALIST_GROUP_MAX];
     struct specialist_focus_hit *work;
@@ -863,12 +861,18 @@ struct focus_rank {
 static bool focus_rank_page(struct focus_rank *fr, const struct ci_file *page,
                             int got)
 {
-    for (int i = 0; i < got; i++) {
-        const char *path = page[i].path;
-        if (!specialist_path_in_territory(fr->spec, path))
-            continue;
+    const char *paths[SPECIALIST_FOCUS_PAGE];
+    size_t count = 0;
+    for (int i = 0; i < got; i++)
+        if (specialist_path_in_territory(fr->spec, page[i].path))
+            paths[count++] = page[i].path;
+    const struct specialist_focus_router *router = fr->router;
+    if (count && router->prepare)
+        router->prepare(paths, count, router->user);
+    for (size_t i = 0; i < count; i++) {
+        const char *path = paths[i];
         char groups[FOCUS_ROUTE_CAP][SPECIALIST_GROUP_MAX];
-        size_t ng = fr->route(path, groups, FOCUS_ROUTE_CAP, fr->route_user);
+        size_t ng = router->route(path, groups, FOCUS_ROUTE_CAP, router->user);
         struct specialist_focus_hit cand;
         int built = focus_build_hit(fr->ev, path, groups, ng, fr->gate_fails,
                                     fr->owned_gates, &cand);
@@ -886,14 +890,14 @@ static bool focus_rank_all(struct codeindex *ci, struct focus_rank *fr)
     int total = codeindex_file_count(ci);
     if (total < 0)
         LOG_FAIL(FOCUS_TAG, "codeindex_file_count failed");
-    struct ci_file page[FOCUS_PAGE];
-    for (int off = 0; off < total; off += FOCUS_PAGE) {
-        int got = codeindex_files_page(ci, off, page, FOCUS_PAGE);
+    struct ci_file page[SPECIALIST_FOCUS_PAGE];
+    for (int off = 0; off < total; off += SPECIALIST_FOCUS_PAGE) {
+        int got = codeindex_files_page(ci, off, page, SPECIALIST_FOCUS_PAGE);
         if (got < 0)
             LOG_FAIL(FOCUS_TAG, "codeindex_files_page failed at %d", off);
         if (!focus_rank_page(fr, page, got))
             return false;
-        if (got < FOCUS_PAGE)
+        if (got < SPECIALIST_FOCUS_PAGE)
             break;
     }
     return true;
@@ -906,9 +910,20 @@ int specialist_focus_rank(struct codeindex *ci,
                           struct specialist_focus_hit *out, int cap,
                           bool *truncated)
 {
+    const struct specialist_focus_router router = {.route = route, .user = route_user};
+    return specialist_focus_rank_with_router(ci, spec, ev, &router, out, cap,
+                                             truncated);
+}
+
+int specialist_focus_rank_with_router(
+    struct codeindex *ci, const struct specialist *spec,
+    const struct specialist_focus_evidence *ev,
+    const struct specialist_focus_router *router,
+    struct specialist_focus_hit *out, int cap, bool *truncated)
+{
     if (truncated)
         *truncated = false;
-    if (!ci || !spec || !ev || !route || !out || cap < 0) {
+    if (!ci || !spec || !ev || !router || !router->route || !out || cap < 0) {
         LOG_ERROR(FOCUS_TAG, "rank missing argument");
         return -1;
     }
@@ -922,7 +937,7 @@ int specialist_focus_rank(struct codeindex *ci,
         LOG_ERR(FOCUS_TAG, "allocate rank working set");
 
     struct focus_rank fr = {
-        .spec = spec, .ev = ev, .route = route, .route_user = route_user,
+        .spec = spec, .ev = ev, .router = router,
         .work = work,
     };
     /* A failed gate the lane owns is lane-level evidence: the artifact names

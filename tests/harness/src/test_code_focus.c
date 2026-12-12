@@ -742,6 +742,69 @@ static int test_focus_full_timing(void)
     return failures;
 }
 
+static bool focus_batch_fixture(void)
+{
+    return focus_mk_write(FOCUS_FIX, "tools/command/native_code_beacon_a.c",
+                          "int beacon_a(void) { return 0; }\n") &&
+           focus_mk_write(FOCUS_FIX, "tools/command/native_code_beacon_b.c",
+                          "int beacon_b(void) { return 0; }\n") &&
+           focus_mk_write(FOCUS_FIX, "tools/command/native_code_beacon_c.c",
+                          "int beacon_c(void) { return 0; }\n") &&
+           focus_mk_write(FOCUS_FIX, "tools/lint/lintc/dummy.c", "/* empty */\n") &&
+           focus_mk_write(FOCUS_FIX, "tests/harness/src/test_fleet_parity.c",
+                          "const char *a = \"native_code_beacon_" "a\";\n"
+                          "const char *c = \"native_code_beacon_" "c\";\n") &&
+           focus_mk_write(FOCUS_FIX, ".cache/test-timing/last-run.json",
+                          "{\"schema\":\"zcl.test_timing.v1\",\"failed_count\":1,"
+                          "\"groups\":[{\"name\":\"test_fleet_parity\",\"ms\":17,\"rc\":1}]}");
+}
+
+static bool focus_fallback_matches(const char *expected, size_t len,
+                                   const char *label, size_t nth)
+{
+    struct zcl_command_reply fallback;
+    zcl_alloc_fault_fail_nth(label, nth);
+    focus_call_name("codeindex", FOCUS_FIX, &fallback);
+    bool consumed = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    char actual[ZCL_COMMAND_RESULT_BUDGET + 1];
+    bool same = consumed && fallback.exit_code == ZCL_COMMAND_EXIT_OK &&
+                json_write(&fallback.data, actual, sizeof(actual)) == len &&
+                strcmp(expected, actual) == 0;
+    zcl_command_reply_free(&fallback);
+    return same;
+}
+
+static int test_focus_batch(void)
+{
+    int failures = 0;
+    TEST("code_focus: shared referrers and scalar fallback rank the same files") {
+        test_rm_rf_recursive(FOCUS_FIX);
+        ASSERT(focus_batch_fixture());
+        struct zcl_command_reply normal;
+        focus_call_name("codeindex", FOCUS_FIX, &normal);
+        ASSERT_EQ(normal.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *files = json_get(&normal.data, "files");
+        ASSERT_EQ(json_size(files), 2);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(files, 0), "path")),
+                      "tools/command/native_code_beacon_a.c");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(files, 1), "path")),
+                      "tools/command/native_code_beacon_c.c");
+        ASSERT_EQ(json_get_int(json_get(json_at(files, 1), "score")), 100000);
+        char a[ZCL_COMMAND_RESULT_BUDGET + 1];
+        size_t len = json_write(&normal.data, a, sizeof(a));
+        ASSERT(len > 0 && len < sizeof(a));
+        zcl_command_reply_free(&normal);
+        ASSERT(focus_fallback_matches(a, len, "agent_impact_batch", 1));
+        /* The first directory has already contributed both matches. */
+        ASSERT(focus_fallback_matches(a, len, "agent_impact_names", 2));
+        PASS();
+    } _test_next:;
+    zcl_alloc_fault_clear();
+    test_rm_rf_recursive(FOCUS_FIX);
+    return failures;
+}
+
 int test_code_focus(void)
 {
     int failures = 0;
@@ -757,6 +820,7 @@ int test_code_focus(void)
     failures += test_focus_work_cap();
     failures += test_focus_rank();
     failures += test_focus_selected_root();
+    failures += test_focus_batch();
     failures += test_focus_primary_only();
     failures += test_focus_notes_read_cap();
     return failures;
