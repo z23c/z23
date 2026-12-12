@@ -100,7 +100,7 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
-#include <glob.h>
+#include "lintc_glob.h"
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,6 +191,11 @@ static int wca_collect_index(struct wca_list *out)
     return rc;
 }
 
+static int wca_glob_file(const char *path, void *ctx)
+{
+    return wca_list_add(ctx, path);
+}
+
 /* `ls -1 $GLOB` semantics: the value is split on whitespace, each word is a
  * pattern, and a pattern that matches nothing contributes nothing. */
 static int wca_collect_glob(const char *pattern, struct wca_list *out)
@@ -202,14 +207,7 @@ static int wca_collect_glob(const char *pattern, struct wca_list *out)
     char *save = NULL;
     for (char *w = strtok_r(copy, " \t\n", &save); w && rc == 0;
          w = strtok_r(NULL, " \t\n", &save)) {
-        glob_t gl;
-        memset(&gl, 0, sizeof gl);
-        int gr = glob(w, 0, NULL, &gl);
-        if (gr != 0 && gr != GLOB_NOMATCH)
-            rc = die("z23-lint: glob failed for pattern %s\n", w);
-        for (size_t i = 0; rc == 0 && gr == 0 && i < gl.gl_pathc; i++)
-            rc = wca_list_add(out, gl.gl_pathv[i]);
-        globfree(&gl);
+        rc = lint_glob_each(w, false, wca_glob_file, out);
     }
     free(copy);
     return rc;

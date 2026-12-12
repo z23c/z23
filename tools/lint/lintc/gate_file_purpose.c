@@ -11,13 +11,19 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <dirent.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 #include "../../../tests/harness/include/test/test_core.h"
 
 /* ── check-file-purpose (Gate P1, port of check_file_purpose.sh) ───────────
@@ -48,8 +54,8 @@
  *   here is qsort/strcmp, never strcoll, and the case-folding in
  *   fp_ci_prefix is ASCII-only, matching awk tolower() under LC_ALL=C.
  * - find's -path patterns are fnmatch(,0) — `*` crosses `/`; reproduced
- *   with fnmatch(3) flags 0 against a synthetic leading slash plus each
- *   scan-root-relative path, preserving the original glob semantics without
+ *   against a synthetic leading slash plus each scan-root-relative path
+ *   to preserve the original glob semantics without
  *   inheriting the checkout's parent-directory names.
  * - A file that cannot be opened mid-scan read as not-derivable under the
  *   shell too (awk exited nonzero, which `if file_is_derivable` treated as
@@ -144,7 +150,11 @@ static int fp_suffix(const char *name)
 static int fp_excluded(const char *path)
 {
     for (size_t i = 0; i < sizeof k_fp_excl / sizeof k_fp_excl[0]; i++)
+#if defined(_WIN32) && !defined(__CYGWIN__)
+        if (platform_glob_match(k_fp_excl[i], path, false))
+#else
         if (fnmatch(k_fp_excl[i], path, 0) == 0)
+#endif
             return 1;
     return 0;
 }
@@ -153,15 +163,15 @@ static int fp_walk_one(const char *dir, const char *rel, const char *name,
                        struct fp_files *fs)
 {
     char full[4096], sub[4096], match[4097];
-    struct stat st;
+    enum lint_path_kind kind;
     if (ovf(snprintf(full, sizeof full, "%s/%s", dir, name), sizeof full)
         || ovf(snprintf(sub, sizeof sub, "%s/%s", rel, name), sizeof sub))
         return 2;
-    if (lstat(full, &st) != 0)
+    if (lint_path_classify(full, &kind) != 0)
         return 0;
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return 1; /* sentinel: caller recurses (keeps this function flat) */
-    if (S_ISREG(st.st_mode) && fp_suffix(name)) {
+    if (kind == LINT_PATH_REGULAR && fp_suffix(name)) {
         if (ovf(snprintf(match, sizeof match, "/%s", sub), sizeof match))
             return 2;
         if (!fp_excluded(match))
@@ -175,7 +185,7 @@ static int fp_walk_one(const char *dir, const char *rel, const char *name,
 static int fp_walk(const char *dir, const char *rel, struct fp_files *fs)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return 0;
     int rc = 0;
@@ -334,12 +344,16 @@ static void fp_slash_line(struct fp_st *s, char *line)
 /* 1 derivable (PASS), 0 not derivable (violation). Reaching EOF, a code
  * token first, or a comment run that closes with nothing substantive all
  * leave verdict 0 — the awk END block's `exit 1`. An unreadable file is
- * not derivable (awk exited nonzero there too; see the parity notes). */
+ * not derivable on POSIX. Windows reports an unreadable input separately. */
 static int fp_derivable(const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
+#if defined(_WIN32)
+        return -1; /* Do not allowlist a read failure as a known violation. */
+#else
         return 0;
+#endif
     struct fp_st s = { 0, 0, 0, 0, 0 };
     char *line = NULL;
     size_t cap = 0;
@@ -362,7 +376,10 @@ static int fp_derivable(const char *path)
 static int fp_judge(const char *full, const char *key, struct fp_acc *a)
 {
     a->scanned++;
-    if (fp_derivable(full))
+    int verdict = fp_derivable(full);
+    if (verdict < 0)
+        return die("z23-lint: cannot open %s\n", full);
+    if (verdict)
         return 0;
     if (!a->fail_mode && lint_base_observe(&g_fp_allowed, key, 1) >= 0) {
         a->allow++;

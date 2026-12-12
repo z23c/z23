@@ -23,6 +23,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_denied_fixture.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 /* Each level below is built by one "%s/<literal-suffix>" onto the level
  * before it (dir -> sandbox -> turoot -> fixture); every level's cap grows
@@ -38,9 +42,9 @@ enum {
 
 static int hdls_copy_file(const char *src, const char *dst)
 {
-    FILE *in = fopen(src, "r");
+    FILE *in = lintc_read_regular(src);
     if (!in) return 1;
-    FILE *out = fopen(dst, "w");
+    FILE *out = lint_fixture_output(dst, false);
     if (!out) { fclose(in); return 1; }
     char buf[8192];
     size_t n;
@@ -48,14 +52,14 @@ static int hdls_copy_file(const char *src, const char *dst)
     while ((n = fread(buf, 1, sizeof buf, in)) > 0)
         if (fwrite(buf, 1, n, out) != n) { bad = 1; break; }
     bad |= ferror(in);
-    fclose(in);
+    if (fclose(in)) bad = 1;
     if (fclose(out) != 0) bad = 1;
     return bad;
 }
 
 static int hdls_append(const char *path, const char *text)
 {
-    FILE *f = fopen(path, "a");
+    FILE *f = lint_fixture_output(path, true);
     if (!f) return 1;
     int bad = fputs(text, f) < 0;
     return fclose(f) != 0 ? 1 : bad;
@@ -63,7 +67,7 @@ static int hdls_append(const char *path, const char *text)
 
 static int hdls_write(const char *path, const char *text)
 {
-    FILE *f = fopen(path, "w");
+    FILE *f = lint_fixture_output(path, false);
     if (!f) return 1;
     int bad = fputs(text, f) < 0;
     return fclose(f) != 0 ? 1 : bad;
@@ -82,18 +86,21 @@ static int hdls_is_manifest_name(const char *name)
  * itself, mirroring `cp engine/composition/hotswap*.def "$sandbox/"`. */
 static int hdls_seed_sandbox(const char *real_dir, const char *sandbox)
 {
-    DIR *d = opendir(real_dir);
-    if (!d) return 1;
-    struct dirent *de;
+    struct dirent **entries = NULL;
+    int n = lint_scan_names(real_dir, &entries);
+    if (n < 0) return 1;
     int bad = 0;
-    while (!bad && (de = readdir(d)) != NULL) {
-        if (!hdls_is_manifest_name(de->d_name)) continue;
-        char src[HDLS_PATH], dst[HDLS_L2];
-        snprintf(src, sizeof src, "%s/%s", real_dir, de->d_name);
-        snprintf(dst, sizeof dst, "%s/%s", sandbox, de->d_name);
-        bad |= hdls_copy_file(src, dst);
+    for (int i = 0; i < n; i++) {
+        const char *name = entries[i]->d_name;
+        if (!bad && hdls_is_manifest_name(name)) {
+            char src[HDLS_PATH], dst[HDLS_L2];
+            bad = ovf(snprintf(src, sizeof src, "%s/%s", real_dir, name), sizeof src)
+                || ovf(snprintf(dst, sizeof dst, "%s/%s", sandbox, name), sizeof dst)
+                || hdls_copy_file(src, dst);
+        }
+        free(entries[i]);
     }
-    closedir(d);
+    free(entries);
     return bad;
 }
 
@@ -101,22 +108,24 @@ static int hdls_run_case(const char *scan, const char *deny, const char *turoot,
                          char *out, size_t outcap, char *err, size_t errcap,
                          int *rc)
 {
-    setenv("ZCL_HOTSWAP_DENY_SCAN_DIR", scan, 1);
-    setenv("ZCL_HOTSWAP_DENYLIST", deny, 1);
-    setenv("ZCL_HOTSWAP_DENY_TU_ROOT", turoot ? turoot : ".", 1);
     FILE *out_f = lintc_tmpfile(), *err_f = lintc_tmpfile();
     if (!out_f || !err_f) {
         if (out_f) fclose(out_f);
         if (err_f) fclose(err_f);
         return die("z23-lint: tmpfile failed\n", "");
     }
-    *rc = check_hotswap_denied_leaves_run_io(out_f, err_f);
-    int bad = csr_slurp(out_f, out, outcap) || csr_slurp(err_f, err, errcap);
-    fclose(out_f);
-    fclose(err_f);
-    unsetenv("ZCL_HOTSWAP_DENY_SCAN_DIR");
-    unsetenv("ZCL_HOTSWAP_DENYLIST");
-    unsetenv("ZCL_HOTSWAP_DENY_TU_ROOT");
+    int bad = lct_env_set("ZCL_HOTSWAP_DENY_SCAN_DIR", scan, 1)
+        || lct_env_set("ZCL_HOTSWAP_DENYLIST", deny, 1)
+        || lct_env_set("ZCL_HOTSWAP_DENY_TU_ROOT", turoot ? turoot : ".", 1);
+    if (!bad) {
+        *rc = check_hotswap_denied_leaves_run_io(out_f, err_f);
+        bad = csr_slurp(out_f, out, outcap) || csr_slurp(err_f, err, errcap);
+    }
+    if (fclose(out_f)) bad = 1;
+    if (fclose(err_f)) bad = 1;
+    if (lct_env_unset("ZCL_HOTSWAP_DENY_SCAN_DIR")) bad = 1;
+    if (lct_env_unset("ZCL_HOTSWAP_DENYLIST")) bad = 1;
+    if (lct_env_unset("ZCL_HOTSWAP_DENY_TU_ROOT")) bad = 1;
     return bad ? 2 : 0;
 }
 
@@ -259,7 +268,11 @@ static int hdls_case_gen_table(const char *sandbox, const char *deny,
 {
     char turoot[HDLS_L2], fixture[HDLS_L3];
     snprintf(turoot, sizeof turoot, "%s/turoot", sandbox);
+#if defined(_WIN32)
+    if (!platform_private_directory_ensure(turoot))
+#else
     if (mkdir(turoot, 0700) != 0 && errno != EEXIST)
+#endif
         return die("z23-lint: mkdir failed: %s\n", turoot);
     snprintf(fixture, sizeof fixture, "%s/gen_fixture.c", turoot);
     if (hdls_write(fixture,
@@ -307,19 +320,30 @@ static int hdls_case_comment_and_gen_table(const char *sandbox, const char *deny
 int check_hotswap_denied_leaves_selftest(void)
 {
     char tmpl[HDLS_PATH];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    if (lint_fixture_private_root(&owned, "build", "hdl-", tmpl, sizeof tmpl))
+        return 2;
+    char *dir = tmpl;
+#else
     snprintf(tmpl, sizeof tmpl, "build/z23-lint-hdl-selftest.XXXXXX");
     char *dir = mkdtemp(tmpl);
     if (!dir) {
         fprintf(stderr, "check_hotswap_denied_leaves selftest: FATAL — no scratch dir\n");
         return 2;
     }
+#endif
     char sandbox[HDLS_L1], missing[HDLS_L1], empty[HDLS_L1];
     snprintf(sandbox, sizeof sandbox, "%s/config", dir);
     snprintf(missing, sizeof missing, "%s/does-not-exist.def", dir);
     snprintf(empty, sizeof empty, "%s/empty.def", dir);
     const char *deny = "engine/composition/hotswap_denied_leaves.def";
 
+#if defined(_WIN32)
+    int bad = !platform_private_directory_create(sandbox)
+#else
     int bad = mkdir(sandbox, 0700) != 0
+#endif
         || hdls_seed_sandbox("engine/composition", sandbox);
     if (!bad) bad = hdls_case_baseline(sandbox, deny, missing, empty);
     if (!bad) bad = hdls_case_probe(sandbox, deny);
@@ -327,7 +351,8 @@ int check_hotswap_denied_leaves_selftest(void)
     if (!bad) bad = hdls_case_probe_case(sandbox, deny);
     if (!bad) bad = hdls_case_comment_and_gen_table(sandbox, deny);
 
-    rap_rm_rf(dir);
+    if (lint_fixture_cleanup(&owned, dir))
+        return 2;
     if (bad) return 1;
     return st_ok(0,
         "check_hotswap_denied_leaves selftest: PASS — 9 cases (probe, leaf list, "

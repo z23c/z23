@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_denied_fixture.h"
 
 int check_model_sql_literals_run(int argc, char **argv);
 
@@ -25,38 +27,40 @@ enum { MSLS_OUT = 65536 };
 
 static int msls_capture(char *buf, size_t cap, int *rc)
 {
-    fflush(stdout);
-    fflush(stderr);
     FILE *tf = lintc_tmpfile();
     if (!tf)
         return die("z23-lint: tmpfile failed\n", "");
     int tfd = fileno(tf);
     int saved_out = dup(STDOUT_FILENO);
     int saved_err = dup(STDERR_FILENO);
-    if (saved_out < 0 || saved_err < 0)
-        return die("z23-lint: dup failed\n", "");
-    dup2(tfd, STDOUT_FILENO);
-    dup2(tfd, STDERR_FILENO);
-    *rc = check_model_sql_literals_run(0, NULL);
-    fflush(stdout);
-    fflush(stderr);
-    dup2(saved_out, STDOUT_FILENO);
-    dup2(saved_err, STDERR_FILENO);
-    close(saved_out);
-    close(saved_err);
-    int sr = csr_slurp(tf, buf, cap);
-    fclose(tf);
-    return sr;
+    int bad = saved_out < 0 || saved_err < 0 || fflush(stdout) || fflush(stderr)
+              || dup2(tfd, STDOUT_FILENO) < 0;
+    if (!bad) {
+        if (dup2(tfd, STDERR_FILENO) < 0)
+            bad = 1;
+        else {
+            *rc = check_model_sql_literals_run(0, NULL);
+            if (fflush(stdout)) bad = 1;
+            if (fflush(stderr)) bad = 1;
+            if (dup2(saved_err, STDERR_FILENO) < 0) bad = 1;
+        }
+        if (dup2(saved_out, STDOUT_FILENO) < 0) bad = 1;
+    }
+    if (saved_out >= 0 && close(saved_out)) bad = 1;
+    if (saved_err >= 0 && close(saved_err)) bad = 1;
+    if (!bad) bad = csr_slurp(tf, buf, cap);
+    if (fclose(tf)) bad = 1;
+    return bad ? die("z23-lint: model SQL capture failed\n", "") : 0;
 }
 
 struct msls_env { const char *root; const char *base; };
 
 static int msls_run(const struct msls_env *e, char *buf, size_t cap, int *rc)
 {
-    if (setenv("ZCL_MODEL_SQL_SCAN_ROOT", e->root, 1)
-        || setenv("ZCL_MODEL_SQL_BASELINE", e->base, 1)
-        || setenv("ZCL_MODEL_SQL_FILE_FLOOR", "1", 1)
-        || setenv("ZCL_LINT_MODE", "FAIL", 1))
+    if (lct_env_set("ZCL_MODEL_SQL_SCAN_ROOT", e->root, 1)
+        || lct_env_set("ZCL_MODEL_SQL_BASELINE", e->base, 1)
+        || lct_env_set("ZCL_MODEL_SQL_FILE_FLOOR", "1", 1)
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1))
         return die("z23-lint: setenv failed\n", "");
     return msls_capture(buf, cap, rc);
 }
@@ -94,7 +98,7 @@ static int msls_plant(const char *root, const char *name, const char *body)
     char path[4096];
     if (ovf(snprintf(path, sizeof path, "%s/src/%s", root, name), sizeof path))
         return 2;
-    return csr_write(path, body);
+    return lint_fixture_write(path, body);
 }
 
 static int msls_unplant(const char *root, const char *name)
@@ -102,12 +106,11 @@ static int msls_unplant(const char *root, const char *name)
     char path[4096];
     if (ovf(snprintf(path, sizeof path, "%s/src/%s", root, name), sizeof path))
         return 2;
-    unlink(path);
-    return 0;
+    return lint_fixture_unlink(path, false);
 }
 
 static int msls_truncate(const char *base)
-{ return csr_write(base, ""); }
+{ return lint_fixture_write(base, ""); }
 
 static int msls_loader_expect(const char *path, int want_rc, int want_count)
 {
@@ -151,7 +154,7 @@ static int msls_baseline_io(const struct msls_env *e)
     int rc = msls_truncate(e->base);
     if (rc == 0) rc = msls_loader_expect(missing, 0, 0);
     if (rc == 0) rc = msls_loader_expect(e->base, 0, 0);
-    if (rc == 0) rc = csr_write(e->base, " alpha # comment\n beta\nalpha\n");
+    if (rc == 0) rc = lint_fixture_write(e->base, " alpha # comment\n beta\nalpha\n");
     if (rc == 0) rc = msls_loader_expect(e->base, 0, 2);
     if (rc == 0) rc = msls_loader_expect(child, 2, 0);
     if (rc == 0) rc = msls_loader_expect(e->root, 2, 0);
@@ -219,7 +222,7 @@ static int msls_ratchet(const struct msls_env *e, int *fails)
             sizeof path)
         || ovf(snprintf(row, sizeof row, "%s\n", path), sizeof row))
         return 2;
-    if ((rc = csr_write(e->base, row)))
+    if ((rc = lint_fixture_write(e->base, row)))
         return rc;
     return msls_expect(e, "a baselined file is tolerated (ratchet, not a "
                           "hard ban)", 0, "", fails);
@@ -241,7 +244,7 @@ static int msls_regression(const struct msls_env *e, int *fails)
             sizeof path)
         || ovf(snprintf(row, sizeof row, "%s\n", path), sizeof row))
         return 2;
-    int rc = csr_write(e->base, row);
+    int rc = lint_fixture_write(e->base, row);
     if (rc) return rc;
     if ((rc = msls_plant(e->root, "other.c",
                          "static const char *k = \"SELECT 1 FROM peers\";\n")))
@@ -260,8 +263,8 @@ static int msls_positive_controls(const struct msls_env *e, int *fails)
 {
     int rc = msls_truncate(e->base);
     if (rc) return rc;
-    (void)msls_unplant(e->root, "offender.c");
-    (void)msls_unplant(e->root, "other.c");
+    if (msls_unplant(e->root, "offender.c") || msls_unplant(e->root, "other.c"))
+        return 2;
     if ((rc = msls_plant(e->root, "innocent.c",
                          "bool f(void) { return log(\"update_tree: invalid "
                          "args\"); }\n")))
@@ -319,23 +322,22 @@ static int msls_comment_opener_and_builder(const struct msls_env *e,
     if (ovf(snprintf(qb, sizeof qb, "%s/src/query_builder.c", e->root),
             sizeof qb))
         return 2;
-    if ((rc = csr_write(qb, "void e(struct qb *q){ qb_puts(q, \"INSERT "
+    if ((rc = lint_fixture_write(qb, "void e(struct qb *q){ qb_puts(q, \"INSERT "
                             "INTO \"); }\n")))
         return rc;
     if ((rc = msls_expect(e, "the query builder itself is not flagged for "
                              "its own keywords", 0, "", fails)))
         return rc;
-    unlink(qb);
-    return 0;
+    return lint_fixture_unlink(qb, false);
 }
 
 static int msls_hollow_scan(const char *empty_root, const char *base,
                             int *fails)
 {
-    if (setenv("ZCL_MODEL_SQL_SCAN_ROOT", empty_root, 1)
-        || setenv("ZCL_MODEL_SQL_BASELINE", base, 1)
-        || setenv("ZCL_MODEL_SQL_FILE_FLOOR", "1", 1)
-        || setenv("ZCL_LINT_MODE", "FAIL", 1))
+    if (lct_env_set("ZCL_MODEL_SQL_SCAN_ROOT", empty_root, 1)
+        || lct_env_set("ZCL_MODEL_SQL_BASELINE", base, 1)
+        || lct_env_set("ZCL_MODEL_SQL_FILE_FLOOR", "1", 1)
+        || lct_env_set("ZCL_LINT_MODE", "FAIL", 1))
         return die("z23-lint: setenv failed\n", "");
     static char buf[MSLS_OUT];
     int rc = 0;
@@ -354,7 +356,11 @@ static int msls_hollow_scan(const char *empty_root, const char *base,
 
 static int msls_mkdir(const char *path)
 {
+#if defined(_WIN32)
+    return !platform_private_directory_create(path)
+#else
     return mkdir(path, 0700) != 0
+#endif
         ? die("z23-lint: mkdir failed: %s\n", path) : 0;
 }
 
@@ -374,7 +380,7 @@ static int msls_setup(const char *tmp, char *models, size_t mcap, char *base,
     if (rc) return rc;
     rc = msls_mkdir(empty);
     if (rc) return rc;
-    return csr_write(base, "");
+    return lint_fixture_write(base, "");
 }
 
 static int msls_run_cases(const struct msls_env *e, const char *empty,
@@ -395,12 +401,19 @@ static int msls_run_cases(const struct msls_env *e, const char *empty,
 int check_model_sql_literals_selftest(void)
 {
     char tmpl[4096];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    if (lint_fixture_private_root(&owned, "build", "msl-", tmpl, sizeof tmpl))
+        return 2;
+    char *tmp = tmpl;
+#else
     if (ovf(snprintf(tmpl, sizeof tmpl,
                      "build/z23-lint-msl-selftest.XXXXXX"), sizeof tmpl))
         return 2;
     char *tmp = mkdtemp(tmpl);
     if (!tmp)
         return die("z23-lint: mkdir failed: %s\n", tmpl);
+#endif
 
     char models[4096], base[4096], empty[4096];
     int rc = msls_setup(tmp, models, sizeof models, base, sizeof base,
@@ -411,11 +424,12 @@ int check_model_sql_literals_selftest(void)
         rc = msls_run_cases(&e, empty, base, &fails);
     }
 
-    unsetenv("ZCL_MODEL_SQL_SCAN_ROOT");
-    unsetenv("ZCL_MODEL_SQL_BASELINE");
-    unsetenv("ZCL_MODEL_SQL_FILE_FLOOR");
-    unsetenv("ZCL_LINT_MODE");
-    rap_rm_rf(tmp);
+    lct_env_unset("ZCL_MODEL_SQL_SCAN_ROOT");
+    lct_env_unset("ZCL_MODEL_SQL_BASELINE");
+    lct_env_unset("ZCL_MODEL_SQL_FILE_FLOOR");
+    lct_env_unset("ZCL_LINT_MODE");
+    if (lint_fixture_cleanup(&owned, tmp))
+        return 2;
     if (rc)
         return rc;
     if (fails)

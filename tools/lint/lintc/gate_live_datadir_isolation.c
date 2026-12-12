@@ -7,7 +7,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
 #include <errno.h>
-#include <glob.h>
+#include "lintc_glob.h"
+#include "lintc_read_regular.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +73,7 @@ int ldi_patterns(struct ldi_scan *s)
 int ldi_test_file(const char *path, void *ctx)
 {
     struct ldi_scan *s = ctx;
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
     size_t cap = 0;
@@ -218,7 +219,7 @@ int ldi_doc_file(const char *path, void *ctx)
     struct ldi_scan *s = ctx;
     if (
         (!strncmp(path, "tools/lint/live_datadir_", 23) && strstr(path, "_baseline.txt"))) return 0;
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) return die("z23-lint: cannot open %s\n", path);
     char *line = NULL;
     size_t cap = 0;
@@ -246,11 +247,7 @@ static int ldi_globs(const char *patterns, int (*fn)(const char *, void *), void
     char *save = NULL;
     int rc = 0;
     for (char *p = strtok_r(copy, " \t\n", &save); p && !rc; p = strtok_r(NULL, " \t\n", &save)) {
-        glob_t g = {0};
-        int gr = glob(p, 0, NULL, &g);
-        if (gr != 0 && gr != GLOB_NOMATCH) rc = die("z23-lint: glob failed: %s\n", p);
-        for (size_t i = 0; !rc && i < g.gl_pathc; i++) rc = fn(g.gl_pathv[i], ctx);
-        globfree(&g);
+        rc = lint_glob_each(p, false, fn, ctx);
     }
     free(copy);
     return rc;

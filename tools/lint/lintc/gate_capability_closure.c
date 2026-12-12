@@ -26,6 +26,7 @@
 #include "lintc_host.h"
 #include <unistd.h>
 #include "base/safe_alloc.h"
+#include "base/format_attribute.h"
 #include "gate_capability_closure_priv.h"
 #include "lintc.h"
 #include "lintc_text.h"
@@ -33,6 +34,8 @@
 #include "zsha256/zsha256.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 #define CCG_DASH "\xe2\x80\x94"
 
@@ -77,7 +80,7 @@ struct ccg_scan {
     struct ccg_counts c;
 };
 
-static void ccg_say(const struct ccg_scan *s, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void ccg_say(const struct ccg_scan *s, const char *fmt, ...) ZCL_PRINTF_LIKE(2, 3);
 
 static void ccg_say(const struct ccg_scan *s, const char *fmt, ...)
 {
@@ -130,9 +133,16 @@ static void ccg_free(struct ccg_scan *s)
 static int ccg_is_file(const char *root, const char *rel)
 {
     char path[CCD_PATH];
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    int n = snprintf(path, sizeof path, "%s/%s", root, rel);
+    return n >= 0 && (size_t)n < sizeof path && !lint_path_classify(path, &kind)
+           && kind == LINT_PATH_REGULAR;
+#else
     struct stat st;
     return snprintf(path, sizeof path, "%s/%s", root, rel) < (int)sizeof path && stat(path, &st) == 0
            && S_ISREG(st.st_mode);
+#endif
 }
 
 /* The package verifier builds this exact headless variant from wallet_gui.c.
@@ -175,7 +185,7 @@ static int ccg_walk_entry(const struct ccg_scan *s, const char *base, const char
                           const char *name, const char *suffix, struct ccd_map *out)
 {
     char r[CCD_PATH], p[CCD_PATH];
-    struct stat st;
+    enum lint_path_kind kind;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
         return 0;
     /* The source fallback excludes these top-level trees. The separate
@@ -186,10 +196,14 @@ static int ccg_walk_entry(const struct ccg_scan *s, const char *base, const char
     if (snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", name) >= (int)sizeof r
         || snprintf(p, sizeof p, "%s/%s", base, r) >= (int)sizeof p)
         return ccg_walk_fail(s, "path too long under", base, 0);
-    if (lstat(p, &st) != 0)
+    if (lint_path_classify(p, &kind) != 0)
         return ccg_walk_fail(s, "cannot stat", p, errno);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return ccg_walk(s, base, r, suffix, out);
+#if defined(_WIN32)
+    if (kind != LINT_PATH_REGULAR)
+        return ccg_walk_fail(s, "not a regular file", p, EINVAL);
+#endif
     return zcl_str_has_suffix(name, suffix) ? ccd_map_put(out, r, "") : 0;
 }
 
@@ -199,10 +213,22 @@ static int ccg_walk(const struct ccg_scan *s, const char *base, const char *rel,
                     const char *suffix, struct ccd_map *out)
 {
     char dir[CCD_PATH];
-    DIR *d;
     int rc = 0;
     if (snprintf(dir, sizeof dir, "%s/%s", base, rel) >= (int)sizeof dir)
         return ccg_walk_fail(s, "path too long under", base, 0);
+#if defined(_WIN32)
+    struct dirent **entries;
+    int count = lint_scan_names(dir, &entries);
+    if (count < 0)
+        return ccg_walk_fail(s, "cannot read directory", dir, errno);
+    for (int i = 0; i < count; i++) {
+        if (!rc)
+            rc = ccg_walk_entry(s, base, rel, entries[i]->d_name, suffix, out);
+        free(entries[i]);
+    }
+    free(entries);
+#else
+    DIR *d;
     if (!(d = opendir(dir)))
         return ccg_walk_fail(s, "cannot open directory", dir, errno);
     for (;;) {
@@ -218,6 +244,7 @@ static int ccg_walk(const struct ccg_scan *s, const char *base, const char *rel,
             break;
     }
     closedir(d);
+#endif
     return rc;
 }
 
@@ -309,6 +336,18 @@ static int ccg_iw_token(const char *word, const char *prefix, const char *select
 
 static FILE *ccg_iw_open(const char *path, off_t *remaining)
 {
+#if defined(_WIN32)
+    FILE *f = lintc_read_regular(path);
+    if (!f)
+        return NULL;
+    long long size = _filelengthi64(_fileno(f));
+    if (size <= 0 || size > 16 * 1024 * 1024) {
+        fclose(f);
+        return NULL;
+    }
+    *remaining = (off_t)size;
+    return f;
+#else
     struct stat st;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
@@ -321,6 +360,7 @@ static FILE *ccg_iw_open(const char *path, off_t *remaining)
     if (!f)
         close(fd);
     return f;
+#endif
 }
 
 static int ccg_iw_delimiter(int ch)
@@ -435,17 +475,37 @@ static void ccg_foreign_report(const struct ccg_scan *s)
         ccg_say(s, "    %s\n", s->foreign.ent[i].key);
 }
 
+#if defined(_WIN32)
+/* CRT stat truncates both modification times to seconds. */
+static bool ccg_file_time(const char *path, FILETIME *time)
+{
+    FILE *f = lintc_read_regular(path);
+    if (!f)
+        return false;
+    BOOL ok = GetFileTime((HANDLE)_get_osfhandle(_fileno(f)), NULL, NULL, time);
+    return fclose(f) == 0 && ok;
+}
+#endif
+
 /* An object older than its translation unit was compiled from source that has
  * since changed: a stale tree, never graded. Header-only edits are not seen
  * here (the object's own .c is unchanged), so they are not detected. */
 static int ccg_is_stale(const struct ccg_scan *s, const char *rel)
 {
     char src[CCD_PATH], obj[CCD_PATH], srcp[CCD_PATH];
-    struct stat ost, sst;
-    struct timespec a, b;
     ccg_c_of(rel, src, sizeof src);
     if (snprintf(srcp, sizeof srcp, "%s/%s", s->root, src) >= (int)sizeof srcp)
         return ccg_walk_fail(s, "path too long under", s->root, 0);
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    FILETIME a, b;
+    if (lint_path_classify(srcp, &kind) != 0)
+        return errno == ENOENT ? 0 : ccg_walk_fail(s, "cannot stat", srcp, errno);
+    if (kind != LINT_PATH_REGULAR || !ccg_file_time(srcp, &a))
+        return ccg_walk_fail(s, "cannot read source time", srcp, EIO);
+#else
+    struct stat ost, sst;
+    struct timespec a, b;
     if (stat(srcp, &sst) != 0) {
         if (errno == ENOENT || errno == ENOTDIR)
             return 0;
@@ -453,13 +513,20 @@ static int ccg_is_stale(const struct ccg_scan *s, const char *rel)
     }
     if (!S_ISREG(sst.st_mode))
         return 0;
+#endif
     if (snprintf(obj, sizeof obj, "%s/%s", s->epoch, rel) >= (int)sizeof obj)
         return ccg_walk_fail(s, "path too long under", s->epoch, 0);
+#if defined(_WIN32)
+    if (!ccg_file_time(obj, &b))
+        return ccg_walk_fail(s, "cannot read object time", obj, EIO);
+    return CompareFileTime(&a, &b) > 0;
+#else
     if (stat(obj, &ost) != 0)
         return ccg_walk_fail(s, "cannot stat", obj, errno);
     a = CCG_MTIME(sst);
     b = CCG_MTIME(ost);
     return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+#endif
 }
 
 /* Records every object that is stale; restart-base.o is never graded, so it is

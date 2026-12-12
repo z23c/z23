@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include "base/serialize_le.h"
 #include "lintc.h"
+#include "lintc_read_regular.h"
 #include "lintc_scan.h"
 
 const char k_ls_all[] = "git ls-files -z";
@@ -1244,13 +1245,30 @@ int sr_add(struct sr_set *s, const char *name)
 
 int sr_load(struct sr_set *s, const char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f)
+    FILE *f = lintc_read_regular(path);
+    if (!f) {
+#if defined(_WIN32)
+        /* Only proven absence is optional. UCRT can report ENOENT when
+         * an intermediate component is a file rather than a directory. */
+        enum lint_path_kind kind;
+        if (lint_path_classify(path, &kind) != 0 && errno == ENOENT)
+            return 0;
+        return die("z23-lint: cannot open %s\n", path);
+#else
         return errno == ENOENT ? 0 : die("z23-lint: cannot open %s\n", path);
+#endif
+    }
     char *line = NULL;
     size_t cap = 0;
     int rc = 0;
-    while (rc == 0 && getline(&line, &cap, f) >= 0) {
+    ssize_t len;
+    while (rc == 0 && (len = getline(&line, &cap, f)) >= 0) {
+#if defined(_WIN32)
+        if (memchr(line, '\0', (size_t)len)) {
+            rc = die("z23-lint: embedded NUL in baseline %s\n", path);
+            break;
+        }
+#endif
         char *h = strchr(line, '#'), *p = line;
         if (h) *h = '\0';
         while (*p && isspace((unsigned char)*p)) p++;

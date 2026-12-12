@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_denied_fixture.h"
 #include "lintc_text.h"
 
 int ccd_run(FILE *out, FILE *err);
@@ -73,45 +75,43 @@ static int cdst_fixture(const char *path, const char *severity,
                      marker, k_cdst_name, severity, cooldown_line, extra),
              sizeof text))
         return 2;
-    return csr_write(path, text);
+    return lint_fixture_write(path, text);
 }
 
-/* Reads a whole tmpfile back into buf (NUL-terminated). */
-static void cdst_slurp(FILE *f, char *buf, size_t cap)
+/* Capture diagnostics separately from the gate's own status. A NULL dir
+ * requests the recursion case, which must refuse before scanning. */
+static int cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
 {
-    rewind(f);
-    size_t n = fread(buf, 1, cap - 1, f);
-    buf[n] = '\0';
-}
-
-/* Runs the gate over dir with the selftest env cleared; returns rc via
- * *rc and the combined out/err text in buf. */
-static void cdst_gate(const char *dir, int *rc, char *buf, size_t cap)
-{
-    unsetenv(k_cdst_selftest);
-    setenv(k_cdst_scan, dir, 1);
     FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
-    if (!o || !e)
-        die("z23-lint: tmpfile failed\n", "");
-    /* gate_require_scanned writes to fd 2 directly; capture it like the
-     * shell's 2>&1 so a hollow-scan case stays quiet unless it fails. */
-    fflush(stderr);
+    if (!o || !e) {
+        if (o) fclose(o);
+        if (e) fclose(e);
+        return die("z23-lint: tmpfile failed\n", "");
+    }
+    /* gate_require_scanned writes to fd 2 directly. */
     int saved = dup(STDERR_FILENO);
-    if (saved < 0 || dup2(fileno(e), STDERR_FILENO) < 0)
-        die("z23-lint: cannot redirect stderr\n", "");
-    *rc = ccd_run(o, e);
-    fflush(stderr);
-    if (dup2(saved, STDERR_FILENO) < 0)
-        die("z23-lint: cannot restore stderr\n", "");
-    close(saved);
-    fflush(e);
-    cdst_slurp(o, buf, cap);
-    size_t n = strlen(buf);
-    if (n < cap - 1)
-        cdst_slurp(e, buf + n, cap - n);
-    fclose(o);
-    fclose(e);
-    unsetenv(k_cdst_scan);
+    int bad = saved < 0 || fflush(stderr) || dup2(fileno(e), STDERR_FILENO) < 0;
+    if (!bad) {
+        if (dir)
+            bad = lct_env_unset(k_cdst_selftest) || lct_env_set(k_cdst_scan, dir, 1);
+        else
+            bad = lct_env_set(k_cdst_selftest, "1", 1);
+        if (!bad)
+            *rc = ccd_run(o, e);
+        if (lct_env_unset(dir ? k_cdst_scan : k_cdst_selftest)) bad = 1;
+        if (fflush(stderr)) bad = 1;
+        if (dup2(saved, STDERR_FILENO) < 0) bad = 1;
+    }
+    if (saved >= 0 && close(saved)) bad = 1;
+    if (!bad)
+        bad = fflush(o) || fflush(e) || csr_slurp(o, buf, cap);
+    if (!bad) {
+        size_t n = strlen(buf);
+        bad = n >= cap - 1 || csr_slurp(e, buf + n, cap - n);
+    }
+    if (fclose(o)) bad = 1;
+    if (fclose(e)) bad = 1;
+    return bad ? die("z23-lint: condition capture failed\n", "") : 0;
 }
 
 /* One expect_rc case: the gate over dir must exit want and, when needle is
@@ -121,7 +121,8 @@ static int cdst_expect_text(const char *name, int want, const char *dir,
 {
     static char buf[CCDST_OUT];
     int rc = 0;
-    cdst_gate(dir, &rc, buf, sizeof buf);
+    if (cdst_gate(dir, &rc, buf, sizeof buf))
+        return 1;
     if (rc != want) {
         printf("SELFTEST FAIL: %s — expected exit %d, got %d\n", name, want,
                rc);
@@ -145,32 +146,8 @@ static int cdst_expect(const char *name, int want, const char *dir,
  * scanning anything. */
 static int cdst_case_recursion(void)
 {
-    const char *refusal = "FAIL: check_condition_cooldown self-test "
-                          "recursion refused";
-    static char buf[CCDST_OUT];
-    int rc = 0;
-    setenv(k_cdst_selftest, "1", 1);
-    FILE *o = lintc_tmpfile(), *e = lintc_tmpfile();
-    if (!o || !e)
-        die("z23-lint: tmpfile failed\n", "");
-    rc = ccd_run(o, e);
-    cdst_slurp(o, buf, sizeof buf);
-    size_t n = strlen(buf);
-    if (n < sizeof buf - 1)
-        cdst_slurp(e, buf + n, sizeof buf - n);
-    fclose(o);
-    fclose(e);
-    unsetenv(k_cdst_selftest);
-    if (rc != 2) {
-        printf("SELFTEST FAIL: recursive self-test expected exit 2, got %d\n",
-               rc);
-        return 1;
-    }
-    if (!strstr(buf, refusal)) {
-        printf("SELFTEST FAIL: recursive self-test refusal was not named\n");
-        return 1;
-    }
-    return 0;
+    return cdst_expect_text("recursive self-test", 2, NULL,
+                            "FAIL: check_condition_cooldown self-test recursion refused");
 }
 
 /* One fixture case: plant file under root, expect the gate to exit want,
@@ -212,8 +189,7 @@ static int cdst_run_case(const char *root, const struct cdst_case *c)
     if (cdst_fixture(path, c->severity, c->cooldown, c->extra, c->body))
         return -1;
     int failures = cdst_expect(c->name, c->want, root, c->named) != 0;
-    if (unlink(path) != 0) {
-        die("z23-lint: cannot remove fixture %s\n", path);
+    if (lint_fixture_unlink(path, false)) {
         return -1;
     }
     if (c->then_clean)
@@ -227,11 +203,15 @@ static int cdst_setup(const char *root, char *empty, size_t cap)
     char path[CCDST_PATH];
     if (ovf(snprintf(empty, cap, "%s/empty", root), cap))
         return 2;
-    if (mkdir(empty, 0755) != 0 && access(empty, F_OK) != 0)
+#if defined(_WIN32)
+    if (!platform_private_directory_create(empty))
+#else
+    if (lint_fixture_mkdir(empty) != 0 && access(empty, F_OK) != 0)
+#endif
         return die("z23-lint: cannot mkdir %s\n", empty);
     if (ovf(snprintf(path, sizeof path, "%s/_keep.c", root), sizeof path))
         return 2;
-    return csr_write(path, "/* selftest filler — not a condition, keeps "
+    return lint_fixture_write(path, "/* selftest filler — not a condition, keeps "
                            "the scan dir non-empty. */\n");
 }
 
@@ -252,14 +232,22 @@ static int cdst_raw_case(const char *root, const char *file, const char *text,
     char path[CCDST_PATH];
     if (ovf(snprintf(path, sizeof path, "%s/%s", root, file), sizeof path))
         return -1;
-    if (csr_write(path, text))
+    if (lint_fixture_write(path, text))
         return -1;
-    if (unreadable && chmod(path, 0) != 0)
+    lint_denial held;
+    if (unreadable && lint_fixture_deny(path, 0, &held) != 0)
         return -1;
-    /* A reader that bypasses file modes (root) cannot see the failure. */
+    /* The Windows fixture denies the actual reader, even when elevated.
+     * On POSIX a reader that bypasses file modes cannot see the failure. */
+#if defined(_WIN32)
+    int skip = 0;
+#else
     int skip = unreadable && access(path, R_OK) == 0;
+#endif
     int f = skip ? 0 : cdst_expect_text(name, 2, root, needle) != 0;
-    if (unlink(path) != 0)
+    if (unreadable && lint_fixture_restore(held) != 0)
+        return -1;
+    if (lint_fixture_unlink(path, false))
         return -1;
     return f;
 }
@@ -284,13 +272,10 @@ static int cdst_failclosed(const char *root)
     return (a < 0 || b < 0 || c < 0) ? -1 : a + b + c;
 }
 
-int check_condition_cooldown_selftest(void)
+static int cdst_cases(const char *root, int *out)
 {
-    char root[CCDST_PATH], empty[CCDST_PATH];
-    int rc = lct_scratch_dir(root, sizeof root, "condition-cooldown");
-    if (rc)
-        return rc;
-    rc = cdst_setup(root, empty, sizeof empty);
+    char empty[CCDST_PATH];
+    int rc = cdst_setup(root, empty, sizeof empty);
     if (rc)
         return rc;
     int failures = cdst_case_recursion() != 0;
@@ -307,7 +292,30 @@ int check_condition_cooldown_selftest(void)
     failures += fc;
     failures += cdst_expect("empty scan dir is fail-loud, not a hollow pass",
                             2, empty, 0) != 0;
-    rap_rm_rf(root);
+    *out = failures;
+    return 0;
+}
+
+int check_condition_cooldown_selftest(void)
+{
+    char root[CCDST_PATH];
+    lint_fixture_dir owned;
+#if defined(_WIN32)
+    char base[4096];
+    int rc = lct_scratch_base(base, sizeof base);
+    if (!rc)
+        rc = lint_fixture_private_root(&owned, base, "condition-cooldown-", root, sizeof root);
+#else
+    int rc = lct_scratch_dir(root, sizeof root, "condition-cooldown");
+#endif
+    if (rc)
+        return rc;
+    int failures = 0;
+    rc = cdst_cases(root, &failures);
+    if (lint_fixture_cleanup(&owned, root))
+        return 2;
+    if (rc)
+        return rc;
     if (failures == 0) {
         printf("check_condition_cooldown: selftest OK (10/10 cases)\n");
         return 0;

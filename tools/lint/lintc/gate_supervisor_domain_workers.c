@@ -59,7 +59,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <errno.h>
-#include <glob.h>
+#include "lintc_glob.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -83,6 +85,11 @@ static const char k_sdw_baseline[] = "tools/scripts/supervisor_baseline.txt";
 enum { SDW_NFILES = 512, SDW_SINK = 65536 };
 static char g_sdw_files[SDW_NFILES][4096];
 static int g_sdw_nfiles;
+#if defined(_WIN32)
+/* A true no-match keeps its literal word. Do not reinterpret it with the
+ * Windows filesystem's different wildcard or case-folding rules. */
+static bool g_sdw_literal[SDW_NFILES];
+#endif
 
 /* grep -qE over one file. Returns 1 match, 0 clean no-match, 2 on an open
  * failure — with grep's own diagnostic reproduced. The shell funnels:
@@ -92,7 +99,7 @@ static int g_sdw_nfiles;
  * there fails closed toward "violation". */
 static int sdw_probe(const char *path, const regex_t *re)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         fprintf(stderr, "grep: %s: %s\n", path, strerror(errno));
         return 2;
@@ -100,24 +107,40 @@ static int sdw_probe(const char *path, const regex_t *re)
     char *line = NULL;
     size_t cap = 0;
     int found = 0;
-    while (!found && getline(&line, &cap, f) >= 0)
+    ssize_t n;
+    while (!found && (n = getline(&line, &cap, f)) >= 0) {
+#if defined(_WIN32)
+        if (memchr(line, '\0', (size_t)n))
+            return fin(f, line, path, 2);
+#endif
         found = regexec(re, line, 0, NULL, 0) == 0;
-    free(line);
-    fclose(f);
-    return found;
+    }
+    return fin(f, line, path, 0) ? 2 : found;
 }
 
 /* grep -qxF "$f" "$BASELINE": exact full-line byte equality, no comment
  * stripping, no trimming; a missing baseline never matches. */
 static int sdw_in_baseline(const char *f)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(k_sdw_baseline, &kind))
+        return errno == ENOENT ? 0 : 2;
+    if (kind != LINT_PATH_REGULAR)
+        return 2;
+#else
     struct stat st;
     if (stat(k_sdw_baseline, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
-    FILE *fp = fopen(k_sdw_baseline, "r");
+#endif
+    FILE *fp = lintc_read_regular(k_sdw_baseline);
     if (!fp) {
         fprintf(stderr, "grep: %s: %s\n", k_sdw_baseline, strerror(errno));
+#if defined(_WIN32)
+        return 2;
+#else
         return 0;
+#endif
     }
     char *line = NULL;
     size_t cap = 0;
@@ -126,11 +149,9 @@ static int sdw_in_baseline(const char *f)
     while (!found && (n = getline(&line, &cap, fp)) >= 0) {
         if (n > 0 && line[n - 1] == '\n')
             line[--n] = '\0';
-        found = strcmp(line, f) == 0;
+        found = (size_t)n == strlen(f) && !memcmp(line, f, (size_t)n);
     }
-    free(line);
-    fclose(fp);
-    return found;
+    return fin(fp, line, k_sdw_baseline, 0) ? 2 : found;
 }
 
 static int sdw_add(const char *path)
@@ -141,6 +162,14 @@ static int sdw_add(const char *path)
     g_sdw_nfiles++;
     return 0;
 }
+
+#if defined(_WIN32)
+static int sdw_glob_add(const char *path, void *ctx)
+{
+    (void)ctx;
+    return sdw_add(path);
+}
+#endif
 
 /* `for f in $WORKER_FILES` — IFS split, then pathname expansion per word
  * (GLOB_NOCHECK = bash's default: an unmatched pattern stays literal; an
@@ -153,7 +182,19 @@ static int sdw_expand(void)
     int nw = 0;
     int rc = sd_split_words(spec, buf, sizeof buf, words, SDW_NFILES, &nw);
     g_sdw_nfiles = 0;
+#if defined(_WIN32)
+    memset(g_sdw_literal, 0, sizeof g_sdw_literal);
+#endif
     for (int i = 0; rc == 0 && i < nw; i++) {
+#if defined(_WIN32)
+        int start = g_sdw_nfiles;
+        rc = lint_glob_each(words[i], false, sdw_glob_add, NULL);
+        if (!rc && start == g_sdw_nfiles) {
+            rc = sdw_add(words[i]);
+            if (!rc)
+                g_sdw_literal[start] = true;
+        }
+#else
         glob_t g;
         int gr = glob(words[i], GLOB_NOCHECK, NULL, &g);
         if (gr == GLOB_NOSPACE)
@@ -164,6 +205,7 @@ static int sdw_expand(void)
             rc = sdw_add(words[i]);
         if (gr == 0)
             globfree(&g);
+#endif
     }
     return rc;
 }
@@ -191,10 +233,30 @@ int supervisor_domain_workers_run(const char *mode)
         return rc;
     regex_t spawn, reg;
     rc = sdw_comp(&spawn, &reg);
+    if (rc)
+        return rc;
     int bad[SDW_NFILES];
     int nbad = 0;
     for (int i = 0; rc == 0 && i < g_sdw_nfiles; i++) {
         const char *f = g_sdw_files[i];
+#if defined(_WIN32)
+        if (g_sdw_literal[i])
+            continue;
+        enum lint_path_kind kind;
+        if (lint_path_classify(f, &kind) || kind == LINT_PATH_LINK || kind == LINT_PATH_OTHER) {
+            rc = die("z23-lint: cannot classify worker %s\n", f);
+            continue;
+        }
+        if (kind == LINT_PATH_DIRECTORY)
+            continue;
+        int started = sdw_probe(f, &spawn);
+        int registered = started == 1 ? sdw_probe(f, &reg) : 0;
+        int allowed = started == 1 && !registered ? sdw_in_baseline(f) : 0;
+        if (started == 2 || registered == 2 || allowed == 2)
+            rc = die("z23-lint: cannot verify worker %s\n", f);
+        if (rc || !started || registered || allowed)
+            continue;
+#else
         struct stat st;
         if (stat(f, &st) != 0 || !S_ISREG(st.st_mode))
             continue;
@@ -202,8 +264,9 @@ int supervisor_domain_workers_run(const char *mode)
             continue;
         if (sdw_probe(f, &reg) == 1)
             continue;
-        if (sdw_in_baseline(f))
+        if (sdw_in_baseline(f) == 1)
             continue;
+#endif
         bad[nbad++] = i;
     }
     drop2(&spawn, &reg);
@@ -280,6 +343,10 @@ static int g_sdw_gif_had;
 static int sdw_gif_save(void)
 {
     const char *e = getenv("GIT_INDEX_FILE");
+#if defined(_WIN32)
+    if (e && !*e)
+        return die("z23-lint: cannot restore empty %s\n", "GIT_INDEX_FILE");
+#endif
     g_sdw_gif_had = e != NULL;
     if (e && ovf(snprintf(g_sdw_gif, sizeof g_sdw_gif, "%s", e),
                  sizeof g_sdw_gif))
@@ -289,8 +356,8 @@ static int sdw_gif_save(void)
 
 static int sdw_gif_restore(void)
 {
-    int rc = g_sdw_gif_had ? setenv("GIT_INDEX_FILE", g_sdw_gif, 1)
-                           : unsetenv("GIT_INDEX_FILE");
+    int rc = g_sdw_gif_had ? lct_env_set("GIT_INDEX_FILE", g_sdw_gif, 1)
+                           : lct_env_unset("GIT_INDEX_FILE");
     return rc ? die("z23-lint: setenv failed\n", "") : 0;
 }
 
@@ -318,7 +385,7 @@ static int sdw_ext_probe_one(const char *sig, char *list, size_t cap,
         bad = 1;
     struct sdw_idxacc a = { .list = list, .cap = cap, .used = 0 };
     int rc = 2;
-    if (!bad && setenv("GIT_INDEX_FILE", path, 1) == 0) {
+    if (!bad && lct_env_set("GIT_INDEX_FILE", path, 1) == 0) {
         list[0] = '\0';
         rc = lint_git_index_foreach(sdw_idxacc_add, &a, badext);
     }
@@ -358,11 +425,10 @@ static int sdw_ext_tree(const char *list0)
 static int sdw_ext_probes(void)
 {
     int rc = csr_mkdirs("test-tmp");
-    if (rc == 0)
-        rc = sdw_gif_save();
+    if (rc || sdw_gif_save())
+        return 2;
     char list0[256];
-    if (rc == 0)
-        rc = sdw_ext_base(list0);
+    rc = sdw_ext_base(list0);
     if (rc == 0)
         rc = sdw_ext_link();
     if (rc == 0)
@@ -389,6 +455,10 @@ static int sdw_snap_save(void)
 {
     for (int i = 0; i < 4; i++) {
         const char *e = getenv(k_sdw_vars[i]);
+#if defined(_WIN32)
+        if (e && !*e)
+            return die("z23-lint: cannot restore empty %s\n", k_sdw_vars[i]);
+#endif
         g_sdw_snap[i].set = e != NULL;
         if (e && ovf(snprintf(g_sdw_snap[i].val, sizeof g_sdw_snap[i].val,
                               "%s", e), sizeof g_sdw_snap[i].val))
@@ -401,8 +471,8 @@ static int sdw_snap_restore(void)
 {
     for (int i = 0; i < 4; i++) {
         int rc = g_sdw_snap[i].set
-            ? setenv(k_sdw_vars[i], g_sdw_snap[i].val, 1)
-            : unsetenv(k_sdw_vars[i]);
+            ? lct_env_set(k_sdw_vars[i], g_sdw_snap[i].val, 1)
+            : lct_env_unset(k_sdw_vars[i]);
         if (rc != 0)
             return die("z23-lint: setenv failed\n", "");
     }
@@ -448,10 +518,9 @@ int check_supervisor_domain_selftest(void)
     int rc = cic_repo_root(root, sizeof root);
     if (rc == 0 && chdir(root) != 0)
         rc = 2;
-    if (rc == 0)
-        rc = sdw_snap_save();
-    if (rc == 0)
-        rc = sdw_cov_case(0, "the complete scan did not pass its coverage "
+    if (rc || sdw_snap_save())
+        return 2;
+    rc = sdw_cov_case(0, "the complete scan did not pass its coverage "
                              "expectation", case1);
     if (rc == 0)
         rc = sdw_cov_case(2, "a scan missing a whole declared root was not "
@@ -459,6 +528,8 @@ int check_supervisor_domain_selftest(void)
     if (rc == 0)
         rc = sdw_cov_case(1, "an allowance above the true shortfall was "
                              "silently tolerated", case3);
+    if (sdw_snap_restore())
+        return 2;
     if (rc == 0)
         rc = sdw_ext_probes();
     if (rc == 0)

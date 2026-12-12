@@ -14,7 +14,11 @@
 #endif
 #include <ctype.h>
 #include <dirent.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <locale.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +27,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 enum {
     DA_PATH = 320,          /* one tracked path, doc path or token */
@@ -168,7 +174,29 @@ static int da_glob_match(const char *glob, const char *path)
         size_t n = strlen(glob);
         return strncmp(path, glob, n) == 0 && (path[n] == '\0' || path[n] == '/');
     }
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    /* Refuse unrepresentable patterns instead of losing selected documents.
+     * The byte matcher treats even an escaped question mark as a wildcard. */
+    static_assert(DA_PATH - 1 <= PLATFORM_GLOB_INPUT_MAX);
+    if (strlen(glob) > PLATFORM_GLOB_INPUT_MAX)
+        return -1;
+    for (const char *p = glob; *p; ++p) {
+        if (*p == '\\') {
+            ++p;
+            if (!*p || *p == '?')
+                return -1;
+        } else if (*p == '[' && p[1] && strchr(":.=", p[1]) && p[2] != ']')
+            return -1; /* named classes, collating symbols, equivalence */
+    }
+    if (strpbrk(glob, "?[")) {
+        for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
+            if (*p > 127)
+                return -1;
+    }
+    return platform_glob_match(glob, path, false);
+#else
     return fnmatch(glob, path, 0) == 0;
+#endif
 }
 
 static int da_push_doc(struct da_state *S, const char *path)
@@ -185,7 +213,10 @@ static int da_take(struct da_state *S, const char *path)
 {
     if (da_add_tracked(path) || da_add_module(path))
         return 2;
-    if (da_glob_match(S->glob, path))
+    int matched = da_glob_match(S->glob, path);
+    if (matched < 0)
+        return die("z23-lint: unsupported document glob for %s\n", path);
+    if (matched)
         return da_push_doc(S, path);
     return 0;
 }
@@ -214,13 +245,13 @@ static int da_walk_one(const char *rel, const char *nm, struct da_state *S, int 
     char child[DA_PATH];
     if (ovf(snprintf(child, sizeof child, "%s%s%s", rel, rel[0] ? "/" : "", nm), sizeof child))
         return 2;
-    struct stat st;
-    if (lstat(child, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(child, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", child);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return da_walk_dir(child, S, depth + 1);
     S->n_entries++;
-    return S_ISREG(st.st_mode) ? da_take(S, child) : 0;
+    return kind == LINT_PATH_REGULAR ? da_take(S, child) : 0;
 }
 
 static int da_walk_dir(const char *rel, struct da_state *S, int depth)
@@ -228,7 +259,7 @@ static int da_walk_dir(const char *rel, struct da_state *S, int depth)
     if (depth > DA_WALK_DEPTH)
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(rel[0] ? rel : ".", &names, NULL, alphasort);
+    int n = lint_scan_names(rel[0] ? rel : ".", &names);
     if (n < 0)
         return die("z23-lint: cannot scan %s\n", rel[0] ? rel : ".");
     int rc = 0;
@@ -575,9 +606,15 @@ static int da_scan_line(struct da_state *S, const char *file, long ln, char *tex
 /* A tracked document missing from the worktree has no lines to scan. */
 static int da_scan_doc(struct da_state *S, const char *file)
 {
-    FILE *f = fopen(file, "r");
-    if (!f)
+    FILE *f = lintc_read_regular(file);
+    if (!f) {
+#if defined(_WIN32)
+        enum lint_path_kind kind;
+        if (lint_path_classify(file, &kind) == 0 || errno != ENOENT)
+            return die("z23-lint: cannot open %s\n", file);
+#endif
         return 0;
+    }
     char *line = NULL;
     size_t cap = 0;
     long ln = 0;
@@ -585,8 +622,13 @@ static int da_scan_doc(struct da_state *S, const char *file)
     ssize_t n;
     while (rc == 0 && (n = getline(&line, &cap, f)) >= 0) {
         ln++;
-        if (n > 0 && line[n - 1] == '\n')
-            line[n - 1] = '\0';
+        if (n > 0 && line[n - 1] == '\n') {
+            line[--n] = '\0';
+#if defined(_WIN32)
+            if (n > 0 && line[n - 1] == '\r')
+                line[n - 1] = '\0';
+#endif
+        }
         if (strchr(line, '`'))
             rc = da_scan_line(S, file, ln, line);
     }

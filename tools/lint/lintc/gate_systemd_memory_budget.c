@@ -10,7 +10,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +17,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
+#include "lintc_text.h"
+#include "lint_narrow_hook.h"
 
 enum { SMB_MAX = 512, SMB_LINE = 4096, SMB_ABSENT = 0, SMB_FIN = 1,
        SMB_INF = 2 };
@@ -27,8 +31,15 @@ struct smb_lim { int mem, swap, high; uint64_t mem_b, swap_b, high_b; };
 
 static int smb_dot_git(void)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(".git", &kind))
+        return errno == ENOENT ? 0 : -1;
+    return kind == LINT_PATH_DIRECTORY || kind == LINT_PATH_REGULAR ? 1 : -1;
+#else
     struct stat st;
     return stat(".git", &st) == 0;
+#endif
 }
 
 static void smb_trim(char *s)
@@ -180,17 +191,21 @@ static int smb_walk(const char *dir, struct smb_set *s);
 static int smb_visit(const char *dir, const char *nm, struct smb_set *s)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t n = strlen(nm);
     if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0)
         return 0;
     if (ovf(snprintf(path, sizeof path, "%s/%s", dir, nm), sizeof path))
         return 2;
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return die("z23-lint: cannot stat %s\n", path);
-    if (S_ISDIR(st.st_mode))
+#if defined(_WIN32)
+    if (kind == LINT_PATH_LINK)
+        return die("z23-lint: cannot verify linked unit path: %s\n", path);
+#endif
+    if (kind == LINT_PATH_DIRECTORY)
         return smb_walk(path, s);
-    if (S_ISREG(st.st_mode) && n >= 8 && strcmp(nm + n - 8, ".service") == 0)
+    if (kind == LINT_PATH_REGULAR && n >= 8 && strcmp(nm + n - 8, ".service") == 0)
         return smb_add(s, path);
     return 0;
 }
@@ -198,7 +213,7 @@ static int smb_visit(const char *dir, const char *nm, struct smb_set *s)
 static int smb_walk(const char *dir, struct smb_set *s)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     int rc = 0, i;
     if (n < 0)
         return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
@@ -217,7 +232,10 @@ static int smb_collect(struct smb_set *s, const char *root, const char *dirs)
     const char *p = dirs;
     int rc = 0;
     s->n = 0;
-    if (strcmp(root, ".") == 0 && smb_dot_git()) {
+    int indexed = strcmp(root, ".") == 0 ? smb_dot_git() : 0;
+    if (indexed < 0)
+        return die("z23-lint: cannot verify %s\n", ".git");
+    if (indexed) {
         struct smb_idx c = { .s = s, .root = root, .dirs = dirs };
         rc = lint_git_index_foreach(smb_on_idx, &c, bad);
         if (rc && bad[0])
@@ -255,9 +273,14 @@ static int smb_dropins(const char *unit, char out[][RS_PATH], int max, int *n)
     *n = 0;
     if (ovf(snprintf(ddir, sizeof ddir, "%s.d", unit), sizeof ddir))
         return 2;
-    nd = scandir(ddir, &names, NULL, alphasort);
-    if (nd < 0)
+    nd = lint_scan_names(ddir, &names);
+    if (nd < 0) {
+#if defined(_WIN32)
+        if (errno != ENOENT)
+            return die("z23-lint: cannot scan %s\n", ddir);
+#endif
         return 0;
+    }
     for (i = 0; i < nd; i++) {
         size_t kn = strlen(names[i]->d_name);
         if (rc == 0 && kn >= 5
@@ -314,14 +337,20 @@ static int smb_apply_line(const char *file, char *line, int in_svc,
 
 static int smb_read_file(const char *path, struct smb_lim *lim)
 {
-    FILE *f = fopen(path, "r");
-    char buf[SMB_LINE];
+    FILE *f = lintc_read_regular(path);
+    char *buf = NULL;
+    size_t cap = 0;
+    ssize_t nread;
     int in_svc = 0, rc = 0;
     if (!f) {
         fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
         return 2;
     }
-    while (rc == 0 && fgets(buf, (int)sizeof buf, f)) {
+    while (rc == 0 && (nread = getline(&buf, &cap, f)) >= 0) {
+        if ((size_t)nread >= SMB_LINE || memchr(buf, '\0', (size_t)nread)) {
+            rc = die("z23-lint: malformed or overlong unit line in %s\n", path);
+            break;
+        }
         char *h = strchr(buf, '#');
         if (h)
             *h = '\0';
@@ -337,11 +366,7 @@ static int smb_read_file(const char *path, struct smb_lim *lim)
         }
         rc = smb_apply_line(path, buf, in_svc, lim);
     }
-    if (rc == 0 && ferror(f))
-        rc = die("z23-lint: read failed: %s\n", path);
-    if (fclose(f) != 0 && rc == 0)
-        rc = die("z23-lint: fclose failed: %s\n", path);
-    return rc;
+    return fin(f, buf, path, rc);
 }
 
 static int smb_read_unit(const char *unit, struct smb_lim *lim)
@@ -481,43 +506,20 @@ static int smb_st_one(const char *name, int want_fail, const char *a,
             return 2;
         }
     }
-    if (setenv("ZCL_SYSTEMD_MEMORY_BUDGET_ROOT", tmp, 1)
-        || setenv("ZCL_SYSTEMD_MEMORY_BUDGET_DIRS", "deploy", 1)
-        || setenv("ZCL_SYSTEMD_MEMORY_BUDGET_MEMTOTAL_BYTES",
+    if (lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_ROOT", tmp, 1)
+        || lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_DIRS", "deploy", 1)
+        || lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_MEMTOTAL_BYTES",
                   "68719476736", 1)
-        || setenv("ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_PCT", "100", 1)) {
+        || lct_env_set("ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_PCT", "100", 1)) {
         rap_rm_rf(tmp);
         return 2;
     }
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_SELFTEST");
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_BYTES");
-    {
-        int nfd = open("/dev/null", O_WRONLY), oldo, olde;
-        if (nfd < 0)
-            got = 2;
-        else {
-            fflush(stdout);
-            fflush(stderr);
-            oldo = dup(1);
-            olde = dup(2);
-            dup2(nfd, 1);
-            dup2(nfd, 2);
-            close(nfd);
-            got = smb_run_check();
-            fflush(stdout);
-            fflush(stderr);
-            dup2(oldo, 1);
-            dup2(olde, 2);
-            close(oldo);
-            close(olde);
-        }
-    }
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_ROOT");
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_DIRS");
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_MEMTOTAL_BYTES");
-    unsetenv("ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_PCT");
+    if (lct_env_unset("ZCL_SYSTEMD_MEMORY_BUDGET_SELFTEST")
+        || lct_env_unset("ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_BYTES")
+        || lct_quiet_run(smb_run_check, &got))
+        got = 2;
     rap_rm_rf(tmp);
-    rc = (got != 0) != want_fail;
+    rc = got != want_fail;
     if (rc)
         fprintf(stderr, "SELFTEST FAIL: expected %s: %s\n",
                 want_fail ? "failure" : "pass", name);
@@ -526,6 +528,15 @@ static int smb_st_one(const char *name, int want_fail, const char *a,
 
 static int smb_selftest(void)
 {
+    static const char *const vars[] = {
+        "ZCL_SYSTEMD_MEMORY_BUDGET_ROOT", "ZCL_SYSTEMD_MEMORY_BUDGET_DIRS",
+        "ZCL_SYSTEMD_MEMORY_BUDGET_MEMTOTAL_BYTES", "ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_PCT",
+        "ZCL_SYSTEMD_MEMORY_BUDGET_SELFTEST", "ZCL_SYSTEMD_MEMORY_BUDGET_LIMIT_BYTES", NULL
+    };
+    enum { N = sizeof vars / sizeof vars[0] - 1 };
+    char *saved[N];
+    if (lint_narrow_env_save(vars, saved, N))
+        return die("z23-lint: cannot save %s environment\n", "systemd budget");
     int bad = 0;
     bad |= smb_st_one("finite caps below budget", 0,
                       "[Service]\nMemoryMax = 24G # hard cap\n"
@@ -544,6 +555,8 @@ static int smb_selftest(void)
     bad |= smb_st_one("drop-in higher override wins", 1,
                       "[Service]\nMemoryMax=24G\n",
                       "[Service]\nMemoryMax=80G\n");
+    if (lint_narrow_env_restore(vars, saved, N))
+        return die("z23-lint: cannot restore %s environment\n", "systemd budget");
     if (bad)
         return 1;
     fputs("check_systemd_memory_budget: selftest OK\n", stdout);

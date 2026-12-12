@@ -22,7 +22,6 @@
 #endif
 #include <ctype.h>
 #include <dirent.h>
-#include <errno.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +29,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
-
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 static const char k_csr_mirror[] =
     "engine/modules/hotswap/include/hotswap/core_seal_root.h";
@@ -115,26 +116,54 @@ static int csr_count_sub(const char *path, const char *needle, int *count)
     return fin(f, line, path, rc);
 }
 
+/* Preserve the POSIX missing-input convention. Native Windows must not
+ * turn an incomplete scan into a clean result. */
+static int lp_scan_error(const char *path)
+{
+#if defined(_WIN32)
+    return die("z23-lint: cannot scan %s\n", path);
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
+/* Binary Windows streams preserve the CR before LF. Keep the existing
+ * per-gate NUL policy and distinguish a failed regex from a non-match. */
+static int lp_match_line(const char *path, const regex_t *re, char *line,
+                         ssize_t n, bool replace_nul, int *hit)
+{
+    if (n && line[n - 1] == '\n') {
+        line[--n] = '\0';
+#if defined(_WIN32)
+        if (n && line[n - 1] == '\r')
+            line[--n] = '\0';
+#endif
+    }
+    if (replace_nul)
+        for (ssize_t i = 0; i < n; i++)
+            if (line[i] == '\0')
+                line[i] = ' ';
+    int status = regexec(re, line, 0, NULL, 0);
+    *hit = status == 0;
+    return status && status != REG_NOMATCH ? lp_scan_error(path) : 0;
+}
+
 static int csr_count_re(const char *path, const regex_t *re, int *count)
 {
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        *count = 0;
-        return 0;
-    }
+    *count = 0;
+    FILE *f = lintc_read_regular(path);
+    if (!f)
+        return lp_scan_error(path);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int rc = 0;
-    *count = 0;
     while ((n = getline(&line, &cap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n')
-            line[--n] = '\0';
-        for (ssize_t i = 0; i < n; i++)
-            if (line[i] == '\0')
-                line[i] = ' ';
-        if (regexec(re, line, 0, NULL, 0) == 0)
-            (*count)++;
+        int hit;
+        if ((rc = lp_match_line(path, re, line, n, true, &hit)))
+            break;
+        *count += hit;
     }
     return fin(f, line, path, rc);
 }
@@ -528,17 +557,16 @@ static int pf_comp_ref(regex_t *re)
     return reg_fail(re, regcomp(re, pat, REG_EXTENDED));
 }
 
-static int pf_count_re(const char *path, const regex_t *re, int *count)
-{
-    return csr_count_re(path, re, count);
-}
-
+/* 0 absent, 1 present, 2 fatal. */
 static int pf_file_has_re(const char *path, const regex_t *re)
 {
     int n = 0;
-    if (pf_count_re(path, re, &n))
-        return 0;
-    return n > 0;
+    int rc = csr_count_re(path, re, &n);
+#if defined(_WIN32)
+    return rc ? rc : n > 0;
+#else
+    return !rc && n > 0;
+#endif
 }
 
 enum { PF_MAX = 128, PF_NAME = 256 };
@@ -562,24 +590,27 @@ static int pf_add(struct pf_tree *t, const char *path)
 static int pf_walk(const char *dir, struct pf_tree *t)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
-        return 0;
+        return lp_scan_error(dir);
     int rc = 0;
     for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
         if (rc == 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
             char path[4096];
-            struct stat st;
+            enum lint_path_kind kind;
             int k = snprintf(path, sizeof path, "%s/%s", dir, name);
             if (k < 0 || (size_t)k >= sizeof path)
                 rc = die("z23-lint: path too long: %s\n", dir);
-            else if (lstat(path, &st) != 0)
-                rc = 0;
-            else if (S_ISDIR(st.st_mode))
+            else if (lint_path_classify(path, &kind) != 0)
+                rc = lp_scan_error(path);
+            else if (kind == LINT_PATH_DIRECTORY)
                 rc = pf_walk(path, t);
-            else if (S_ISREG(st.st_mode) && pf_file_has_re(path, t->re))
-                rc = pf_add(t, path);
+            else if (kind == LINT_PATH_REGULAR) {
+                int hit = pf_file_has_re(path, t->re);
+                rc = hit == 1 ? pf_add(t, path) : hit;
+            } else
+                rc = lp_scan_error(path);
         }
         free(names[i]);
     }
@@ -622,8 +653,13 @@ static int pf_root_floor_check(const char *const *roots, size_t nroots)
 
 static int pf_is_reg(const char *path)
 {
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return lint_path_classify(path, &kind) == 0 && kind == LINT_PATH_REGULAR;
+#else
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
 }
 
 static int pf_selftest_mode(const char *f, FILE *out, FILE *err)
@@ -641,6 +677,8 @@ static int pf_selftest_mode(const char *f, FILE *out, FILE *err)
         return cr;
     int hit = pf_file_has_re(f, &re);
     regfree(&re);
+    if (hit == 2)
+        return 2;
     if (hit) {
         if (fprintf(out,
                     "check_peer_floor_single_source: selftest TRIP — banned floor literal in %s\n",
@@ -657,21 +695,19 @@ static int pf_selftest_mode(const char *f, FILE *out, FILE *err)
 
 static int pf_scan_banned_lines(const char *path, const regex_t *re, FILE *err)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
-        return 0;
+        return lp_scan_error(path);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int lineno = 0, rc = 0, any = 0;
     while ((n = getline(&line, &cap, f)) >= 0) {
         lineno++;
-        if (n > 0 && line[n - 1] == '\n')
-            line[--n] = '\0';
-        for (ssize_t i = 0; i < n; i++)
-            if (line[i] == '\0')
-                line[i] = ' ';
-        if (regexec(re, line, 0, NULL, 0) != 0)
+        int hit;
+        if ((rc = lp_match_line(path, re, line, n, true, &hit)))
+            break;
+        if (!hit)
             continue;
         if (!any) {
             if (fprintf(err,
@@ -742,7 +778,7 @@ static int pf_compile_all(regex_t *def, regex_t *ref, regex_t *banned)
 static int pf_check_single_def(const regex_t *def, int *fail)
 {
     int def_count = 0;
-    int rc = pf_count_re(k_pf_hdr, def, &def_count);
+    int rc = csr_count_re(k_pf_hdr, def, &def_count);
     if (rc)
         return rc;
     if (def_count != 1) {
@@ -814,7 +850,7 @@ static int pf_scan_sites(const regex_t *ref, const regex_t *banned, int *fail,
     int rc = 0;
     for (size_t i = 0; i < sizeof k_pf_sites / sizeof k_pf_sites[0]; i++) {
         int refs = 0;
-        rc = pf_count_re(k_pf_sites[i], ref, &refs);
+        rc = csr_count_re(k_pf_sites[i], ref, &refs);
         if (rc) return rc;
         *total_refs += refs;
         if (refs < 1) {
@@ -1010,12 +1046,9 @@ static int psp_file_has_record(const char *path, int *has)
     int rc = 0;
     *has = 0;
     while ((n = getline(&line, &cap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n')
-            line[n - 1] = '\0';
-        if (regexec(&re, line, 0, NULL, 0) == 0) {
-            *has = 1;
+        rc = lp_match_line(path, &re, line, n, false, has);
+        if (rc || *has)
             break;
-        }
     }
     rc = fin(f, line, path, rc);
     regfree(&re);
@@ -1268,10 +1301,10 @@ static int ssd_count_def(int *count)
     int rc = 0;
     *count = 0;
     while ((n = getline(&line, &cap, f)) >= 0) {
-        if (n > 0 && line[n - 1] == '\n')
-            line[n - 1] = '\0';
-        if (regexec(&re, line, 0, NULL, 0) == 0)
-            (*count)++;
+        int hit;
+        if ((rc = lp_match_line(k_ssd_def, &re, line, n, false, &hit)))
+            break;
+        *count += hit;
     }
     rc = fin(f, line, k_ssd_def, rc);
     regfree(&re);
@@ -1280,7 +1313,7 @@ static int ssd_count_def(int *count)
 
 static int ssd_check(FILE *out)
 {
-    (void)setenv("LC_ALL", "C", 1);
+    (void)lct_env_set("LC_ALL", "C", 1);
     int fail = 0, rc;
     rc = ssd_run_selftest(out, k_ssd_class, &fail);
     if (rc)

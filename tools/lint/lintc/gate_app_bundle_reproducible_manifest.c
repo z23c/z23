@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
+#include "lintc_read_regular.h"
 #include "base/hex.h"
 #include "gate_app_bundle_reproducible_priv.h"
 
@@ -96,7 +98,40 @@ static int abr_walk_entry(const char *root, const char *rel, const char *name,
 
 #ifdef ZCL_TESTING
 struct abr_seam abr_seam;
+#endif
 
+#if defined(_WIN32)
+static int abr_walk_names(const char *dir, const char *root, const char *rel,
+                          struct abr_list *files, struct abr_list *dirs, int depth)
+{
+    struct dirent **names;
+    int count = lint_scan_names(dir, &names);
+    if (count < 0)
+        return abr_fatal("cannot enumerate directory %s", dir);
+    int rc = ABR_OK;
+#ifdef ZCL_TESTING
+    abr_seam.opened++;
+#endif
+    for (int i = 0; i < count; i++) {
+        const char *name = names[i]->d_name;
+#ifdef ZCL_TESTING
+        if (!rc && ++abr_seam.reads == abr_seam.fail_at)
+            rc = abr_fatal("cannot enumerate directory %s", dir);
+        if (abr_seam.reads == abr_seam.dirty_at)
+            errno = ENOENT;
+#endif
+        if (!rc && strcmp(name, ".") && strcmp(name, ".."))
+            rc = abr_walk_entry(root, rel, name, files, dirs, depth);
+        free(names[i]);
+    }
+    free(names);
+#ifdef ZCL_TESTING
+    abr_seam.closed++;
+#endif
+    return rc;
+}
+#else
+#ifdef ZCL_TESTING
 /* Counts directory handles and injects enumeration faults for the selftest. */
 static DIR *abr_opendir(const char *path)
 {
@@ -146,6 +181,8 @@ static int abr_walk_dir(DIR *d, const char *dir, const char *root, const char *r
     return rc;
 }
 
+#endif
+
 /* Collects regular files and directories below rel, find(1) style: symbolic
  * links are neither followed nor listed. */
 static int abr_walk(const char *root, const char *rel, struct abr_list *files,
@@ -157,27 +194,31 @@ static int abr_walk(const char *root, const char *rel, struct abr_list *files,
         return rc;
     if (depth > ABR_DEPTH)
         return abr_fatal("directory nesting too deep at %s", dir);
+#if defined(_WIN32)
+    return abr_walk_names(dir, root, rel, files, dirs, depth);
+#else
     DIR *d = abr_opendir(dir);
     if (!d)
         return abr_fatal("cannot read directory %s", dir);
     rc = abr_walk_dir(d, dir, root, rel, files, dirs, depth);
     abr_closedir(d);
     return rc;
+#endif
 }
 
 static int abr_walk_entry(const char *root, const char *rel, const char *name,
                           struct abr_list *files, struct abr_list *dirs, int depth)
 {
     char child[ABR_PATH], path[ABR_PATH];
-    struct stat st;
+    enum lint_path_kind kind;
     int rc = abr_pathf(child, "%s/%s", rel, name);
     if (rc || (rc = abr_abs(path, root, child)))
         return rc;
-    if (lstat(path, &st) != 0)
+    if (lint_path_classify(path, &kind) != 0)
         return abr_fatal("cannot stat %s", path);
-    if (S_ISREG(st.st_mode))
+    if (kind == LINT_PATH_REGULAR)
         return abr_list_add(files, child);
-    if (!S_ISDIR(st.st_mode))
+    if (kind != LINT_PATH_DIRECTORY)
         return ABR_OK;
     if ((rc = abr_list_add(dirs, child)))
         return rc;
@@ -189,15 +230,15 @@ static int abr_hash_file(const char *path, char hex[ZSHA256_HEX_LEN])
     static unsigned char buf[ABR_CHUNK];
     uint8_t digest[ZSHA256_DIGEST_LEN];
     zsha256_ctx ctx;
-    ssize_t n;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0)
+    size_t n;
+    FILE *f = lintc_read_regular(path);
+    if (!f)
         return abr_fatal("cannot open %s", path);
     zsha256_init(&ctx);
-    while ((n = read(fd, buf, sizeof buf)) > 0)
-        zsha256_update(&ctx, buf, (size_t)n);
-    close(fd);
-    if (n < 0)
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        zsha256_update(&ctx, buf, n);
+    int failed = ferror(f);
+    if (fclose(f) || failed)
         return abr_fatal("cannot read %s", path);
     zsha256_final(&ctx, digest);
     zcl_hex_encode(digest, sizeof digest, hex);
@@ -210,9 +251,9 @@ void abr_mode_string(unsigned mode, char out[11])
     static const char rwx[] = "rwxrwxrwx";
     for (int i = 0; i < 9; i++)
         out[i + 1] = (mode & (0400u >> i)) ? rwx[i] : '-';
-    if (mode & S_ISUID)
+    if (mode & 04000u)
         out[3] = (mode & 0100u) ? 's' : 'S';
-    if (mode & S_ISGID)
+    if (mode & 02000u)
         out[6] = (mode & 0010u) ? 's' : 'S';
     if (mode & 01000u)
         out[9] = (mode & 0001u) ? 't' : 'T';
@@ -223,13 +264,23 @@ void abr_mode_string(unsigned mode, char out[11])
 static int abr_meta_lines(const char *root, const struct abr_list *files, struct abr_list *meta)
 {
     char path[ABR_PATH], mode[11], line[ABR_PATH + 64];
-    struct stat st;
     for (size_t i = 0; i < files->n; i++) {
         int rc = abr_abs(path, root, files->v[i]);
         if (rc)
             return rc;
+#if defined(_WIN32)
+        struct _stat64 st;
+        FILE *f = lintc_read_regular(path);
+        if (!f)
+            return abr_fatal("cannot open %s", path);
+        int failed = _fstat64(_fileno(f), &st);
+        if (fclose(f) || failed)
+            return abr_fatal("cannot stat %s", path);
+#else
+        struct stat st;
         if (lstat(path, &st) != 0)
             return abr_fatal("cannot stat %s", path);
+#endif
         abr_mode_string((unsigned)st.st_mode, mode);
         if (snprintf(line, sizeof line, "%lld %s %s", (long long)st.st_mtime, mode,
                      files->v[i]) >= (int)sizeof line)
@@ -263,10 +314,18 @@ static int abr_join_lines(const struct abr_list *l, struct abr_text *out)
 
 int abr_write_file(const char *path, const char *data, size_t len)
 {
+#if defined(_WIN32)
+    /* Native fixtures emit new files only. Never truncate an existing link. */
+    wchar_t wide[32768];
+    FILE *f = lint_path_spelling_ok(path) && platform_windows_wide_path(path, wide)
+                  ? _wfopen(wide, L"wbx") : NULL;
+#else
     FILE *f = fopen(path, "wb");
+#endif
     if (!f)
         return abr_fatal("cannot write %s", path);
-    if (fwrite(data, 1, len, f) != len || fclose(f) != 0)
+    size_t written = fwrite(data, 1, len, f);
+    if (fclose(f) || written != len)
         return abr_fatal("cannot write %s", path);
     return ABR_OK;
 }
@@ -391,12 +450,17 @@ int abr_compare(const char *label, const char *a, const char *b, FILE *err)
 static int abr_slurp(const char *path, struct abr_text *t)
 {
     static char buf[ABR_CHUNK];
-    ssize_t n;
-    int fd = open(path, O_RDONLY), rc = ABR_OK;
-    if (fd < 0)
+    size_t n;
+    int rc = ABR_OK;
+    FILE *f = lintc_read_regular(path);
+    if (!f)
         return abr_fatal("cannot open %s", path);
-    while (!rc && (n = read(fd, buf, sizeof buf)) > 0) {
-        char *p = realloc(t->p, t->n + (size_t)n + 1); // raw-alloc-ok:lint-runtime
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (t->n >= SIZE_MAX - n) {
+            rc = abr_fatal("file too large %s", path);
+            break;
+        }
+        char *p = realloc(t->p, t->n + n + 1); // raw-alloc-ok:lint-runtime
         if (!p) {
             rc = abr_fatal("out of memory");
             break;
@@ -405,9 +469,9 @@ static int abr_slurp(const char *path, struct abr_text *t)
         t->p = p;
         t->n += (size_t)n;
     }
-    if (!rc && n < 0)
+    int failed = ferror(f);
+    if ((fclose(f) || failed) && !rc)
         rc = abr_fatal("cannot read %s", path);
-    close(fd);
     return rc;
 }
 

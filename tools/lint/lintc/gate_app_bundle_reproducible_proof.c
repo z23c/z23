@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "gate_app_bundle_reproducible_priv.h"
 #include "lintc.h"
+#include "lintc_path.h"
 
 /* The gate's own fixed flag set, applied identically to both compiles. */
 int abr_compile_subject(const char *out)
@@ -181,13 +182,25 @@ static int abr_stage(const struct abr_ctx *c, const char *dir, char exe[ABR_PATH
     int rc = abr_pathf(exe, "%s/%s", dir, c->app);
     if (rc)
         return rc;
+#if defined(_WIN32)
+    /* A pre-existing stage is a collision, even when it is a directory. */
+    wchar_t wide[32768];
+    if (!lint_path_spelling_ok(dir) || !platform_windows_wide_path(dir, wide)
+        || !CreateDirectoryW(wide, NULL))
+#else
     if (mkdir(dir, 0777) != 0)
+#endif
         return abr_fatal("could not create %s", dir);
     if (!c->bin)
         return abr_compile_subject(exe);
     if (abr_copy_file(c->bin, exe))
         return abr_fatal("could not copy the subject binary");
+#if defined(_WIN32)
+    /* There is no executable mode bit. The signed proof remains Darwin-only. */
+    return ABR_OK;
+#else
     return chmod(exe, 0755) == 0 ? ABR_OK : abr_fatal("could not copy the subject binary");
+#endif
 }
 
 static int abr_compare_all(const struct abr_ctx *c, FILE *err)

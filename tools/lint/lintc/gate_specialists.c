@@ -17,8 +17,11 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
+#if defined(_WIN32)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +29,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
+#include "lintc_text.h"
+#include "lint_narrow_hook.h"
 
 enum {
     SPC_PATH = 768, SPC_LIT = 512, SPC_RAW = 8192, SPC_ROWS = 128,
@@ -39,7 +47,15 @@ struct spc_rows { struct spc_row row[SPC_ROWS]; int n; };
 /* ── small text utilities (local to this family; nothing shared) ────── */
 
 static int spc_is_file(const char *path)
-{ struct stat st; return stat(path, &st) == 0 && S_ISREG(st.st_mode); }
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    return !lint_path_classify(path, &kind) && kind == LINT_PATH_REGULAR;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
 
 static int spc_gate_char(char c)
 { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }
@@ -186,7 +202,7 @@ static int spc_extract_tokens(const char *line, struct sr_set *out)
 
 static int spc_load_makefile_gates(const char *path, struct sr_set *out)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         fprintf(stderr, "[check_specialists] UNPROVEN — cannot open %s\n", path);
         return 2;
@@ -196,7 +212,14 @@ static int spc_load_makefile_gates(const char *path, struct sr_set *out)
     ssize_t len;
     int rc = 0, in_var = 0;
     while (rc == 0 && (len = getline(&line, &cap, f)) >= 0) {
-        if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
+        if (memchr(line, '\0', (size_t)len)) {
+            rc = die("z23-lint: NUL in %s\n", path);
+            break;
+        }
+        if (len > 0 && line[len - 1] == '\n') {
+            line[--len] = '\0';
+            if (len && line[len - 1] == '\r') line[--len] = '\0';
+        }
         if (!in_var && (spc_opens_var(line, "LINT_GATES")
                          || spc_opens_var(line, "LINT_FAST_GATES")))
             in_var = 1;
@@ -217,6 +240,7 @@ static int spc_load_makefile_gates(const char *path, struct sr_set *out)
             }
         }
     }
+    if (!rc && !feof(f)) rc = die("z23-lint: short read of %s\n", path);
     return fin(f, line, path, rc);
 }
 
@@ -231,7 +255,19 @@ static int spc_walk(const char *root, const char *rel, struct spc_match *m);
 
 static int spc_path_matches(const char *path, const struct spc_match *m)
 {
-    if (m->is_glob) return fnmatch(m->tok, path, 0) == 0;
+    if (m->is_glob) {
+#if defined(_WIN32)
+        if (strlen(path) > PLATFORM_GLOB_INPUT_MAX)
+            return -1;
+        if (strchr(m->tok, '?')) {
+            for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
+                if (*p > 127) return -1;
+        }
+        return platform_glob_match(m->tok, path, false);
+#else
+        return fnmatch(m->tok, path, 0) == 0;
+#endif
+    }
     size_t n = strlen(m->tok);
     if (strncmp(path, m->tok, n) != 0) return 0;
     return path[n] == '\0' || path[n] == '/';
@@ -241,9 +277,12 @@ static int spc_idx_cb(const char *path, int stage, void *ctxp)
 {
     if (stage != 0) return 0;
     struct spc_match *m = ctxp;
-    if (!spc_path_matches(path, m)) return 0;
-    m->found = 1;
-    return 1;
+    /* Finish the index even after a hit so mandatory extensions are checked. */
+    if (m->found) return 0;
+    int hit = spc_path_matches(path, m);
+    if (hit < 0) return die("z23-lint: unsupported territory path %s\n", path);
+    m->found = hit;
+    return 0;
 }
 
 static int spc_skip_dir(const char *name)
@@ -260,14 +299,18 @@ static int spc_walk_entry(const char *root, const char *dir, const char *rel,
     int k1 = snprintf(relpath, sizeof relpath, "%s%s%s", rel, rel[0] ? "/" : "", nm);
     int k2 = snprintf(abspath, sizeof abspath, "%s/%s", dir, nm);
     if (ovf(k1, sizeof relpath) || ovf(k2, sizeof abspath)) return 2;
-    struct stat st;
-    if (lstat(abspath, &st) != 0)
+    enum lint_path_kind kind;
+    if (lint_path_classify(abspath, &kind))
         return die("z23-lint: cannot stat %s\n", abspath);
-    if (S_ISDIR(st.st_mode))
+    if (kind == LINT_PATH_DIRECTORY)
         return spc_walk(root, relpath, m);
-    if (S_ISREG(st.st_mode) && spc_path_matches(relpath, m))
-        m->found = 1;
+    if (kind == LINT_PATH_REGULAR)
+        return spc_idx_cb(relpath, 0, m);
+#if defined(_WIN32)
+    return die("z23-lint: unsupported territory entry %s\n", abspath);
+#else
     return 0;
+#endif
 }
 
 static int spc_walk(const char *root, const char *rel, struct spc_match *m)
@@ -277,9 +320,13 @@ static int spc_walk(const char *root, const char *rel, struct spc_match *m)
             sizeof dir))
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
-    if (n < 0)
-        return errno == ENOENT ? 0 : die("z23-lint: cannot scan %s\n", dir);
+    int n = lint_scan_names(dir, &names);
+    if (n < 0) {
+#if !defined(_WIN32)
+        if (errno == ENOENT) return 0;
+#endif
+        return die("z23-lint: cannot scan %s\n", dir);
+    }
     int rc = 0;
     for (int i = 0; i < n; i++) {
         if (rc == 0 && !m->found) {
@@ -297,15 +344,27 @@ static int spc_walk(const char *root, const char *rel, struct spc_match *m)
 static int spc_has_git(const char *root)
 {
     char p[SPC_PATH];
-    if (ovf(snprintf(p, sizeof p, "%s/.git", root), sizeof p)) return 0;
+    if (ovf(snprintf(p, sizeof p, "%s/.git", root), sizeof p)) return -1;
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (lint_path_classify(p, &kind)) return errno == ENOENT ? 0 : -1;
+    return kind == LINT_PATH_DIRECTORY || kind == LINT_PATH_REGULAR ? 1 : -1;
+#else
     struct stat st;
     return stat(p, &st) == 0;
+#endif
 }
 
 static int spc_territory_matches(const char *root, int has_git,
                                  const char *tok, int *matched)
 {
     struct spc_match m = { tok, strpbrk(tok, "*?[") != NULL, 0 };
+#if defined(_WIN32)
+    /* This catalog needs star globs crossing '/'. Refuse unqualified
+     * bracket classes, escapes and inputs outside the matcher bounds. */
+    if (m.is_glob && (strpbrk(tok, "[\\") || strlen(tok) > PLATFORM_GLOB_INPUT_MAX))
+        return die("z23-lint: unsupported territory glob %s\n", tok);
+#endif
     if (has_git) {
         char badext[5] = "";
         int rc = lint_git_index_foreach(spc_idx_cb, &m, badext);
@@ -464,12 +523,17 @@ static int spc_scan(const char *root, int has_git, const struct spc_rows *rows,
 
 static int spc_slurp_checked(const char *path, char *buf, size_t cap)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         fprintf(stderr, "[check_specialists] UNPROVEN — cannot open %s\n", path);
         return 2;
     }
-    int rc = csr_slurp(f, buf, cap);
+    size_t n = fread(buf, 1, cap, f);
+    int rc = 0;
+    if (n == cap || memchr(buf, '\0', n))
+        rc = die("z23-lint: oversized or binary input %s\n", path);
+    else
+        buf[n] = '\0';
     return fin(f, NULL, path, rc);
 }
 
@@ -543,6 +607,7 @@ int check_specialists_run(int argc, char **argv)
     if (spc_slurp_checked(cat_path, cat_text, sizeof cat_text)) return 2;
 
     int has_git = spc_has_git(root);
+    if (has_git < 0) return die("z23-lint: cannot check .git in %s\n", root);
     static char faults[SPC_FAULT_CAP];
     int nf = 0;
     if (spc_scan(root, has_git, &rows, &gate_set, cat_text, faults, sizeof faults, &nf))
@@ -553,32 +618,18 @@ int check_specialists_run(int argc, char **argv)
 
 /* ── selftest ─────────────────────────────────────────────────────────── */
 
-static int spc_hush_run(void)
-{
-    fflush(stdout);
-    fflush(stderr);
-    int n = open("/dev/null", O_WRONLY), o = dup(1), e = dup(2);
-    if (n < 0 || o < 0 || e < 0) return die("z23-lint: tmpfile failed\n", "");
-    int rc = 2;
-    if (dup2(n, 1) >= 0 && dup2(n, 2) >= 0) rc = check_specialists_run(0, NULL);
-    fflush(stdout);
-    fflush(stderr);
-    (void)dup2(o, 1); (void)dup2(e, 2);
-    close(n); close(o); close(e);
-    return rc;
-}
+static int spc_run_check(void)
+{ return check_specialists_run(0, NULL); }
 
-static int spc_run_stub(const char *root, int floor_v)
+static int spc_run_stub(const char *root, const char *def)
 {
-    char fb[16];
-    if (ovf(snprintf(fb, sizeof fb, "%d", floor_v), sizeof fb)) return 2;
-    if (setenv("ZCL_SPECIALISTS_ROOT", root, 1) != 0
-        || setenv("ZCL_SPECIALISTS_FLOOR", fb, 1) != 0)
-        return die("z23-lint: setenv failed\n", "");
-    int rc = spc_hush_run();
-    (void)unsetenv("ZCL_SPECIALISTS_ROOT");
-    (void)unsetenv("ZCL_SPECIALISTS_FLOOR");
-    (void)unsetenv("ZCL_SPECIALISTS_DEF");
+    int rc = -1;
+    if (lct_env_set("ZCL_SPECIALISTS_ROOT", root, 1)
+        || lct_env_set("ZCL_SPECIALISTS_FLOOR", "1", 1)
+        || (def ? lct_env_set("ZCL_SPECIALISTS_DEF", def, 1)
+                : lct_env_unset("ZCL_SPECIALISTS_DEF"))
+        || lct_quiet_run(spc_run_check, &rc))
+        return -1;
     return rc;
 }
 
@@ -593,9 +644,8 @@ static int spc_selftest_case(const char *stub, const char *def_body, int want_ok
                      stub), sizeof def_path))
         return 2;
     if (spc_write(def_path, def_body)) return 2;
-    int rc = spc_run_stub(stub, 1);
-    int ok = (rc == 0);
-    if (ok != want_ok) {
+    int rc = spc_run_stub(stub, NULL);
+    if (rc != (want_ok ? 0 : 1)) {
         fprintf(stderr, "check_specialists: SELFTEST FAILED — %s\n", label);
         (*fails)++;
     } else if (printf("  selftest ok: %s\n", label) < 0)
@@ -626,34 +676,27 @@ static int spc_selftest_fixture(const char *stub)
 
 static void spc_selftest_bad_rows(const char *stub, int *fails)
 {
-    spc_selftest_case(stub,
+    if (spc_selftest_case(stub,
         "SPECIALIST(\"consensus\",\"core/consensus\",\"check-consensus-parity\","
         "\"consensus\",\"consensus\")\n",
-        1, "a row whose territory, gate and group exist", fails);
-    spc_selftest_case(stub,
+        1, "a row whose territory, gate and group exist", fails)) (*fails)++;
+    if (spc_selftest_case(stub,
         "SPECIALIST(\"consensus\",\"core/nope\",\"check-consensus-parity\","
         "\"consensus\",\"consensus\")\n",
-        0, "a territory that matches nothing", fails);
-    spc_selftest_case(stub,
+        0, "a territory that matches nothing", fails)) (*fails)++;
+    if (spc_selftest_case(stub,
         "SPECIALIST(\"consensus\",\"core/consensus\",\"check-not-a-gate\","
         "\"consensus\",\"consensus\")\n",
-        0, "a gate the Makefile does not declare", fails);
-    spc_selftest_case(stub,
+        0, "a gate the Makefile does not declare", fails)) (*fails)++;
+    if (spc_selftest_case(stub,
         "SPECIALIST(\"consensus\",\"core/consensus\",\"check-consensus-parity\","
         "\"no_such_group\",\"consensus\")\n",
-        0, "a test group the catalog does not declare", fails);
+        0, "a test group the catalog does not declare", fails)) (*fails)++;
 }
 
 static int spc_selftest_missing_def(const char *stub, int *fails)
 {
-    if (setenv("ZCL_SPECIALISTS_ROOT", stub, 1) != 0
-        || setenv("ZCL_SPECIALISTS_DEF", "missing.def", 1) != 0
-        || setenv("ZCL_SPECIALISTS_FLOOR", "1", 1) != 0)
-        return 1;
-    int rc = spc_hush_run();
-    (void)unsetenv("ZCL_SPECIALISTS_ROOT");
-    (void)unsetenv("ZCL_SPECIALISTS_DEF");
-    (void)unsetenv("ZCL_SPECIALISTS_FLOOR");
+    int rc = spc_run_stub(stub, "missing.def");
     if (rc != 2) {
         fprintf(stderr, "check_specialists: SELFTEST FAILED — a missing .def did not exit 2 (rc=%d)\n", rc);
         (*fails)++;
@@ -675,13 +718,22 @@ int check_specialists_selftest(void)
     if (ovf(snprintf(stub, sizeof stub, "%s/repo", tmp), sizeof stub)) { rap_rm_rf(tmp); return 1; }
     if (spc_selftest_fixture(stub)) { rap_rm_rf(tmp); return 1; }
 
+    static const char *const vars[] = {
+        "ZCL_SPECIALISTS_ROOT", "ZCL_SPECIALISTS_FLOOR", "ZCL_SPECIALISTS_DEF", NULL
+    };
+    enum { N = sizeof vars / sizeof vars[0] - 1 };
+    char *saved[N];
+    if (lint_narrow_env_save(vars, saved, N)) {
+        rap_rm_rf(tmp);
+        return die("z23-lint: cannot save %s environment\n", "specialists");
+    }
     int fails = 0;
     spc_selftest_bad_rows(stub, &fails);
-
     int mrc = spc_selftest_missing_def(stub, &fails);
-    if (mrc < 0) { rap_rm_rf(tmp); return die("z23-lint: write failed\n", ""); }
-
+    int restore = lint_narrow_env_restore(vars, saved, N);
     rap_rm_rf(tmp);
+    if (restore) return die("z23-lint: cannot restore %s environment\n", "specialists");
+    if (mrc < 0) return die("z23-lint: write failed\n", "");
     if (fails) return 1;
     return printf("[check_specialists] SELFTEST PASS (unknown territory, unknown gate, "
                   "unknown group fail; a resolving row passes; a missing .def exits 2)\n") < 0

@@ -36,7 +36,7 @@
  * this file from a Linux host has an older set). The shim owns the one
  * in-place implementation; test TUs get it force-included, and the node TUs
  * that reach this header through test_helpers.h get it here (idempotent). */
-#include "test/windows_compat.h"
+#include "windows_compat.h"
 #endif
 
 /* Only ever used through a pointer here — the definition stays in

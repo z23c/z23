@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include "base/serialize_le.h"
 #include "lintc.h"
+#include "lintc_read_regular.h"
 
 /* z23-lint --families: the family-size ledger. Lists every gate_*.c family
  * file under tools/lint/lintc/ (relative to the caller's cwd, like every
@@ -156,10 +157,52 @@ static int lb_parse_line(char *line, struct lb_row *r, FILE *err)
     return 0;
 }
 
+#if defined(_WIN32)
+/* A regular reader can refuse a present path without setting errno. Only
+ * a separate, definite absence makes an optional baseline empty. */
+static int lb_optional_failure(const char *path)
+{
+    enum lint_path_kind kind;
+    if (lint_path_classify(path, &kind) != 0 && errno == ENOENT)
+        return 0;
+    return die("z23-lint: cannot open %s\n", path);
+}
+#endif
+
+/* Keep LF on blank records for lb_parse_line. Binary Windows input must
+ * never let a C string parser silently accept a prefix before a NUL. */
+static bool lb_next_line(FILE *f, char **line, size_t *cap, const char *path, int *rc)
+{
+    ssize_t n = getline(line, cap, f);
+    if (n < 0)
+        return false;
+#if defined(_WIN32)
+    if (memchr(*line, '\0', (size_t)n)) {
+        *rc = die("z23-lint: embedded NUL in baseline %s\n", path);
+        return false;
+    }
+    if (n >= 2 && (*line)[n - 2] == '\r' && (*line)[n - 1] == '\n') {
+        (*line)[n - 2] = '\n';
+        (*line)[n - 1] = '\0';
+    }
+#else
+    (void)path;
+    (void)rc;
+#endif
+    return true;
+}
+
 int lint_base_load(struct lint_base *b, const char *path, FILE *err)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
+#if defined(_WIN32)
+        enum lint_path_kind kind;
+        if (lint_path_classify(path, &kind) == 0 || errno != ENOENT) {
+            fprintf(err, "z23-lint: FATAL — cannot read baseline %s\n", path);
+            return 2;
+        }
+#endif
         fprintf(err, "z23-lint: FATAL — missing baseline %s (create it, one "
                      "key:M per line, or empty)\n", path);
         return 2;
@@ -168,7 +211,7 @@ int lint_base_load(struct lint_base *b, const char *path, FILE *err)
     size_t cap = 0;
     int rc = 0;
     b->n = 0;
-    while (rc == 0 && getline(&line, &cap, f) >= 0) {
+    while (rc == 0 && lb_next_line(f, &line, &cap, path, &rc)) {
         if (b->n >= LB_MAX) {
             rc = die("z23-lint: baseline overflow: %s\n", path);
             break;
@@ -200,8 +243,8 @@ int lint_base_load(struct lint_base *b, const char *path, FILE *err)
  * allowlist gates used, as a lint_base row set. One plain key per line (no
  * :M); `#` starts a comment ANYWHERE on the line; leading/trailing
  * whitespace is trimmed; blank and comment lines are skipped; duplicate
- * keys collapse silently; a missing or non-regular file yields an empty
- * set, not an error. Rows are stored pinned=1 — membership is
+ * keys collapse silently. Absence yields an empty set, as does a non-regular
+ * file on POSIX. Rows are stored pinned=1 — membership is
  * lint_base_observe(b, key, 1) >= 0. lint_base_finish does NOT apply: an
  * entry no scan observed is unused, never stale. The set is
  * superset-allowed by contract (contract in lintc.h). */
@@ -248,17 +291,24 @@ static void lb_set_dedup(struct lint_base *b)
 
 int lint_base_load_set(struct lint_base *b, const char *path)
 {
-    struct stat st;
     b->n = 0;
+#if !defined(_WIN32)
+    struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
-    FILE *f = fopen(path, "r");
-    if (!f)
+#endif
+    FILE *f = lintc_read_regular(path);
+    if (!f) {
+#if defined(_WIN32)
+        return lb_optional_failure(path);
+#else
         return die("z23-lint: cannot open %s\n", path);
+#endif
+    }
     char *line = NULL;
     size_t cap = 0;
     int rc = 0;
-    while (rc == 0 && getline(&line, &cap, f) >= 0) {
+    while (rc == 0 && lb_next_line(f, &line, &cap, path, &rc)) {
         char *key = lb_set_key(line);
         if (key)
             rc = lb_set_add(b, key, path);
@@ -439,13 +489,18 @@ int bln_add(struct bln_set *s, const char *name)
 
 int bln_load(struct bln_set *s, const char *path)
 {
-    FILE *f = fopen(path, "r");
-    if (!f)
+    FILE *f = lintc_read_regular(path);
+    if (!f) {
+#if defined(_WIN32)
+        return lb_optional_failure(path);
+#else
         return errno == ENOENT ? 0 : die("z23-lint: cannot open %s\n", path);
+#endif
+    }
     char *line = NULL;
     size_t cap = 0;
     int rc = 0;
-    while (rc == 0 && getline(&line, &cap, f) >= 0) {
+    while (rc == 0 && lb_next_line(f, &line, &cap, path, &rc)) {
         char *h = strchr(line, '#'), *p = line;
         if (h) *h = '\0';
         while (*p && isspace((unsigned char)*p)) p++;

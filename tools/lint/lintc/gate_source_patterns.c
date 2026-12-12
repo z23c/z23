@@ -14,7 +14,11 @@
 #endif
 #include <ctype.h>
 #include <dirent.h>
+#if defined(_WIN32) && !defined(__CYGWIN__)
+#include "platform/glob_match.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <locale.h>
 #include <regex.h>
 #include <stdio.h>
@@ -23,6 +27,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_env.h"
+#include "lintc_read_regular.h"
+#include "lintc_scan.h"
 
 /* check-result-discard — port of tools/lint/lintc/gate_source_patterns.c (now a
  * shim). struct zcl_result is [[nodiscard]], so the compiler fences off NEW
@@ -37,7 +44,7 @@
  * Parity notes: the shell pipeline ends in sort -u / comm under the ambient
  * locale, so the run function enters the environment locale and orders all
  * key sets with strcoll; the grep 2>/dev/null error suppression maps to
- * silently skipping unreadable dirs/files; the production-scan exclusion
+ * skipping unreadable dirs/files on POSIX; the production-scan exclusion
  * args map to basename predicates (grep --exclude / --exclude-dir). */
 
 #define RD_MAX_FNS 2048
@@ -88,8 +95,13 @@ static int rd_excl_file(const char *base)
 {
     if (!lint_prod_scan())
         return 0;
+#if defined(_WIN32) && !defined(__CYGWIN__)
+    return platform_glob_match("_*fix" "ture*.c", base, false)
+        || platform_glob_match("_*fix" "ture*.h", base, false);
+#else
     return fnmatch("_*fix" "ture*.c", base, 0) == 0
         || fnmatch("_*fix" "ture*.h", base, 0) == 0;
+#endif
 }
 
 struct rd_ctx {
@@ -98,16 +110,45 @@ struct rd_ctx {
     int pass2;
 };
 
+/* Only definite absence makes an optional Windows baseline empty.
+ * POSIX retains the original grep error suppression. */
+static int rd_open_failure(const char *path, bool optional)
+{
+#if defined(_WIN32)
+    enum lint_path_kind kind;
+    if (!optional || lint_path_classify(path, &kind) == 0 || errno != ENOENT)
+        return die("z23-lint: cannot open %s\n", path);
+#else
+    (void)path;
+    (void)optional;
+#endif
+    return 0;
+}
+
+/* Preserve LF for the regex pass. Binary Windows reads keep Ctrl-Z and
+ * require an explicit CRLF fold before comparing keys or anchoring '$'. */
+static ssize_t rd_getline(char **line, size_t *cap, FILE *f)
+{
+    ssize_t n = getline(line, cap, f);
+#if defined(_WIN32)
+    if (n >= 2 && (*line)[n - 2] == '\r' && (*line)[n - 1] == '\n') {
+        (*line)[n - 2] = '\n';
+        (*line)[--n] = '\0';
+    }
+#endif
+    return n;
+}
+
 static int rd_scan_file(const char *path, const struct rd_ctx *ctx)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
-        return 0; /* grep 2>/dev/null: an unreadable file contributes nothing */
+        return rd_open_failure(path, false);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int rc = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
+    while ((n = rd_getline(&line, &cap, f)) >= 0) {
         regmatch_t m[2];
         if (!ctx->pass2) {
             /* grep -hoE: every non-overlapping match on the line yields one
@@ -167,18 +208,18 @@ static int rd_walk_entry(const char *dir, const char *name, int hdrs,
                          const struct rd_ctx *ctx)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t nl = strlen(name);
     int k = snprintf(path, sizeof path, "%s/%s", dir, name);
     int rc = 0;
     if (k < 0 || (size_t)k >= sizeof path)
         rc = die("z23-lint: path too long: %s\n", dir);
-    else if (lstat(path, &st) != 0)
+    else if (lint_path_classify(path, &kind) != 0)
         rc = 0; /* vanished mid-scan: grep would just lose the race */
-    else if (S_ISDIR(st.st_mode)) {
+    else if (kind == LINT_PATH_DIRECTORY) {
         if (!rd_excl_dir(name))
             rc = rd_walk(path, hdrs, ctx);
-    } else if (S_ISREG(st.st_mode) && rd_is_src(name, nl, hdrs)
+    } else if (kind == LINT_PATH_REGULAR && rd_is_src(name, nl, hdrs)
                && !rd_excl_file(name))
         rc = rd_scan_file(path, ctx);
     return rc;
@@ -187,7 +228,7 @@ static int rd_walk_entry(const char *dir, const char *name, int hdrs,
 static int rd_walk(const char *dir, int hdrs, const struct rd_ctx *ctx)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return 0; /* grep 2>/dev/null: an unreadable dir contributes nothing */
     int rc = 0;
@@ -264,14 +305,15 @@ static int rd_skip_line(const char *s)
 static int rd_base_read(char base[][RD_KEY], int *nb)
 {
     *nb = 0;
-    FILE *f = fopen("tools/lint/result_discard_baseline.txt", "r");
+    const char *path = "tools/lint/result_discard_baseline.txt";
+    FILE *f = lintc_read_regular(path);
     if (!f)
-        return 0; /* grep 2>/dev/null: a missing baseline is an empty set */
+        return rd_open_failure(path, true);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int rc = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
+    while ((n = rd_getline(&line, &cap, f)) >= 0) {
         while (n > 0 && (line[n - 1] == '\n'))
             line[--n] = '\0';
         if (rd_skip_line(line))
@@ -811,16 +853,16 @@ static int wrpl_line(struct wrpl_st *st, const struct wrpl_re *r,
 
 static int wrpl_scan_file(const char *path, const struct wrpl_re *r)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
-        return 0; /* grep 2>/dev/null: an unreadable file contributes nothing */
+        return rd_open_failure(path, false);
     struct wrpl_st st;
     memset(&st, 0, sizeof st);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int rc = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
+    while ((n = rd_getline(&line, &cap, f)) >= 0) {
         if (n > 0 && line[n - 1] == '\n')
             line[--n] = '\0'; /* awk records carry no newline */
         if (wrpl_line(&st, r, path, line)) {
@@ -846,18 +888,18 @@ static int wrpl_walk_entry(const char *dir, const char *name,
                            const struct wrpl_re *r)
 {
     char path[4096];
-    struct stat st;
+    enum lint_path_kind kind;
     size_t nl = strlen(name);
     int k = snprintf(path, sizeof path, "%s/%s", dir, name);
     int rc = 0;
     if (k < 0 || (size_t)k >= sizeof path)
         rc = die("z23-lint: path too long: %s\n", dir);
-    else if (lstat(path, &st) != 0)
+    else if (lint_path_classify(path, &kind) != 0)
         rc = 0; /* vanished mid-scan: grep would just lose the race */
-    else if (S_ISDIR(st.st_mode)) {
+    else if (kind == LINT_PATH_DIRECTORY) {
         if (!rd_excl_dir(name))
             rc = wrpl_walk(path, r);
-    } else if (S_ISREG(st.st_mode) && wrpl_is_c(name, nl)
+    } else if (kind == LINT_PATH_REGULAR && wrpl_is_c(name, nl)
                && !rd_excl_file(name))
         rc = wrpl_scan_file(path, r);
     return rc;
@@ -866,7 +908,7 @@ static int wrpl_walk_entry(const char *dir, const char *name,
 static int wrpl_walk(const char *dir, const struct wrpl_re *r)
 {
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
+    int n = lint_scan_names(dir, &names);
     if (n < 0)
         return 0; /* grep 2>/dev/null: an unreadable dir contributes nothing */
     int rc = 0;
@@ -898,14 +940,15 @@ static int wrpl_for_each_dir(const char *dirs, const struct wrpl_re *r)
 static int wrpl_base_read(char base[][WRPL_KEY], int *nb)
 {
     *nb = 0;
-    FILE *f = fopen("tools/lint/wallet_raw_prepare_log_baseline.txt", "r");
+    const char *path = "tools/lint/wallet_raw_prepare_log_baseline.txt";
+    FILE *f = lintc_read_regular(path);
     if (!f)
-        return 0; /* grep 2>/dev/null: a missing baseline is an empty set */
+        return rd_open_failure(path, true);
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
     int rc = 0;
-    while ((n = getline(&line, &cap, f)) >= 0) {
+    while ((n = rd_getline(&line, &cap, f)) >= 0) {
         while (n > 0 && line[n - 1] == '\n')
             line[--n] = '\0';
         if (rd_skip_line(line))
@@ -1192,15 +1235,15 @@ int check_wallet_raw_prepare_log_selftest(void)
     /* Scan floor: an empty prepare-token scan fails closed (rc 2); the real
      * wallet root carries the token and the clean tree passes. docs/adr is
      * markdown-only by convention, so its scan set is empty by construction. */
-    setenv("ZCL_LINT_MODE", "FAIL", 1);
-    setenv("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST", "docs/adr", 1);
+    lct_env_set("ZCL_LINT_MODE", "FAIL", 1);
+    lct_env_set("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST", "docs/adr", 1);
     bad |= wrpl_want(t, check_wallet_raw_prepare_log_run(0, NULL), 2,
                      "an empty prepare-token scan fails closed");
-    setenv("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST", "contexts/wallet", 1);
+    lct_env_set("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST", "contexts/wallet", 1);
     bad |= wrpl_want(t, check_wallet_raw_prepare_log_run(0, NULL), 0,
                      "the wallet root carries the prepare token");
-    unsetenv("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST");
-    unsetenv("ZCL_LINT_MODE");
+    lct_env_unset("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST");
+    lct_env_unset("ZCL_LINT_MODE");
     g_wrpl_nkeys = 0;
     return st_ok(bad, "check_wallet_raw_prepare_log selftest: OK\n");
 }

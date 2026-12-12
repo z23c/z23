@@ -12,7 +12,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include <glob.h>
+#include "lintc_glob.h"
 #include <stdio.h>
 #include <string.h>
 #include "lintc.h"
@@ -49,21 +49,6 @@ static const char *const k_cbp_app_dirs[] = {
 };
 
 typedef int (*cbp_add_fn)(const char *dir, void *ctx);
-
-static int cbp_glob(const char *pat, cbp_add_fn add, void *ctx)
-{
-    glob_t g;
-    int rc = glob(pat, 0, NULL, &g);
-    if (rc == GLOB_NOMATCH)
-        return 0;
-    if (rc != 0)
-        return die("z23-lint: core barrier: glob failed: %s\n", pat);
-    for (size_t i = 0; rc == 0 && i < g.gl_pathc; i++)
-        if (lintc_is_dir(g.gl_pathv[i]))
-            rc = add(g.gl_pathv[i], ctx);
-    globfree(&g);
-    return rc;
-}
 
 static int cbp_app(const char *auth, cbp_add_fn add, void *ctx)
 {
@@ -102,7 +87,7 @@ int core_barrier_include_path(int (*add)(const char *dir, void *ctx),
         if (row[0] == '@')
             rc = cbp_app(row + 1, add, ctx);
         else if (strchr(row, '*'))
-            rc = cbp_glob(row, add, ctx);
+            rc = lint_glob_each(row, true, add, ctx);
         else if (lintc_is_dir(row))
             rc = add(row, ctx);
     }

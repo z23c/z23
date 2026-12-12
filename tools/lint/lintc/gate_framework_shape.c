@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_scan.h"
 #include "../../../tests/harness/include/test/test_core.h"
 
 /* ── check-framework-shape (Gate #18, port of framework_shape_check.sh) ────
@@ -91,7 +92,8 @@ static int fsc_push(struct fsc_files *fs, const char *path)
 
 /* find <root>/<rel> -maxdepth 1 -type f -name '*.c' 2>/dev/null. Returns 0 on
  * success, 2 on a real error, and FSC_HALT when the dir is missing or
- * unreadable — the shell find exited 1 there and errexit killed the whole
+ * unreadable on POSIX. Windows refuses all scan errors except absence.
+ * The shell find exited 1 there and errexit killed the whole
  * producer subshell, so the scan STOPS here instead of skipping (see the
  * parity-quirk comment above). A file that vanishes mid-scan is skipped the
  * same way find skips it. */
@@ -103,23 +105,34 @@ static int fsc_collect_dir(const char *root, const char *rel,
     if (ovf(snprintf(dir, sizeof dir, "%s/%s", root, rel), sizeof dir))
         return 2;
     struct dirent **names = NULL;
-    int n = scandir(dir, &names, NULL, alphasort);
-    if (n < 0)
+    int n = lint_scan_names(dir, &names);
+    if (n < 0) {
+#if defined(_WIN32)
+        if (errno != ENOENT)
+            return die("z23-lint: cannot scan %s\n", dir);
+#endif
         return FSC_HALT;
+    }
     int rc = 0;
-    for (int i = 0; i < n && rc == 0; i++) {
+    for (int i = 0; i < n; i++) {
         const char *name = names[i]->d_name;
         size_t nl = strlen(name);
-        if (nl >= 2 && name[nl - 2] == '.' && name[nl - 1] == 'c') {
+        if (rc == 0 && nl >= 2 && name[nl - 2] == '.' && name[nl - 1] == 'c') {
             char full[1024], path[1024];
-            struct stat st;
+            enum lint_path_kind kind;
             if (ovf(snprintf(full, sizeof full, "%s/%s", dir, name),
                     sizeof full)
                 || ovf(snprintf(path, sizeof path, "%s/%s", rel, name),
                        sizeof path))
                 rc = 2;
-            else if (lstat(full, &st) == 0 && S_ISREG(st.st_mode))
-                rc = fsc_push(fs, path);
+            else if (lint_path_classify(full, &kind) == 0) {
+                if (kind == LINT_PATH_REGULAR)
+                    rc = fsc_push(fs, path);
+            }
+#if defined(_WIN32)
+            else if (errno != ENOENT)
+                rc = die("z23-lint: cannot classify %s\n", full);
+#endif
         }
         free(names[i]);
     }

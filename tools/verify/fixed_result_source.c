@@ -26,6 +26,17 @@ const char *const zcl_fr_source_chain[ZCL_FR_SOURCE_CHAIN_COUNT] = {
     "platform/modules/base/src/result.c",
 };
 
+#if defined(_WIN32)
+/* The Windows receiver is cold. Reopening a pathname cannot preserve
+ * the caller's retained directory descriptor across the walk. */
+int zcl_fr_open_beneath(int root_fd, const char *rel)
+{
+    (void)root_fd;
+    (void)rel;
+    errno = ENOSYS;
+    return -1;
+}
+#else
 int zcl_fr_open_beneath(int root_fd, const char *rel)
 {
     char path[PATH_MAX];
@@ -105,12 +116,21 @@ static const char *frs_read(int root_fd, const char *rel, size_t budget,
     *len = n;
     return NULL;
 }
+#endif
 
 const char *zcl_fr_source_content_at(int root_fd, const char *const *paths,
                                      size_t count, uint8_t out[32])
 {
+#if defined(_WIN32)
+    if (!out) return ZCL_FR_WHY_ARGUMENTS;
+    memset(out, 0, 32);
+#endif
     if (root_fd < 0 || !paths || count == 0 || count > ZCL_FR_SOURCE_FILES_MAX)
         return ZCL_FR_WHY_ARGUMENTS;
+#if defined(_WIN32)
+    errno = ENOSYS;
+    return "source_content_unreadable";
+#else
     uint8_t **bytes = zcl_calloc(count, sizeof(*bytes), "fixed result sources");
     size_t *lens = zcl_calloc(count, sizeof(*lens), "fixed result lengths");
     const char *why = bytes && lens ? NULL : "source_content_out_of_memory";
@@ -127,6 +147,7 @@ const char *zcl_fr_source_content_at(int root_fd, const char *const *paths,
     free(bytes);
     free(lens);
     return why;
+#endif
 }
 
 const char *zcl_fr_source_chain_root(int root_fd, uint8_t out[32])

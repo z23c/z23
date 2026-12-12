@@ -27,11 +27,13 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <regex.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "gate_no_wallclock_assertion_priv.h"
 #include "lintc.h"
+#include "lintc_read_regular.h"
 
 enum { WCA_KEY = 1024, WCA_PASSES = 6 };
 
@@ -104,11 +106,11 @@ void wca_buf_clear(struct wca_buf *b)
         b->p[0] = '\0';
 }
 
-static unsigned long wca_set_hash(const char *k)
+static uint64_t wca_set_hash(const char *k)
 {
-    unsigned long h = 1469598103934665603UL;
+    uint64_t h = UINT64_C(1469598103934665603);
     for (; *k; k++)
-        h = (h ^ (unsigned char)*k) * 1099511628211UL;
+        h = (h ^ (unsigned char)*k) * UINT64_C(1099511628211);
     return h;
 }
 
@@ -703,7 +705,7 @@ static void wca_file_reset(void)
 
 static int wca_load(const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f)
         return die("z23-lint: cannot open %s\n", path);
     char *ln = NULL;
@@ -713,6 +715,11 @@ static int wca_load(const char *path)
     while (rc == 0 && (r = getline(&ln, &lcap, f)) >= 0) {
         size_t n = (size_t)r;
         lineno++;
+        /* The stripped buffer uses NUL to delimit lines. */
+        if (memchr(ln, '\0', n)) {
+            rc = die("z23-lint: NUL in test source %s\n", path);
+            break;
+        }
         if (n > 0 && ln[n - 1] == '\n')
             n--;
         if (w->nlines == w->lcap) {

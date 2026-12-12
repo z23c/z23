@@ -25,7 +25,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <errno.h>
-#include <glob.h>
+#include "lintc_glob.h"
+#include "lintc_read_regular.h"
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -278,7 +279,7 @@ static int nrc_scan_stream(struct nrc_acc *a, const char *path, FILE *f)
 
 static int nrc_scan_open(struct nrc_acc *a, const char *path)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = lintc_read_regular(path);
     if (!f) {
         if (errno == EACCES)
             fprintf(stderr,
@@ -344,20 +345,14 @@ static int nrc_scan_index(struct nrc_acc *a)
     return rc;
 }
 
+static int nrc_glob_file(const char *path, void *ctx)
+{
+    return nrc_scan_open(ctx, path);
+}
+
 static int nrc_scan_glob(struct nrc_acc *a, const char *pattern)
 {
-    glob_t g;
-    memset(&g, 0, sizeof g);
-    int gr = glob(pattern, 0, NULL, &g);
-    if (gr != 0 && gr != GLOB_NOMATCH) {
-        globfree(&g);
-        return die("z23-lint: glob failed for pattern\n", pattern);
-    }
-    int rc = 0;
-    for (size_t i = 0; rc == 0 && i < g.gl_pathc; i++)
-        rc = nrc_scan_open(a, g.gl_pathv[i]);
-    globfree(&g);
-    return rc;
+    return lint_glob_each(pattern, false, nrc_glob_file, a);
 }
 
 static const char k_nrc_default_glob[] = "tests/harness/src/*.c";
