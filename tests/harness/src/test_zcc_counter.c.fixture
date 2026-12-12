@@ -1,6 +1,9 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * Count backend executions, excluding zcc's driver queries and -E probes. */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include <fcntl.h>
 #include <stdbool.h>
 #include <string.h>

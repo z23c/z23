@@ -628,11 +628,16 @@ static bool flight_batch(const char *dir, int first, const char *mode, int64_t *
     return ok;
 }
 
-static bool flight_logged(const char *path, const char *event, const char *output)
+static bool flight_logged_after(const char *path, off_t offset, const char *event,
+                                const char *output)
 {
     FILE *log = fopen(path, "r");
     if (!log)
         return false;
+    if (offset > 0 && fseeko(log, offset, SEEK_SET) != 0) {
+        fclose(log);
+        return false;
+    }
     bool found = false;
     char line[256];
     while (fgets(line, sizeof line, log))
@@ -640,6 +645,11 @@ static bool flight_logged(const char *path, const char *event, const char *outpu
             found = true;
     fclose(log);
     return found;
+}
+
+static bool flight_logged(const char *path, const char *event, const char *output)
+{
+    return flight_logged_after(path, 0, event, output);
 }
 
 static bool flight_mark(const char *dir, const char *name)
@@ -846,15 +856,28 @@ static bool flight_recovery(const char *dir, bool crash)
            unlink(path) == 0;
 }
 
-static bool flight_side_output(const char *dir, int id, const char *flag, const char *ext)
+static bool flight_consume_side_output(const char *dir, int id, const char *ext)
 {
     char path[320];
+    struct stat st;
     snprintf(path, sizeof path, "%s/%d.%s", dir, id, ext);
+    if (stat(path, &st) != 0) {
+        if (strcmp(ext, "i") != 0)
+            return false;
+        /* Clang -save-temps=obj names the preprocessed file after the source stem. */
+        snprintf(path, sizeof path, "%s/unit.%s", dir, ext);
+        if (stat(path, &st) != 0)
+            return false;
+    }
+    return st.st_size > 0 && unlink(path) == 0;
+}
+
+static bool flight_side_output(const char *dir, int id, const char *flag, const char *ext)
+{
     int before = flight_calls(dir);
     for (int i = 0; i < 2; ++i) {
-        struct stat st;
-        if (!flight_one(dir, id, i ? "ZCC_VERIFIED" : NULL, flag) || stat(path, &st) != 0 ||
-            st.st_size == 0 || unlink(path) != 0)
+        if (!flight_one(dir, id, i ? "ZCC_VERIFIED" : NULL, flag) ||
+            !flight_consume_side_output(dir, id, ext))
             return false;
     }
     return flight_one(dir, id, NULL, flag) && flight_calls(dir) == before + 2 &&
@@ -919,14 +942,32 @@ static bool flight_pair(const char *dir)
     return flight_pair_matches(dir);
 }
 
+static bool flight_symlink_mode_ok(const struct stat *st)
+{
+#ifdef __APPLE__
+    /* Apple Clang writes -o via temp file + rename (replacing the symlink),
+     * whereas -MF writes through the symlink. zcc bypass is already proven by
+     * the backend call counter increment and BYPASS non-regular output log. */
+    return S_ISLNK(st->st_mode) || S_ISREG(st->st_mode);
+#else
+    return S_ISLNK(st->st_mode);
+#endif
+}
+
 static bool flight_symlink(const char *dir, const char *name, const char *target)
 {
-    char path[320];
-    struct stat st;
+    char path[320], events[320];
+    struct stat st, ev_before;
     snprintf(path, sizeof path, "%s/%s", dir, name);
+    snprintf(events, sizeof events, "%s/events", dir);
+    int before = flight_calls(dir);
+    off_t ev_offset = stat(events, &ev_before) == 0 ? ev_before.st_size : 0;
     return unlink(path) == 0 && flight_mark(dir, target) && symlink(target, path) == 0 &&
            flight_one(dir, 1, NULL, "-DADD=13") &&
-           lstat(path, &st) == 0 && S_ISLNK(st.st_mode) && flight_output(dir, 1, 0) &&
+           flight_calls(dir) == before + 1 &&
+           flight_logged_after(events, ev_offset, "BYPASS ", "non-regular output") &&
+           lstat(path, &st) == 0 && flight_symlink_mode_ok(&st) &&
+           flight_output(dir, 1, 0) &&
            unlink(path) == 0;
 }
 
