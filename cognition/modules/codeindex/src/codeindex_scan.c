@@ -107,21 +107,6 @@ static void note_func_def(struct scan_ctx *c, const char *name, int def_line)
     c->nfuncs++;
 }
 
-/* Enclosing function name for a call site on ref_line: the function definition
- * with the greatest def_line <= ref_line. "" when none precedes it. `c->funcs`
- * is sorted ascending by def_line before this is called. */
-static const char *enclosing_for_line(const struct scan_ctx *c, int ref_line)
-{
-    const char *best = "";
-    for (size_t i = 0; i < c->nfuncs; i++) {
-        if (c->funcs[i].def_line <= ref_line)
-            best = c->funcs[i].name;
-        else
-            break;  /* sorted ascending: no later entry can qualify */
-    }
-    return best;
-}
-
 static int func_def_cmp(const void *a, const void *b)
 {
     int la = ((const int *)a)[0];  /* def_line is the first member */
@@ -600,61 +585,57 @@ static void classify_semicolon(struct scan_ctx *c, size_t a, size_t b,
 
 /* ── refs pass (call sites inside function bodies) ──────────────────── */
 
-static size_t skip_hspace(const char *clean, size_t d, size_t b);
-
-static bool scan_ref_skip(struct scan_ctx *c, size_t i, int *line, int *brace)
+/* References arrive in source order. Consume all definitions on this line,
+ * retaining the existing sorted order even when several share a line. */
+static const char *enclosing_for_line(const struct scan_ctx *c, int line,
+                                      size_t *next)
 {
-    if (c->clean[i] == '\n') { (*line)++; return true; }
-    if ((size_t)*line < c->nlines && c->pp_line[*line]) return true;
-    char ch = c->clean[i];
-    if (ch == '{') { (*brace)++; return true; }
-    if (ch == '}') { if (*brace > 0) (*brace)--; return true; }
-    if (*brace <= 0) return true;  /* only body-interior call sites */
-    return false;
+    /* The public line field is an int, like the result of line_of(). */
+    if (*next && c->funcs[*next - 1].def_line > line) *next = 0;
+    while (*next < c->nfuncs && c->funcs[*next].def_line <= line) (*next)++;
+    return *next ? c->funcs[*next - 1].name : "";
 }
 
-static void scan_ref_ident(struct scan_ctx *c, size_t *i)
+/* Preprocessing and comments have been blanked, with newlines intact.
+ * Each old identifier lookup can succeed only at one opening parenthesis.
+ * Walk back over horizontal whitespace and its candidate identifier. Skip a
+ * numeric prefix as the forward lexer did before the first identifier byte. */
+static void scan_ref_call(struct scan_ctx *c, size_t open, int line,
+                          size_t *func)
 {
-    size_t s = *i;
-    while (*i < c->len && is_ident_char((unsigned char)c->clean[*i]))
-        (*i)++;
-    size_t e = *i;
-    /* look ahead past spaces for '(' */
-    size_t k = skip_hspace(c->clean, e, c->len);
-    if (k < c->len && c->clean[k] == '(') {
-        char nm[128];
-        size_t n = e - s;
-        if (n < sizeof(nm)) {
-            memcpy(nm, c->clean + s, n);
-            nm[n] = '\0';
-            if (!is_keyword(nm)) {
-                if (c->refs_emitted >= CI_MAX_REFS_PER_FILE)
-                    c->saturated = true;
-                else {
-                    int rl = line_of(c, s);
-                    c->on_ref(nm, c->relpath, rl,
-                              enclosing_for_line(c, rl), c->user);
-                    c->refs_emitted++;
-                }
-            }
-        }
+    const char *text = c->clean;
+    size_t end = open;
+    while (end && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+    size_t start = end;
+    while (start && is_ident_char((unsigned char)text[start - 1])) start--;
+    while (start < end && !is_ident_start((unsigned char)text[start])) start++;
+    char name[128];
+    size_t n = end - start;
+    if (!n || n >= sizeof(name)) return;
+    memcpy(name, text + start, n);
+    name[n] = '\0';
+    if (is_keyword(name)) return;
+    if (c->refs_emitted >= CI_MAX_REFS_PER_FILE) {
+        c->saturated = true;
+        return;
     }
-    *i = e - 1;  /* for-loop will ++ */
+    c->on_ref(name, c->relpath, line, enclosing_for_line(c, line, func), c->user);
+    c->refs_emitted++;
 }
 
 static void scan_refs(struct scan_ctx *c)
 {
-    /* Sort function defs ascending by def_line so enclosing_for_line can stop
-     * at the first entry past the ref line. */
     if (c->nfuncs > 1)
         qsort(c->funcs, c->nfuncs, sizeof(*c->funcs), func_def_cmp);
+    size_t func = 0, line = 1;
     int brace = 0;
-    int line = 0;  /* 0-based */
     for (size_t i = 0; i < c->len; i++) {
-        if (scan_ref_skip(c, i, &line, &brace))
-            continue;
-        if (is_ident_start((unsigned char)c->clean[i]))
-            scan_ref_ident(c, &i);
+        switch (c->clean[i]) {
+        case '\n': line++; break;
+        case '{': brace++; break;
+        case '}': if (brace > 0) brace--; break;
+        case '(': if (brace > 0) scan_ref_call(c, i, (int)line, &func); break;
+        }
     }
 }
 
@@ -912,27 +893,30 @@ struct struct_scan {
     char pkind;
 };
 
-/* Offset of the brace that closes the block opened at `open`; the last byte
- * of the buffer when the block never closes. `clean` has comments, strings
- * and preprocessor lines blanked, so every brace left is structural. */
-static size_t block_close_offset(const struct scan_ctx *c, size_t open)
+/* The closing-brace scan can consume the entire body. Preserve unmatched
+ * parenthesis depth, even in malformed blocks or split #if branches. */
+static size_t block_close_offset(const struct scan_ctx *c, size_t open,
+                                 int *paren)
 {
-    int depth = 0;
-    for (size_t i = open; i < c->len; i++) {
-        if (c->clean[i] == '{') depth++;
-        else if (c->clean[i] == '}' && --depth == 0) return i;
+    int depth = 1;
+    for (size_t i = open + 1; i < c->len; i++) {
+        switch (c->clean[i]) {
+        case '(': (*paren)++; break;
+        case ')': if (*paren > 0) (*paren)--; break;
+        case '{': depth++; break;
+        case '}': if (--depth == 0) return i; break;
+        }
     }
-    return c->len ? c->len - 1 : 0;
+    return c->len - 1;
 }
 
-/* A '{', '}' or ';' at top level (brace 0, paren 0). */
-static void struct_top_level(struct scan_ctx *c, struct struct_scan *ss,
-                             size_t i, char ch)
+static size_t struct_top_level(struct scan_ctx *c, struct struct_scan *ss,
+                               size_t i, char ch)
 {
     if (ch == '{') {
-        c->seg_end = block_close_offset(c, i);
+        c->seg_end = block_close_offset(c, i, &ss->paren);
         classify_block_open(c, ss->seg_start, i, &ss->pending, &ss->pkind);
-        ss->brace++;
+        i = c->seg_end;
         ss->seg_start = i + 1;
     } else if (ch == '}') {
         ss->seg_start = i + 1;
@@ -941,6 +925,7 @@ static void struct_top_level(struct scan_ctx *c, struct struct_scan *ss,
         classify_semicolon(c, ss->seg_start, i, &ss->pending, &ss->pkind);
         ss->seg_start = i + 1;
     }
+    return i;
 }
 
 static void struct_nested(struct struct_scan *ss, size_t i, char ch)
@@ -966,21 +951,18 @@ static bool struct_macro_line(const struct struct_scan *ss, const char *clean,
 static void scan_structure(struct scan_ctx *c)
 {
     struct struct_scan ss = { 0, 0, 0, false, 0 };
-    size_t line = 0;
     size_t macro_prefix = 0;
     for (size_t i = 0; i < c->len; i++) {
         char ch = c->clean[i];
         if (ch == '\n') {
             if (struct_macro_line(&ss, c->clean, i, &macro_prefix))
                 ss.seg_start = i + 1;
-            line++;
             continue;
         }
-        if ((size_t)line < c->nlines && c->pp_line[line]) continue;
         if (ch == '(') { ss.paren++; continue; }
         if (ch == ')') { if (ss.paren > 0) ss.paren--; continue; }
         if (ss.brace == 0 && ss.paren == 0)
-            struct_top_level(c, &ss, i, ch);
+            i = struct_top_level(c, &ss, i, ch);
         else
             struct_nested(&ss, i, ch);
     }

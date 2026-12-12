@@ -1172,6 +1172,66 @@ static int cin_scan_allocation_cases(const char *workspace)
     return failures;
 }
 
+struct cin_scan_trace { char text[320]; size_t used; };
+
+static void cin_trace_event(struct cin_scan_trace *trace, char kind, const char *name,
+                            int line, int end, const char *owner)
+{
+    size_t room = sizeof(trace->text) - trace->used;
+    if (!room) return;
+    char *dst = trace->text + trace->used;
+    int n = owner ? snprintf(dst, room, "%s>%s@%d;", owner, name, line)
+                  : snprintf(dst, room, "%c:%s@%d-%d;", kind, name, line, end);
+    trace->used += n >= 0 && (size_t)n < room ? (size_t)n : room;
+}
+
+static void cin_trace_symbol(const struct ci_symbol *s, void *user)
+{
+    cin_trace_event(user, s->kind, s->name, s->def_line, s->end_line, NULL);
+}
+
+static void cin_trace_ref(const char *name, const char *path, int line,
+                          const char *owner, void *user)
+{
+    (void)path;
+    cin_trace_event(user, 'R', name, line, 0, owner);
+}
+
+/* The scanner also serves unfinished edits. An unmatched '(' inside second
+ * keeps the following block nested until ')' and the final body ends at EOF. */
+static bool cin_scan_callback_order(void)
+{
+    static const char src[] =
+        "int first(void) {\n"
+        "  outer /* comment */ (inner());\n"
+        "  const char *s = \"fake( } \\\n"
+        "    ghost()\";\n"
+        "  /* ignored() }\n"
+        "     ignored(); */ shown\t ();\n"
+        "#define SKIP() fake() \\\n"
+        "  hidden() } {\n"
+        "  across\n"
+        "  (); if (ok()) { nested(); }\n"
+        "}\n"
+        "static int second(void) {\n"
+        "  123suffix(); broken(\n"
+        "}\n"
+        "int swallowed(void) { late(); }\n"
+        ");\n"
+        "int tail(void) {\n"
+        "  final();";
+    static const char expected[] =
+        "M:SKIP@7-8;T:first@1-11;t:second@12-14;T:tail@17-18;"
+        "first>outer@2;first>inner@2;first>shown@6;first>ok@10;first>nested@10;"
+        "second>suffix@13;second>broken@13;second>late@15;tail>final@18;";
+    struct cin_scan_trace trace = {0};
+    bool ok = ci_scan_text(src, sizeof src - 1, "edits.c", false, "net",
+                           cin_trace_symbol, cin_trace_ref, &trace, NULL);
+    bool match = ok && trace.used == sizeof expected - 1 && !strcmp(trace.text, expected);
+    if (!match) fprintf(stderr, "scanner callback trace: %s\n", trace.text);
+    return match;
+}
+
 /* Generated source only: the limit is exercised through the real scanner. */
 static char *cin_saturation_source(unsigned kind, int count)
 {
@@ -1258,6 +1318,7 @@ int test_codeindex_incremental(void)
     failures += cin_vanished_cases(workspace);
     failures += cin_source_line_cases(workspace);
     failures += cin_scan_allocation_cases(workspace);
+    CIN_CHECK("scanner preserves definition spans and call order", cin_scan_callback_order());
     failures += cin_saturation_cases(workspace);
     failures += cin_edit_cases(live, reference);
     failures += cin_inventory_cases(live, reference, baseline_files);
