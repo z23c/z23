@@ -17,7 +17,7 @@
  *   and an overlay destination IP matching this node's overlay address.
  * - Outbound packets MUST carry local overlay source IP and an overlay
  *   destination IP resolving to an authorized paired peer in the table.
- * - SOCKS5 greeting accepts ONLY NO_AUTH (0x00).
+ * - SOCKS5 greeting selects NO_AUTH (0x00) whenever offered.
  * - SOCKS5 CONNECT accepts ONLY overlay targets: 100.64.0.0/10 (IPv4),
  *   fd7a:0023::/32 (IPv6), or <alias>.z23 / <alias>.mesh domain names.
  *   Every non-overlay target, unsupported command, or malformed frame fails
@@ -65,12 +65,15 @@ enum mesh_overlay_packet_verdict {
     MESH_OVERLAY_PKT_ERR_SRC_SPOOFED = 7,
     MESH_OVERLAY_PKT_ERR_DST_MISMATCH = 8,
     MESH_OVERLAY_PKT_ERR_PEER_UNPAIRED = 9,
+    MESH_OVERLAY_PKT_ERR_BAD_HEADER = 10,
 };
 
 const char *mesh_overlay_packet_verdict_string(
     enum mesh_overlay_packet_verdict v);
 
-/* Parse raw IPv4 or IPv6 L3 header bounded by MESH_OVERLAY_MTU.
+/* Parse one exact L3 datagram bounded by MESH_OVERLAY_MTU.
+ * IPv4 permits only padding options and no fragments. IPv6 requires a
+ * direct protocol (no extension chain), or No Next Header with no payload.
  * Does not check overlay membership or peer authorization. */
 enum mesh_overlay_packet_verdict mesh_overlay_packet_parse(
     const uint8_t *pkt, size_t len, struct mesh_overlay_packet_meta *out);
@@ -135,7 +138,7 @@ struct mesh_socks5_connect_req {
 };
 
 /* Parse client greeting: VER(0x05) NMETHODS METHODS[NMETHODS].
- * Succeeds only when NO_AUTH (0x00) is offered. */
+ * Accept exactly one complete frame with NO_AUTH (0x00) anywhere in METHODS. */
 enum mesh_socks5_parse_status mesh_socks5_parse_greeting(
     const uint8_t *buf, size_t len, size_t *consumed_out);
 
@@ -144,7 +147,8 @@ size_t mesh_socks5_encode_method_reply(uint8_t method, uint8_t out[2]);
 
 /* Parse CONNECT request (ATYP=0x01 IPv4, 0x04 IPv6, 0x03 <alias>.z23/.mesh).
  * Fail-closed on unsupported commands, unsupported ATYP, port 0, or
- * non-overlay targets. */
+ * trailing bytes or non-overlay targets. IPv4 must be assignable by
+ * mesh_overlay_derive_ip. On failure the request is cleared. */
 enum mesh_socks5_parse_status mesh_socks5_parse_connect_req(
     const uint8_t *buf, size_t len, struct mesh_socks5_connect_req *out);
 

@@ -12,6 +12,7 @@
 
 #include "config/mesh_stream.h"
 #include "services/mesh_overlay_addr.h"
+#include "services/mesh_overlay_packet.h"
 #include "base/hex.h"
 #include "sha3/sha3.h"
 
@@ -610,6 +611,287 @@ static int test_stream_cap(void)
     return failures;
 }
 
+static int test_overlay_ipv4_frame(void)
+{
+    int failures = 0;
+    TEST("IPv4 length, padding, source routes and fragmentation") {
+        struct mesh_overlay_packet_meta m;
+        uint8_t p[MESH_OVERLAY_MTU + 1] = {0x45, 0, 0, 28, 0, 0, 64, 0, 64, 17};
+        for (size_t n = 0; n < 28; n++)
+            ASSERT(mesh_overlay_packet_parse(p, n, &m) != MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 28, &m), MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 29, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, sizeof p, &m), MESH_OVERLAY_PKT_ERR_TOO_LARGE);
+        const uint8_t bad[][3] = {
+            {0x44,0,0}, {0x4f,0,0}, {0x45,128,0}, {0x45,32,0},
+            {0x45,0,1}, {0x45,64,1}, {0x45,31,255}
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            p[0] = bad[i][0];
+            p[6] = bad[i][1];
+            p[7] = bad[i][2];
+            ASSERT(mesh_overlay_packet_parse(p, 28, &m) != MESH_OVERLAY_PKT_OK);
+        }
+        p[0] = 0x46;
+        p[6] = p[7] = 0;
+        p[20] = 1;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 28, &m), MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(m.header_len, 24);
+        p[20] = 131;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 28, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        p[20] = 137;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 28, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_ipv6_frame(void)
+{
+    int failures = 0;
+    TEST("IPv6 exact payload and direct next header") {
+        struct mesh_overlay_packet_meta m;
+        uint8_t p[MESH_OVERLAY_MTU + 1] = {0x60,0,0,0,0,8,17,64};
+        for (size_t n = 0; n < 48; n++)
+            ASSERT(mesh_overlay_packet_parse(p, n, &m) != MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 48, &m), MESH_OVERLAY_PKT_OK);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 49, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        ASSERT_EQ(mesh_overlay_packet_parse(p, sizeof p, &m), MESH_OVERLAY_PKT_ERR_TOO_LARGE);
+        const uint8_t blocked[] = {0,43,44,50,51,59,60,135,139,140,253,254};
+        for (size_t i = 0; i < sizeof blocked; i++) {
+            p[6] = blocked[i];
+            ASSERT_EQ(mesh_overlay_packet_parse(p, 48, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        }
+        p[5] = 0;
+        p[6] = 17;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 40, &m), MESH_OVERLAY_PKT_ERR_BAD_HEADER);
+        p[6] = 59;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 40, &m), MESH_OVERLAY_PKT_OK);
+        p[4] = p[5] = 255;
+        ASSERT_EQ(mesh_overlay_packet_parse(p, 40, &m), MESH_OVERLAY_PKT_ERR_TRUNCATED);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_endpoints(void)
+{
+    int failures = 0;
+    TEST("prefix membership alone cannot authorize a peer endpoint") {
+        struct mesh_overlay_ip src = {.ipv4 = {100,64,0,2}};
+        struct mesh_overlay_ip dst = {.ipv4 = {100,127,255,254}};
+        uint8_t p[28] = {0x45,0,0,28,0,0,0,0,64,17};
+        memcpy(p + 12, src.ipv4, 4);
+        memcpy(p + 16, dst.ipv4, 4);
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(p, sizeof p, &src, &dst, NULL),
+                  MESH_OVERLAY_PKT_OK);
+        p[15]++;
+        ASSERT_EQ(mesh_overlay_packet_validate_inbound(p, sizeof p, &src, &dst, NULL),
+                  MESH_OVERLAY_PKT_ERR_SRC_SPOOFED);
+        const uint8_t bad[][4] = {
+            {100,64,0,0}, {100,127,255,255}, {100,64,0,1}, {100,63,255,254},
+            {100,128,0,2}, {224,0,0,1}, {255,255,255,255}, {8,8,8,8}
+        };
+        ASSERT(mesh_overlay_is_cgnat(bad[0]) && mesh_overlay_is_cgnat(bad[1]));
+        uint8_t req[10] = {5,1,0,1,0,0,0,0,0,80};
+        struct mesh_socks5_connect_req r;
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            memcpy(p + 12, bad[i], 4);
+            memcpy(req + 4, bad[i], 4);
+            ASSERT_EQ(mesh_overlay_packet_validate_inbound(p, sizeof p, &src, &dst, NULL),
+                      MESH_OVERLAY_PKT_ERR_NON_OVERLAY_SRC);
+            ASSERT_EQ(mesh_socks5_parse_connect_req(req, sizeof req, &r),
+                      MESH_SOCKS5_PARSE_NON_OVERLAY_TARGET);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_ipv6_auth(void)
+{
+    int failures = 0;
+    TEST("IPv6 binds all sender and destination bits") {
+        struct mesh_overlay_ip src = {.ipv6 = {0xfd,0x7a,0,0x23,1}};
+        struct mesh_overlay_table t = {.count = 1};
+        t.entries[0].ip = src;
+        t.entries[0].ip.ipv6[15] = 2;
+        uint8_t p[48] = {0x60,0,0,0,0,8,17,64};
+        memcpy(p + 8, src.ipv6, 16);
+        memcpy(p + 24, t.entries[0].ip.ipv6, 16);
+        const struct mesh_overlay_entry *peer = NULL;
+        ASSERT_EQ(mesh_overlay_packet_route_outbound(p, sizeof p, &src, &t, &peer, NULL),
+                  MESH_OVERLAY_PKT_OK);
+        ASSERT(peer == t.entries);
+        p[23]++;
+        ASSERT_EQ(mesh_overlay_packet_route_outbound(p, sizeof p, &src, &t, &peer, NULL),
+                  MESH_OVERLAY_PKT_ERR_SRC_SPOOFED);
+        ASSERT(peer == NULL);
+        p[23]--;
+        for (size_t i = 24; i < 28; i++) {
+            p[i] ^= 1;
+            ASSERT_EQ(mesh_overlay_packet_route_outbound(p, sizeof p, &src, &t, &peer, NULL),
+                      MESH_OVERLAY_PKT_ERR_NON_OVERLAY_DST);
+            p[i] ^= 1;
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_greetings(void)
+{
+    int failures = 0;
+    TEST("SOCKS5 exact greeting selects NO_AUTH anywhere in METHODS") {
+        const struct {
+            uint8_t frame[5];
+            size_t len;
+            enum mesh_socks5_parse_status expected;
+        } cases[] = {
+            {{5,1,0},      3, MESH_SOCKS5_PARSE_OK},
+            {{5,2,0,2},    4, MESH_SOCKS5_PARSE_OK},
+            {{5,2,2,0},    4, MESH_SOCKS5_PARSE_OK},
+            {{5,2,0,0},    4, MESH_SOCKS5_PARSE_OK},
+            {{5,3,1,0,2},  5, MESH_SOCKS5_PARSE_OK},
+            {{5,1,2},      3, MESH_SOCKS5_PARSE_NO_ACCEPTABLE_AUTH},
+            {{5,2,1,2},    4, MESH_SOCKS5_PARSE_NO_ACCEPTABLE_AUTH},
+            {{5,1,0,1},    4, MESH_SOCKS5_PARSE_MALFORMED},
+            {{5,2,0,2,0x99}, 5, MESH_SOCKS5_PARSE_MALFORMED},
+            {{5,2,0},      3, MESH_SOCKS5_PARSE_INCOMPLETE},
+            {{5,0},        2, MESH_SOCKS5_PARSE_MALFORMED},
+            {{4,1,0},      3, MESH_SOCKS5_PARSE_BAD_VERSION},
+        };
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            size_t used = 1;
+            ASSERT_EQ(mesh_socks5_parse_greeting(cases[i].frame, cases[i].len, &used),
+                      cases[i].expected);
+            if (cases[i].expected == MESH_SOCKS5_PARSE_OK) {
+                ASSERT_EQ(used, cases[i].len);
+                uint8_t reply[2];
+                ASSERT_EQ(mesh_socks5_encode_method_reply(MESH_SOCKS5_AUTH_NONE, reply), 2u);
+                ASSERT_EQ(reply[0], 0x05);
+                ASSERT_EQ(reply[1], 0x00);
+            } else {
+                ASSERT_EQ(used, 0u);
+            }
+        }
+        uint8_t many[257] = {5,255};
+        memset(many + 2, 2, 255);
+        ASSERT_EQ(mesh_socks5_parse_greeting(many, 256, NULL), MESH_SOCKS5_PARSE_INCOMPLETE);
+        ASSERT_EQ(mesh_socks5_parse_greeting(many, 257, NULL), MESH_SOCKS5_PARSE_NO_ACCEPTABLE_AUTH);
+        many[256] = 0;
+        ASSERT_EQ(mesh_socks5_parse_greeting(many, 257, NULL), MESH_SOCKS5_PARSE_OK);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_connect(void)
+{
+    int failures = 0;
+    TEST("SOCKS5 exact CONNECT framing, port and prefix") {
+        uint8_t frames[][23] = {
+            {5,1,0,1,100,64,0,2,0,80},
+            {5,1,0,4,0xfd,0x7a,0,0x23,1,[21]=80},
+            {5,1,0,3,5,'A','.','Z','2','3',0,80}
+        };
+        const size_t sizes[] = {10,22,12};
+        struct mesh_socks5_connect_req r;
+        for (size_t i = 0; i < 3; i++) {
+            size_t n = sizes[i];
+            for (size_t j = 0; j < n; j++)
+                ASSERT_EQ(mesh_socks5_parse_connect_req(frames[i], j, &r),
+                          MESH_SOCKS5_PARSE_INCOMPLETE);
+            ASSERT_EQ(mesh_socks5_parse_connect_req(frames[i], n, &r), MESH_SOCKS5_PARSE_OK);
+            ASSERT_EQ(r.consumed, n);
+            ASSERT_EQ(mesh_socks5_parse_connect_req(frames[i], n + 1, &r),
+                      MESH_SOCKS5_PARSE_MALFORMED);
+            ASSERT_EQ(r.consumed, 0u);
+            frames[i][n - 1] = 0;
+            ASSERT_EQ(mesh_socks5_parse_connect_req(frames[i], n, &r), MESH_SOCKS5_PARSE_MALFORMED);
+        }
+        frames[1][21] = 80;
+        frames[1][7]++;
+        ASSERT_EQ(mesh_socks5_parse_connect_req(frames[1], 22, &r),
+                  MESH_SOCKS5_PARSE_NON_OVERLAY_TARGET);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_overlay_domains(void)
+{
+    int failures = 0;
+    TEST("SOCKS5 normalized alias only, no hidden bytes or pairing prefix") {
+        struct mesh_overlay_table t = {.count = 1};
+        memcpy(t.entries[0].alias, "alpha", 6);
+        t.entries[0].pairing_id[0] = 0x11;
+        struct mesh_socks5_connect_req r;
+        uint8_t p[262] = {5,1,0,3,10};
+        memcpy(p + 5, "AlPhA.MeSh", 10);
+        p[16] = 80;
+        ASSERT_EQ(mesh_socks5_parse_connect_req(p, 17, &r), MESH_SOCKS5_PARSE_OK);
+        ASSERT_STR_EQ(r.domain, "alpha.mesh");
+        ASSERT(mesh_socks5_resolve_target(&t, &r) == t.entries);
+        memcpy(r.domain, "11000000", 9);
+        ASSERT(mesh_socks5_resolve_target(&t, &r) == NULL);
+        memset(r.domain, 'a', sizeof r.domain);
+        ASSERT(mesh_socks5_resolve_target(&t, &r) == NULL);
+        const uint8_t invalid[] = {0,1,' ','\t','/','\\','.',127,255};
+        for (size_t i = 0; i < sizeof invalid; i++) {
+            p[7] = invalid[i];
+            ASSERT_EQ(mesh_socks5_parse_connect_req(p, 17, &r),
+                      MESH_SOCKS5_PARSE_NON_OVERLAY_TARGET);
+            ASSERT(mesh_socks5_resolve_target(&t, &r) == NULL);
+        }
+        memcpy(p + 5, "alpha.test", 10);
+        ASSERT_EQ(mesh_socks5_parse_connect_req(p, 17, &r), MESH_SOCKS5_PARSE_NON_OVERLAY_TARGET);
+        p[4] = 255;
+        memset(p + 5, 'a', 250);
+        memcpy(p + 255, ".mesh", 5);
+        p[261] = 80;
+        ASSERT_EQ(mesh_socks5_parse_connect_req(p, sizeof p, &r), MESH_SOCKS5_PARSE_NON_OVERLAY_TARGET);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Pure benchmark body. Time externally so the fixture retains CAP_NONE.
+ * Each iteration parses one packet in the selected direction. */
+static size_t overlay_bench(size_t iterations, size_t peers, bool outbound)
+{
+    struct mesh_overlay_table t = {.count = peers};
+    struct mesh_overlay_ip src = {.ipv4 = {100,64,0,2}};
+    uint8_t p[28] = {0x45,0,0,28,0,0,64,0,64,17,0,0,100,64,0,2,100,64,0,3};
+    if (!peers || peers > MESH_OVERLAY_TABLE_MAX)
+        return 0;
+    struct mesh_overlay_entry *last = &t.entries[peers - 1];
+    memcpy(last->ip.ipv4, p + 16, 4);
+    size_t accepted = 0;
+    for (size_t i = 0; i < iterations; i++) {
+        const struct mesh_overlay_entry *peer = NULL;
+        if (outbound)
+            accepted += mesh_overlay_packet_route_outbound(p, sizeof p, &src, &t,
+                            &peer, NULL) == MESH_OVERLAY_PKT_OK && peer == last;
+        else
+            accepted += mesh_overlay_packet_validate_inbound(p, sizeof p, &src,
+                            &last->ip, NULL) == MESH_OVERLAY_PKT_OK;
+    }
+    return accepted;
+}
+
+static int test_overlay_bench(void)
+{
+    int failures = 0;
+    TEST("IPv4 benchmark accepts every packet including last-slot routes") {
+        ASSERT_EQ(overlay_bench(10000, 1, false), 10000u);
+        ASSERT_EQ(overlay_bench(10000, 1, true), 10000u);
+        ASSERT_EQ(overlay_bench(10000, MESH_OVERLAY_TABLE_MAX, true), 10000u);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_mesh_overlay_addr(void)
 {
     int failures = 0;
@@ -627,6 +909,14 @@ int test_mesh_overlay_addr(void)
     failures += test_aliases_refuse();
     failures += test_aliases_reject_invalid_comments();
     failures += test_stream_cap();
+    failures += test_overlay_ipv4_frame();
+    failures += test_overlay_ipv6_frame();
+    failures += test_overlay_endpoints();
+    failures += test_overlay_ipv6_auth();
+    failures += test_overlay_greetings();
+    failures += test_overlay_connect();
+    failures += test_overlay_domains();
+    failures += test_overlay_bench();
     printf("=== mesh_overlay_addr: %d failures ===\n", failures);
     return failures;
 }
