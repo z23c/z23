@@ -79,8 +79,14 @@ static CVPixelBufferRef iosurface_buffer(void)
         CVPixelBufferRelease(buffer);
         return NULL;
     }
-    memset(CVPixelBufferGetBaseAddress(buffer), 0, CVPixelBufferGetDataSize(buffer));
-    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    void *base = CVPixelBufferGetBaseAddress(buffer);
+    if (base)
+        memset(base, 0, CVPixelBufferGetDataSize(buffer));
+    CVReturn unlocked = CVPixelBufferUnlockBaseAddress(buffer, 0);
+    if (!base || unlocked != kCVReturnSuccess) {
+        CVPixelBufferRelease(buffer);
+        return NULL;
+    }
     return buffer;
 }
 
