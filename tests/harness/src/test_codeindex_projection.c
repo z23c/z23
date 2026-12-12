@@ -682,6 +682,93 @@ static bool cip_defs_put(struct ci_store *s, char kind, const char *def, const c
     sym.def_line = *def ? 3 : 0; sym.decl_line = *decl ? 4 : 0;
     return ci_store_put_symbol(s, &sym);
 }
+static bool cip_stable_id(struct codeindex *ci, const char *id, int line)
+{
+    struct ci_symbol row;
+    bool found = true;
+    if (!codeindex_symbol_by_id(ci, id, &row, &found)) return false;
+    if (!line) return !found;
+    char actual[400];
+    return found && row.def_line == line &&
+           codeindex_symbol_record_id(&row, actual, sizeof(actual)) > 0 &&
+           strcmp(id, actual) == 0;
+}
+
+struct cip_id_fault { sqlite3 *db; unsigned calls; };
+
+static int cip_id_interrupt(unsigned kind, void *context, void *stmt, void *detail)
+{
+    (void)stmt; (void)detail;
+    struct cip_id_fault *fault = context;
+    if (kind == SQLITE_TRACE_STMT && ++fault->calls == 2)
+        sqlite3_interrupt(fault->db);
+    return 0;
+}
+
+static bool cip_id_recovery(struct codeindex *ci)
+{
+    struct cip_id_fault fault = {.db = ci_store_db(ci->store)};
+    if (sqlite3_trace_v2(fault.db, SQLITE_TRACE_STMT, cip_id_interrupt, &fault) != SQLITE_OK)
+        return false;
+    bool direct = cip_stable_id(ci, "struct:mixed", 1) && fault.calls == 1;
+    fault.calls = 0;
+    struct ci_symbol row;
+    bool found = true;
+    bool ok = codeindex_symbol_by_id(ci, "fn:static:a.c:mixed", &row, &found);
+    bool clear = sqlite3_trace_v2(fault.db, 0, NULL, NULL) == SQLITE_OK;
+    return direct && clear && fault.calls == 2 && !ok && !found &&
+           cip_stable_id(ci, "fn:static:a.c:mixed", 7);
+}
+
+static bool cip_mixed_id_queries(struct codeindex *ci)
+{
+    static const struct { const char *id; unsigned line; } cases[] = {
+        {"fn:static:a.c:mixed", 7}, {"fn:static:dir:a/b.c:mixed", 4},
+        {"struct:mixed", 1}, {"macro:mixed", 5}, {"fn:external:mixed", 3},
+        {"fn:static:b.c:mixed", 0}, {"fn:static:m.h:mixed", 0},
+        {"fn:static:mixed", 0}, {"fn:static::mixed", 0}, {"unknown:mixed", 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!cip_stable_id(ci, cases[i].id, cases[i].line))
+            return false;
+    struct ci_symbol first;
+    bool found = false;
+    return codeindex_symbol(ci, "mixed", &first, &found) && found && first.kind == 'S' &&
+           ci_store_symbol_by_name_path(ci->store, "mixed", "a.c", &first, &found) &&
+           found && first.kind == 'S' && cip_id_recovery(ci);
+}
+
+/* A struct tag and function can share a name in one file. Multiple platform
+ * arms can also emit one ID. Keep the earliest matching definition. */
+static bool cip_stable_id_fixture(void)
+{
+    static const struct ci_symbol rows[] = {
+        {.name="mixed", .kind='S', .def_path="a.c", .def_line=1},
+        {.name="mixed", .kind='t', .def_path="a.c", .def_line=9},
+        {.name="mixed", .kind='t', .def_path="a.c", .def_line=7},
+        {.name="mixed", .kind='t', .def_path="dir:a/b.c", .def_line=4},
+        {.name="mixed", .kind='T', .def_path="b.c", .def_line=6},
+        {.name="mixed", .kind='T', .def_path="z.c", .def_line=3},
+        {.name="mixed", .kind='T', .decl_path="decl.h", .decl_line=1},
+        {.name="mixed", .kind='M', .def_path="m.h", .def_line=5},
+    };
+    struct ci_store *s = ci_store_open_path(":memory:");
+    if (!s) return false;
+    struct codeindex ci = {.store = s};
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(rows) / sizeof(rows[0]); i++)
+        ok = ci_store_put_symbol(s, &rows[i]);
+    ok = ok && cip_mixed_id_queries(&ci);
+    /* Never skip a failed checksum to return the later platform arm. */
+    ok = ok && sqlite3_exec(ci_store_db(s),
+         "UPDATE symbols SET row_sha3=zeroblob(32) WHERE def_line=7",
+         NULL, NULL, NULL) == SQLITE_OK &&
+         cip_stable_id(&ci, "fn:static:a.c:mixed", 0) &&
+         cip_stable_id(&ci, "fn:static:dir:a/b.c:mixed", 4);
+    ci_store_close(s);
+    return ok;
+}
+
 static bool cip_defs_identity(struct ci_store *a, struct ci_store *b)
 {
     struct ci_symbol x[8], y[8]; bool fa = false, fb = false;
@@ -835,6 +922,8 @@ int test_codeindex_projection_integrity(void)
     int failures = 0;
     CIP_CHECK("shard symbol query preserves typed OR rows and rejects corrupt hashes",
               cip_symbol_query_fixture());
+    CIP_CHECK("stable IDs preserve namespace, linkage, path and verified row order",
+              cip_stable_id_fixture());
     char temporary[PLATFORM_TEMP_PATH_MAX] = {0};
     char workspace[PLATFORM_TEMP_PATH_MAX] = {0};
     char first[PATH_MAX], second[PATH_MAX];
