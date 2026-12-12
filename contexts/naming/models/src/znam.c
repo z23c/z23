@@ -345,8 +345,11 @@ enum db_znam_read_result db_znam_find_read(struct node_db *ndb,
         result = DB_ZNAM_READ_MISSING;
     else if (rc == SQLITE_ROW && znam_row_is_tombstone(s))
         result = DB_ZNAM_READ_REVOKED;
-    else if (rc == SQLITE_ROW)
-        result = row_to_znam(s, out) ? DB_ZNAM_READ_OK : DB_ZNAM_READ_CORRUPT;
+    else if (rc == SQLITE_ROW) {
+        struct znam_entry entry;
+        result = row_to_znam(s, &entry) ? DB_ZNAM_READ_OK : DB_ZNAM_READ_CORRUPT;
+        if (result == DB_ZNAM_READ_OK) *out = entry;
+    }
     AR_FINALIZE(s);
     return result;
 }

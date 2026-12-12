@@ -81,6 +81,11 @@ struct znam_message {
 bool znam_parse(const uint8_t *script, size_t script_len,
                 struct znam_message *msg);
 
+/* New intents require the unique builder encoding, with no hidden bytes.
+ * Historical projection continues to use znam_parse. */
+bool znam_parse_strict(const uint8_t *script, size_t script_len,
+                       struct znam_message *msg);
+
 /* Validate a ZNAM name: lowercase alphanumeric + hyphens,
  * no leading/trailing hyphen, 1-63 chars. */
 bool znam_validate_name(const char *name);

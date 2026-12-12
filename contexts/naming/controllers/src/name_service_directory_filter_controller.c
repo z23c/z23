@@ -264,6 +264,47 @@ static void api_name_service_filtered_directory_json(
     api_name_service_copy_str_field(out, base, "next_action");
 }
 
+/* The shared setter truncates and overwrites. Check each value against its
+ * stored representation, including aliases sharing a single slot. */
+static bool directory_filter_pair(struct api_query_filter *filter,
+                                  const char *pair, size_t len)
+{
+    char key[sizeof(filter->unknown_key)];
+    char value[API_QUERY_FILTER_VALUE_CAP];
+    const char *eq = memchr(pair, '=', len);
+    if (!eq || eq == pair) return false;
+    size_t k = (size_t)(eq - pair), v = len - k - 1;
+    if (k >= sizeof(key) || !v || v >= sizeof(value)) return false;
+    memcpy(key, pair, k);
+    key[k] = 0;
+    memcpy(value, eq + 1, v);
+    value[v] = 0;
+    if (*api_query_filter_value(filter, key)) return false;
+    api_query_filter_set(filter, key, value);
+    return filter->unknown_key[0] || !strcmp(api_query_filter_value(filter, key), value);
+}
+
+static bool directory_filters(struct api_query_filter *filter, const char *path,
+                              char *err, size_t err_len)
+{
+    api_query_filter_init(filter, API_QUERY_FILTER_NAME_SERVICE_DIRECTORY);
+    const char *q = path ? strchr(path, '?') : NULL;
+    /* A lone empty transport is the existing no-filter spelling. */
+    if (q && strcmp(q, "?transport=") == 0) return true;
+    while (q) {
+        q++;
+        size_t len = strcspn(q, "&");
+        if (!directory_filter_pair(filter, q, len)) {
+            if (err && err_len)
+                snprintf(err, err_len, "Expected unique, nonempty filters within field limits");
+            return false;
+        }
+        if (filter->unknown_key[0] || !q[len]) break;
+        q += len;
+    }
+    return api_query_filter_validate(filter, err, err_len);
+}
+
 bool api_name_service_directory_path(const char *name, const char *path,
                                      struct json_value *result,
                                      char *err, size_t err_len)
@@ -280,10 +321,7 @@ bool api_name_service_directory_path(const char *name, const char *path,
         return false; /* raw-return-ok:source-directory-missing */
     }
 
-    api_query_filter_init(&filter,
-                          API_QUERY_FILTER_NAME_SERVICE_DIRECTORY);
-    api_query_filter_from_path(&filter, path);
-    if (!api_query_filter_validate(&filter, err, err_len)) {
+    if (!directory_filters(&filter, path, err, err_len)) {
         json_free(&base);
         return false; /* raw-return-ok:filter-validation-error */
     }

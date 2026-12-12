@@ -43,6 +43,107 @@ static bool value_mentions_onion(const char *value)
     return value && strstr(value, ".onion") != NULL;
 }
 
+static bool endpoint_ipv4_tail_valid(const char *p, const char *close)
+{
+    for (unsigned octets = 0; octets < 4; octets++) {
+        unsigned val = 0;
+        const char *start = p;
+        while (p < close && *p >= '0' && *p <= '9') {
+            val = (val * 10u) + (unsigned)(*p - '0');
+            if (val > 255u)
+                return false;
+            p++;
+        }
+        if (p == start || (p - start > 1 && *start == '0'))
+            return false;
+        if (octets < 3) {
+            if (p >= close || *p != '.')
+                return false;
+            p++;
+        }
+    }
+    return p == close;
+}
+
+static bool endpoint_ipv6_step_colon(const char **pp, const char *close,
+                                     bool *compressed)
+{
+    const char *p = *pp;
+    if (*p != ':')
+        return false;
+    if (p[1] == ':') {
+        if (*compressed)
+            return false;
+        *compressed = true;
+        *pp = p + 2;
+        return true;
+    }
+    *pp = p + 1;
+    return *pp < close;
+}
+
+static bool endpoint_ipv6_host_valid(const char *host, const char *end)
+{
+    const char *p = host + 1;
+    const char *close = end - 1;
+    unsigned groups = 0;
+    bool compressed = false;
+
+    if (p >= close || *close != ']')
+        return false;
+    if (*p == ':') {
+        if (p[1] != ':')
+            return false;
+        compressed = true;
+        p += 2;
+    }
+    while (p < close) {
+        size_t digits = strspn(p, "0123456789abcdefABCDEF");
+        if (digits == 0 || digits > 4)
+            return false;
+        if (p[digits] == '.') {
+            if (!endpoint_ipv4_tail_valid(p, close))
+                return false; /* raw-return-ok:predicate-negative-match */
+            groups += 2;
+            break;
+        }
+        groups++;
+        p += digits;
+        if (p == close)
+            break;
+        if (!endpoint_ipv6_step_colon(&p, close, &compressed))
+            return false; /* raw-return-ok:predicate-negative-match */
+    }
+    return compressed ? groups < 8 : groups == 8;
+}
+
+static bool endpoint_dns_char_valid(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+static bool endpoint_dns_host_valid(const char *host, const char *end)
+{
+    const char *label = host;
+
+    if (end <= host || (size_t)(end - host) > 253u)
+        return false;
+    for (const char *p = host; p < end; p++) {
+        if (*p == '.') {
+            if (p == label || (size_t)(p - label) > 63u || p[-1] == '-')
+                return false;
+            label = p + 1;
+        } else if (*p == '-') {
+            if (p == label)
+                return false;
+        } else if (!endpoint_dns_char_valid(*p)) {
+            return false; /* raw-return-ok:predicate-negative-match */
+        }
+    }
+    return end > label && (size_t)(end - label) <= 63u && end[-1] != '-';
+}
+
 static bool endpoint_has_port(const char *value)
 {
     const char *colon;
@@ -54,13 +155,25 @@ static bool endpoint_has_port(const char *value)
     if (!colon || colon == value || !colon[1])
         return false; /* raw-return-ok:predicate-negative-match */
     for (const char *p = colon + 1; *p; p++) {
-        if (!isdigit((unsigned char)*p))
+        if (*p < '0' || *p > '9')
             return false; /* raw-return-ok:predicate-negative-match */
         port = (port * 10) + (*p - '0');
         if (port > 65535)
             return false; /* raw-return-ok:predicate-negative-match */
     }
-    return port > 0;
+    return port > 0 && (*value == '[' ? endpoint_ipv6_host_valid(value, colon)
+                                     : endpoint_dns_host_valid(value, colon));
+}
+
+static bool onion_hint_valid(const char *value)
+{
+    const char *suffix = value ? strstr(value, ".onion") : NULL;
+    if (!suffix || suffix == value) return false;
+    for (const char *p = value; p < suffix; p++)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9')))
+            return false;
+    const char *tail = suffix + sizeof(".onion") - 1;
+    return !*tail || (*tail == ':' && !strchr(tail + 1, ':') && endpoint_has_port(value));
 }
 
 static bool service_endpoint_hint_is_valid(
@@ -70,7 +183,7 @@ static bool service_endpoint_hint_is_valid(
     if (!classification || !classification->is_endpoint_hint)
         return false; /* raw-return-ok:predicate-null-input */
     if (classification->supports_onion)
-        return value_mentions_onion(value);
+        return onion_hint_valid(value);
     if (classification->supports_direct_p2p ||
         classification->supports_bootstrap)
         return endpoint_has_port(value);
@@ -95,7 +208,7 @@ static const char *service_endpoint_validation_reason(
     if (!classification || !classification->is_endpoint_hint)
         return "service_metadata_record";
     if (classification->supports_onion)
-        return value_mentions_onion(value)
+        return onion_hint_valid(value)
                    ? "onion_host_hint_present"
                    : "missing_onion_host";
     if (classification->supports_direct_p2p ||

@@ -178,6 +178,65 @@ int api_directory_store_status_focused_tests(void)
     return failures;
 }
 
+static bool directory_bad_inputs(struct node_db *db)
+{
+    static const char *bad[] = {
+        "?", "?valid=", "?valid", "?=true", "?valid=true&",
+        "?valid=true&valid=false", "?contract=a&service_contract=b",
+        "?service=0123456789012345678901234567890123456789012345678901234567890123",
+        "?endpoint_only=true&&valid=false", "?valid=maybe"
+    };
+    rpc_name_set_state(db);
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct json_value result = {0};
+        char err[192] = {0};
+        json_set_int(&result, 42);
+        ok &= !api_name_service_directory_path("alice", bad[i], &result, err, sizeof(err));
+        ok &= err[0] && json_get_int(&result) == 42;
+        json_free(&result);
+    }
+    struct json_value result = {0};
+    char err[192] = {0};
+    ok &= db_znam_text_save(db, "alice", "service.onion", "abc.onion.evil:80");
+    ok &= db_znam_text_save(db, "alice", "service.p2p", "host/path:8033");
+    ok &= api_name_service_directory_path("alice", "?valid=true", &result, err, sizeof(err));
+    ok &= json_get_int(json_get(&result, "valid_endpoint_count")) == 1;
+    ok &= !json_get_bool(json_get(&result, "supports_onion"));
+    ok &= !json_get_bool(json_get(&result, "supports_direct_p2p"));
+    json_free(&result);
+    static const struct {
+        const char *value;
+        bool valid;
+    } endpoints[] = {
+        {"[]:80", false}, {"host::80", false}, {".:80", false},
+        {"[:::1]:80", false}, {"[1:2]:80", false},
+        {"node..example:80", false}, {"node.-example:80", false},
+        {"node.example-:80", false}, {"node.example:65536", false},
+        {"[::ffff:192.0.2.256]:80", false}, {"[::ffff:192.00.2.1]:80", false},
+        {"[::ffff:192.0.2]:80", false}, {"[::ffff:192.0.2.1.5]:80", false},
+        {"[1:2:3:4:5:6:7:192.0.2.1]:80", false},
+        {"[1:2:3:4:5:6::192.0.2.1]:80", false},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example:80", false},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example:8033", true},
+        {"[::1]:8033", true}, {"[::ffff:192.0.2.1]:8033", true},
+        {"[1:2:3:4:5:6:192.0.2.1]:8033", true}, {"[::192.0.2.1]:8033", true},
+        {"node.example:8033", true}
+    };
+    for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); i++) {
+        ok &= db_znam_text_save(db, "alice", "service.p2p", endpoints[i].value);
+        ok &= api_name_service_directory_path("alice", "?valid=true", &result, err, sizeof(err));
+        ok &= json_get_int(json_get(&result, "valid_endpoint_count")) ==
+              1 + endpoints[i].valid;
+        ok &= json_get_bool(json_get(&result, "supports_direct_p2p")) ==
+              endpoints[i].valid;
+        json_free(&result);
+    }
+    rpc_name_set_state(NULL);
+    printf("api: malformed filters and deceptive endpoints... %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool api_test_filtered_valid_routing(struct node_db *db)
 {
     static const char *queries[] = {
@@ -1198,6 +1257,7 @@ static bool znam_routes_name_show_case(int *failures)
     rpc_name_set_state(NULL);
     if (opened) {
         bool routing_ok = api_test_filtered_valid_routing(&ndb);
+        ok &= directory_bad_inputs(&ndb);
         ok &= routing_ok;
         node_db_close(&ndb);
     }

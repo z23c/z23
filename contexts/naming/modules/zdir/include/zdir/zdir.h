@@ -85,7 +85,7 @@
 #define ZDIR_HOSTNAME_LEN 62
 #define ZDIR_PUBKEY_LEN   32
 
-/* Largest well-formed ZDIR script: see the grammar above. */
+/* Largest canonical ZDIR script: see the grammar above. */
 #define ZDIR_SCRIPT_MAX 106
 
 struct zdir_message {
@@ -102,14 +102,19 @@ bool zdir_command_valid(uint8_t c);
 /* Human name for a command byte ("register"/"deregister"/"unknown"). */
 const char *zdir_command_name(uint8_t c);
 
-/* Parse an OP_RETURN script into a ZDIR message. Strict: the lokad, the
+/* Parse an on-chain OP_RETURN script into a ZDIR message. Validate the lokad,
  * version, the command byte, the exact hostname length AND the v3 onion
  * hostname rule (onion_hostname_valid, net/onion_peer_merge.h — the ONE copy
  * of that rule the node has), the 0-or-32-byte pubkey push, an all-zero
- * pubkey, a pubkey on DEREGISTER, and any trailing bytes all reject. Returns
- * true only on a fully well-formed record. */
+ * pubkey, a pubkey on DEREGISTER, and any trailing bytes all reject. Accepts
+ * historical nonminimal pushes. Clears msg on failure when non-NULL. */
 bool zdir_parse(const uint8_t *script, size_t script_len,
                 struct zdir_message *msg);
+
+/* Parse a new intent script and require an exact canonical builder round-trip.
+ * Clears msg on failure when non-NULL. */
+bool zdir_parse_strict(const uint8_t *script, size_t script_len,
+                       struct zdir_message *msg);
 
 /* Build a REGISTER script into out. `hostname` must pass the v3 onion rule;
  * `pubkey` may be NULL (unbound) and must be non-zero when present. Returns

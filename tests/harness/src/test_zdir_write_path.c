@@ -848,6 +848,52 @@ static bool zwp_call_rpc(struct rpc_table *t, const char *method,
     return ok;
 }
 
+static bool zdir_intent_refused(const struct rpc_command *cmd, const char *input,
+                                const char *expected)
+{
+    struct json_value params = {0}, result = {0};
+    bool ok = json_read(&params, input, strlen(input)) &&
+              !cmd->actor(&params, false, &result);
+    const char *message = json_get_str(&result);
+    if (result.type == JSON_OBJ)
+        message = json_get_str(json_get(&result, "code"));
+    ok &= message != NULL && strstr(message, expected) != NULL;
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static int zdir_intent_input_cases(struct rpc_table *table)
+{
+    static const char *bad[] = {
+        "[{\"wallet_scope\":\"dev\",\"confirm\":\"true\"}]",
+        "[{\"wallet_scope\":\"dev\",\"confirm\":true,\"plan_id\":\"bad\",\"operation\":\"register\"}]",
+        "[{\"wallet_scope\":\"dev\",\"plan_id\":\"bad\",\"operation\":\"register\"}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"deregister\","
+        "\"hostname\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq.onion\","
+        "\"idempotency_key\":\"test\","
+        "\"pubkey\":\"1111111111111111111111111111111111111111111111111111111111111111\"}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"register\",\"pubkey\":42}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"register\","
+        "\"hostname\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq.onion\","
+        "\"idempotency_key\":\"test\",\"extra\":true}]"
+    };
+    const struct rpc_command *cmd = rpc_table_find(table, "zdir_intent");
+    if (!cmd) return 1;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        failures += !zdir_intent_refused(cmd, bad[i], "Invalid ZDIR intent");
+    failures += !zdir_intent_refused(cmd, "[{},{}]", "requires one object");
+    failures += !zdir_intent_refused(cmd,
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"register\","
+        "\"hostname\":\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq.onion\","
+        "\"idempotency_key\":\"test\",\"datadir\":\"fixture\"}]",
+        "WALLET_UNAVAILABLE");
+    printf("zdir intent inputs: %zu cases, %d failures\n",
+           sizeof(bad) / sizeof(bad[0]) + 2, failures);
+    return failures;
+}
+
 static int t_rpc_surface(void)
 {
     int failures = 0;
@@ -864,6 +910,7 @@ static int t_rpc_surface(void)
      * construction, whatever the caller asks for. */
     register_zdir_rpc_commands(&t, &ndb, NULL, NULL, NULL, NULL);
 
+    failures += zdir_intent_input_cases(&t);
     ZWP_CHECK("rpc: zdir_register is registered",
               rpc_table_find(&t, "zdir_register") != NULL);
     ZWP_CHECK("rpc: zdir_deregister is registered",

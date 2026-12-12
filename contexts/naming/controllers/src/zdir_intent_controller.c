@@ -131,7 +131,8 @@ static struct zcl_result zdic_build_script(
         built = ZCL_ERR(-9, "ZDIR operation is invalid");
     if (!built.ok)
         return built;
-    return *script_len > 0
+    struct zdir_message parsed;
+    return zdir_parse_strict(script, *script_len, &parsed)
         ? ZCL_OK : ZCL_ERR(-10, "ZDIR OP_RETURN builder refused the request");
 }
 
@@ -339,7 +340,7 @@ static const struct json_value *zdic_rpc_input_object(
     const struct json_value *params)
 {
     const struct json_value *input =
-        params && json_size(params) ? json_at(params, 0) : NULL;
+        params && params->type == JSON_ARR && json_size(params) == 1 ? json_at(params, 0) : NULL;
     return input && input->type == JSON_OBJ ? input : NULL;
 }
 
@@ -395,6 +396,35 @@ static int zdic_plan_semantics_fill(const char *operation, const char *pubkey,
     return 0;
 }
 
+static bool zdic_plan_keys_valid(const struct json_value *input)
+{
+    /* Native ZDIR commands forward their local preflight datadir with the plan. */
+    static const char *const fields[] = {
+        "wallet_scope", "confirm", "operation", "hostname", "pubkey", "idempotency_key",
+        "datadir",
+    };
+    size_t present = 0;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+        present += json_get(input, fields[i]) != NULL;
+    const struct json_value *datadir = json_get(input, "datadir");
+    return present == json_size(input) && (!datadir || datadir->type == JSON_STR);
+}
+
+static bool zdic_payload_valid(const struct json_value *input, bool confirm)
+{
+    const struct json_value *flag = json_get(input, "confirm");
+    if (flag && flag->type != JSON_BOOL) return false;
+    if (confirm)
+        return json_size(input) == 3 && json_get(input, "plan_id");
+    if (!zdic_plan_keys_valid(input)) return false;
+    const struct json_value *key = json_get(input, "pubkey");
+    const char *op = json_get_str(json_get(input, "operation"));
+    if (!op) return false;
+    if (!strcmp(op, "deregister")) return !key;
+    uint8_t decoded[ZDIR_PUBKEY_LEN];
+    return !strcmp(op, "register") && (!key || zdic_parse_key(json_get_str(key), decoded));
+}
+
 static bool rpc_zdir_intent(const struct json_value *params, bool help,
                             struct json_value *result)
 {
@@ -411,6 +441,10 @@ static bool rpc_zdir_intent(const struct json_value *params, bool help,
     }
     const char *scope = json_get_str(json_get(input, "wallet_scope"));
     bool confirm = json_get_bool_or(input, "confirm", false);
+    if (!zdic_payload_valid(input, confirm)) {
+        json_set_str(result, "Invalid ZDIR intent fields (unsupported or malformed fields, or mixed plan and confirmation)");
+        return false;
+    }
     if (!zdic_wallet_scope_valid(scope)) {
         json_set_str(result, "zdir_intent requires wallet_scope=dev|prod");
         return false;

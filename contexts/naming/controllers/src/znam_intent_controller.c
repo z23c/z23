@@ -72,7 +72,8 @@ static struct zcl_result znic_build_script(
     default:
         return ZCL_ERR(-1, "unknown ZNAM wallet operation");
     }
-    return *script_len > 0
+    struct znam_message parsed;
+    return znam_parse_strict(script, *script_len, &parsed)
         ? ZCL_OK : ZCL_ERR(-2, "This name update could not be prepared; check the name, record type, and text length, then try again");
 }
 
@@ -317,7 +318,7 @@ static enum znam_intent_operation znic_operation(const char *operation)
 static const struct json_value *znic_intent_first_param(
     const struct json_value *params)
 {
-    return params && json_size(params) ? json_at(params, 0) : NULL;
+    return params && params->type == JSON_ARR && json_size(params) == 1 ? json_at(params, 0) : NULL;
 }
 
 static bool znic_scope_is_valid(const char *scope)
@@ -343,7 +344,7 @@ static bool znic_plan_fields_within_bounds(
     const char *name, const char *value, const char *owner, const char *key,
     const char *idempotency)
 {
-    return name && idempotency && strlen(name) <= ZNAM_INTENT_NAME_MAX &&
+    return znam_validate_name(name) && idempotency && *idempotency &&
            strlen(idempotency) <= VAULT_INTENT_IDEMPOTENCY_MAX &&
            (!value || strlen(value) <= ZNAM_INTENT_VALUE_MAX) &&
            (!owner || strlen(owner) <= ZNAM_INTENT_OWNER_MAX) &&
@@ -368,6 +369,38 @@ static void znic_fill_plan_request(
              "%s", idempotency);
 }
 
+static bool znic_plan_field_allowed(const char *key, enum znam_intent_operation op)
+{
+    if (strcmp(key, "new_owner") == 0) return op == ZNAM_INTENT_TRANSFER;
+    if (strcmp(key, "key") == 0) return op == ZNAM_INTENT_SET_TEXT;
+
+    bool record = op == ZNAM_INTENT_REGISTER || op == ZNAM_INTENT_UPDATE ||
+                  op == ZNAM_INTENT_SET_RECORD;
+    if (strcmp(key, "type") == 0) return record;
+    if (strcmp(key, "value") == 0) return record || op == ZNAM_INTENT_SET_TEXT;
+    return strcmp(key, "name") == 0 || strcmp(key, "idempotency_key") == 0;
+}
+
+static bool znic_payload_valid(const struct json_value *input, bool confirm)
+{
+    const struct json_value *flag = json_get(input, "confirm");
+    if (flag && flag->type != JSON_BOOL) return false;
+    if (confirm)
+        return json_size(input) == 3 && json_get(input, "plan_id");
+    enum znam_intent_operation op =
+        znic_operation(json_get_str(json_get(input, "operation")));
+    if (!op) return false;
+    for (size_t i = 0; i < json_size(input); i++) {
+        const char *key = input->keys[i];
+        if (strcmp(key, "confirm") == 0 || strcmp(key, "wallet_scope") == 0 ||
+            strcmp(key, "operation") == 0)
+            continue;
+        if (!znic_plan_field_allowed(key, op) || json_at(input, i)->type != JSON_STR)
+            return false; /* raw-return-ok:rpc-reports-invalid-intent-fields */
+    }
+    return true;
+}
+
 static bool rpc_znam_intent(const struct json_value *params, bool help,
                             struct json_value *result)
 {
@@ -384,6 +417,10 @@ static bool rpc_znam_intent(const struct json_value *params, bool help,
     }
     const char *scope = json_get_str(json_get(input, "wallet_scope"));
     bool confirm = json_get_bool_or(input, "confirm", false);
+    if (!znic_payload_valid(input, confirm)) {
+        json_set_str(result, "Invalid ZNAM intent fields (unsupported or malformed fields, or mixed plan and confirmation)");
+        return false;
+    }
     if (!znic_scope_is_valid(scope)) {
         json_set_str(result, "znam_intent requires wallet_scope=dev|prod");
         return false;

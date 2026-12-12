@@ -36,10 +36,9 @@ static bool zdir_key_is_zero(const uint8_t k[ZDIR_PUBKEY_LEN])
     return true;
 }
 
-bool zdir_parse(const uint8_t *script, size_t script_len,
-                struct zdir_message *msg)
+static bool zdir_decode(const uint8_t *script, size_t script_len,
+                        struct zdir_message *msg)
 {
-    if (!msg) return false;
     memset(msg, 0, sizeof(*msg));
 
     /* Fields 0-1: lokad "ZDIR" + version — the shared overlay framing. */
@@ -81,6 +80,18 @@ bool zdir_parse(const uint8_t *script, size_t script_len,
     return overlay_reader_finish(&r);
 }
 
+bool zdir_parse(const uint8_t *script, size_t script_len,
+                struct zdir_message *msg)
+{
+    if (!msg) return false;
+    /* The five historical pushes can each add two bytes with PUSHDATA2. */
+    if (script_len <= ZDIR_SCRIPT_MAX + 5 * 2 &&
+        zdir_decode(script, script_len, msg))
+        return true;
+    memset(msg, 0, sizeof(*msg));
+    return false;
+}
+
 /* The one builder both commands share: `pubkey` NULL emits the empty push. */
 static size_t zdir_build(uint8_t *out, size_t out_len, uint8_t command,
                          const char *hostname,
@@ -118,4 +129,18 @@ size_t zdir_build_deregister(uint8_t *out, size_t out_len,
                              const char *hostname)
 {
     return zdir_build(out, out_len, ZDIR_CMD_DEREGISTER, hostname, NULL);
+}
+
+bool zdir_parse_strict(const uint8_t *script, size_t script_len,
+                       struct zdir_message *msg)
+{
+    uint8_t canonical[ZDIR_SCRIPT_MAX];
+    if (!msg) return false;
+    if (script_len <= sizeof(canonical) && zdir_parse(script, script_len, msg) &&
+        zdir_build(canonical, sizeof(canonical), msg->command, msg->hostname,
+                   msg->has_pubkey ? msg->pubkey : NULL) == script_len &&
+        memcmp(script, canonical, script_len) == 0)
+        return true;
+    memset(msg, 0, sizeof(*msg));
+    return false;
 }

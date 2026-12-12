@@ -24,7 +24,7 @@
 bool znam_validate_name(const char *name)
 {
     if (!name) return false;
-    size_t len = strlen(name);
+    size_t len = strnlen(name, ZNAM_NAME_MAX + 1);
     if (len == 0 || len > ZNAM_NAME_MAX) return false;
     if (name[0] == '-' || name[len - 1] == '-') return false;
 
@@ -96,6 +96,8 @@ bool znam_parse(const uint8_t *script, size_t script_len,
     memset(msg, 0, sizeof(*msg));
     msg->command = ZNAM_CMD_INVALID;
 
+    if (script_len > PTRDIFF_MAX) return false;
+
     /* Field 0: lokad_id — must be "ZNAM" (4 bytes), after OP_RETURN. */
     struct overlay_reader r;
     if (!overlay_reader_begin(&r, script, script_len, ZNAM_LOKAD_BYTES))
@@ -127,6 +129,42 @@ bool znam_parse(const uint8_t *script, size_t script_len,
     default:
         return false;
     }
+}
+
+/* Re-encoding compares the complete wire fields against the strings callers
+ * will actually use, including push widths and any bytes after a NUL. */
+static size_t znam_canonical_script(uint8_t *out, size_t cap,
+                                    const struct znam_message *m)
+{
+    switch (m->command) {
+    case ZNAM_CMD_REGISTER:
+        return znam_build_register(out, cap, m->name, m->target_type, m->target_value);
+    case ZNAM_CMD_UPDATE:
+        return znam_build_update(out, cap, m->name, m->target_type, m->target_value);
+    case ZNAM_CMD_SET_RECORD:
+        return znam_build_set_record(out, cap, m->name, m->target_type, m->target_value);
+    case ZNAM_CMD_TRANSFER:
+        return znam_build_transfer(out, cap, m->name, m->new_owner);
+    case ZNAM_CMD_RENEW:
+        return znam_build_renew(out, cap, m->name);
+    case ZNAM_CMD_SET_TEXT:
+        return znam_build_set_text(out, cap, m->name, m->text_key, m->text_value);
+    default:
+        return 0;
+    }
+}
+
+bool znam_parse_strict(const uint8_t *script, size_t script_len,
+                       struct znam_message *msg)
+{
+    uint8_t canonical[MAX_OP_RETURN_RELAY];
+    if (!msg) return false;
+    if (script_len <= sizeof(canonical) && znam_parse(script, script_len, msg) &&
+        znam_canonical_script(canonical, sizeof(canonical), msg) == script_len &&
+        memcmp(script, canonical, script_len) == 0)
+        return true;
+    memset(msg, 0, sizeof(*msg));
+    return false;
 }
 
 /* ── Builders ───────────────────────────────────────────────────── */

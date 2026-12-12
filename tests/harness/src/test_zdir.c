@@ -261,6 +261,31 @@ static bool zdir_rej_dereg_key(const char *host)
     return dn > 0 && !zdir_parse(bad, n, &m);
 }
 
+static bool zdir_push_encodings(const uint8_t *buf, size_t n)
+{
+    struct zdir_message canonical, m;
+    if (!zdir_parse_strict(buf, n, &canonical)) return false;
+
+    uint8_t wire[256] = {0};
+    memcpy(wire, buf, n);
+    const uint8_t zero[sizeof(m)] = {0};
+    /* Encode the final empty push with each historical PUSHDATA width. */
+    for (size_t extra = 1; extra <= 2; extra++) {
+        wire[n - 1] = (uint8_t)(0x4b + extra);
+        if (!zdir_parse(wire, n + extra, &m) ||
+            memcmp(&m, &canonical, sizeof(m)) != 0 ||
+            zdir_parse_strict(wire, n + extra, &m) ||
+            memcmp(&m, zero, sizeof(m)) != 0)
+            return false;
+    }
+    wire[15] = 0;
+    wire[n - 1] = 0;
+    memset(&m, 0xa5, sizeof(m));
+    if (zdir_parse(wire, n, &m) || memcmp(&m, zero, sizeof(m))) return false;
+    memset(&m, 0xa5, sizeof(m));
+    return !zdir_parse(wire, SIZE_MAX, &m) && !memcmp(&m, zero, sizeof(m));
+}
+
 static int zdir_codec_rejections(void)
 {
     int failures = 0;
@@ -269,6 +294,9 @@ static int zdir_codec_rejections(void)
 
     mk_host(host, sizeof(host), 'a');
     size_t base = zdir_build_register(buf, sizeof(buf), host, NULL);
+
+    printf("zdir: historical pushes decode identically, strict parsing rejects aliases, and failures clear output... ");
+    failures += zdir_verdict(zdir_push_encodings(buf, base));
 
     printf("zdir: builder refuses every malformed hostname... ");
     failures += zdir_verdict(zdir_rej_hostnames());

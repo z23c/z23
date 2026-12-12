@@ -18,6 +18,7 @@
 #include "validation/txmempool.h"
 #include "validation/main_state.h"
 #include "coins/coins_view.h"
+#include "platform/clock.h"
 #include <inttypes.h>
 #include <limits.h>
 #include <string.h>
@@ -2518,12 +2519,130 @@ static int znam_entry_validation_bounds(struct node_db *ndb)
     return failures;
 }
 
+static bool strict_refusal(const uint8_t *wire, size_t n)
+{
+    struct znam_message msg;
+    const uint8_t zero[sizeof(msg)] = {0};
+    memset(&msg, 0xa5, sizeof(msg));
+    return !znam_parse_strict(wire, n, &msg) && !memcmp(&msg, zero, sizeof(msg));
+}
+
+static bool strict_roundtrip(uint8_t *wire, size_t n)
+{
+    struct znam_message msg;
+    if (!n || !znam_parse_strict(wire, n, &msg)) return false;
+    for (size_t cut = 0; cut < n; cut++)
+        if (!strict_refusal(wire, cut)) return false;
+    wire[n] = 0;
+    if (!strict_refusal(wire, n + 1)) return false;
+    /* Each fixture uses short pushes. Inject a NUL inside each string. */
+    for (size_t i = 10; i < n; i += 1 + wire[i]) {
+        if (wire[i] < 2) continue;
+        uint8_t saved = wire[i + 2];
+        wire[i + 2] = 0;
+        if (!strict_refusal(wire, n)) return false;
+        wire[i + 2] = saved;
+    }
+    return true;
+}
+
+static int znam_strict_wire(void)
+{
+    uint8_t b[256];
+    bool ok = strict_roundtrip(b, znam_build_register(b, sizeof b, "alice", 1, "host"));
+    ok &= strict_roundtrip(b, znam_build_update(b, sizeof b, "alice", 1, "host"));
+    ok &= strict_roundtrip(b, znam_build_transfer(b, sizeof b, "alice", "owner"));
+    ok &= strict_roundtrip(b, znam_build_set_record(b, sizeof b, "alice", 1, "host"));
+    ok &= strict_roundtrip(b, znam_build_set_text(b, sizeof b, "alice", "key", "value"));
+    size_t n = znam_build_renew(b, sizeof b, "alice");
+    if (n != 16) return 1;
+    ok &= strict_roundtrip(b, n);
+    memmove(b + 11, b + 10, n - 10);
+    b[10] = 0x4c;
+    ok &= strict_refusal(b, n + 1) && strict_refusal(b, SIZE_MAX);
+    ok &= !znam_validate_name("\xd0\xb0lice");
+    printf("znam strict wire and labels... %s\n", ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static int znam_lookup_baseline(struct node_db *ndb)
+{
+    enum { rounds = 10000 };
+    struct znam_message msg;
+    struct znam_entry entry;
+    uint8_t b[256];
+    size_t n = znam_build_register(b, sizeof b, "readcase", 1, "target");
+    if (!znam_read_fixture(ndb)) return 1;
+    int64_t start = clock_now_monotonic_ns();
+    for (int i = 0; i < rounds; i++)
+        if (!znam_validate_name("readcase")) return 1;
+    int64_t validated = clock_now_monotonic_ns();
+    for (int i = 0; i < rounds; i++)
+        if (!znam_parse_strict(b, n, &msg)) return 1;
+    int64_t parsed = clock_now_monotonic_ns();
+    for (int i = 0; i < rounds; i++)
+        if (!db_znam_find(ndb, msg.name, &entry)) return 1;
+    int64_t end = clock_now_monotonic_ns();
+    double scale = 1000.0 * rounds;
+    printf("znam baseline n=%d validate=%.4f strict_parse=%.4f resolve=%.4f us/op\n",
+           rounds, (validated-start)/scale, (parsed-validated)/scale, (end-parsed)/scale);
+    if (strcmp(entry.target_value, "target")) return 1;
+    struct znam_entry before;
+    memset(&before, 0xa5, sizeof(before));
+    memcpy(&entry, &before, sizeof(entry));
+    if (sqlite3_exec(ndb->db, "UPDATE znam_names SET expiry_height=9",
+                     NULL, NULL, NULL) != SQLITE_OK) return 1;
+    return db_znam_find_read(ndb, "readcase", &entry) != DB_ZNAM_READ_CORRUPT ||
+           memcmp(&entry, &before, sizeof(entry)) != 0;
+}
+
+static int znam_intent_bad_inputs(struct rpc_table *table)
+{
+    static const char *bad[] = {
+        "[{\"wallet_scope\":\"dev\",\"confirm\":\"true\"}]",
+        "[{\"wallet_scope\":\"dev\",\"confirm\":true,\"plan_id\":\"bad\",\"operation\":\"register\"}]",
+        "[{\"wallet_scope\":\"dev\",\"plan_id\":\"bad\",\"operation\":\"register\"}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"set_text\",\"value\":42}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"unknown\"}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"register\",\"name\":\"alice\","
+        "\"type\":\"taddr\",\"value\":\"target\",\"idempotency_key\":\"test\",\"extra\":true}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"renew\",\"name\":\"alice\","
+        "\"idempotency_key\":\"test\",\"new_owner\":\"t1newowner\"}]",
+        "[{\"wallet_scope\":\"dev\",\"operation\":\"set_text\",\"name\":\"alice\","
+        "\"key\":\"avatar\",\"value\":\"\",\"idempotency_key\":\"test\",\"type\":\"taddr\"}]",
+        "[{},{}]"
+    };
+    const struct rpc_command *cmd = rpc_table_find(table, "znam_intent");
+    if (!cmd) return 1;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct json_value params = {0}, result = {0};
+        bool ok = json_read(&params, bad[i], strlen(bad[i])) &&
+                  !cmd->actor(&params, false, &result);
+        const char *message = json_get_str(&result);
+        ok &= message != NULL &&
+              (strstr(message, "Invalid ZNAM intent") || strstr(message, "requires one object"));
+        failures += !ok;
+        json_free(&params);
+        json_free(&result);
+    }
+    printf("znam malformed intents: %zu cases, %d failures\n",
+           sizeof(bad) / sizeof(bad[0]), failures);
+    return failures;
+}
+
 static int znam_read_fail_closed(void)
 {
     sqlite3 *db = NULL;
     struct node_db ndb = {0};
     if (!open_test_names_db(&db, &ndb)) return 1;
     int failures = znam_text_read_corruption(&ndb);
+    struct rpc_table table = {0};
+    rpc_table_init(&table);
+    register_znam_intent_rpc_command(&table);
+    failures += znam_intent_bad_inputs(&table);
+    failures += znam_lookup_baseline(&ndb);
+    failures += znam_strict_wire();
     failures += znam_name_read_corruption(&ndb);
     failures += znam_record_list_corruption(&ndb);
     failures += znam_list_capacity_overflow(&ndb);
