@@ -285,9 +285,63 @@ static void zrv_build_recovery(struct zrv *z)
     json_free(&in);
 }
 
+static bool zrv_equal(const struct json_value *build, const char *built_key,
+                      const struct json_value *run, const char *run_key)
+{
+    const char *a = zcl_package_copy_str(build, built_key);
+    const char *b = zcl_package_copy_str(run, run_key);
+    return a && b && !strcmp(a, b);
+}
+
+/* Recipe build and open share one plan. The installed receipt is exposed
+ * only by the confirmed preview, so check it before forwarding any offer. */
+static bool zrv_recipe_matches(const struct json_value *build, const struct json_value *run,
+                               bool plan)
+{
+    const struct json_value *a = json_get(build, "recipe_build"), *b = json_get(run, "recipe_build");
+    if (!a && !b) return true; /* Make has its own run plan and launch record. */
+    if (!json_get_bool(a) || !json_get_bool(b) ||
+        !zrv_equal(build, "version", run, "head_version") ||
+        !zrv_equal(build, "package_root", run, "package_root") ||
+        !zrv_equal(build, "recipe_root", run, "recipe_root") ||
+        !zrv_equal(build, "recipe_program", run, "recipe_program") ||
+        !zrv_equal(build, "image_sha3", run, "image_sha3")) return false;
+    if (plan) return zrv_equal(build, "plan_id", run, "plan_id");
+    return zrv_equal(build, "package_root", run, "preview_root") &&
+        zrv_equal(build, "receipt_id", run, "preview_receipt") &&
+        zrv_equal(build, "recipe_program", run, "preview_program") &&
+        zrv_equal(build, "image_sha3", run, "artifact_sha3");
+}
+
+#if defined(ZCL_TESTING)
+bool zcl_test_receive_recipe_matches(const struct json_value *build,
+                                     const struct json_value *run, bool plan)
+{
+    return zrv_recipe_matches(build, run, plan);
+}
+#endif
+
+/* The inner call initializes run on every path. Replace a mismatched reply
+ * in full so a caller cannot forward any of its preview fields. */
+static bool zrv_run_step(const struct zcl_command_reply *build, const struct json_value *in,
+                         struct zcl_command_reply *run, bool plan)
+{
+    bool ok = zcl_app_inner_call("app.run.copy", in, run, NULL);
+    if (ok && !zrv_recipe_matches(&build->data, &run->data, plan)) {
+        zcl_command_reply_free(run);
+        zcl_command_reply_init(run, "zcl.app_receive.inner.v1");
+        zcl_package_copy_fail(run, "OPEN_IDENTITY_MISMATCH", false,
+            "The recipe preview changed after the build. Inspect the retained copy before opening it.",
+            ZRV_COMMAND);
+        ok = false;
+    }
+    return ok;
+}
+
 /* app.run.copy plan, then its confirm accepting exactly the planned image.
  * `out` is always initialized. */
-static bool zrv_open(struct zrv *z, struct zcl_command_reply *out)
+static bool zrv_open(struct zrv *z, const struct zcl_command_reply *build,
+                     struct zcl_command_reply *out)
 {
     struct json_value in;
     bool built = zrv_copy_input(z, &in);
@@ -297,7 +351,7 @@ static bool zrv_open(struct zrv *z, struct zcl_command_reply *out)
         zcl_package_copy_fail(out, "ALLOC", false, "inner input", z->name);
         return false;
     }
-    bool ok = zcl_app_inner_call("app.run.copy", &in, out, NULL);
+    bool ok = zrv_run_step(build, &in, out, true);
     const char *image = ok ? zcl_app_inner_str(out, "image_sha3") : NULL;
     const char *plan = ok ? zcl_app_inner_str(out, "plan_id") : NULL;
     ok = image && plan && json_push_kv_str(&in, "image_sha3", image) &&
@@ -307,7 +361,7 @@ static bool zrv_open(struct zrv *z, struct zcl_command_reply *out)
     if (ok || out->status == ZCL_COMMAND_STATUS_PASSED) {
         zcl_command_reply_free(out);
         if (ok) {
-            ok = zcl_app_inner_call("app.run.copy", &in, out, NULL);
+            ok = zrv_run_step(build, &in, out, false);
         } else {
             zcl_command_reply_init(out, "zcl.app_receive.inner.v1");
             zcl_package_copy_fail(out, "OPEN_PLAN_INCOMPLETE", false,
@@ -386,13 +440,10 @@ static bool zrv_describe_kept(struct zrv *z)
 static void zrv_open_binding(struct zrv *z, const struct zcl_command_reply *build,
                              const struct zcl_command_reply *opened)
 {
-    const char *version = zcl_app_inner_str(build, "version");
-    const char *head = zcl_app_inner_str(opened, "head_version");
-    const char *package = zcl_app_inner_str(build, "package_root");
-    const char *opened_package = zcl_app_inner_str(opened, "package_root");
     (void)json_push_kv_bool(&z->reply->data, "build_matches_open",
-        version && head && package && opened_package &&
-        !strcmp(version, head) && !strcmp(package, opened_package));
+        zrv_equal(&build->data, "version", &opened->data, "head_version") &&
+        zrv_equal(&build->data, "package_root", &opened->data, "package_root") &&
+        zrv_equal(&build->data, "image_sha3", &opened->data, "image_sha3"));
 }
 
 static bool zrv_open_offer(struct zrv *z, const struct zcl_command_reply *inner)
@@ -763,7 +814,7 @@ static void zrv_build_open(struct zrv *z)
         return;
     }
     (void)json_push_kv_bool(&z->reply->data, "open_attempted", true);
-    bool ok = zrv_open(z, &inner);
+    bool ok = zrv_open(z, &build, &inner);
     if (ok) zrv_open_binding(z, &build, &inner);
     zcl_command_reply_free(&build);
     zrv_open_result(z, &inner, ok); zcl_command_reply_free(&inner);

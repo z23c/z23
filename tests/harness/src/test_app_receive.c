@@ -2866,6 +2866,41 @@ static int rz_competing_release_case(void)
     return failures;
 }
 
+/* Use the actual build, a fresh read-only open plan, and the committed
+ * preview. Change one identity at a time while keeping the same package
+ * and version, including a different receipt for byte-identical output. */
+static bool rz_open_binding(const struct zcl_command_reply *reply, const struct receive_fixture *f)
+{
+    const struct json_value *build = json_get(&reply->data, "build");
+    const char *kv[] = {"copy", zcl_app_inner_str(reply, "copy"), "datadir", f->datadir};
+    struct json_value in;
+    struct zcl_command_reply run;
+    bool ok = zcl_app_inner_call_built("app.run.copy", &in, zcl_app_input(&in, kv, 4), &run);
+    const char *offer[] = {"preview_root", "preview_receipt", "preview_program", "artifact_sha3"};
+    for (size_t i = 0; ok && i < sizeof(offer) / sizeof(offer[0]); ++i) {
+        const struct json_value *v = json_get(&reply->data, offer[i]);
+        ok = v && json_push_kv(&run.data, offer[i], v);
+    }
+    ok = ok && zcl_test_receive_recipe_matches(build, &run.data, true) &&
+        zcl_test_receive_recipe_matches(build, &run.data, false);
+    static const struct { const char *key; bool plan; } changes[] = {
+        {"plan_id", true}, {"recipe_program", true}, {"image_sha3", true},
+        {"recipe_root", false}, {"preview_receipt", false}, {"preview_program", false},
+        {"artifact_sha3", false}
+    };
+    for (size_t i = 0; ok && i < sizeof(changes) / sizeof(changes[0]); ++i) {
+        struct json_value changed = {0};
+        const char *key = changes[i].key;
+        struct json_value *v = json_copy_checked(&changed, &run.data) ? json_get_mut(&changed, key) : NULL;
+        if (v) json_set_str(v, strstr(key, "program") ? "bin/probe" : f->release);
+        ok = zcl_package_copy_str(&changed, key) &&
+            !zcl_test_receive_recipe_matches(build, &changed, changes[i].plan);
+        json_free(&changed);
+    }
+    zcl_command_reply_free(&run);
+    return ok;
+}
+
 /* `z23 app open FILE.z23share` of a recipe-form release: the receive/open
  * launch stage completes to the kept install's preview, never a
  * spawn-and-wait window wait. */
@@ -2893,6 +2928,7 @@ static int rz_open_case(void)
             fprintf(stderr, "RECIPE_OPEN status=%d code=%s msg=%s\n",
                 reply.status, reply.error.code, reply.error.message);
         ASSERT(rz_open_offer(&reply, &f));
+        ASSERT(rz_open_binding(&reply, &f));
         PASS();
     } _test_next:;
     zcl_command_reply_free(&reply); json_free(&input); return failures;

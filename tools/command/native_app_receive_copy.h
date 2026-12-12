@@ -6,6 +6,8 @@
 struct json_value;
 struct zcl_command_reply;
 #if defined(ZCL_TESTING)
+bool zcl_test_receive_recipe_matches(const struct json_value *build,
+                                     const struct json_value *run, bool plan);
 bool zcl_test_receive_plan_accept(const struct zcl_command_reply *verified,
                                   const struct zcl_command_reply *planned,
                                   struct zcl_command_reply *result);
