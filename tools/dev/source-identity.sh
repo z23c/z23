@@ -541,24 +541,25 @@ done < "$WORK/untracked"
 } | LC_ALL=C sort -zu > "$WORK/source-paths"
 
 if [ "$MODE" = verify-mutation ]; then
-    # Directory epochs close the inventory scanner's traversal race. Derive
-    # every current input's ancestors, and keep every directory beneath the
-    # recursive compiler roots above (including empty/ignored directories).
-    # An input created behind the fresh scan therefore changes a directory at
-    # the final post-scan observation even though neither path set contains it.
-    while IFS= read -r -d '' path; do
-        while [[ "$path" == */* ]]; do
-            path="${path%/*}"
-            printf '%s\0' "$path" >> "$WORK/source-dirs"
-        done
-    done < "$WORK/source-paths"
+    # Add every input's ancestors to the compiler directories above. Their
+    # epochs catch creations behind the fresh scan even in empty directories.
+    if [ -n "$SOURCE_IDENTITY_BATCH" ] && [ "${ZCL_SOURCE_IDENTITY_FORCE_PORTABLE:-0}" != 1 ]; then
+        "$SOURCE_IDENTITY_BATCH" ancestors < "$WORK/source-paths" >> "$WORK/source-dirs" ||
+            fail "source ancestor inventory failed"
+    else
+        while IFS= read -r -d '' path; do
+            [ -n "$path" ] || fail "empty source ancestor input"
+            while [[ "$path" == */* ]]; do
+                path="${path%/*}"
+                printf '%s\0' "$path"
+            done
+        done < "$WORK/source-paths" >> "$WORK/source-dirs"
+        [ -z "$path" ] || fail "unterminated source ancestor input"
+    fi
 
-    # The global nonignored-untracked selector can discover a future file in
-    # an otherwise empty directory outside the recursive compiler roots. Walk
-    # only top-level worktree directories and prune every Git-ignored directory
-    # by exact inode identity, so nested agent worktrees/build/test debris are
-    # never traversed while every directory capable of yielding an authoritative
-    # untracked path gets an epoch record.
+    # Git may discover new untracked files outside the compiler roots.
+    # Include empty directories, pruning ignored trees by inode to avoid
+    # entering nested worktrees and transient build or test output.
     git ls-files --others --ignored --exclude-standard --directory -z -- \
         > "$WORK/ignored-inventory" ||
         fail "ignored directory discovery failed"
@@ -595,11 +596,9 @@ if [ "$MODE" = verify-mutation ]; then
         fail "could not canonicalize source directory inventory"
     {
         cat "$WORK/source-dirs"
-        # Git may compress a directory whose every child is ignored into one
-        # trailing-slash record even when a self-hidden .gitignore inside that
-        # directory supplied the rules. Bind that boundary selector without
-        # recursively traversing or epoch-watching ignored build/test/worktree
-        # debris.
+        # Git can compress an ignored directory into one record even when
+        # its own .gitignore supplied the rules. Bind that boundary selector
+        # without traversing or epoch-watching the ignored tree.
         for path in "${ignored_dirs[@]}"; do
             printf '%s\0' "${path#./}"
         done

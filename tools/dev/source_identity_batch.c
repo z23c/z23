@@ -54,6 +54,7 @@ typedef enum {
     BATCH_MODE,
     BATCH_STAT_FOLLOW,
     BATCH_STAT_LINK,
+    BATCH_ANCESTORS,
     BATCH_TOKEN_INVENTORY,
     BATCH_TOKEN_MUTATION,
     BATCH_TOKEN_IDENTITY,
@@ -658,6 +659,21 @@ static int stat_path(const char *path, bool follow)
     return 0;
 }
 
+/* Emit each parent nearest first. The caller unions this NUL stream with
+ * the directories found by traversal, including empty compiler directories. */
+static int emit_ancestors(const char *path)
+{
+    for (size_t i = strlen(path); i > 0; i--) {
+        if (path[i - 1] != '/')
+            continue;
+        if (fwrite(path, 1, i - 1, stdout) != i - 1 || fputc(0, stdout) == EOF) {
+            fprintf(stderr, "source-identity-batch: ancestor output failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int batch_path_action(batch_mode mode, const char *path)
 {
     switch (mode) {
@@ -665,6 +681,7 @@ static int batch_path_action(batch_mode mode, const char *path)
     case BATCH_MODE: return mode_path(path);
     case BATCH_STAT_FOLLOW: return stat_path(path, true);
     case BATCH_STAT_LINK: return stat_path(path, false);
+    case BATCH_ANCESTORS: return emit_ancestors(path);
     default: return 1;
     }
 }
@@ -1501,7 +1518,7 @@ static int batch_path_main(batch_mode mode)
         if (status != 0)
             break;
     }
-    if (status == 0 && fflush(stdout) != 0) {
+    if (status == 0 && (fflush(stdout) != 0 || ferror(stdout))) {
         fprintf(stderr, "source-identity-batch: output flush failed\n");
         status = 1;
     }
@@ -1797,6 +1814,8 @@ static int batch_simple_command(int argc, char **argv)
         return batch_path_main(BATCH_STAT_FOLLOW);
     if (argc == 2 && strcmp(argv[1], "stat-link") == 0)
         return batch_path_main(BATCH_STAT_LINK);
+    if (argc == 2 && strcmp(argv[1], "ancestors") == 0)
+        return batch_path_main(BATCH_ANCESTORS);
     return -1;
 }
 
@@ -1819,6 +1838,6 @@ int main(int argc, char **argv)
         return enumeration_main(argc, argv);
     fprintf(stderr,
             "usage: source-identity-batch hash|mode|stat-follow|stat-link|identity|token|"
-            "check-tags|split-index|prefix ...\n");
+            "check-tags|split-index|prefix|ancestors ...\n");
     return 2;
 }

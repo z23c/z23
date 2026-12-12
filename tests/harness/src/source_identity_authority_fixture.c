@@ -239,6 +239,34 @@ static int sia_stat_modes(void)
 }
 
 
+static int sia_ancestor_stream(void)
+{
+    int failures = 0;
+    char work[512] = {0}, path[PATH_MAX];
+    TEST("source inventory emits every NUL-delimited ancestor nearest first") {
+        static const char input[] = "top\0a/line\nb/c\0a/line\nb/d\0space here/\t/x";
+        static const char expected[] = "a/line\nb\0a\0a/line\nb\0a\0space here/\t\0space here";
+        char actual[sizeof(expected) + 1];
+        test_make_tmpdir(work, sizeof(work), "sia", "ancestors");
+        ASSERT(work[0] && sia_stat_run(work, "ancestors", input, sizeof(input), false) == 0);
+        ASSERT(snprintf(path, sizeof(path), "%s/stat-output", work) < (int)sizeof(path));
+        FILE *f = fopen(path, "rb");
+        ASSERT(f != NULL);
+        size_t n = fread(actual, 1, sizeof(actual), f);
+        bool complete = feof(f) && !ferror(f);
+        ASSERT_EQ(fclose(f), 0);
+        ASSERT(complete && n == sizeof(expected) && !memcmp(actual, expected, n));
+        ASSERT(sia_stat_run(work, "ancestors", "", 0, false) == 0);
+        ASSERT(sia_stat_run(work, "ancestors", "\0", 1, false) != 0);
+        ASSERT(sia_stat_run(work, "ancestors", input, sizeof(input) - 1, false) != 0);
+        if (access("/dev/full", W_OK) == 0)
+            ASSERT(sia_stat_run(work, "ancestors", input, sizeof(input), true) != 0);
+        PASS();
+    } _test_next:;
+    if (work[0]) test_rm_rf_recursive(work);
+    return failures;
+}
+
 static int sia_digest_cache_order(void)
 {
     int failures = 0;
@@ -380,6 +408,7 @@ int sia_source_identity_fixture_before(void)
     failures += sia_digest_cache_order();
     failures += sia_digest_cache_concurrent();
     failures += sia_stat_modes();
+    failures += sia_ancestor_stream();
     return failures;
 }
 
