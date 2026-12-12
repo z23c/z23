@@ -1748,6 +1748,11 @@ static int dlc_case_channel_piggyback_rtt(void)
     return failures;
 }
 
+static int64_t enqueue_cutoff_ns(void *self)
+{
+    return simnet_now_ns(self) + INT64_C(1000000);
+}
+
 static int dlc_case_recovery_channel(bool batch)
 {
     int failures = 0;
@@ -1767,11 +1772,22 @@ static int dlc_case_recovery_channel(bool batch)
         int64_t now_us = w.net.now_ms * 1000;
         ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
             DIRECTLINK_UNTIL_DEADLINE, now_us, false), DIRECTLINK_CHANNEL_EXPIRED);
+        ASSERT_EQ(w.ch[0].stats.deadline_expired, 1u);
+        /* The channel sees the last valid millisecond, enqueue sees the cutoff. */
+        clock_iface_t enqueue_clock = w.clock;
+        enqueue_clock.now_monotonic_ns = enqueue_cutoff_ns;
+        const clock_iface_t *saved_clock = w.ch[0].link.clock;
+        w.ch[0].link.clock = &enqueue_clock;
+        ASSERT_EQ(directlink_channel_send_deadline(&w.ch[0], msg, sizeof msg, w.net.now_ms),
+                  DIRECTLINK_CHANNEL_EXPIRED);
+        w.ch[0].link.clock = saved_clock;
+        ASSERT_EQ(w.ch[0].stats.expired, 2u);
+        ASSERT_EQ(w.ch[0].stats.deadline_expired, 2u);
         ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
             DIRECTLINK_ONE_SHOT, now_us + 5000, false), DIRECTLINK_CHANNEL_OK);
         ns_advance(&w.net, w.net.now_ms + 10);
         step(&w);
-        ASSERT_EQ(w.ch[0].stats.expired, 2u);
+        ASSERT_EQ(w.ch[0].stats.expired, 3u);
 
         /* A valid frame reaches the peer after its deadline. */
         ASSERT_EQ(directlink_channel_enqueue(&w.ch[0], msg, sizeof msg,
@@ -1789,7 +1805,7 @@ static int dlc_case_recovery_channel(bool batch)
         for (unsigned i = 0; i < 5; i++)
             ASSERT_EQ(directlink_channel_send(&w.ch[0], msg, sizeof msg), DIRECTLINK_CHANNEL_OK);
         run_for(&w, 700);
-        ASSERT_EQ(w.ch[0].stats.expired, 3u);
+        ASSERT_EQ(w.ch[0].stats.expired, 4u);
         ASSERT_EQ(w.sink[1].count, 6u);
         ASSERT(w.ch[0].stats.original_losses >= 2u);
 
@@ -2092,9 +2108,226 @@ static int dlc_case_rx_fec_budget(void)
     return failures;
 }
 
+static bool xor_send_four(struct world *w, unsigned start)
+{
+    w->tap[0].mode = TAP_HOLD;
+    w->tap[0].held_n = 0;
+    for (unsigned i = start; i < start + 4; ++i) {
+        uint8_t data[10];
+        memset(data, (int)i, sizeof data);
+        if (directlink_channel_send(&w->ch[0], data, i % 10u + 1u) != DIRECTLINK_CHANNEL_OK)
+            return false;
+    }
+    return true;
+}
+
+static void xor_release(struct tap *t, size_t i)
+{
+    (void)simnet_send(&t->end, t->held_ip[i], t->held_port[i], t->held[i], t->held_len[i]);
+}
+
+struct xor_trace {
+    uint64_t seen;
+    bool bad;
+};
+
+static void xor_collect(void *user, const uint8_t *data, size_t len)
+{
+    struct xor_trace *trace = user;
+    if (!len || data[0] >= 40 || len != data[0] % 10u + 1u ||
+        (trace->seen & (UINT64_C(1) << data[0]))) {
+        trace->bad = true;
+        return;
+    }
+    for (size_t i = 0; i < len; ++i)
+        if (data[i] != data[0])
+            trace->bad = true;
+    trace->seen |= UINT64_C(1) << data[0];
+}
+
+static int dlc_case_xor_trace(bool enabled, bool loss)
+{
+    int failures = 0;
+    TEST_CASE("channel: clean and 10 percent loss traces preserve every delivered byte") {
+        static struct world w;
+        static struct directlink_xor_fec fec[2];
+        open_known(&w, 901);
+        if (enabled) {
+            ASSERT(directlink_channel_set_fec(&w.ch[0], &fec[0], loss ? 100000 : 0));
+            ASSERT(directlink_channel_set_fec(&w.ch[1], &fec[1], 0));
+        }
+        struct xor_trace trace = {0};
+        bool protected_loss = enabled && loss;
+        uint64_t bytes = w.ch[0].link.stats.sent_bytes;
+        uint64_t expected = (UINT64_C(1) << 40) - 1;
+        for (unsigned start = 0; start < 40; start += 4) {
+            ASSERT(xor_send_four(&w, start));
+            struct tap *t = &w.tap[0];
+            for (size_t i = 0; i < t->held_n; ++i) {
+                unsigned id = start + (unsigned)i;
+                if (loss && i < 4 && id % 10 == 3) {
+                    if (!enabled)
+                        expected &= ~(UINT64_C(1) << id);
+                    continue;
+                }
+                xor_release(t, i);
+            }
+            ns_advance(&w.net, w.net.now_ms + 100);
+            (void)directlink_channel_poll(&w.ch[1], xor_collect, &trace);
+        }
+        ASSERT(!trace.bad);
+        ASSERT_EQ(trace.seen, expected);
+        ASSERT_EQ(w.ch[1].stats.delivered, !enabled ? 36u : 40u);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, protected_loss ? 4u : 0u);
+        ASSERT_EQ(w.ch[0].stats.parity_sent, protected_loss ? 10u : 0u);
+        ASSERT_EQ(w.ch[0].link.stats.sent_bytes - bytes,
+                  220u + 40u * DIRECTLINK_CHANNEL_OVERHEAD + w.ch[0].stats.fec_wire_bytes);
+        if (!loss)
+            ASSERT_EQ(w.ch[0].stats.fec_wire_bytes, 0u);
+        directlink_channel_close(&w.ch[0]);
+        directlink_channel_close(&w.ch[1]);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_xor_burst(void)
+{
+    int failures = 0;
+    TEST_CASE("channel: double loss stays silent, next block repairs once") {
+        static struct world w;
+        static struct directlink_xor_fec fec[2];
+        open_known(&w, 902);
+        ASSERT(directlink_channel_set_fec(&w.ch[0], &fec[0], 50000));
+        ASSERT(directlink_channel_set_fec(&w.ch[1], &fec[1], 0));
+        struct tap *t = &w.tap[0];
+        ASSERT(xor_send_four(&w, 0));
+        for (unsigned i = 2; i <= 4; ++i)
+            xor_release(t, i);
+        run_for(&w, 100);
+        ASSERT_EQ(w.sink[1].count, 2u);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 0u);
+        ASSERT(xor_send_four(&w, 4));
+        for (unsigned i = 4; i > 0; --i)
+            xor_release(t, i);
+        run_for(&w, 100);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 1u);
+        ASSERT_EQ(w.sink[1].count, 6u);
+        xor_release(t, 0);
+        xor_release(t, 4);
+        run_for(&w, 100);
+        ASSERT_EQ(w.sink[1].count, 6u);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_xor_security(void)
+{
+    int failures = 0;
+    TEST_CASE("channel: parity requires authenticated bytes and confirmed source") {
+        static struct world w;
+        static struct directlink_xor_fec fec[2];
+        open_known(&w, 903);
+        ASSERT(directlink_channel_set_fec(&w.ch[0], &fec[0], 50000));
+        ASSERT(directlink_channel_set_fec(&w.ch[1], &fec[1], 0));
+        struct tap *t = &w.tap[0];
+        ASSERT(xor_send_four(&w, 0));
+        ASSERT_EQ(t->held_n, 5u);
+        for (unsigned i = 0; i < 3; ++i)
+            xor_release(t, i);
+        (void)ns_send(&w.net, t->third, &w.host[1], t->held[4], t->held_len[4]);
+        t->held[4][t->held_len[4] - 1] ^= 1;
+        xor_release(t, 4);
+        run_for(&w, 100);
+        ASSERT_EQ(w.sink[1].count, 3u);
+        ASSERT_EQ(w.ch[1].stats.dropped_source, 1u);
+        ASSERT_EQ(w.ch[1].link.stats.dropped_auth, 1u);
+        t->held[4][t->held_len[4] - 1] ^= 1;
+        xor_release(t, 4);
+        run_for(&w, 100);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 1u);
+        ASSERT_EQ(w.sink[1].last_len, 4u);
+        ASSERT(memcmp(w.sink[1].last, "\3\3\3\3", 4) == 0);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_xor_limits(void)
+{
+    int failures = 0;
+    TEST_CASE("channel: inclusive deadlines, adaptive parity, legacy peer and rekey") {
+        static struct world w;
+        static struct directlink_xor_fec fec;
+        open_known(&w, 904);
+        struct directlink_channel *ch = &w.ch[0];
+        uint64_t seq = ch->link.send_seq, bytes = ch->link.stats.sent_bytes;
+        ASSERT_EQ(directlink_channel_send_deadline(ch, NULL, 0, w.net.now_ms - 1),
+                  DIRECTLINK_CHANNEL_EXPIRED);
+        ASSERT_EQ(ch->stats.deadline_expired, 1u);
+        ASSERT_EQ(ch->link.send_seq, seq);
+        ASSERT_EQ(ch->link.stats.sent_bytes, bytes);
+        ASSERT_EQ(directlink_channel_send_deadline(ch, NULL, 0, w.net.now_ms),
+                  DIRECTLINK_CHANNEL_OK);
+        ASSERT(directlink_channel_set_fec(ch, &fec, 10000));
+        for (unsigned i = 0; i < 8; ++i)
+            ASSERT_EQ(directlink_channel_send(ch, NULL, 0), DIRECTLINK_CHANNEL_OK);
+        run_for(&w, 100);
+        ASSERT_EQ(w.sink[1].count, 9u);
+        ASSERT_EQ(ch->stats.parity_sent, 1u);
+        ASSERT(directlink_channel_set_fec(ch, &fec, 50000));
+        seq = ch->link.send_seq;
+        w.tap[0].max_wire = DIRECTLINK_CHANNEL_OVERHEAD + 4u;
+        ASSERT(xor_send_four(&w, 0));
+        ASSERT_EQ(w.tap[0].held_n, 4u);
+        ASSERT_EQ(ch->stats.parity_sent, 1u);
+        ASSERT_EQ(ch->link.send_seq, seq + 5u);
+        w.tap[0].max_wire = 0;
+        ch->link.bucket_bytes = 4 * DIRECTLINK_CHANNEL_OVERHEAD + 10;
+        ASSERT(xor_send_four(&w, 0));
+        ASSERT_EQ(w.tap[0].held_n, 4u);
+        ASSERT_EQ(ch->link.send_seq, seq + 9u);
+        ch->link.bucket_bytes = GAMELINK_DEFAULT_BURST_BYTES;
+        ch->link.send_seq = DIRECTLINK_CHANNEL_REKEY_DATAGRAMS - 4;
+        ASSERT(xor_send_four(&w, 0));
+        ASSERT_EQ(ch->link.send_seq, DIRECTLINK_CHANNEL_REKEY_DATAGRAMS);
+        ASSERT_EQ(ch->stats.parity_sent, 1u);
+        ASSERT_EQ(directlink_channel_send(ch, NULL, 0), DIRECTLINK_CHANNEL_REKEY);
+    } TEST_END;
+    return failures;
+}
+
+static int dlc_case_xor_invalid(void)
+{
+    int failures = 0;
+    TEST_CASE("channel: sealed truncated and impossible parity cannot deliver") {
+        static struct world w;
+        static struct directlink_xor_fec fec;
+        open_known(&w, 905);
+        ASSERT(directlink_channel_set_fec(&w.ch[1], &fec, 0));
+        const uint8_t invalid[] = {0x14, 0xff, 0xff, 0, 0, 0, 0};
+        for (size_t i = 0; i < 2; ++i) {
+            ASSERT(xor_send_four(&w, 0));
+            ASSERT_EQ(gamelink_send(&w.ch[0].link, invalid, i ? sizeof invalid : 2, NULL),
+                      GAMELINK_OK);
+            for (unsigned j = 1; j <= 4; ++j)
+                xor_release(&w.tap[0], j);
+            run_for(&w, 100);
+        }
+        ASSERT_EQ(w.sink[1].count, 6u);
+        ASSERT_EQ(w.ch[1].stats.fec_recovered, 0u);
+    } TEST_END;
+    return failures;
+}
+
 int test_directlink_channel(void)
 {
     int failures = 0;
+    failures += dlc_case_xor_trace(true, false);
+    failures += dlc_case_xor_trace(false, true);
+    failures += dlc_case_xor_trace(true, true);
+    failures += dlc_case_xor_burst();
+    failures += dlc_case_xor_security();
+    failures += dlc_case_xor_limits();
+    failures += dlc_case_xor_invalid();
     failures += dlc_case_derive();
     failures += dlc_case_nat_models();
     failures += dlc_case_nat_models_2();

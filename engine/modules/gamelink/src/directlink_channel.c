@@ -4,6 +4,7 @@
  * datagrams over the punch machine and the gamelink session. See
  * directlink_channel.h for the composition and its guarantees. */
 
+#define ZCL_DIRECTLINK_CHANNEL_IMPLEMENTATION
 #include "directlink_channel_internal.h"
 
 #include "base/cleanse.h"
@@ -21,7 +22,6 @@
 #define LABEL_PROBE "z23/directlink/v1/probe"
 
 #define FRAME_CONFIRM_INITIATOR 0x01u
-#define FRAME_DATA 0x02u
 #define FRAME_CONFIRM_RESPONDER 0x03u
 #define FRAME_ACK_INITIATOR 0x05u
 #define FRAME_ACK_RESPONDER 0x07u
@@ -76,19 +76,6 @@ const char *directlink_channel_status_label(enum directlink_channel_status statu
 
 /* ── key derivation ──────────────────────────────────────────────────── */
 
-static bool all_zero(const uint8_t *bytes, size_t len)
-{
-    uint8_t acc = 0;
-    for (size_t i = 0; i < len; i++)
-        acc |= bytes[i];
-    return acc == 0;
-}
-
-static bool psk_is_none(const uint8_t psk[DIRECTLINK_CHANNEL_SECRET_BYTES])
-{
-    return all_zero(psk, DIRECTLINK_CHANNEL_SECRET_BYTES);
-}
-
 static bool secrets_valid(const struct directlink_channel_secrets *in)
 {
     return in && in->handshake &&
@@ -126,7 +113,7 @@ enum directlink_channel_status directlink_channel_derive(
         return DIRECTLINK_CHANNEL_ARGUMENT;
     if (all_zero(in->handshake, in->handshake_len))
         return DIRECTLINK_CHANNEL_SECRET_USED;
-    if (in->scope == DIRECTLINK_SCOPE_INTRA_FLEET && psk_is_none(in->psk))
+    if (in->scope == DIRECTLINK_SCOPE_INTRA_FLEET && all_zero(in->psk, sizeof in->psk))
         return DIRECTLINK_CHANNEL_NO_PSK;
     uint8_t info[INFO_BYTES];
     put_info(in, info);
@@ -245,8 +232,14 @@ static int link_send(void *ctx, const uint8_t addr[4], uint16_t port,
     if (!directlink_channel_allows(ch))
         return -1;
     struct directlink_recovery *r = ch->recovery;
-    if (!r)
-        return ch->net.send(ch->net.ctx, addr, port, data, len);
+    if (!r) {
+        int written = ch->net.send(ch->net.ctx, addr, port, data, len);
+        /* V1 commits only successful sends. A failed seam may already
+         * have exposed ciphertext, so retire its nonce on XOR channels. */
+        if (ch->xor_fec && (written < 0 || (size_t)written != len))
+            ch->link.send_seq++;
+        return written;
+    }
     if (!r->planned_send)
         return -1;
     errno = 0;
@@ -646,17 +639,16 @@ static void on_frame(void *user, uint64_t seq, const uint8_t *payload,
                      size_t len)
 {
     struct directlink_channel *ch = user;
-    (void)seq;
     if (len == 0)
         return;
     if (len == 1 && (payload[0] & 1u)) {
         on_confirm(ch, payload[0]);
     } else if (ch->recovery && ch->state == DIRECTLINK_CHANNEL_OPEN) {
         on_recovery_frame(ch, payload, len);
+    } else if (ch->xor_fec && ch->state == DIRECTLINK_CHANNEL_OPEN) {
+        xor_receive(ch, seq, payload, len);
     } else if (payload[0] == FRAME_DATA && ch->state == DIRECTLINK_CHANNEL_OPEN) {
-        ch->stats.delivered++;
-        if (ch->deliver)
-            ch->deliver(ch->deliver_user, payload + 1, len - 1);
+        emit_data(ch, payload + 1, len - 1);
     } else if (payload[0] == FRAME_DATA) {
         ch->stats.dropped_unconfirmed++;
     }
@@ -688,6 +680,10 @@ static void recovery_destroy(struct directlink_recovery *r)
 static void retire(struct directlink_channel *ch,
                    enum directlink_channel_state state)
 {
+    if (ch->xor_fec) {
+        memory_cleanse(ch->xor_fec, sizeof *ch->xor_fec);
+        ch->xor_fec = NULL;
+    }
     directlink_punch_revoke(&ch->punch);
     if (ch->link.open)
         gamelink_close(&ch->link);
@@ -1387,7 +1383,9 @@ size_t directlink_channel_poll(struct directlink_channel *ch,
         settle_confirm(ch, now);
         keepalive(ch, now);
         if (ch->recovery && ch->state == DIRECTLINK_CHANNEL_OPEN) {
+            uint64_t expired_before = ch->stats.expired;
             recovery_tick(ch);
+            ch->stats.deadline_expired += ch->stats.expired - expired_before;
             ch->stats.smoothed_rtt_us = ch->recovery->packet.rtt.smoothed_rtt;
             ch->stats.congestion_window_bytes = ch->recovery->packet.cwnd;
         }
@@ -1424,6 +1422,7 @@ enum directlink_channel_status directlink_channel_enqueue(
         return DIRECTLINK_CHANNEL_TOO_LARGE;
     if (deadline_us && (uint64_t)deadline_us <= directlink_now_us(ch)) {
         ch->stats.expired++;
+        ch->stats.deadline_expired++;
         return DIRECTLINK_CHANNEL_EXPIRED;
     }
     return gamelink_delivery_push(&r->queue, payload, len, delivery, deadline_us, high_priority)
@@ -1451,14 +1450,40 @@ enum directlink_channel_status directlink_channel_send(
     frame[0] = FRAME_DATA;
     if (len > 0)
         memcpy(frame + 1, payload, len);
-    enum gamelink_status sent = gamelink_send(&ch->link, frame, len + 1, NULL);
-    if (sent == GAMELINK_OK)
+    uint64_t seq = 0;
+    enum gamelink_status sent = gamelink_send(&ch->link, frame, len + 1, &seq);
+    if (sent == GAMELINK_OK) {
+        if (ch->xor_fec && directlink_channel_allows(ch))
+            xor_source(ch, seq, frame + 1, len);
         return DIRECTLINK_CHANNEL_OK;
+    }
     if (sent == GAMELINK_POLICY_REFUSED) {
         directlink_channel_revoke(ch);
         return DIRECTLINK_CHANNEL_POLICY_REFUSED;
     }
     return DIRECTLINK_CHANNEL_SEND_FAILED;
+}
+
+enum directlink_channel_status directlink_channel_send_deadline(
+    struct directlink_channel *ch, const uint8_t *payload, size_t len, int64_t deadline_ms)
+{
+    if (!ch || (!payload && len) || deadline_ms < 0)
+        return DIRECTLINK_CHANNEL_ARGUMENT;
+    if (!deadline_ms || ch->state != DIRECTLINK_CHANNEL_OPEN)
+        return directlink_channel_send(ch, payload, len);
+    if (!directlink_channel_allows(ch)) {
+        directlink_channel_revoke(ch);
+        return DIRECTLINK_CHANNEL_POLICY_REFUSED;
+    }
+    if (now_ms(ch) > deadline_ms) {
+        ch->stats.deadline_expired++;
+        return DIRECTLINK_CHANNEL_EXPIRED;
+    }
+    if (!ch->recovery)
+        return directlink_channel_send(ch, payload, len);
+    /* The queue uses an exclusive microsecond cutoff. */
+    int64_t cutoff = deadline_ms >= INT64_MAX / 1000 ? INT64_MAX : (deadline_ms + 1) * 1000;
+    return directlink_channel_enqueue(ch, payload, len, DIRECTLINK_ONE_SHOT, cutoff, false);
 }
 
 enum directlink_channel_state directlink_channel_state(
