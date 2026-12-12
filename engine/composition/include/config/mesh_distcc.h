@@ -181,6 +181,8 @@ bool mesh_distcc_test_ipc_adaptive_should_try(const uint8_t peer_pk[32],
                                               size_t preproc_bytes,
                                               uint32_t local_queue_depth,
                                               uint32_t ticket);
+bool mesh_distcc_test_ipc_reserve(const uint8_t peer_pk[32], size_t bytes,
+                                  uint32_t ticket, const char *value, bool verified);
 void mesh_distcc_test_ipc_reset_calibration(void);
 void mesh_distcc_test_ipc_record_local_obs(size_t preproc_bytes,
                                            uint32_t elapsed_ms,

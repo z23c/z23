@@ -872,8 +872,8 @@ Z23_FLAG("ZCL_DISCARD_GATE_SCAN_GLOB", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_discarded_status.c:auto")
 Z23_FLAG("ZCL_DISTCC", "env_build", "0", "-",
           "Opt-in distributed C23 compilation in tools/zcc.c (disabled under ZCC_VERIFIED); first use tools/zcc.c:auto")
-Z23_FLAG("ZCL_DISTCC_ADAPTIVE", "env_build", "0", "-",
-          "Opt-in adaptive size-bucketed remote offload gate using vcs_dist_should_offload() in mesh_distcc IPC dispatch (disabled under ZCC_VERIFIED); first use engine/composition/src/mesh_distcc_ipc_dispatch.c:auto")
+Z23_FLAG("ZCL_DISTCC_ADAPTIVE", "env_build", "auto", "-",
+          "For opted-in distributed builds, auto samples locally every eighth eligible request until two local observations per size bucket, then compares calibrated costs. 1 allows a remote-only estimate, 0 disables adaptive placement (disabled under ZCC_VERIFIED); first use engine/composition/src/mesh_distcc_ipc_dispatch.c:auto")
 Z23_FLAG("ZCL_DISTCC_SHADOW", "env_build", "0", "-",
           "Opt-in size-bucketed shadow predictor trace logging for vcs_dist_should_offload() in mesh_distcc IPC dispatch (disabled under ZCC_VERIFIED); first use engine/composition/src/mesh_distcc_ipc_dispatch.c:auto")
 Z23_FLAG("ZCL_DISTCC_SOCK", "env_build", "-", "-",

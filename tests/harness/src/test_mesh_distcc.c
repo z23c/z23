@@ -1540,6 +1540,95 @@ _test_next:
     return failures;
 }
 
+static int distcc_test_auto_cold_start(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc auto: successful remotes bootstrap local costs per size bucket") {
+        mesh_distcc_shutdown();
+        const uint8_t slow[32] = {6}, fast[32] = {7}, warm[32] = {8};
+        const size_t small = 4096, large = 120u * 1024u;
+        for (unsigned i = 0; i < 2; ++i) {
+            mesh_distcc_test_ipc_record_shadow(slow, small, 4096, 400, 350, 0, NULL);
+            mesh_distcc_test_ipc_record_shadow(fast, large, 4096, 30, 20, 0, NULL);
+            mesh_distcc_test_ipc_record_shadow(warm, small, 4096, 400, 350, 0, NULL);
+        }
+        for (unsigned i = 0; i < 4; ++i)
+            mesh_distcc_test_ipc_record_shadow(warm, small, 4096, 10, 0, 0, NULL);
+        /* Interleave buckets, cache hits, and forced attempts. Only the eighth
+         * and seventeenth automatic requests per bucket should run locally,
+         * since ticket 16 is reserved for remote exploration. */
+        for (unsigned ticket = 1; ticket <= 17; ++ticket) {
+            ASSERT(mesh_distcc_test_ipc_reserve(warm, small, ticket, NULL, false));
+            ASSERT(mesh_distcc_test_ipc_reserve(slow, small, ticket, "0", false));
+            bool remote = ticket != 8 && ticket != 17;
+            ASSERT(mesh_distcc_test_ipc_reserve(slow, small, ticket, NULL, false) == remote);
+            ASSERT(mesh_distcc_test_ipc_reserve(fast, large, ticket, NULL, false) == remote);
+            if (!remote) {
+                mesh_distcc_test_ipc_record_local_obs(small, 200, 0);
+                mesh_distcc_test_ipc_record_local_obs(large, 200, 0);
+            }
+        }
+        ASSERT(!mesh_distcc_test_ipc_reserve(slow, small, 18, NULL, false));
+        ASSERT(mesh_distcc_test_ipc_reserve(fast, large, 18, NULL, false));
+        mesh_distcc_status_t stats = {0};
+        mesh_distcc_ipc_get_stats(&stats);
+        ASSERT_EQ(stats.local_obs_count, 4u);
+        ASSERT_EQ(stats.remote_fail, 0u);
+        ASSERT_EQ(stats.dispatched, 65u);
+        ASSERT_EQ(stats.active_inflight, 0u);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
+static int distcc_test_auto_placement(void)
+{
+    int failures = 0;
+    TEST("mesh_distcc auto: reserve only calibrated winners and periodic probes") {
+        mesh_distcc_shutdown();
+        const uint8_t slow[32] = {3}, fast[32] = {4}, other[32] = {5};
+        const size_t bytes = 120u * 1024u;
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, NULL, false));
+        for (unsigned i = 0; i < 2; ++i) {
+            mesh_distcc_test_ipc_record_shadow(slow, bytes, 4096, 400, 350, 0, NULL);
+            mesh_distcc_test_ipc_record_shadow(fast, bytes, 4096, 30, 20, 0, NULL);
+            mesh_distcc_test_ipc_record_local_obs(4096, 10, 0);
+        }
+        /* Only forced adaptive mode can use a remote-only estimate. */
+        ASSERT(!mesh_distcc_test_ipc_reserve(slow, bytes, 1, "1", false));
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, NULL, false));
+        mesh_distcc_test_ipc_record_local_obs(bytes, 200, 0);
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, NULL, false));
+        mesh_distcc_test_ipc_record_local_obs(bytes, 200, 0);
+        ASSERT(!mesh_distcc_test_ipc_reserve(slow, bytes, 1, "auto", false));
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, NULL, true));
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, "1", true));
+        /* Four other remote jobs used to imply a fictitious 800 ms local wait. */
+        for (unsigned i = 0; i < 4; ++i)
+            mesh_distcc_test_ipc_peer_begin(other);
+        unsigned baseline = 0, automatic = 0, winners = 0;
+        for (unsigned ticket = 1; ticket <= 16; ++ticket) {
+            baseline += mesh_distcc_test_ipc_reserve(slow, bytes, ticket, "0", false);
+            automatic += mesh_distcc_test_ipc_reserve(slow, bytes, ticket, NULL, false);
+            winners += mesh_distcc_test_ipc_reserve(fast, bytes, ticket, NULL, false);
+        }
+        ASSERT_EQ(baseline, 16u);
+        ASSERT_EQ(automatic, 1u);
+        ASSERT_EQ(winners, 16u);
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 16, NULL, false));
+        mesh_distcc_test_ipc_record_local_obs(bytes, 200, 4);
+        ASSERT(mesh_distcc_test_ipc_reserve(slow, bytes, 1, NULL, false));
+        printf("slow reservations %u/16 -> %u/16, fast %u/16, unrelated inflight 4\n",
+               baseline, automatic, winners);
+        PASS();
+    }
+_test_next:
+    mesh_distcc_shutdown();
+    return failures;
+}
+
 static int distcc_test_local_calibration_status(void)
 {
     int failures = 0;
@@ -2063,6 +2152,8 @@ int test_mesh_distcc(void)
     failures += distcc_test_wire_resp();
     failures += distcc_test_scheduler_and_quarantine();
     failures += distcc_test_heterogeneous_and_cache_hit();
+    failures += distcc_test_auto_cold_start();
+    failures += distcc_test_auto_placement();
     failures += distcc_test_local_calibration_status();
     failures += distcc_test_peer_calibration_status();
     failures += distcc_test_busy_cooldown();
