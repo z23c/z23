@@ -12,6 +12,7 @@
 #include "vcs/vcs.h"
 #include "vcs/vcs_object.h"
 #include "vcs_priv.h"
+#include "vcs_object_import_internal.h"
 #include "vcs_materialize_internal.h"
 
 #include <limits.h>
@@ -395,24 +396,19 @@ enum vcs_source_bundle_result vcs_source_bundle_materialize_disposable(
 
 static enum vcs_source_bundle_result source_bundle_import_blobs(
     const char *workspace, const struct source_bundle_decoded *decoded,
-    struct vcs_source_bundle_metrics *metrics,
-    enum vcs_source_bundle_result result)
+    struct vcs_source_bundle_metrics *metrics)
 {
+    struct vcs_object_import batch = {.workspace = workspace};
     size_t off = decoded->manifest_len;
     for (size_t i = 0; i < decoded->manifest.count; i++) {
         const struct vcs_entry *entry = &decoded->manifest.entries[i];
-        bool existed = vcs_object_has(workspace, entry->blob);
-        bool repaired = false;
-        uint8_t stored[32];
-        if (!vcs_object_put_repair(workspace, decoded->payload + off,
-                                   (size_t)entry->size, VCS_TAG_BLOB,
-                                   stored, &repaired) ||
-            memcmp(stored, entry->blob, 32) != 0) {
-            result = VCS_SOURCE_BUNDLE_ERR_STORE;
-            break;
-        }
+        bool reused, repaired;
+        if (!vcs_object_import_blob(&batch, decoded->payload + off,
+                                    (size_t)entry->size, entry->blob,
+                                    &reused, &repaired))
+            return VCS_SOURCE_BUNDLE_ERR_STORE;
         if (metrics) {
-            if (existed && !repaired) {
+            if (reused) {
                 metrics->reused_blobs++;
                 metrics->reused_bytes += entry->size;
             } else {
@@ -423,7 +419,8 @@ static enum vcs_source_bundle_result source_bundle_import_blobs(
         }
         off += (size_t)entry->size;
     }
-    return result;
+    return vcs_object_import_finish(&batch)
+        ? VCS_SOURCE_BUNDLE_OK : VCS_SOURCE_BUNDLE_ERR_STORE;
 }
 
 enum vcs_source_bundle_result vcs_source_bundle_import(
@@ -443,7 +440,7 @@ enum vcs_source_bundle_result vcs_source_bundle_import(
         source_bundle_decoded_free(&decoded);
         return VCS_SOURCE_BUNDLE_ERR_STORE;
     }
-    result = source_bundle_import_blobs(workspace, &decoded, metrics, result);
+    result = source_bundle_import_blobs(workspace, &decoded, metrics);
     if (result == VCS_SOURCE_BUNDLE_OK) {
         bool manifest_existed = vcs_object_has(workspace,
                                                expected_tree_root);

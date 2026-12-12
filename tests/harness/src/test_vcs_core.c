@@ -661,9 +661,125 @@ static int tsb_sharded_create_verify_and_tamper(struct tsb_ctx *ctx)
     return failures;
 }
 
+/* An empty-only shard has no compressed part. A self-consistent tree root
+ * must still bind its zero-byte entry to the actual empty blob. */
+static int tsb_invalid_empty_blob(struct vcs_manifest *manifest, const char *receiver)
+{
+    int failures = 0;
+    struct vcs_source_bundle_sharded bad = {0};
+    uint8_t root[32];
+    manifest->entries[0].blob[0] ^= 1u;
+    bool made = vcs_manifest_tree_hash(manifest, root) &&
+        vcs_manifest_serialize(manifest, &bad.manifest_wire, &bad.manifest_wire_len);
+    manifest->entries[0].blob[0] ^= 1u;
+    VC_CHECK("source bundle v2 checks empty blob identity before receiver writes",
+             made && vcs_source_bundle_sharded_verify(&bad, root, NULL) ==
+                         VCS_SOURCE_BUNDLE_ERR_BLOB &&
+             vcs_source_bundle_sharded_import(&bad, root, receiver, NULL) ==
+                         VCS_SOURCE_BUNDLE_ERR_BLOB &&
+             !vcs_object_store_initialized(receiver));
+    vcs_source_bundle_sharded_free(&bad);
+    return failures;
+}
+
+static int tsb_empty_imports(const struct vcs_source_bundle_sharded *bundle,
+                             const uint8_t root[32], const char *receiver, bool mixed)
+{
+    int failures = 0;
+    struct vcs_source_bundle_metrics m;
+    VC_CHECK("source bundle v2 omits payloads only for empty shards",
+             bundle->shard_count == (mixed ? 1u : 0u) &&
+             (!mixed || bundle->shards[0].index == 123u));
+    VC_CHECK("source bundle v2 admits empty content on first import",
+             vcs_source_bundle_sharded_import(bundle, root, receiver, &m) ==
+                 VCS_SOURCE_BUNDLE_OK &&
+             m.file_count == (mixed ? 3u : 1u) && m.new_blobs == (mixed ? 2u : 1u) &&
+             m.reused_blobs == (mixed ? 1u : 0u) && m.new_bytes == (mixed ? 3u : 0u));
+    return failures;
+}
+
+static int tsb_empty_replay(const struct vcs_source_bundle_sharded *bundle,
+                            const uint8_t root[32], const char *receiver,
+                            const char *destination, bool mixed)
+{
+    int failures = 0;
+    struct vcs_source_bundle_metrics m;
+    VC_CHECK("source bundle v2 materializes all empty and nonempty files",
+             vcs_tree_materialize(receiver, root, destination,
+                                  VCS_SOURCE_BUNDLE_MAX_SOURCE_BYTES, 0) == VCS_OK &&
+             vc_file_matches(destination, "empty.bin", "") &&
+             (!mixed || (vc_file_matches(destination, "src/data.c", "abc") &&
+                         vc_file_matches(destination, "src/empty-562.h", ""))));
+    VC_CHECK("source bundle v2 counts reused empty blobs on repeat",
+             vcs_source_bundle_sharded_import(bundle, root, receiver, &m) ==
+                 VCS_SOURCE_BUNDLE_OK &&
+             m.manifest_reused && !m.new_blobs && m.reused_blobs == (mixed ? 3u : 1u) &&
+             m.reused_bytes == (mixed ? 3u : 0u));
+    return failures;
+}
+
+static int tsb_empty_shards(const char *source, bool mixed)
+{
+    int failures = 0;
+    char receiver[1024], destination[1024];
+    test_make_tmpdir(receiver, sizeof(receiver), "vcs_core", "empty-receiver");
+    test_make_tmpdir(destination, sizeof(destination), "vcs_core", "empty-checkout");
+    struct vcs_manifest tree;
+    vcs_manifest_init(&tree);
+    uint8_t empty[32], data[32], root[32], *wire = NULL;
+    size_t len = 0;
+    bool ready = vcs_object_put(source, (const uint8_t *)"", 0, VCS_TAG_BLOB, empty) &&
+        vcs_manifest_add(&tree, "empty.bin", 0100644u, 0, empty);
+    if (ready && !mixed)
+        failures += tsb_invalid_empty_blob(&tree, receiver);
+    /* The two src/ paths share shard 123. empty.bin is alone in shard 109. */
+    if (mixed)
+        ready = ready && vcs_object_put(source, (const uint8_t *)"abc", 3,
+                                        VCS_TAG_BLOB, data) &&
+            vcs_manifest_add(&tree, "src/data.c", 0100644u, 3, data) &&
+            vcs_manifest_add(&tree, "src/empty-562.h", 0100644u, 0, empty);
+    struct vcs_source_bundle_sharded bundle = {0};
+    ready = ready && vcs_manifest_tree_hash(&tree, root) &&
+        vcs_manifest_serialize(&tree, &wire, &len) &&
+        vcs_object_put_addressed(source, root, wire, len) &&
+        vcs_source_bundle_sharded_create(source, root, &bundle) == VCS_SOURCE_BUNDLE_OK;
+    VC_CHECK("source bundle v2 builds the empty file fixture", ready);
+    if (ready) {
+        failures += tsb_empty_imports(&bundle, root, receiver, mixed);
+        failures += tsb_empty_replay(&bundle, root, receiver, destination, mixed);
+    }
+    vcs_source_bundle_sharded_free(&bundle);
+    vcs_manifest_free(&tree);
+    free(wire);
+    test_rm_rf_recursive(destination);
+    test_rm_rf_recursive(receiver);
+    return failures;
+}
+
 static int tsb_sharded_import(struct tsb_ctx *ctx)
 {
     int failures = 0;
+    struct vcs_source_bundle_sharded *bundle = &ctx->first_sharded;
+    zcl_alloc_fault_fail_next("vcs.source_shard.links");
+    enum vcs_source_bundle_result result = vcs_source_bundle_sharded_import(
+        bundle, ctx->first_root, ctx->sharded_consumer, NULL);
+    bool fired = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    VC_CHECK("source bundle v2 allocation failure leaves receiver untouched",
+             fired && result == VCS_SOURCE_BUNDLE_ERR_ALLOC &&
+             !vcs_object_store_initialized(ctx->sharded_consumer));
+    bool refused = false;
+    if (bundle->shard_count > 1) {
+        struct vcs_source_bundle_shard *last = &bundle->shards[bundle->shard_count - 1];
+        if (last->wire && last->wire_len) {
+            last->wire[last->wire_len - 1] ^= 1u;
+            refused = vcs_source_bundle_sharded_import(
+                bundle, ctx->first_root, ctx->sharded_consumer, NULL) != VCS_SOURCE_BUNDLE_OK;
+            last->wire[last->wire_len - 1] ^= 1u;
+        }
+    }
+    VC_CHECK("source bundle v2 corrupt last shard prevents earlier writes",
+             refused && !vcs_object_store_initialized(ctx->sharded_consumer));
     struct vcs_source_bundle_metrics sharded_imported;
     VC_CHECK("source bundle v2 verifies fully before CAS import",
              vcs_source_bundle_sharded_import(
@@ -715,7 +831,7 @@ static int tsb_order_refusals(struct vcs_source_bundle_sharded *bundle,
         vcs_source_bundle_sharded_import(bundle, root, store, NULL) ==
             VCS_SOURCE_BUNDLE_ERR_CODEC && !vcs_object_store_initialized(store));
     last->wire[last->wire_len - 1u] ^= 1u;
-    zcl_alloc_fault_fail_next("vcs.source_shard.order");
+    zcl_alloc_fault_fail_next("vcs.source_shard.links");
     enum vcs_source_bundle_result result =
         vcs_source_bundle_sharded_import(bundle, root, store, NULL);
     bool fired = zcl_alloc_fault_armed_label() == NULL;
@@ -2277,6 +2393,8 @@ static int t_source_bundle(void)
     failures += tsb_sharded_create_verify_and_tamper(&ctx);
     failures += tsb_sharded_import(&ctx);
     failures += tsb_sharded_order(&ctx);
+    failures += tsb_empty_shards(ctx.source, false);
+    failures += tsb_empty_shards(ctx.source, true);
 
     tsb_seal_lane_receipt(&ctx);
     failures += tsb_unlicensed_and_forged_refusals(&ctx);

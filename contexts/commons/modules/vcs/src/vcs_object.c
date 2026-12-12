@@ -18,6 +18,7 @@
 #include "vcs/vcs_object.h"
 
 #include "vcs_priv.h"
+#include "vcs_object_import_internal.h"
 
 #include "platform/time_compat.h"
 #include "platform/directory_compat.h"
@@ -201,12 +202,10 @@ static bool object_path(const char *repo_root, const uint8_t addr[32],
 }
 
 /* Build the "objects/<hh>" shard suffix from addr's first hex pair. */
-static bool object_shard_suffix(const uint8_t addr[32], char *shard,
+static bool object_shard_suffix(uint8_t prefix, char *shard,
                                 size_t cap)
 {
-    char hex[65];
-    zcl_hex_encode(addr, 32, hex);
-    int sn = snprintf(shard, cap, "objects/%c%c", hex[0], hex[1]);
+    int sn = snprintf(shard, cap, "objects/%02x", (unsigned)prefix);
     return sn > 0 && (size_t)sn < cap;
 }
 
@@ -216,7 +215,7 @@ static bool object_shard_open(struct object_storage_guard *guard,
                               bool create)
 {
     char shard[80];
-    return object_shard_suffix(addr, shard, sizeof(shard)) &&
+    return object_shard_suffix(addr[0], shard, sizeof(shard)) &&
         object_storage_open(guard, repo_root, shard, create);
 }
 #endif
@@ -240,21 +239,30 @@ bool vcs_object_has(const char *repo_root, const uint8_t hash[32])
 #endif
 }
 
+static bool object_shard_flush(const char *repo_root, uint8_t prefix)
+{
+    char path[VCS_OBJECT_PATH_MAX], suffix[80];
+    if (!object_shard_suffix(prefix, suffix, sizeof(suffix)) ||
+        !zvcs_path(repo_root, suffix, path, sizeof(path)) ||
+        !platform_private_parent_flush(path))
+        LOG_FAIL("vcs", "object shard %02x barrier failed", (unsigned)prefix);
+    return true;
+}
+
+static bool object_namespace_flush(const char *repo_root)
+{
+    char path[VCS_OBJECT_PATH_MAX];
+    if (!zvcs_path(repo_root, "objects", path, sizeof(path)) ||
+        !platform_private_parent_flush(path))
+        LOG_FAIL("vcs", "object namespace barrier failed");
+    return true;
+}
+
 /* A completed file may survive a failed directory barrier. Repeat both
  * namespace barriers on dedup, rather than accepting existence as durability. */
 static bool object_parents_flush(const char *repo_root, const uint8_t addr[32])
 {
-    char path[VCS_OBJECT_PATH_MAX];
-    if (!object_path(repo_root, addr, path, sizeof(path)))
-        LOG_FAIL("vcs", "object barrier path too long");
-    char *leaf = strrchr(path, '/');
-    if (!leaf) LOG_FAIL("vcs", "object barrier parent missing");
-    *leaf = 0;
-    if (!platform_private_parent_flush(path) ||
-        !zvcs_path(repo_root, "objects", path, sizeof(path)) ||
-        !platform_private_parent_flush(path))
-        LOG_FAIL("vcs", "object namespace barrier failed");
-    return true;
+    return object_shard_flush(repo_root, addr[0]) && object_namespace_flush(repo_root);
 }
 
 static bool object_final_identity(
@@ -475,7 +483,7 @@ static bool object_write_staged(const char *repo_root, const uint8_t addr[32],
                                 size_t len, bool replace)
 {
     char shard[80];
-    if (!object_shard_suffix(addr, shard, sizeof(shard)))
+    if (!object_shard_suffix(addr[0], shard, sizeof(shard)))
         LOG_FAIL("vcs", "shard path too long");
     char sharddir[VCS_OBJECT_PATH_MAX];
     if (!object_shard_dir(repo_root, shard, sharddir, sizeof(sharddir)))
@@ -572,6 +580,27 @@ bool vcs_object_put_addressed(const char *repo_root, const uint8_t address[32],
     return object_write(repo_root, address, content, len);
 }
 
+static bool object_put_repair_at(const char *repo_root, const uint8_t *content,
+                                 size_t len, uint8_t tag, const uint8_t hash[32],
+                                 bool *reused, bool *repaired)
+{
+    *reused = false;
+    bool existed = vcs_object_has(repo_root, hash);
+    uint8_t *existing = NULL;
+    size_t existing_len = 0;
+    if (existed && vcs_object_get(repo_root, hash, tag, &existing,
+                                   &existing_len) == 0) {
+        bool same = existing_len == len &&
+            (len == 0 || memcmp(existing, content, len) == 0);
+        free(existing);
+        *reused = same;
+        return same;
+    }
+    bool ok = object_write_mode(repo_root, hash, content, len, existed);
+    if (ok && repaired) *repaired = existed;
+    return ok;
+}
+
 bool vcs_object_put_repair(const char *repo_root, const uint8_t *content,
                            size_t len, uint8_t tag, uint8_t out_hash[32],
                            bool *repaired)
@@ -580,19 +609,46 @@ bool vcs_object_put_repair(const char *repo_root, const uint8_t *content,
     if (!repo_root || !out_hash || (len > 0 && !content))
         LOG_FAIL("vcs", "null arg to object_put_repair");
     vcs_sha3_tag(tag, content, len, out_hash);
-    bool existed = vcs_object_has(repo_root, out_hash);
-    uint8_t *existing = NULL;
-    size_t existing_len = 0;
-    if (existed && vcs_object_get(repo_root, out_hash, tag, &existing,
-                       &existing_len) == 0) {
-        bool same = existing_len == len &&
-            (len == 0 || memcmp(existing, content, len) == 0);
-        free(existing);
-        return same && object_parents_flush(repo_root, out_hash);
+    bool reused;
+    return object_put_repair_at(repo_root, content, len, tag, out_hash,
+                                &reused, repaired) &&
+        (!reused || object_parents_flush(repo_root, out_hash));
+}
+
+bool vcs_object_import_blob(struct vcs_object_import *batch,
+                            const uint8_t *bytes, size_t len,
+                            const uint8_t expected[32],
+                            bool *reused, bool *repaired)
+{
+    if (!batch || !batch->workspace || (!bytes && len) || !expected ||
+        !reused || !repaired)
+        LOG_FAIL("vcs", "invalid source blob import");
+    uint8_t hash[32];
+    vcs_sha3_tag(VCS_TAG_BLOB, bytes, len, hash);
+    *repaired = false;
+    if (memcmp(hash, expected, 32) != 0 ||
+        !object_put_repair_at(batch->workspace, bytes, len, VCS_TAG_BLOB,
+                              hash, reused, repaired))
+        return false;
+    if (*reused)
+        batch->pending[hash[0]] = true;
+    return true;
+}
+
+bool vcs_object_import_finish(const struct vcs_object_import *batch)
+{
+    /* A previous failed put may have left a visible but unsynced name.
+     * Flush all verified hits, deepest first, including on a retry. */
+    if (!batch || !batch->workspace)
+        LOG_FAIL("vcs", "invalid source import barrier");
+    bool any = false;
+    for (unsigned i = 0; i < 256u; i++) {
+        if (!batch->pending[i]) continue;
+        any = true;
+        if (!object_shard_flush(batch->workspace, (uint8_t)i))
+            return false;
     }
-    bool ok = object_write_mode(repo_root, out_hash, content, len, existed);
-    if (ok && repaired) *repaired = existed;
-    return ok;
+    return !any || object_namespace_flush(batch->workspace);
 }
 
 bool vcs_object_put_addressed_repair(const char *repo_root,

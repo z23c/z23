@@ -8,6 +8,7 @@
 #include "vcs/vcs.h"
 #include "vcs/vcs_object.h"
 #include "vcs_priv.h"
+#include "vcs_object_import_internal.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -58,37 +59,21 @@ static uint16_t sharded_index(const char *path)
     return digest[0];
 }
 
-/* One-based manifest positions, with zero marking the end of a shard.
- * Each parsed manifest owns its own order, including the import reparse. */
-struct sharded_order {
-    size_t first[VCS_SOURCE_BUNDLE_SHARD_COUNT];
-    size_t *next;
+/* One-based links, with zero ending each list. Prepending in reverse keeps
+ * the original manifest order within every shard, including empty files. */
+struct sharded_links {
+    uint32_t first[VCS_SOURCE_BUNDLE_SHARD_COUNT];
+    uint32_t *next;
 };
-
-static enum vcs_source_bundle_result sharded_parse(
-    const struct vcs_source_bundle_sharded *bundle,
-    struct vcs_manifest *manifest, struct sharded_order *order)
-{
-    if (!vcs_manifest_parse(bundle->manifest_wire,
-                            bundle->manifest_wire_len, manifest))
-        return VCS_SOURCE_BUNDLE_ERR_WIRE;
-    if (!manifest->count) return VCS_SOURCE_BUNDLE_OK;
-    order->next = zcl_calloc(manifest->count, sizeof(*order->next),
-                             "vcs.source_shard.order");
-    if (order->next) return VCS_SOURCE_BUNDLE_OK;
-    vcs_manifest_free(manifest);
-    return VCS_SOURCE_BUNDLE_ERR_ALLOC;
-}
 
 static bool sharded_manifest_shape(const struct vcs_manifest *manifest,
                                    uint64_t sizes[256], uint64_t *total_out,
-                                   struct sharded_order *order)
+                                   struct sharded_links *links)
 {
     memset(sizes, 0, 256u * sizeof(sizes[0]));
     uint64_t total = 0;
-    /* Prepend in reverse so each chain follows canonical manifest order. */
-    for (size_t pos = manifest->count; pos; --pos) {
-        const struct vcs_entry *entry = &manifest->entries[pos - 1u];
+    for (size_t i = manifest->count; i > 0; i--) {
+        const struct vcs_entry *entry = &manifest->entries[i - 1];
         uint16_t shard = sharded_index(entry->path);
         if (!S_ISREG(entry->mode) ||
             !vcs_package_path_valid(entry->path) ||
@@ -97,9 +82,9 @@ static bool sharded_manifest_shape(const struct vcs_manifest *manifest,
             return false;
         total += entry->size;
         sizes[shard] += entry->size;
-        if (order) {
-            order->next[pos - 1u] = order->first[shard];
-            order->first[shard] = pos;
+        if (links) {
+            links->next[i - 1] = links->first[shard];
+            links->first[shard] = (uint32_t)i;
         }
     }
     *total_out = total;
@@ -128,7 +113,8 @@ static enum vcs_source_bundle_result sharded_payloads(
             free(blob);
             return VCS_SOURCE_BUNDLE_ERR_BLOB;
         }
-        memcpy(payloads[shard] + offsets[shard], blob, blob_len);
+        if (blob_len)
+            memcpy(payloads[shard] + offsets[shard], blob, blob_len);
         offsets[shard] += blob_len;
         free(blob);
     }
@@ -331,94 +317,34 @@ static enum vcs_source_bundle_result sharded_map_parts(
     return result;
 }
 
-static enum vcs_source_bundle_result sharded_verify_shard(
-    const struct vcs_source_bundle_shard *part, uint16_t shard,
-    uint64_t shard_size, const struct vcs_manifest *manifest,
-    const struct sharded_order *order)
-{
-    uint8_t *payload = NULL;
-    enum vcs_source_bundle_result result = sharded_decode(
-        part, shard, (size_t)shard_size, &payload);
-    size_t off = 0;
-    for (size_t pos = order->first[shard]; result == VCS_SOURCE_BUNDLE_OK &&
-             pos; pos = order->next[pos - 1u]) {
-        const struct vcs_entry *entry = &manifest->entries[pos - 1u];
-        uint8_t blob_root[32];
-        if (off > shard_size || entry->size > shard_size - off) {
-            result = VCS_SOURCE_BUNDLE_ERR_WIRE;
-            break;
-        }
-        vcs_sha3_tag(VCS_TAG_BLOB, payload + off,
-                     (size_t)entry->size, blob_root);
-        if (memcmp(blob_root, entry->blob, 32) != 0)
-            result = VCS_SOURCE_BUNDLE_ERR_BLOB;
-        off += (size_t)entry->size;
-    }
-    if (result == VCS_SOURCE_BUNDLE_OK && off != shard_size)
-        result = VCS_SOURCE_BUNDLE_ERR_WIRE;
-    free(payload);
-    return result;
-}
+/* Private to one verify or import. Only the compressed parts are borrowed. */
+struct sharded_plan {
+    struct vcs_manifest manifest;
+    struct sharded_links links;
+    uint64_t sizes[VCS_SOURCE_BUNDLE_SHARD_COUNT];
+    const struct vcs_source_bundle_shard *parts[VCS_SOURCE_BUNDLE_SHARD_COUNT];
+    struct vcs_source_bundle_metrics metrics;
+};
 
-enum vcs_source_bundle_result vcs_source_bundle_sharded_verify(
-    const struct vcs_source_bundle_sharded *bundle,
-    const uint8_t expected_tree_root[32],
+static enum vcs_source_bundle_result sharded_plan_finish(
+    struct sharded_plan *plan, enum vcs_source_bundle_result result,
     struct vcs_source_bundle_metrics *metrics)
 {
-    if (metrics) memset(metrics, 0, sizeof(*metrics));
-    enum vcs_source_bundle_result result =
-        sharded_verify_check_inputs(bundle, expected_tree_root);
-    if (result != VCS_SOURCE_BUNDLE_OK) return result;
-    struct vcs_manifest manifest;
-    struct sharded_order order = {0};
-    result = sharded_parse(bundle, &manifest, &order);
-    if (result != VCS_SOURCE_BUNDLE_OK) return result;
-    uint8_t checked_root[32];
-    uint64_t sizes[256], source_bytes = 0;
-    bool shape_ok = vcs_manifest_tree_hash(&manifest, checked_root) &&
-        memcmp(checked_root, expected_tree_root, 32) == 0 &&
-        sharded_manifest_shape(&manifest, sizes, &source_bytes, &order);
-    if (!shape_ok) {
-        free(order.next);
-        vcs_manifest_free(&manifest);
-        return VCS_SOURCE_BUNDLE_ERR_ROOT;
-    }
-    const struct vcs_source_bundle_shard *parts[256] = {0};
-    uint64_t compressed_bytes = 0;
-    result = sharded_map_parts(bundle, sizes, parts, &compressed_bytes);
-    for (uint16_t shard = 0; result == VCS_SOURCE_BUNDLE_OK &&
-                              shard < 256u; shard++) {
-        if ((sizes[shard] > 0) != (parts[shard] != NULL)) {
-            result = VCS_SOURCE_BUNDLE_ERR_WIRE;
-            break;
-        }
-        if (sizes[shard] == 0) continue;
-        result = sharded_verify_shard(parts[shard], shard, sizes[shard],
-                                      &manifest, &order);
-    }
-    if (result == VCS_SOURCE_BUNDLE_OK && metrics) {
-        metrics->source_bytes = source_bytes;
-        metrics->compressed_bytes = compressed_bytes;
-        metrics->file_count = (uint32_t)manifest.count;
-    }
-    free(order.next);
-    vcs_manifest_free(&manifest);
+    if (result == VCS_SOURCE_BUNDLE_OK && metrics) *metrics = plan->metrics;
+    free(plan->links.next);
+    vcs_manifest_free(&plan->manifest);
     return result;
 }
 
 static enum vcs_source_bundle_result sharded_import_blob(
-    const char *workspace, const struct vcs_entry *entry,
-    uint8_t *blob, struct vcs_source_bundle_metrics *admitted)
+    struct vcs_object_import *batch, const struct vcs_entry *entry,
+    const uint8_t *blob, struct vcs_source_bundle_metrics *admitted)
 {
-    bool existed = vcs_object_has(workspace, entry->blob);
-    bool repaired = false;
-    uint8_t stored[32];
-    if (!vcs_object_put_repair(
-            workspace, blob, (size_t)entry->size,
-            VCS_TAG_BLOB, stored, &repaired) ||
-        memcmp(stored, entry->blob, 32) != 0)
+    bool reused, repaired;
+    if (!vcs_object_import_blob(batch, blob, (size_t)entry->size,
+                                entry->blob, &reused, &repaired))
         return VCS_SOURCE_BUNDLE_ERR_STORE;
-    if (existed && !repaired) {
+    if (reused) {
         admitted->reused_blobs++;
         admitted->reused_bytes += entry->size;
     } else {
@@ -429,26 +355,98 @@ static enum vcs_source_bundle_result sharded_import_blob(
     return VCS_SOURCE_BUNDLE_OK;
 }
 
-static enum vcs_source_bundle_result sharded_import_shard(
-    const struct vcs_source_bundle_shard *part, uint16_t shard,
-    uint64_t shard_size, const struct vcs_manifest *manifest,
-    const struct sharded_order *order,
-    const char *workspace, struct vcs_source_bundle_metrics *admitted)
+/* A null batch is the read-only pass. Admission inflates one shard
+ * at a time again, only after all entries have passed verification. */
+static enum vcs_source_bundle_result sharded_walk_shard(
+    struct sharded_plan *plan, uint16_t shard, struct vcs_object_import *batch)
 {
+    size_t shard_size = (size_t)plan->sizes[shard];
     uint8_t *payload = NULL;
-    enum vcs_source_bundle_result result = sharded_decode(
-        part, shard, (size_t)shard_size, &payload);
+    enum vcs_source_bundle_result result = VCS_SOURCE_BUNDLE_OK;
+    if (shard_size)
+        result = sharded_decode(plan->parts[shard], shard, shard_size, &payload);
     size_t off = 0;
-    for (size_t pos = order->first[shard]; result == VCS_SOURCE_BUNDLE_OK &&
-             pos; pos = order->next[pos - 1u]) {
-        const struct vcs_entry *entry = &manifest->entries[pos - 1u];
-        result = sharded_import_blob(workspace, entry, payload + off,
-                                     admitted);
-        if (result != VCS_SOURCE_BUNDLE_OK) break;
+    for (uint32_t i = plan->links.first[shard]; i && result == VCS_SOURCE_BUNDLE_OK;
+         i = plan->links.next[i - 1]) {
+        const struct vcs_entry *entry = &plan->manifest.entries[i - 1];
+        if (off > shard_size || entry->size > shard_size - off) {
+            result = VCS_SOURCE_BUNDLE_ERR_WIRE;
+            break;
+        }
+        /* An empty-only shard has entries but no wire part or allocation. */
+        static const uint8_t empty = 0;
+        const uint8_t *blob = entry->size ? payload + off : &empty;
+        if (batch) {
+            result = sharded_import_blob(batch, entry, blob, &plan->metrics);
+        } else {
+            uint8_t blob_root[32];
+            vcs_sha3_tag(VCS_TAG_BLOB, blob, (size_t)entry->size, blob_root);
+            if (memcmp(blob_root, entry->blob, 32) != 0)
+                result = VCS_SOURCE_BUNDLE_ERR_BLOB;
+        }
         off += (size_t)entry->size;
     }
+    if (result == VCS_SOURCE_BUNDLE_OK && off != shard_size)
+        result = VCS_SOURCE_BUNDLE_ERR_WIRE;
     free(payload);
     return result;
+}
+
+static enum vcs_source_bundle_result sharded_walk(
+    struct sharded_plan *plan, struct vcs_object_import *batch)
+{
+    for (uint16_t shard = 0; shard < VCS_SOURCE_BUNDLE_SHARD_COUNT; shard++) {
+        if ((plan->sizes[shard] > 0) != (plan->parts[shard] != NULL))
+            return VCS_SOURCE_BUNDLE_ERR_WIRE;
+        if (!plan->links.first[shard]) continue;
+        enum vcs_source_bundle_result result =
+            sharded_walk_shard(plan, shard, batch);
+        if (result != VCS_SOURCE_BUNDLE_OK) return result;
+    }
+    return VCS_SOURCE_BUNDLE_OK;
+}
+
+static enum vcs_source_bundle_result sharded_plan_verify(
+    const struct vcs_source_bundle_sharded *bundle,
+    const uint8_t expected_tree_root[32], struct sharded_plan *plan)
+{
+    enum vcs_source_bundle_result result =
+        sharded_verify_check_inputs(bundle, expected_tree_root);
+    if (result != VCS_SOURCE_BUNDLE_OK) return result;
+    struct vcs_manifest *manifest = &plan->manifest;
+    if (!vcs_manifest_parse(bundle->manifest_wire,
+                            bundle->manifest_wire_len, manifest))
+        return VCS_SOURCE_BUNDLE_ERR_WIRE;
+    uint8_t checked_root[32];
+    if (!vcs_manifest_tree_hash(manifest, checked_root) ||
+        memcmp(checked_root, expected_tree_root, 32) != 0)
+        return VCS_SOURCE_BUNDLE_ERR_ROOT;
+    if (manifest->count > UINT32_MAX) return VCS_SOURCE_BUNDLE_ERR_LIMIT;
+    if (manifest->count) {
+        plan->links.next = zcl_calloc(manifest->count, sizeof(*plan->links.next),
+                                      "vcs.source_shard.links");
+        if (!plan->links.next) return VCS_SOURCE_BUNDLE_ERR_ALLOC;
+    }
+    if (!sharded_manifest_shape(manifest, plan->sizes, &plan->metrics.source_bytes,
+                                &plan->links))
+        return VCS_SOURCE_BUNDLE_ERR_ROOT;
+    plan->metrics.file_count = (uint32_t)manifest->count;
+    result = sharded_map_parts(bundle, plan->sizes, plan->parts,
+                               &plan->metrics.compressed_bytes);
+    if (result != VCS_SOURCE_BUNDLE_OK) return result;
+    return sharded_walk(plan, NULL);
+}
+
+enum vcs_source_bundle_result vcs_source_bundle_sharded_verify(
+    const struct vcs_source_bundle_sharded *bundle,
+    const uint8_t expected_tree_root[32],
+    struct vcs_source_bundle_metrics *metrics)
+{
+    if (metrics) memset(metrics, 0, sizeof(*metrics));
+    struct sharded_plan plan = {0};
+    enum vcs_source_bundle_result result =
+        sharded_plan_verify(bundle, expected_tree_root, &plan);
+    return sharded_plan_finish(&plan, result, metrics);
 }
 
 static enum vcs_source_bundle_result sharded_import_manifest(
@@ -472,38 +470,19 @@ enum vcs_source_bundle_result vcs_source_bundle_sharded_import(
     const uint8_t expected_tree_root[32], const char *workspace,
     struct vcs_source_bundle_metrics *metrics)
 {
-    struct vcs_source_bundle_metrics verified;
+    struct sharded_plan plan = {0};
     enum vcs_source_bundle_result result =
-        vcs_source_bundle_sharded_verify(
-            bundle, expected_tree_root, &verified);
-    if (result != VCS_SOURCE_BUNDLE_OK) return result;
-    if (!workspace || !vcs_object_store_init(workspace))
-        return VCS_SOURCE_BUNDLE_ERR_STORE;
-    struct vcs_manifest manifest;
-    struct sharded_order order = {0};
-    result = sharded_parse(bundle, &manifest, &order);
-    if (result != VCS_SOURCE_BUNDLE_OK) return result;
-    const struct vcs_source_bundle_shard *parts[256] = {0};
-    uint64_t sizes[256], source_bytes = 0;
-    if (!sharded_manifest_shape(&manifest, sizes, &source_bytes, &order)) {
-        free(order.next);
-        vcs_manifest_free(&manifest);
-        return VCS_SOURCE_BUNDLE_ERR_WIRE;
-    }
-    for (size_t i = 0; i < bundle->shard_count; i++)
-        parts[bundle->shards[i].index] = &bundle->shards[i];
-    struct vcs_source_bundle_metrics admitted = verified;
-    for (uint16_t shard = 0; result == VCS_SOURCE_BUNDLE_OK &&
-                              shard < 256u; shard++) {
-        if (sizes[shard] == 0) continue;
-        result = sharded_import_shard(parts[shard], shard, sizes[shard],
-                                      &manifest, &order, workspace, &admitted);
-    }
+        sharded_plan_verify(bundle, expected_tree_root, &plan);
+    if (result == VCS_SOURCE_BUNDLE_OK &&
+        (!workspace || !vcs_object_store_init(workspace)))
+        result = VCS_SOURCE_BUNDLE_ERR_STORE;
+    struct vcs_object_import batch = {.workspace = workspace};
+    if (result == VCS_SOURCE_BUNDLE_OK)
+        result = sharded_walk(&plan, &batch);
+    if (result == VCS_SOURCE_BUNDLE_OK && !vcs_object_import_finish(&batch))
+        result = VCS_SOURCE_BUNDLE_ERR_STORE;
     if (result == VCS_SOURCE_BUNDLE_OK)
         result = sharded_import_manifest(bundle, expected_tree_root,
-                                         workspace, &admitted);
-    if (result == VCS_SOURCE_BUNDLE_OK && metrics) *metrics = admitted;
-    free(order.next);
-    vcs_manifest_free(&manifest);
-    return result;
+                                         workspace, &plan.metrics);
+    return sharded_plan_finish(&plan, result, metrics);
 }

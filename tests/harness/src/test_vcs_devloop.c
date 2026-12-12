@@ -31,6 +31,7 @@
 #include "devloop.h"
 #include "json/json.h"
 #include "models/database.h"
+#include "platform/private_file.h"
 #include "services/zcode_lane_service.h"
 #include "vcs/vcs.h"
 #include "vcs/vcs_devloop.h"
@@ -118,6 +119,85 @@ static bool vd_poison_object(const char *dir, const uint8_t root[32])
     const uint8_t poison[] = "interrupted-mapping-write";
     return n > 0 && (size_t)n < sizeof(path) && unlink(path) == 0 &&
         vcs_object_put_addressed(dir, root, poison, sizeof(poison));
+}
+
+static bool vd_replay_tree(const char *source, const char *receiver,
+                           uint8_t root[32], uint8_t hash[32])
+{
+    static const uint8_t bytes[] = "shared source\n";
+    uint8_t stored[32], *wire = NULL;
+    size_t len = 0;
+    struct vcs_manifest tree;
+    vcs_manifest_init(&tree);
+    bool ok = vcs_object_store_init(source) && vcs_object_store_init(receiver) &&
+        vcs_object_put(source, bytes, sizeof(bytes) - 1u, VCS_TAG_BLOB, hash) &&
+        vcs_object_put(receiver, bytes, sizeof(bytes) - 1u, VCS_TAG_BLOB, stored) &&
+        memcmp(hash, stored, 32) == 0 &&
+        vcs_manifest_add(&tree, "a.c", 0100644u, sizeof(bytes) - 1u, hash) &&
+        vcs_manifest_add(&tree, "b.c", 0100644u, sizeof(bytes) - 1u, hash) &&
+        vcs_manifest_tree_hash(&tree, root) &&
+        vcs_manifest_serialize(&tree, &wire, &len) &&
+        vd_put_object(source, root, wire, len);
+    free(wire);
+    vcs_manifest_free(&tree);
+    return ok;
+}
+
+#if !defined(_WIN32)
+static int vd_block_reused_shard(const char *receiver, const uint8_t root[32],
+                                 const uint8_t hash[32], const uint8_t *wire, size_t len,
+                                 const struct vcs_source_bundle_sharded *bundle)
+{
+    int failures = 0;
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/.zvcs/objects/%02x",
+                     receiver, (unsigned)hash[0]);
+    /* Keep the object accessible but refuse the directory's flush handle. */
+    bool blocked = n > 0 && (size_t)n < sizeof(path) && chmod(path, 0300) == 0;
+    VD_CHECK("source replay: blocked shard prevents manifest publication",
+             blocked && vcs_object_has(receiver, hash) &&
+             vcs_source_bundle_import(wire, len, root, receiver, NULL) ==
+                 VCS_SOURCE_BUNDLE_ERR_STORE && !vcs_object_has(receiver, root));
+    VD_CHECK("source replay: sharded retry cannot bypass the same barrier",
+             blocked && vcs_source_bundle_sharded_import(bundle, root, receiver, NULL) ==
+                 VCS_SOURCE_BUNDLE_ERR_STORE && !vcs_object_has(receiver, root));
+    VD_CHECK("source replay: restore shard permissions", blocked && chmod(path, 0700) == 0);
+    return failures;
+}
+#endif
+
+static int vd_source_replay(const char *source, const char *receiver)
+{
+    int failures = 0;
+    uint8_t root[32], hash[32], *wire = NULL;
+    size_t len = 0;
+    struct vcs_source_bundle_sharded bundle = {0};
+    bool ready = vd_replay_tree(source, receiver, root, hash) &&
+        vcs_source_bundle_create(source, root, &wire, &len, NULL) == VCS_SOURCE_BUNDLE_OK &&
+        vcs_source_bundle_sharded_create(source, root, &bundle) == VCS_SOURCE_BUNDLE_OK;
+    VD_CHECK("source replay: two paths share one verified object", ready);
+    if (ready) {
+#if !defined(_WIN32)
+        failures += vd_block_reused_shard(receiver, root, hash, wire, len, &bundle);
+#endif
+        struct vcs_source_bundle_metrics m;
+        VD_CHECK("source replay: retry publishes the tree after the barrier",
+                 vcs_source_bundle_import(wire, len, root, receiver, &m) ==
+                     VCS_SOURCE_BUNDLE_OK && !m.manifest_reused && m.reused_blobs == 2);
+        /* Three store parents, one blob shard and its parent, two tree barriers. */
+        unsigned long before = platform_private_flush_events();
+        VD_CHECK("source replay: one barrier per touched directory in sharded import",
+                 vcs_source_bundle_sharded_import(&bundle, root, receiver, &m) ==
+                     VCS_SOURCE_BUNDLE_OK && m.manifest_reused && m.reused_blobs == 2 &&
+                 platform_private_flush_events() - before == 7);
+        before = platform_private_flush_events();
+        VD_CHECK("source replay: compressed import shares the same barriers",
+                 vcs_source_bundle_import(wire, len, root, receiver, NULL) ==
+                     VCS_SOURCE_BUNDLE_OK && platform_private_flush_events() - before == 7);
+    }
+    free(wire);
+    vcs_source_bundle_sharded_free(&bundle);
+    return failures;
 }
 
 static int vd_test_accepted_bundle_retry(
@@ -2452,6 +2532,13 @@ int test_vcs_devloop(void)
     failures += t_hex32();
 
     char dir[512];
+
+    char receiver[512];
+    test_make_tmpdir(dir, sizeof(dir), "vcs_devloop", "replay-source");
+    test_make_tmpdir(receiver, sizeof(receiver), "vcs_devloop", "replay-receiver");
+    failures += vd_source_replay(dir, receiver);
+    test_rm_rf_recursive(receiver);
+    test_rm_rf_recursive(dir);
 
     test_make_tmpdir(dir, sizeof(dir), "vcs_devloop", "ok");
     failures += t_anchor_ok(dir);

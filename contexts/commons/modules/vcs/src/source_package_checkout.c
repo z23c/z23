@@ -877,18 +877,6 @@ static enum vcs_source_package_checkout_result source_checkout_load_package(
     return result;
 }
 
-static enum vcs_source_package_checkout_result source_checkout_verify_import(
-    struct source_checkout_loaded *loaded, const uint8_t source_root[32],
-    const char *workspace, struct vcs_source_bundle_metrics *source_metrics)
-{
-    /* Import verifies the complete shard set before opening the CAS. */
-    if (vcs_source_bundle_sharded_import(
-            &loaded->source, source_root, workspace, source_metrics) !=
-            VCS_SOURCE_BUNDLE_OK)
-        return VCS_SOURCE_PACKAGE_CHECKOUT_SOURCE;
-    return VCS_SOURCE_PACKAGE_CHECKOUT_OK;
-}
-
 static enum vcs_source_package_checkout_result source_checkout_import_accepted(
     const char *workspace, const uint8_t accepted_work_root[32],
     const uint8_t source_root[32], struct source_checkout_loaded *loaded,
@@ -958,9 +946,11 @@ static enum vcs_source_package_checkout_result source_package_checkout_common(
             store, package_root, source_root, expected_signer,
             accepted_work_root, &loaded);
     struct vcs_source_bundle_metrics source_metrics;
-    if (result == VCS_SOURCE_PACKAGE_CHECKOUT_OK)
-        result = source_checkout_verify_import(
-            &loaded, source_root, workspace, &source_metrics);
+    /* Import verifies the entire bundle before opening the workspace CAS. */
+    if (result == VCS_SOURCE_PACKAGE_CHECKOUT_OK &&
+        vcs_source_bundle_sharded_import(&loaded.source, source_root, workspace,
+                                          &source_metrics) != VCS_SOURCE_BUNDLE_OK)
+        result = VCS_SOURCE_PACKAGE_CHECKOUT_SOURCE;
     struct vcs_zcode_accepted_work_v1 accepted;
     uint32_t authority_objects = 0, work_receipts = 0;
     if (result == VCS_SOURCE_PACKAGE_CHECKOUT_OK)
