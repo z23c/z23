@@ -64,20 +64,22 @@ static bool volume_flush(void *ctx)
 bool zcl_machine_private_volume_bind(struct zcl_machine_private_volume *v,
     struct platform_private_file *file, struct rvmachine_disk **disk)
 {
+    if (v) memset(v, 0, sizeof *v);
     if (disk == NULL) return volume_refuse(v, "missing disk output");
     *disk = NULL;
     if (v == NULL || file == NULL || !file->locked)
         return volume_refuse(v, "missing locked owner");
-    memset(v, 0, sizeof *v);
-    v->file = file;
+    struct platform_positioned_file_snapshot initial;
     struct platform_positioned_file borrowed = {.native = file->native};
-    if (!platform_positioned_file_snapshot(&borrowed, &v->initial) ||
+    if (!platform_positioned_file_snapshot(&borrowed, &initial) ||
         !platform_positioned_file_is_private(&borrowed) ||
         !platform_positioned_file_is_current_user_only(&borrowed) ||
-        v->initial.size == 0 || v->initial.size > RVMACHINE_DISK_BYTES_MAX)
+        initial.size == 0 || initial.size > RVMACHINE_DISK_BYTES_MAX)
         return volume_refuse(v, "private regular volume admission");
-    if (rvmachine_disk_open_backend(disk, v->initial.size, volume_read,
+    if (rvmachine_disk_open_backend(disk, initial.size, volume_read,
                                    volume_write, volume_flush, v) != RVMACHINE_OK)
         return volume_refuse(v, "backend allocation");
+    v->file = file;
+    v->initial = initial;
     return true;
 }

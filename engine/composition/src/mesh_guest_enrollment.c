@@ -98,6 +98,20 @@ bool mesh_guest_enrollment_equal(const struct mesh_guest_enrollment_record *a,
         a->volume_device == b->volume_device && a->volume_file == b->volume_file &&
         a->volume_bytes == b->volume_bytes && a->generation == b->generation;
 }
+/* Check before parent canonicalization can erase a traversal component.
+ * The platform still validates the directory and the opened object. */
+static bool ge_path_valid(const char *path)
+{
+    if (!path) return false;
+    for (;;) {
+        size_t n = strcspn(path, "/\\");
+        if (n == 2 && path[0] == '.' && path[1] == '.') return false;
+        if (!path[n])
+            return n && path[n - 1] != '.' && path[n - 1] != ' ' &&
+                !strpbrk(path, ":*?\"<>|\r\n");
+        path += n + 1;
+    }
+}
 static bool ge_recover(const struct mesh_guest_enrollment_admission *a,
     struct mesh_guest_enrollment_record *record)
 {
@@ -115,7 +129,7 @@ bool mesh_guest_enrollment_admit(const struct mesh_guest_enrollment_admission *a
         !mesh_guest_enrollment_handles(a, credential)) return ge_refuse("owner descriptor binding");
     if (a->mode == MESH_GUEST_ENROLLMENT_RECOVER) return ge_recover(a, record);
     if (a->mode != MESH_GUEST_ENROLLMENT_INITIAL || a->record ||
-        ge_nonzero(a->expected.ssh_fingerprint) || !a->initial_destination ||
+        ge_nonzero(a->expected.ssh_fingerprint) || !ge_path_valid(a->initial_destination) ||
         !platform_private_path_absent(a->initial_destination)) return ge_refuse("initial enrollment only");
     *record = a->expected;
     return true;
@@ -125,13 +139,15 @@ bool mesh_guest_enrollment_publish(const char *destination,
 {
     char resolved[1024], parent[1024];
     uint8_t wire[GE_WIRE_BYTES];
-    if (!destination || !record || !owned || !ge_fields(record, false) ||
+    if (!ge_path_valid(destination) || !record || !owned || !ge_fields(record, false) ||
         !ge_encode(record, wire) ||
         !platform_private_destination_resolve(destination, resolved, sizeof(resolved), parent, sizeof(parent)) ||
         !platform_private_file_create_locked(resolved, owned)) return ge_refuse("exclusive initial publication");
     if (!platform_private_file_write_at(owned, wire, sizeof(wire), 0) ||
-        !platform_private_file_authority_flush(owned) || !platform_private_parent_flush(parent))
+        !platform_private_file_authority_flush(owned) || !platform_private_parent_flush(parent)) {
+        platform_private_file_close(owned);
         return ge_refuse("durable initial publication; reconciliation required");
+    }
     return true;
 }
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
@@ -258,7 +274,8 @@ static bool ge_protected_open_current(struct mesh_guest_protected_enrollment_ope
     const char *path, struct platform_private_file *owned,
     struct mesh_guest_protected_enrollment_extension *out)
 {
-    if (!ge_protected_volume(op) || !platform_private_file_open_locked(path, owned) ||
+    if (!ge_protected_volume(op) || !ge_path_valid(path) ||
+        !platform_private_file_open_locked(path, owned) ||
         !ge_protected_read_locked(owned, out) ||
         !mesh_guest_enrollment_equal(&out->enrollment, &op->expected)) {
         platform_private_file_close(owned);
@@ -275,7 +292,8 @@ static bool ge_protected_paths_prepare(const char *destination, const char *stag
     struct ge_protected_paths *paths)
 {
     char stage_parent[1024];
-    return platform_private_destination_resolve(destination, paths->final,
+    return ge_path_valid(destination) && ge_path_valid(stage_path) &&
+        platform_private_destination_resolve(destination, paths->final,
         sizeof paths->final, paths->parent, sizeof paths->parent) &&
         platform_private_destination_resolve(stage_path, paths->stage,
         sizeof paths->stage, stage_parent, sizeof stage_parent) &&

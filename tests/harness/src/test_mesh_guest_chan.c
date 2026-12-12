@@ -985,6 +985,184 @@ _test_next:
     return failures;
 }
 
+static int gct_frame_baseline(void)
+{
+    int failures = 0;
+    TEST("guest chan: fixed DATA encode and dispatch consumes one window exactly") {
+        enum { bytes = 64, frames = GCT_WINDOW / bytes };
+        ASSERT(gct_up(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        gct_pattern(g_payload, 0, bytes);
+        uint64_t start = platform_time_monotonic_ns();
+        for (unsigned i = 0; i < frames; ++i) {
+            size_t len = mesh_stream_test_data_frame(0, g_payload, bytes, g_frame, sizeof g_frame);
+            ASSERT(gct_frame_in(len));
+        }
+        uint64_t end = platform_time_monotonic_ns();
+        ASSERT(start && end > start);
+        ASSERT_EQ(fd.write_calls, (size_t)frames);
+        ASSERT_EQ(fd.rec_len, (size_t)GCT_WINDOW);
+        for (size_t i = 0; i < fd.rec_len; i += bytes)
+            ASSERT_EQ(memcmp(fd.rec + i, g_payload, bytes), 0);
+        ASSERT_EQ(gct_look(0, false, NULL, 0).recv_credit, 0u);
+        printf("guest DATA encode+dispatch %u x %u bytes: %llu ns/frame\n",
+               (unsigned)frames, (unsigned)bytes, (unsigned long long)((end - start) / frames));
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_disconnect_churn(void)
+{
+    int failures = 0;
+    TEST("guest chan: repeated session loss frees blocked queues and rejects old generations") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        fd.take_limit = 0;
+        for (uint32_t i = 0; i < FD_SCRIPT_MAX; ++i) {
+            struct guest_chan_port token = {0, i + 1};
+            fd_script(token, true);
+            ASSERT(gct_open_hand(2u * i));
+            if (i) g_host->closed(g_hostctx, (struct guest_chan_port){0, i});
+            ASSERT(gct_data_hand(2u * i, 0, 7));
+            ASSERT_EQ(g_host->from_guest(g_hostctx, token, g_payload, 7), (size_t)7);
+            ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)14);
+            g_nm->num_nodes = 0;
+            mesh_stream_test_pump_tick();
+            g_nm->num_nodes = 2;
+            ASSERT_EQ(fd.end_calls, (size_t)i + 1);
+            ASSERT_EQ(fd.last_end, GUEST_CHAN_END_SESSION_LOST);
+            ASSERT_EQ(gct_streams(), (size_t)0);
+            ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)0);
+        }
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_window_retry(void)
+{
+    int failures = 0;
+    TEST("guest chan: failed WINDOW and another drain return combined credit to the peer once") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        fd_script(TOK0, true);
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        uint64_t id = UINT64_MAX;
+        ASSERT_EQ(mesh_stream_open(GCT_NAME, g_f->resp_noise_pub, GCT_WINDOW,
+                                   NULL, 0, NULL, &id), MESH_STREAM_OK);
+        ASSERT_EQ(mesh_loop_pump(g_a, g_aq, g_f->res_term, g_mp, g_b), (size_t)1);
+        ASSERT(gct_look(id, true, g_payload, 100).ok);
+        ASSERT_EQ(mesh_loop_pump(g_a, g_aq, g_f->res_term, g_mp, g_b), (size_t)1);
+        g_host->drained(g_hostctx, TOK0, 23);
+        /* Keep the session bound but make the frame writer refuse the send. */
+        const struct chain_params *params = g_mp->params;
+        g_mp->params = NULL;
+        mesh_guest_chan_pump(GCT_NOW);
+        g_mp->params = params;
+        ASSERT_EQ(gct_stats().grant_retries, UINT64_C(1));
+        ASSERT_EQ(mesh_loop_pump(g_b, g_bq, g_f->term_peer.ini, g_mp, g_a), (size_t)0);
+        ASSERT_EQ(gct_look(id, false, NULL, 0).recv_credit, GCT_WINDOW - 100u);
+        ASSERT_EQ(gct_look(id, true, NULL, 0).send_credit, GCT_WINDOW - 100u);
+
+        /* Leave headroom so a duplicate grant cannot hide behind the cap. */
+        g_host->drained(g_hostctx, TOK0, 17);
+        mesh_guest_chan_pump(GCT_NOW);
+        ASSERT_EQ(mesh_loop_pump(g_b, g_bq, g_f->term_peer.ini, g_mp, g_a), (size_t)1);
+        ASSERT_EQ(gct_look(id, true, NULL, 0).send_credit, GCT_WINDOW - 60u);
+        mesh_guest_chan_pump(GCT_NOW);
+        ASSERT_EQ(mesh_loop_pump(g_b, g_bq, g_f->term_peer.ini, g_mp, g_a), (size_t)0);
+        ASSERT_EQ(gct_look(id, false, NULL, 0).recv_credit, GCT_WINDOW - 60u);
+        ASSERT_EQ(gct_stats().grant_retries, UINT64_C(1));
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_short_window(void)
+{
+    int failures = 0;
+    TEST("guest chan: truncated and oversized DATA preserve short credit and partial sends resume") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        fd_script(TOK0, true);
+        ASSERT(gct_frame_in(mesh_stream_test_open_frame(0, 7, GCT_NAME, NULL, 0,
+                                                        g_frame, sizeof g_frame)));
+        size_t len = mesh_stream_test_data_frame(0, g_payload, 7, g_frame, sizeof g_frame);
+        ASSERT(len > 1);
+        ASSERT(gct_frame_in(len - 1));
+        ASSERT(gct_data_hand(0, 0, MESH_STREAM_PAYLOAD_MAX + 1));
+        ASSERT_EQ(fd.write_calls, (size_t)0);
+        ASSERT_EQ(gct_look(0, false, NULL, 0).recv_credit, 7u);
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK0, g_payload, GCT_WINDOW), (size_t)GCT_WINDOW);
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK0, g_payload, 1), (size_t)0);
+        mesh_guest_chan_pump(GCT_NOW);
+        ASSERT_EQ(fd.resume_calls, (size_t)1);
+        ASSERT_EQ(mesh_guest_chan_test_buffered(), (size_t)GCT_WINDOW - 7);
+        ASSERT_EQ(g_host->from_guest(g_hostctx, TOK0, g_payload, 8), (size_t)7);
+        mesh_guest_chan_pump(GCT_NOW);
+        ASSERT_EQ(fd.resume_calls, (size_t)1);
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static bool gct_revoke_accept(void *dev, struct guest_chan_port *out)
+{
+    return fd_accept(dev, out) && gct_revoke_last();
+}
+
+static int gct_legacy_revoke(void)
+{
+    int failures = 0;
+    TEST("guest chan: legacy accept cannot commit after callback revocation") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        mesh_guest_chan_detach();
+        struct guest_chan_device_ops ops = fd_ops;
+        ops.accept = gct_revoke_accept;
+        ASSERT(mesh_guest_chan_attach(&ops, &fd, NULL, &g_host, &g_hostctx));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        fd_script(TOK0, true);
+        ASSERT(gct_open_hand(0));
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(fd.last_end, GUEST_CHAN_END_REVOKED);
+        ASSERT_EQ(gct_stats().opened, UINT64_C(0));
+        ASSERT_EQ(gct_streams(), (size_t)0);
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
+static int gct_zero_drain_idle(void)
+{
+    int failures = 0;
+    TEST("guest chan: empty drain cannot extend the idle deadline") {
+        ASSERT(gct_begin(NULL, MESH_PAIRING_CAP_GUEST_CHAN));
+        ASSERT(mesh_guest_chan_set_enabled(true));
+        mesh_guest_chan_pump(GCT_NOW);
+        fd_script(TOK0, true);
+        ASSERT(gct_open_hand(0));
+        mesh_guest_chan_pump(GCT_NOW + 119);
+        g_host->drained(g_hostctx, TOK0, 0);
+        mesh_guest_chan_pump(GCT_NOW + 120);
+        ASSERT_EQ(fd.end_calls, (size_t)1);
+        ASSERT_EQ(fd.last_end, GUEST_CHAN_END_IDLE);
+        ASSERT_EQ(gct_streams(), (size_t)0);
+        PASS();
+    }
+_test_next:
+    gct_end();
+    return failures;
+}
+
 static int gct_case_frame_isolation(void)
 {
     int failures = 0;
@@ -3027,6 +3205,117 @@ static bool gct_protected_make_ready(struct gct_protected_files *f)
     platform_private_file_close(&f->record);
     return mesh_guest_protected_enrollment_ready(&f->op,f->final,f->stage[1],fingerprint,&f->record);
 }
+/* Source twin: fail the durability barrier after the real exclusive create
+ * and write. Keep a non-owning copy to check the original descriptor. */
+static struct platform_private_file gct_before_flush;
+static bool gct_refuse_flush(struct platform_private_file *file)
+{
+    gct_before_flush = *file;
+    return false;
+}
+
+#define mesh_guest_enrollment_handles gct_enrollment_handles
+#define mesh_guest_enrollment_read gct_enrollment_read
+#define mesh_guest_enrollment_equal gct_enrollment_equal
+#define mesh_guest_enrollment_admit gct_enrollment_admit
+#define mesh_guest_enrollment_publish gct_enrollment_publish
+#define mesh_guest_protected_enrollment_encode gct_protected_enrollment_encode
+#define mesh_guest_protected_enrollment_decode gct_protected_enrollment_decode
+#define mesh_guest_protected_enrollment_reserve gct_protected_enrollment_reserve
+#define mesh_guest_protected_enrollment_initial gct_protected_enrollment_initial
+#define mesh_guest_protected_enrollment_ready gct_protected_enrollment_ready
+#define mesh_guest_protected_enrollment_revoke gct_protected_enrollment_revoke
+#define mesh_guest_protected_enrollment_read_current gct_protected_enrollment_read_current
+#define platform_private_file_authority_flush gct_refuse_flush
+#include "../../../engine/composition/src/mesh_guest_enrollment.c"
+#undef platform_private_file_authority_flush
+#undef mesh_guest_protected_enrollment_read_current
+#undef mesh_guest_protected_enrollment_revoke
+#undef mesh_guest_protected_enrollment_ready
+#undef mesh_guest_protected_enrollment_initial
+#undef mesh_guest_protected_enrollment_reserve
+#undef mesh_guest_protected_enrollment_decode
+#undef mesh_guest_protected_enrollment_encode
+#undef mesh_guest_enrollment_publish
+#undef mesh_guest_enrollment_admit
+#undef mesh_guest_enrollment_equal
+#undef mesh_guest_enrollment_read
+#undef mesh_guest_enrollment_handles
+
+static int gct_failed_publication(void)
+{
+    int failures = 0;
+    struct gct_protected_files files;
+    struct mesh_guest_enrollment_record readback;
+    uint64_t size;
+    platform_private_file_init(&gct_before_flush);
+    TEST("guest enrollment: failed flush closes the handle and releases the record for reconciliation") {
+        ASSERT(gct_protected_files_init(&files));
+        memset(files.op.expected.ssh_fingerprint, 7, 32);
+        ASSERT(!gct_enrollment_publish(files.final, &files.op.expected, &files.record));
+        ASSERT(gct_before_flush.locked);
+        ASSERT(gct_before_flush.native != UINTPTR_MAX);
+        ASSERT(!files.record.locked);
+        ASSERT_EQ(files.record.native, UINTPTR_MAX);
+        ASSERT(!platform_private_file_size(&gct_before_flush, &size));
+        ASSERT(platform_private_file_open_locked(files.final, &files.record));
+        ASSERT(mesh_guest_enrollment_read(&files.record, &readback));
+        ASSERT(mesh_guest_enrollment_equal(&readback, &files.op.expected));
+        PASS();
+    }
+_test_next:
+    gct_protected_files_close(&files);
+    return failures;
+}
+
+static int gct_invalid_storage(void)
+{
+    int failures = 0;
+    struct gct_protected_files f;
+    gct_protected_files_zero(&f);
+    TEST("guest storage: invalid enrollment names fail before staging") {
+        ASSERT(gct_protected_files_init(&f));
+        char path[320];
+        const char *bad[] = {"missing/../extension", "..\\extension", "bad:name", "extension.", ""};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+            snprintf(path, sizeof path, "%s/%s", f.dir, bad[i]);
+            struct mesh_guest_protected_enrollment_operation op = f.op;
+            ASSERT(!mesh_guest_protected_enrollment_initial(&op, path, f.stage[0], &f.record));
+            ASSERT(op.unknown && !f.record.locked);
+            ASSERT(platform_private_path_absent(f.stage[0]));
+        }
+        ASSERT(platform_private_path_absent(f.final));
+        PASS();
+    }
+_test_next:
+    gct_protected_files_close(&f);
+    return failures;
+}
+
+static int gct_empty_volume(void)
+{
+    int failures = 0;
+    struct gct_protected_files f;
+    gct_protected_files_zero(&f);
+    struct rvmachine_disk *disk = NULL;
+    TEST("guest storage: empty volume refusal clears binding and preserves caller lock") {
+        ASSERT(gct_protected_files_init(&f));
+        struct zcl_machine_private_volume volume = {.file = &f.volume, .sequence = 99};
+        ASSERT(platform_private_file_truncate(&f.volume, 0));
+        ASSERT(!zcl_machine_private_volume_bind(&volume, &f.volume, &disk));
+        ASSERT(!disk && volume.failed && !volume.file);
+        ASSERT_EQ(volume.sequence, UINT64_C(0));
+        ASSERT(f.volume.locked);
+        ASSERT(platform_private_file_truncate(&f.volume, 512));
+        ASSERT(zcl_machine_private_volume_bind(&volume, &f.volume, &disk));
+        PASS();
+    }
+_test_next:
+    if (disk) rvmachine_disk_close(disk);
+    gct_protected_files_close(&f);
+    return failures;
+}
+
 static int gct_protected_initial_persistence(void)
 {
     int failures=0;struct gct_protected_files f;gct_protected_files_zero(&f);
@@ -3949,6 +4238,15 @@ int test_mesh_guest_chan(void)
     failures += gct_s6_runner_accounting(true);
     failures += gct_s6_runner_cpu_debit();
     failures += gct_s6_factory_suite();
+    failures += gct_failed_publication();
+    failures += gct_invalid_storage();
+    failures += gct_empty_volume();
+    failures += gct_frame_baseline();
+    failures += gct_disconnect_churn();
+    failures += gct_window_retry();
+    failures += gct_short_window();
+    failures += gct_zero_drain_idle();
+    failures += gct_legacy_revoke();
     failures += gct_case_pairing_cliff();
 
 _test_next:

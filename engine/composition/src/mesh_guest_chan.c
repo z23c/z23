@@ -361,17 +361,10 @@ static void gc_grant_step(struct gc_port *p, struct mesh_stream *st)
     uint32_t amount = p->owed < head ? (uint32_t)p->owed : head;
     if (amount == 0)
         return;
-    /* The credit leaves `owed` only when the grant went out. The primitive
-     * records the room locally before it tries the wire, so on a failed
-     * send that local record is undone and the credit stays owed for the
-     * next pass: a failed grant never loses credit. */
-    uint32_t before = st->recv_credit;
-    if (mesh_stream_grant(st, amount)) {
+    if (mesh_stream_grant_retryable(st, amount))
         p->owed -= amount;
-    } else {
-        st->recv_credit = before;
+    else
         g.stats.grant_retries++;
-    }
 }
 
 static void gc_send_step(struct gc_port *p, struct mesh_stream *st)
@@ -393,7 +386,9 @@ static void gc_send_step(struct gc_port *p, struct mesh_stream *st)
             p->last_activity = gc_clock();
         }
     }
-    if (p->out_stalled && p->out_len == 0) {
+    /* Even a partial send frees space. The peer may need more input
+     * from the producer before it returns the next window. */
+    if (p->out_stalled && p->out_len < GC_BUF) {
         if (!gc_gate(p, st)) /* the resume below is a device callback */
             return;
         p->out_stalled = false;
@@ -532,7 +527,7 @@ static enum mesh_stream_refusal gc_admit(struct mesh_stream *st,
         gc_reject_token(tok, GUEST_CHAN_END_PROTOCOL);
         return MESH_STREAM_REFUSED_MALFORMED;
     }
-    if (g.accept_peer && !guest_chan_allowed(st->peer_static)) {
+    if (!guest_chan_allowed(st->peer_static)) {
         gc_reject_token(tok, GUEST_CHAN_END_REVOKED);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
@@ -741,7 +736,8 @@ static void gc_h_drained(void *host, struct guest_chan_port port, size_t n)
         p->delivered -= n;
         p->owed += n;
         p->reoffer = true;
-        p->last_activity = gc_clock();
+        if (n)
+            p->last_activity = gc_clock();
     }
     gc_unlock();
 }
