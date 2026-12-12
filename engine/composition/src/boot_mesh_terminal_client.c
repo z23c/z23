@@ -130,9 +130,8 @@ void boot_mesh_terminal_client_shutdown(void)
 
 /* ── Reaching one session ────────────────────────────────────────────── */
 
-/* Every verb below runs its whole body inside a stream visit, so the
- * session it touches is alive for exactly as long as it is touched and
- * the stream's lane lock is the only lock in the lane. */
+/* The stream lane lock serializes visits, but a send can synchronously
+ * end the stream and release the session before the visit returns. */
 struct client_visit {
     const uint8_t *terminal_id;
     bool found;
@@ -143,6 +142,11 @@ struct client_visit {
     size_t out_cap;
     size_t moved;
     bool ok;
+    enum terminal_write_result write_result;
+#ifdef ZCL_TESTING
+    bool interrupt_after_first;
+    bool release_on_interrupt;
+#endif
     uint16_t cols;
     uint16_t rows;
     struct boot_mesh_terminal_client_view *view;
@@ -919,67 +923,105 @@ size_t boot_mesh_terminal_client_drain(const uint8_t terminal_id[32],
     return v.moved;
 }
 
+/* Preflight the entire paste under the lane lock. A boolean refusal
+ * cannot tell the caller how much of a paste to retry. */
+#define PASTE_WIRE_SIZE(n) ((n) + (1u + ((n) - 1u) / MESH_TERMINAL_DATA_PAYLOAD_MAX) * \
+                            (1u + MESH_TERMINAL_DATA_V1_HEADER_BYTES))
+_Static_assert(PASTE_WIRE_SIZE(MESH_TERMINAL_PASTE_MAX) == MESH_TERMINAL_CLIENT_OUTPUT_MAX,
+               "paste limit must fill one terminal window");
+
+static bool client_send_keys(struct mesh_stream *st, struct mesh_terminal_client_session *s,
+                             const struct client_visit *v, size_t off, size_t take)
+{
+    struct mesh_terminal_data_v1 data = {.seq = s->seq_out + 1, .payload_len = (uint16_t)take};
+    memcpy(data.terminal_id, s->open.terminal_id, 32);
+    memcpy(data.payload, v->bytes + off, take);
+    uint8_t msg[MESH_TERMINAL_MSG_MAX];
+    size_t len = 0;
+    msg[0] = MESH_TERMINAL_MSG_DATA;
+    if (mesh_terminal_data_v1_encode(&data, msg + 1, sizeof(msg) - 1, &len) !=
+        MESH_TERMINAL_PROTO_OK)
+        return false;
+#ifdef ZCL_TESTING
+    if (off && v->interrupt_after_first) {
+        if (v->release_on_interrupt)
+            mesh_stream_release(st);
+        return false;
+    }
+#endif
+    return mesh_stream_send(st, msg, len + 1);
+}
+
+static bool client_still_live(const struct mesh_stream *st,
+                              const struct mesh_terminal_client_session *s)
+{
+    return st->used && !st->ended && st->service_state == s && !s->ended;
+}
+
 static bool client_write_visit(struct mesh_stream *st, void *ctx)
 {
     struct client_visit *v = ctx;
-    struct mesh_terminal_client_session *s =
-        client_session(st, v->terminal_id);
+    struct mesh_terminal_client_session *s = client_session(st, v->terminal_id);
     if (!s)
         return true;
-    v->found = true;
     if (!s->open_confirmed || s->ended ||
-        s->bytes_in + v->len > MESH_TERMINAL_SERVICE_MAX_BYTES_IN)
+        s->bytes_in > MESH_TERMINAL_SERVICE_MAX_BYTES_IN - v->len)
         return false;
-    uint64_t seq = s->seq_out;
-    uint64_t sent_bytes = 0;
-    bool ok = true;
-    for (size_t off = 0; off < v->len && ok;) {
-        size_t take = v->len - off < MESH_TERMINAL_DATA_PAYLOAD_MAX
-                          ? v->len - off
-                          : MESH_TERMINAL_DATA_PAYLOAD_MAX;
-        struct mesh_terminal_data_v1 data;
-        memset(&data, 0, sizeof(data));
-        memcpy(data.terminal_id, s->open.terminal_id, 32);
-        data.seq = ++seq;
-        data.payload_len = (uint16_t)take;
-        memcpy(data.payload, v->bytes + off, take);
-        uint8_t wire[MESH_TERMINAL_DATA_V1_MAX_WIRE_BYTES];
-        size_t wire_len = 0;
-        uint8_t msg[MESH_TERMINAL_MSG_MAX];
-        size_t msg_len = 0;
-        if (mesh_terminal_data_v1_encode(&data, wire, sizeof(wire),
-                                         &wire_len) == MESH_TERMINAL_PROTO_OK)
-            msg_len = boot_mesh_terminal_msg(MESH_TERMINAL_MSG_DATA, wire,
-                                             wire_len, msg, sizeof(msg));
-        if (!msg_len || !mesh_stream_send(st, msg, msg_len)) {
-            ok = false;
-            break;
+    if (PASTE_WIRE_SIZE(v->len) > st->send_credit) {
+        v->write_result = TERMINAL_WRITE_WAIT;
+        return false;
+    }
+    for (size_t off = 0; off < v->len;) {
+        size_t take = v->len - off;
+        if (take > MESH_TERMINAL_DATA_PAYLOAD_MAX)
+            take = MESH_TERMINAL_DATA_PAYLOAD_MAX;
+        bool sent = client_send_keys(st, s, v, off, take);
+        if (!client_still_live(st, s))
+            return false;
+        if (!sent) {
+            if (off)
+                mesh_stream_close(st, MESH_STREAM_ENDED_SESSION_LOST, NULL, 0);
+            return false;
         }
-        sent_bytes += take;
+        s->seq_out++;
+        s->bytes_in += take;
         off += take;
     }
-    if (sent_bytes) {
-        s->seq_out = ok ? seq : seq - 1;
-        s->bytes_in += sent_bytes;
-        s->last_activity_unix = (uint64_t)platform_time_wall_time_t();
-    }
-    v->ok = ok;
+    s->last_activity_unix = (uint64_t)platform_time_wall_time_t();
+    v->write_result = TERMINAL_WRITE_SENT;
     return false;
+}
+
+static enum terminal_write_result client_write(struct client_visit *v)
+{
+    if (!v->terminal_id || !v->bytes || !v->len || v->len > MESH_TERMINAL_PASTE_MAX)
+        return TERMINAL_WRITE_REFUSED;
+    mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, client_write_visit, v);
+    return v->write_result;
+}
+
+enum terminal_write_result boot_mesh_terminal_write_result(
+    const uint8_t terminal_id[32], const uint8_t *bytes, size_t len)
+{
+    struct client_visit v = {.terminal_id = terminal_id, .bytes = bytes, .len = len};
+    return client_write(&v);
 }
 
 bool boot_mesh_terminal_client_write(const uint8_t terminal_id[32],
                                      const uint8_t *bytes, size_t len)
 {
-    if (!terminal_id || !bytes || len == 0)
-        return false;
-    struct client_visit v;
-    memset(&v, 0, sizeof(v));
-    v.terminal_id = terminal_id;
-    v.bytes = bytes;
-    v.len = len;
-    mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, client_write_visit, &v);
-    return v.ok;
+    return boot_mesh_terminal_write_result(terminal_id, bytes, len) == TERMINAL_WRITE_SENT;
 }
+
+#ifdef ZCL_TESTING
+bool boot_mesh_terminal_test_interrupt(const uint8_t terminal_id[32],
+                                       const uint8_t *bytes, size_t len, bool release)
+{
+    struct client_visit v = {.terminal_id = terminal_id, .bytes = bytes, .len = len,
+                             .interrupt_after_first = true, .release_on_interrupt = release};
+    return client_write(&v) == TERMINAL_WRITE_SENT;
+}
+#endif
 
 static bool client_resize_visit(struct mesh_stream *st, void *ctx)
 {
@@ -1003,7 +1045,7 @@ static bool client_resize_visit(struct mesh_stream *st, void *ctx)
     uint8_t msg[MESH_TERMINAL_MSG_MAX];
     size_t msg_len = boot_mesh_terminal_msg(MESH_TERMINAL_MSG_RESIZE, wire,
                                             sizeof(wire), msg, sizeof(msg));
-    v->ok = msg_len && mesh_stream_send(st, msg, msg_len);
+    v->ok = msg_len && msg_len <= st->send_credit && mesh_stream_send(st, msg, msg_len);
     return false;
 }
 
@@ -1035,7 +1077,8 @@ static bool client_close_visit(struct mesh_stream *st, void *ctx)
     /* Best-effort close message to the bound peer; a session whose
      * connection already died just ends locally, which is the honest
      * state. The responder answers with its CLOSED evidence and ends the
-     * stream, so no stream is closed from here. */
+     * stream. If enqueue fails, close at the stream layer instead. */
+    bool queued = false;
     struct mesh_terminal_close_v1 close_frame;
     memset(&close_frame, 0, sizeof(close_frame));
     memcpy(close_frame.terminal_id, s->open.terminal_id, 32);
@@ -1047,12 +1090,25 @@ static bool client_close_visit(struct mesh_stream *st, void *ctx)
         size_t msg_len = boot_mesh_terminal_msg(MESH_TERMINAL_MSG_CLOSE, wire,
                                                 sizeof(wire), msg,
                                                 sizeof(msg));
-        if (msg_len)
-            (void)mesh_stream_send(st, msg, msg_len);
+        if (msg_len && msg_len <= st->send_credit) {
+            queued = mesh_stream_send(st, msg, msg_len);
+#ifdef ZCL_TESTING
+            if (v->release_on_interrupt && queued)
+                mesh_stream_release(st);
+#endif
+        }
+    }
+    if (!client_still_live(st, s)) {
+#ifdef ZCL_TESTING
+        v->ok = queued && !st->used;
+#endif
+        return false;
     }
     s->ended = true;
     s->close_reason = MESH_TERMINAL_CLOSE_REQUESTED;
     s->close_reason_named = true;
+    if (!queued)
+        mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
     return false;
 }
 
@@ -1071,6 +1127,13 @@ bool boot_mesh_terminal_client_close(const uint8_t terminal_id[32])
 
 #ifdef ZCL_TESTING
 static uint64_t g_client_test_id;
+
+bool boot_mesh_terminal_test_close_release(const uint8_t terminal_id[32])
+{
+    struct client_visit v = {.terminal_id = terminal_id, .release_on_interrupt = true};
+    mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, client_close_visit, &v);
+    return v.found && v.ok;
+}
 
 bool boot_mesh_terminal_client_test_inject(
     const struct mesh_terminal_open_v1 *open,

@@ -622,7 +622,7 @@ bool boot_mesh_terminal_compose_receipt(
 size_t boot_mesh_terminal_msg(uint8_t kind, const uint8_t *wire, size_t wire_len,
                            uint8_t *out, size_t out_cap)
 {
-    if (!wire || wire_len == 0 || 1u + wire_len > out_cap)
+    if (!wire || !out || wire_len == 0 || wire_len >= out_cap)
         return 0;
     out[0] = kind;
     memcpy(out + 1, wire, wire_len);
@@ -707,6 +707,13 @@ static bool terminal_close_identity(struct mesh_terminal_end *end,
     return terminal_identity(end, open, svc->msg_processor->net_mgr->identity_pub);
 }
 
+/* A send can synchronously release the session even when it succeeds. */
+static bool terminal_session_live(const struct mesh_stream *st,
+                                  const struct mesh_terminal_session *s)
+{
+    return st->used && !st->ended && st->service_state == s;
+}
+
 /* End one live session: the CLOSED receipt with byte/duration evidence as
  * the stream's last DATA (when an honest identity exists and the credit
  * is there), then the stream CLOSE naming the reason. The kill, the
@@ -752,13 +759,15 @@ static void terminal_end_session(struct mesh_stream *st,
                     size_t msg_len =
                         boot_mesh_terminal_msg(MESH_TERMINAL_MSG_RECEIPT, wire,
                                      wire_len, msg, sizeof(msg));
-                    if (msg_len)
+                    if (msg_len && msg_len <= st->send_credit)
                         (void)mesh_stream_send(st, msg, msg_len);
                 }
             }
         }
     }
     memory_cleanse(end.online_seed, sizeof(end.online_seed));
+    if (!terminal_session_live(st, s))
+        return;
 
     struct mesh_terminal_close_v1 close_frame;
     memset(&close_frame, 0, sizeof(close_frame));
@@ -1046,6 +1055,8 @@ static void terminal_receive_data(struct mesh_stream *st,
             (int64_t)platform_time_wall_time_t(), now_mono_ms);
     }
     (void)mesh_stream_grant(st, (uint32_t)(credit + queued - s->tail.len));
+    if (!terminal_session_live(st, s))
+        return;
     if (flow == MESH_TERMINAL_INPUT_END) {
         LOG_WARN("net.mesh_terminal",
                  "terminal input stalled: ending the session");
@@ -1065,6 +1076,8 @@ static void terminal_retry_tail(struct mesh_stream *st,
         &s->tail, &s->worker, NULL, 0, (int64_t)platform_time_wall_time_t(),
         now_mono_ms);
     (void)mesh_stream_grant(st, (uint32_t)(queued - s->tail.len));
+    if (!terminal_session_live(st, s))
+        return;
     if (flow == MESH_TERMINAL_INPUT_END) {
         LOG_WARN("net.mesh_terminal",
                  "terminal input stalled: ending the session");
@@ -1102,6 +1115,8 @@ static void terminal_service_data_at(struct mesh_stream *st,
         return;
     }
     (void)mesh_stream_grant(st, (uint32_t)payload_len);
+    if (!terminal_session_live(st, s))
+        return;
     if (!s || payload_len < 1u) {
         atomic_fetch_add(&g_term_dropped_malformed, 1);
         return;
@@ -1196,6 +1211,81 @@ void boot_mesh_terminal_test_detach(struct mesh_stream *st)
 
 /* ── The stream drain ────────────────────────────────────────────────── */
 
+/* Reserve framing credit before consuming irreversible PTY bytes. A
+ * worker chunk can span two DATA messages. */
+static size_t terminal_output_capacity(uint32_t credit)
+{
+    const size_t header = 1u + MESH_TERMINAL_DATA_V1_HEADER_BYTES;
+    const size_t frame = MESH_TERMINAL_DATA_PAYLOAD_MAX;
+    _Static_assert(MESH_TERMINAL_WORKER_IO_CHUNK <= 2u * MESH_TERMINAL_DATA_PAYLOAD_MAX,
+                   "account for every frame header");
+    if (credit <= header)
+        return 0;
+    size_t cap = credit - header;
+    if (cap > frame)
+        cap = cap > frame + header ? cap - header : frame;
+    return cap < MESH_TERMINAL_WORKER_IO_CHUNK ? cap : MESH_TERMINAL_WORKER_IO_CHUNK;
+}
+
+static bool terminal_send_screen(struct mesh_stream *st,
+                                 struct mesh_terminal_session *s,
+                                 const uint8_t *buf, size_t n)
+{
+    struct mesh_terminal_data_v1 frame = {0};
+    memcpy(frame.terminal_id, s->open.terminal_id, 32);
+    frame.seq = ++s->seq_out;
+    frame.payload_len = (uint16_t)n;
+    memcpy(frame.payload, buf, n);
+    uint8_t msg[MESH_TERMINAL_MSG_MAX];
+    size_t len = 0;
+    msg[0] = MESH_TERMINAL_MSG_DATA;
+    return mesh_terminal_data_v1_encode(&frame, msg + 1, sizeof(msg) - 1,
+                                        &len) == MESH_TERMINAL_PROTO_OK &&
+           mesh_stream_send(st, msg, len + 1);
+}
+
+static void terminal_pump_output(struct mesh_stream *st,
+                                 struct mesh_terminal_session *s, int64_t now)
+{
+    for (int chunk = 0; chunk < MESH_TERMINAL_PUMP_CHUNKS_PER_TICK; chunk++) {
+        size_t cap = terminal_output_capacity(st->send_credit);
+        if (!cap)
+            return;
+        uint8_t buf[MESH_TERMINAL_WORKER_IO_CHUNK];
+        size_t n = 0;
+        struct zcl_result r = mesh_terminal_worker_output(&s->worker, buf, cap, &n, now);
+        if (!r.ok) {
+            if (s->worker.close_reason == MESH_TERMINAL_CLOSE_REQUESTED)
+                s->worker.close_reason = MESH_TERMINAL_CLOSE_SESSION_LOST;
+            terminal_end_session(st, s, (uint64_t)now);
+            return;
+        }
+        if (!n)
+            return;
+        for (size_t off = 0; off < n;) {
+            size_t take = n - off;
+            if (take > MESH_TERMINAL_DATA_PAYLOAD_MAX)
+                take = MESH_TERMINAL_DATA_PAYLOAD_MAX;
+            bool sent = terminal_send_screen(st, s, buf + off, take);
+            if (!terminal_session_live(st, s))
+                return;
+            if (!sent) {
+                s->worker.close_reason = MESH_TERMINAL_CLOSE_SESSION_LOST;
+                terminal_end_session(st, s, (uint64_t)now);
+                return;
+            }
+            off += take;
+        }
+    }
+}
+
+#ifdef ZCL_TESTING
+void boot_mesh_terminal_test_pump(struct mesh_stream *st, int64_t now)
+{
+    terminal_pump_output(st, st->service_state, now);
+}
+#endif
+
 /* One live responder session, once per stream tick. Authority first, then
  * budget, then bounded screen output into stream DATA — and the credit
  * window stops the drain dead when the requester has not read what it
@@ -1227,42 +1317,9 @@ static void terminal_service_tick(struct mesh_stream *st, int64_t now,
         return;
     }
     terminal_retry_tail(st, s, (uint64_t)platform_time_monotonic_ms());
-    if (st->ended)
+    if (!terminal_session_live(st, s))
         return;
-    for (int chunk = 0; chunk < MESH_TERMINAL_PUMP_CHUNKS_PER_TICK; chunk++) {
-        if (st->send_credit < 1u + MESH_TERMINAL_DATA_V1_HEADER_BYTES)
-            break; /* credit exhausted: the requester must read first */
-        uint8_t buf[MESH_TERMINAL_WORKER_IO_CHUNK];
-        size_t n = 0;
-        struct zcl_result r =
-            mesh_terminal_worker_output(&s->worker, buf, sizeof(buf), &n, now);
-        if (!r.ok || n == 0)
-            break;
-        size_t off = 0;
-        while (off < n) {
-            size_t take = n - off;
-            if (take > MESH_TERMINAL_DATA_PAYLOAD_MAX)
-                take = MESH_TERMINAL_DATA_PAYLOAD_MAX;
-            struct mesh_terminal_data_v1 frame;
-            memset(&frame, 0, sizeof(frame));
-            memcpy(frame.terminal_id, s->open.terminal_id, 32);
-            frame.seq = ++s->seq_out;
-            frame.payload_len = (uint16_t)take;
-            memcpy(frame.payload, buf + off, take);
-            uint8_t wire[MESH_TERMINAL_DATA_V1_MAX_WIRE_BYTES];
-            size_t wire_len = 0;
-            if (mesh_terminal_data_v1_encode(&frame, wire, sizeof(wire),
-                                             &wire_len) ==
-                MESH_TERMINAL_PROTO_OK) {
-                uint8_t msg[MESH_TERMINAL_MSG_MAX];
-                size_t msg_len = boot_mesh_terminal_msg(MESH_TERMINAL_MSG_DATA, wire,
-                                              wire_len, msg, sizeof(msg));
-                if (!msg_len || !mesh_stream_send(st, msg, msg_len))
-                    return; /* no credit or no peer: try again next tick */
-            }
-            off += take;
-        }
-    }
+    terminal_pump_output(st, s, now);
 }
 
 /* ── Ending ──────────────────────────────────────────────────────────── */

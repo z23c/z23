@@ -8,6 +8,7 @@
 
 #include "config/boot_mesh_terminal.h"
 #include "config/mesh_vpn.h"
+#include "boot_mesh_terminal_internal.h"
 #include "boot_rpc_json_helpers.h"
 
 #include "base/hex.h"
@@ -83,11 +84,11 @@ static bool rpc_mesh_terminal_open(const struct json_value *params, bool help,
         return true;
     }
     uint64_t cols = 0, rows = 0;
-    (void)input_u64(in, "cols", &cols);
-    (void)input_u64(in, "rows", &rows);
-    if (cols > MESH_TERMINAL_MAX_COLS || rows > MESH_TERMINAL_MAX_ROWS) {
+    if ((json_get(in, "cols") && !input_u64(in, "cols", &cols)) ||
+        (json_get(in, "rows") && !input_u64(in, "rows", &rows)) ||
+        cols > MESH_TERMINAL_MAX_COLS || rows > MESH_TERMINAL_MAX_ROWS) {
         boot_rpc_error(result, "INVALID_GEOMETRY",
-                  "cols/rows exceed the protocol geometry ceiling");
+                  "cols/rows must be integers within the protocol geometry ceiling");
         return true;
     }
     uint8_t terminal_id[32];
@@ -211,9 +212,12 @@ static bool rpc_mesh_terminal_read(const struct json_value *params, bool help,
         return true;
     }
     uint64_t max_bytes = 8192;
-    (void)input_u64(in, "max_bytes", &max_bytes);
-    if (max_bytes == 0 || max_bytes > MESH_TERMINAL_CLIENT_OUTPUT_MAX)
-        max_bytes = MESH_TERMINAL_CLIENT_OUTPUT_MAX;
+    if ((json_get(in, "max_bytes") && !input_u64(in, "max_bytes", &max_bytes)) ||
+        max_bytes == 0 || max_bytes > MESH_TERMINAL_CLIENT_OUTPUT_MAX) {
+        boot_rpc_error(result, "INVALID_MAX_BYTES",
+                       "max_bytes must be a positive integer within the output window");
+        return true;
+    }
 
     /* Poll first: watchdogs must run even when the reader only drains. */
     struct boot_mesh_terminal_client_view view;
@@ -276,11 +280,13 @@ static bool rpc_mesh_terminal_write(const struct json_value *params,
     }
     const char *input_hex = boot_rpc_input_str(in, "input_hex");
     size_t hex_len = input_hex ? strlen(input_hex) : 0;
-    if (hex_len % 2u != 0 ||
-        hex_len / 2u > MESH_TERMINAL_SERVICE_MAX_BYTES_IN) {
-        boot_rpc_error(result, "INVALID_INPUT",
-                  "input_hex must be even-length hex within the session "
-                  "keyboard budget");
+    if (hex_len > 2u * MESH_TERMINAL_PASTE_MAX) {
+        boot_rpc_error(result, "PASTE_TOO_LARGE",
+                       "split input into writes of at most 64465 decoded bytes");
+        return true;
+    }
+    if (hex_len % 2u != 0) {
+        boot_rpc_error(result, "INVALID_INPUT", "input_hex must be even-length hex");
         return true;
     }
     if (hex_len == 0) {
@@ -295,9 +301,14 @@ static bool rpc_mesh_terminal_write(const struct json_value *params,
                   "input_hex is not valid lowercase hex");
         return true;
     }
-    bool sent = boot_mesh_terminal_client_write(terminal_id, bytes, len);
+    enum terminal_write_result sent = boot_mesh_terminal_write_result(terminal_id, bytes, len);
     free(bytes);
-    if (!sent) {
+    if (sent == TERMINAL_WRITE_WAIT) {
+        boot_rpc_error(result, "INSUFFICIENT_CREDIT",
+                       "no bytes sent; retry when stream credit is replenished");
+        return true;
+    }
+    if (sent != TERMINAL_WRITE_SENT) {
         boot_rpc_error(result, "WRITE_REFUSED",
                   "the session is not live, the peer session is gone, or "
                   "the keyboard budget is exhausted");

@@ -25,6 +25,9 @@
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
 #include "config/runtime.h"
+#include "../../../engine/composition/src/boot_mesh_terminal_internal.h"
+#include "json/json.h"
+#include "rpc/server.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
 #include "test/mesh_term_fixture.h"
@@ -64,6 +67,110 @@
 #define TERM_WIRE_NOW 2500
 
 #include "test/boot_mesh_terminal_cases.h"
+
+static bool terminal_rpc_refuses(const struct rpc_table *table, const char *method,
+                                 const char *field, const char *code)
+{
+    const struct rpc_command *cmd = rpc_table_find(table, method);
+    size_t cap = strlen(field) + 256;
+    char *request = malloc(cap);
+    if (!request)
+        return false;
+    const char *id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    snprintf(request, cap,
+             "[{\"terminal_id\":\"%s\",\"pairing_id\":\"%s\",%s}]", id, id, field);
+    struct json_value params, result;
+    json_init(&params);
+    json_init(&result);
+    bool ok = cmd && json_read(&params, request, strlen(request)) &&
+              cmd->actor(&params, false, &result);
+    const char *got = ok ? json_get_str(json_get(&result, "code")) : NULL;
+    bool refused = got && strcmp(got, code) == 0;
+    json_free(&result);
+    json_free(&params);
+    free(request);
+    return refused;
+}
+
+static int terminal_bounds_cases(void)
+{
+    int failures = 0;
+    TEST("boot mesh terminal: malformed RPC fields refuse before session access") {
+        struct rpc_table table;
+        rpc_table_init(&table);
+        boot_mesh_terminal_register_rpc(&table);
+        ASSERT(terminal_rpc_refuses(&table, "mesh_terminal_open",
+                                    "\"cols\":\"80\"", "INVALID_GEOMETRY"));
+        ASSERT(terminal_rpc_refuses(&table, "mesh_terminal_resize",
+                                    "\"cols\":80,\"rows\":0", "INVALID_GEOMETRY"));
+        ASSERT(terminal_rpc_refuses(&table, "mesh_terminal_write",
+                                    "\"input_hex\":\"abc\"", "INVALID_INPUT"));
+        static char field[2 * (MESH_TERMINAL_PASTE_MAX + 1) + 32];
+        snprintf(field, sizeof(field), "\"input_hex\":\"%0*d\"",
+                 (int)(2 * (MESH_TERMINAL_PASTE_MAX + 1)), 0);
+        ASSERT(terminal_rpc_refuses(&table, "mesh_terminal_write", field, "PASTE_TOO_LARGE"));
+        const char *bad[] = {"\"max_bytes\":0", "\"max_bytes\":-1",
+                             "\"max_bytes\":65537", "\"max_bytes\":true"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+            ASSERT(terminal_rpc_refuses(&table, "mesh_terminal_read", bad[i],
+                                        "INVALID_MAX_BYTES"));
+        PASS();
+    }
+    TEST("boot mesh terminal: failed capsule and envelope cannot publish stale lengths") {
+        uint8_t buf[MESH_TERMINAL_CAPSULE_MAX] = {0};
+        size_t len = 42;
+        ASSERT(!boot_mesh_terminal_render_close_capsule_status(
+            1, 2, 3, MESH_TERMINAL_CLOSE_WORKER_EXITED, -1, 65, buf, &len));
+        ASSERT_EQ(len, (size_t)0);
+        len = 42;
+        ASSERT(!boot_mesh_terminal_render_close_capsule(
+            UINT64_MAX, 2, 3, MESH_TERMINAL_CLOSE_REQUESTED, buf, &len));
+        ASSERT_EQ(len, (size_t)0);
+        uint8_t wire = 1;
+        ASSERT_EQ(boot_mesh_terminal_msg(1, &wire, SIZE_MAX, buf, sizeof(buf)), (size_t)0);
+        ASSERT_EQ(boot_mesh_terminal_msg(1, &wire, 1, NULL, 2), (size_t)0);
+        ASSERT_EQ(boot_mesh_terminal_msg(1, &wire, 1, buf, 2), (size_t)2);
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+static int terminal_output_cases(void)
+{
+    int failures = 0, fds[2] = {-1, -1};
+    const uint32_t header = 1u + MESH_TERMINAL_DATA_V1_HEADER_BYTES;
+    struct mesh_stream st = {.used = true, .service = MESH_STREAM_SERVICES_MAX - 1u,
+                             .send_credit = header};
+    TEST("boot mesh terminal: screen pump respects header credit and ends on lost peer") {
+        uint8_t tid[32] = {1}, tail[2];
+        ASSERT(pipe(fds) == 0);
+        ASSERT(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+        struct mesh_terminal_worker w = {.master_fd = fds[0], .running = true,
+                                         .max_bytes_out = 1024};
+        ASSERT(boot_mesh_terminal_test_attach(&st, &w, tid));
+        ASSERT_EQ(write(fds[1], "abc", 3), 3);
+        boot_mesh_terminal_test_pump(&st, 10);
+        ASSERT(!st.ended);
+        st.send_credit++;
+        boot_mesh_terminal_test_pump(&st, 11);
+        ASSERT(st.ended);
+        ASSERT_EQ(boot_mesh_terminal_test_close_reason(&st),
+                  (int)MESH_TERMINAL_CLOSE_SESSION_LOST);
+        ASSERT_EQ(read(fds[0], tail, 2), 2);
+        ASSERT(memcmp(tail, "bc", 2) == 0);
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_test_detach(&st);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    return failures;
+}
+#endif
 
 static int hub_cli_bad_args(void)
 {
@@ -248,6 +355,10 @@ _test_next:
 int boot_mesh_terminal_cli_cases(const char *dir)
 {
     int failures = hub_cli_bad_args();
+    failures += terminal_bounds_cases();
+#if defined(__linux__) || defined(__APPLE__)
+    failures += terminal_output_cases();
+#endif
 #if defined(__linux__)
     failures += hub_cli_cleanup_cases(dir);
 #else

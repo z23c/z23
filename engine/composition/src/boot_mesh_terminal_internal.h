@@ -65,6 +65,24 @@ void boot_mesh_terminal_client_ended(struct mesh_stream *st,
                                      const uint8_t *payload, size_t len);
 void boot_mesh_terminal_client_release(struct mesh_stream *st);
 
+/* A write must fit the initial bidirectional terminal window, including
+ * one envelope and DATA header per frame. */
+#define MESH_TERMINAL_PASTE_MAX 64465u
+enum terminal_write_result {
+    TERMINAL_WRITE_REFUSED,
+    TERMINAL_WRITE_WAIT,
+    TERMINAL_WRITE_SENT,
+};
+enum terminal_write_result boot_mesh_terminal_write_result(
+    const uint8_t terminal_id[32], const uint8_t *bytes, size_t len);
+
+#ifdef ZCL_TESTING
+bool boot_mesh_terminal_test_interrupt(const uint8_t terminal_id[32],
+                                       const uint8_t *bytes, size_t len,
+                                       bool release);
+void boot_mesh_terminal_test_pump(struct mesh_stream *st, int64_t now);
+#endif
+
 /* The poll RPC result for one session view (defined in boot_mesh_terminal_rpc.c;
  * exported so the client group can assert the evidence keys). */
 struct json_value;

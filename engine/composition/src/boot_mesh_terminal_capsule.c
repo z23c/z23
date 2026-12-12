@@ -92,7 +92,6 @@ static bool terminal_render_close(uint64_t bytes_in, uint64_t bytes_out,
     if (!out || !out_len || bytes_in > INT64_MAX || bytes_out > INT64_MAX ||
         duration_seconds > INT64_MAX)
         return false;
-    *out_len = 0;
     struct json_value capsule;
     json_init(&capsule);
     json_set_object(&capsule);
@@ -122,6 +121,8 @@ bool boot_mesh_terminal_render_close_capsule(
     enum mesh_terminal_close_reason reason,
     uint8_t out[MESH_TERMINAL_CAPSULE_MAX], size_t *out_len)
 {
+    if (out_len)
+        *out_len = 0;
     return terminal_render_close(bytes_in, bytes_out, duration_seconds,
                                  reason, -1, 0, out, out_len);
 }
@@ -131,6 +132,8 @@ bool boot_mesh_terminal_render_close_capsule_status(
     enum mesh_terminal_close_reason reason, int exit_code, int signal,
     uint8_t out[MESH_TERMINAL_CAPSULE_MAX], size_t *out_len)
 {
+    if (out_len)
+        *out_len = 0;
     if (!terminal_close_status_valid(reason, exit_code, signal))
         return false;
     return terminal_render_close(bytes_in, bytes_out, duration_seconds,

@@ -23,6 +23,7 @@
 
 #include "config/boot_mesh_terminal.h"
 #include "config/boot_internal.h"
+#include "../../../engine/composition/src/boot_mesh_terminal_internal.h"
 #include "config/mesh_stream.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
@@ -293,6 +294,108 @@ _test_next:
     return failures;
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+static bool terminal_screen_frame(struct p2p_node *peer, struct noise_transport *to,
+                                  const uint8_t tid[32], uint64_t seq,
+                                  const uint8_t *expected, size_t n)
+{
+    uint8_t wire[MESH_LOOP_WIRE_MAX], kind;
+    bool more;
+    uint64_t id;
+    size_t len = mesh_loop_take(peer, peer->send_head, to, wire, sizeof(wire), &more);
+    const size_t body = MESH_STREAM_FRAME_PREFIX_LEN + 1u + 8u;
+    struct mesh_terminal_data_v1 data;
+    return more && mesh_stream_test_read_header(wire, len, &kind, &id) &&
+           kind == MESH_STREAM_KIND_DATA && id == 2 && len > body + 3 &&
+           zcl_read_u16_le(wire + body) == len - body - 2 &&
+           wire[body + 2] == MESH_TERMINAL_MSG_DATA &&
+           mesh_terminal_data_v1_decode(&data, wire + body + 3, len - body - 3) ==
+               MESH_TERMINAL_PROTO_OK &&
+           data.seq == seq && !memcmp(data.terminal_id, tid, 32) &&
+           data.payload_len == n && !memcmp(data.payload, expected, n);
+}
+
+static int terminal_screen_resume(struct mesh_term_fixture *f)
+{
+    int failures = 0, fds[2] = {-1, -1};
+    struct p2p_node *peer = NULL;
+    struct mesh_term_return_link *link = mesh_term_return_link_open(f->res_term, true, &peer);
+    const uint32_t header = 1u + MESH_TERMINAL_DATA_V1_HEADER_BYTES;
+    struct mesh_stream st = {.id = 2, .send_credit = header};
+    kb_stream_bind(&st, &f->term_peer.res_snap);
+    TEST("boot mesh terminal: header-only credit stalls then resumes two intact screen frames") {
+        uint8_t tid[32] = {1}, screen[MESH_TERMINAL_DATA_PAYLOAD_MAX + 17];
+        for (size_t i = 0; i < sizeof(screen); i++)
+            screen[i] = (uint8_t)(i ^ (i >> 8));
+        ASSERT(link && pipe(fds) == 0);
+        ASSERT(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+        struct mesh_terminal_worker w = {.master_fd = fds[0], .running = true,
+                                         .max_bytes_out = 8192};
+        ASSERT(boot_mesh_terminal_test_attach(&st, &w, tid));
+        ASSERT_EQ(write(fds[1], screen, sizeof(screen)), (ssize_t)sizeof(screen));
+        boot_mesh_terminal_test_pump(&st, 10);
+        ASSERT(!st.ended && !peer->send_head->next && st.send_credit == header);
+        st.send_credit += sizeof(screen) + header;
+        boot_mesh_terminal_test_pump(&st, 11);
+        ASSERT(!st.ended && st.send_credit == 0);
+        ASSERT(terminal_screen_frame(peer, f->term_peer.ini, tid, 1, screen,
+                                     MESH_TERMINAL_DATA_PAYLOAD_MAX));
+        ASSERT(terminal_screen_frame(peer, f->term_peer.ini, tid, 2,
+                                     screen + MESH_TERMINAL_DATA_PAYLOAD_MAX, 17));
+        ASSERT(!peer->send_head->next);
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_test_detach(&st);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    mesh_term_return_link_close(link);
+    return failures;
+}
+
+static int kb_dispatch_cases(void)
+{
+    int failures = 0, fds[2] = {-1, -1};
+    struct mesh_stream st = {.used = true, .service = MESH_STREAM_SERVICES_MAX - 1u};
+    TEST("boot mesh terminal: truncated DATA cannot consume a sequence or write a prefix") {
+        uint8_t tid[32] = {1}, msg[MESH_TERMINAL_MSG_MAX], out[KB_PAYLOAD];
+        struct mesh_terminal_worker w;
+        ASSERT(pipe(fds) == 0);
+        ASSERT(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+        ASSERT(fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+        kb_worker(&w, fds[1]);
+        ASSERT(boot_mesh_terminal_test_attach(&st, &w, tid));
+        size_t len = kb_message(tid, 1, 1, msg, sizeof(msg));
+        ASSERT(len > KB_PAYLOAD);
+        boot_mesh_terminal_test_on_data(&st, msg, len - 1, 0);
+        ASSERT(read(fds[0], out, sizeof(out)) < 0 && errno == EAGAIN);
+        /* Fixed work, hardware clock. Never gate on scheduler jitter. */
+        const unsigned frames = 1024;
+        int64_t start = clock_now_monotonic_raw_us();
+        for (unsigned i = 1; i <= frames; ++i) {
+            ASSERT_EQ(kb_message(tid, i, (uint8_t)i, msg, sizeof(msg)), len);
+            boot_mesh_terminal_test_on_data(&st, msg, len, i);
+            ASSERT_EQ(read(fds[0], out, sizeof(out)), (ssize_t)sizeof(out));
+            ASSERT(memcmp(out, msg + len - sizeof(out), sizeof(out)) == 0);
+        }
+        int64_t elapsed = clock_now_monotonic_raw_us() - start;
+        ASSERT_EQ(st.recv_credit, (uint32_t)((frames + 1) * len - 1));
+        fprintf(stderr, "terminal dispatch %u frames, %lld us, %.3f us/frame\n",
+                frames, (long long)elapsed, (double)elapsed / frames);
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_test_detach(&st);
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    return failures;
+}
+#endif
+
 static int kb_credit_cases(struct mesh_term_fixture *fixture)
 {
     struct mesh_term_return_link *link =
@@ -302,6 +405,7 @@ static int kb_credit_cases(struct mesh_term_fixture *fixture)
     const struct noise_transport_snapshot *session = &fixture->term_peer.res_snap;
     int failures = kb_exited_cases(session);
 #if defined(__linux__) || defined(__APPLE__)
+    failures += kb_dispatch_cases();
     failures += kb_stall_cases(session);
     failures += kb_deadline_cases();
 #else
@@ -600,6 +704,117 @@ _test_next:
 }
 #endif
 
+static bool terminal_limit_credit(struct mesh_stream *st, void *ctx)
+{
+    st->send_credit = *(const uint32_t *)ctx;
+    return false;
+}
+
+static int terminal_interrupted_paste(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    TEST("boot mesh terminal: second paste frame fails with and without synchronous release") {
+        struct mesh_terminal_open_v1 open;
+        uint8_t tid[32], pairing[32] = {1};
+        mesh_term_compose_open(f, &f->term_peer, pairing, 2490, 2520,
+                               MESH_TERMINAL_CAP_TERMINAL_EXEC, &open);
+        uint8_t paste[MESH_TERMINAL_DATA_PAYLOAD_MAX + 1] = {1};
+        struct boot_mesh_terminal_client_view view;
+        for (int release = 0; release <= 1; ++release) {
+            boot_mesh_terminal_client_test_reset();
+            ASSERT(boot_mesh_terminal_client_test_inject(
+                &open, f->resp_master_pub, f->resp_online_pub, f->resp_noise_pub,
+                NULL, 0, 0, true, tid, NULL));
+            ASSERT(!boot_mesh_terminal_test_interrupt(tid, paste, sizeof(paste), release));
+            ASSERT_EQ(mesh_stream_test_live_count(MESH_TERMINAL_SERVICE_NAME), (size_t)0);
+            if (!release) {
+                ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view), MESH_TERMINAL_CLIENT_ENDED);
+                ASSERT_EQ(view.bytes_in, (uint64_t)MESH_TERMINAL_DATA_PAYLOAD_MAX);
+                ASSERT(view.close_reason_named && view.close_reason == MESH_TERMINAL_CLOSE_SESSION_LOST);
+                ASSERT(!boot_mesh_terminal_client_write(tid, paste, 1));
+                mesh_stream_test_reset();
+            }
+            ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view), MESH_TERMINAL_CLIENT_UNKNOWN);
+        }
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_client_test_reset();
+    return failures;
+}
+
+bool boot_mesh_terminal_test_close_release(const uint8_t terminal_id[32]);
+
+static int terminal_close_release(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    boot_mesh_terminal_client_test_reset();
+    TEST("boot mesh terminal: synchronous release during close leaves no session") {
+        struct mesh_terminal_open_v1 open;
+        uint8_t tid[32], pairing[32] = {1};
+        mesh_term_compose_open(f, &f->term_peer, pairing, 2490, 2520,
+                               MESH_TERMINAL_CAP_TERMINAL_EXEC, &open);
+        ASSERT(boot_mesh_terminal_client_test_inject(
+            &open, f->resp_master_pub, f->resp_online_pub, f->resp_noise_pub,
+            NULL, 0, 0, true, tid, NULL));
+        ASSERT(boot_mesh_terminal_test_close_release(tid));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TERMINAL_SERVICE_NAME), (size_t)0);
+        struct boot_mesh_terminal_client_view view;
+        ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view), MESH_TERMINAL_CLIENT_UNKNOWN);
+        ASSERT(!boot_mesh_terminal_client_close(tid));
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_client_test_reset();
+    return failures;
+}
+
+static int terminal_paste_cases(struct mesh_term_fixture *f)
+{
+    int failures = 0;
+    struct mesh_term_return_link *link = mesh_term_return_link_open(f->term_peer.ini, false, NULL);
+    boot_mesh_terminal_client_test_reset();
+    TEST("boot mesh terminal: short credit sends no paste prefix and cannot trap close") {
+        ASSERT(link != NULL);
+        struct mesh_terminal_open_v1 open;
+        uint8_t tid[32], pairing[32] = {1};
+        mesh_term_compose_open(f, &f->term_peer, pairing, 2490, 2520,
+                               MESH_TERMINAL_CAP_TERMINAL_EXEC, &open);
+        ASSERT(boot_mesh_terminal_client_test_inject(
+            &open, f->resp_master_pub, f->resp_online_pub, f->resp_noise_pub,
+            NULL, 0, 0, true, tid, NULL));
+        uint8_t paste[MESH_TERMINAL_DATA_PAYLOAD_MAX + 1] = {1};
+        uint32_t credit = sizeof(paste) + 2 * (1 + MESH_TERMINAL_DATA_V1_HEADER_BYTES) - 1;
+        mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, terminal_limit_credit, &credit);
+        ASSERT(!boot_mesh_terminal_client_write(tid, paste, sizeof(paste)));
+        struct boot_mesh_terminal_client_view view;
+        ASSERT_EQ(boot_mesh_terminal_client_poll(tid, &view), MESH_TERMINAL_CLIENT_LIVE);
+        ASSERT_EQ(view.bytes_in, (uint64_t)0);
+        ASSERT_EQ(boot_mesh_terminal_write_result(tid, paste, sizeof(paste)), TERMINAL_WRITE_WAIT);
+        ASSERT(boot_mesh_terminal_client_write(tid, paste, 1));
+        static const uint8_t limit[MESH_TERMINAL_PASTE_MAX + 1] = {1};
+        credit = MESH_TERMINAL_CLIENT_OUTPUT_MAX;
+        mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, terminal_limit_credit, &credit);
+        ASSERT_EQ(boot_mesh_terminal_write_result(tid, limit, sizeof(limit)), TERMINAL_WRITE_REFUSED);
+        ASSERT(boot_mesh_terminal_client_write(tid, limit, MESH_TERMINAL_PASTE_MAX));
+        ASSERT(!boot_mesh_terminal_client_write(tid, paste, SIZE_MAX));
+        credit = 0;
+        mesh_stream_visit(MESH_TERMINAL_SERVICE_NAME, terminal_limit_credit, &credit);
+        ASSERT(!boot_mesh_terminal_client_resize(tid, 80, 24));
+        ASSERT(boot_mesh_terminal_client_close(tid));
+        ASSERT_EQ(mesh_stream_test_live_count(MESH_TERMINAL_SERVICE_NAME), (size_t)0);
+        PASS();
+    }
+_test_next:
+    boot_mesh_terminal_client_test_reset();
+    if (link) {
+        failures += terminal_interrupted_paste(f);
+        failures += terminal_close_release(f);
+    }
+    mesh_term_return_link_close(link);
+    return failures;
+}
+
 int test_boot_mesh_terminal(void)
 {
     int failures = 0;
@@ -659,6 +874,9 @@ int test_boot_mesh_terminal(void)
          "namespace") {
         ASSERT(mesh_term_fixture_open(&f, dir));
         fixture_open = true;
+#if defined(__linux__) || defined(__APPLE__)
+        failures += terminal_screen_resume(&f);
+#endif
         const uint8_t other[] = "ZMSTAT\x01 garbage";
         ASSERT(!mesh_stream_frame(NULL, NULL, other, sizeof(other), NULL));
         const uint8_t ours[] = "ZSTRM\x7f garbage";
@@ -1398,6 +1616,7 @@ _test_next:
 #if !defined(_WIN32)
         failures += kb_credit_cases(&f);
 #endif
+        failures += terminal_paste_cases(&f);
         mesh_term_fixture_close(&f);
     }
     test_rm_rf_recursive(dir);
