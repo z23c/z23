@@ -145,10 +145,143 @@ static bool tunnel_worker_exchange(struct tunnel_test_wire *wire,
            mesh_stream_test_credit_wakes() == wakes + 1;
 }
 
+struct tunnel_poll_turn_result {
+    struct mesh_tcp_poll_test_counts calls;
+    uint64_t token;
+    size_t index;
+    short ready;
+};
+
+static struct {
+    platform_socket_t first[2], second[2];
+    size_t first_index, second_index;
+    platform_socket_t first_retired;
+    unsigned turn;
+    struct tunnel_poll_turn_result results[6];
+    bool pinned_after_retire;
+    bool first_removed;
+    bool second_removed;
+    bool replacement_ready;
+} poll_fixture;
+
+static bool tunnel_peer_saw_close(platform_socket_t peer)
+{
+    char eof = 0;
+    if (platform_socket_wait_readable(peer, TUNNEL_TEST_IO_WAIT_MS) <= 0)
+        return false;
+    int got = platform_socket_receive_nonblocking(peer, &eof, 1);
+    return got == 0 ||
+           (got < 0 && !platform_socket_error_would_block(platform_socket_last_error()));
+}
+
+static int64_t tunnel_poll_fixture_snapshot(struct mesh_tcp_poll_set *set)
+{
+    if (poll_fixture.first[0] != PLATFORM_SOCKET_INVALID)
+        poll_fixture.first_index = mesh_tcp_poll_add(
+            set, poll_fixture.first[0], PLATFORM_SOCKET_POLL_READ);
+    short interests = PLATFORM_SOCKET_POLL_READ;
+    if (poll_fixture.turn == 2)
+        interests |= PLATFORM_SOCKET_POLL_WRITE;
+    poll_fixture.second_index = mesh_tcp_poll_add(set, poll_fixture.second[0], interests);
+    return -1;
+}
+
+static void tunnel_poll_fixture_dispatch(struct mesh_tcp_poll_set *set)
+{
+    struct tunnel_poll_turn_result *result = &poll_fixture.results[poll_fixture.turn];
+    result->index = poll_fixture.second_index;
+    result->ready = mesh_tcp_poll_events(set, poll_fixture.second[0], result->index);
+    if (poll_fixture.turn == 3) {
+        platform_socket_t fd = poll_fixture.first[0];
+        poll_fixture.first_retired = fd;
+        mesh_tcp_poll_retire(&poll_fixture.first[0], poll_fixture.first_index);
+        int size = 0;
+        poll_fixture.pinned_after_retire =
+            mesh_tcp_poll_test_registration(fd, NULL) != 0 &&
+            platform_socket_get_send_buffer(fd, &size) == 0;
+    }
+}
+
+static void tunnel_poll_fixture_between(unsigned turn)
+{
+    struct tunnel_poll_turn_result *result = &poll_fixture.results[turn];
+    result->token = mesh_tcp_poll_test_registration(poll_fixture.second[0], &result->calls);
+    if (turn == 3) {
+        platform_socket_t fd = poll_fixture.first_retired;
+        poll_fixture.first_removed = mesh_tcp_poll_test_registration(fd, NULL) == 0 &&
+                                     tunnel_peer_saw_close(poll_fixture.first[1]);
+    }
+    if (turn == 4) {
+        platform_socket_t old = poll_fixture.second[0];
+        mesh_tcp_poll_retire(&poll_fixture.second[0], poll_fixture.second_index);
+        poll_fixture.second_removed = mesh_tcp_poll_test_registration(old, NULL) == 0 &&
+                                      tunnel_peer_saw_close(poll_fixture.second[1]);
+        tunnel_drop(&poll_fixture.second[1]);
+        if (platform_socket_pair(poll_fixture.second)) {
+            poll_fixture.replacement_ready =
+                platform_socket_send_nonblocking(poll_fixture.second[1], "r", 1) == 1 &&
+                platform_socket_wait_readable(poll_fixture.second[0], TUNNEL_TEST_IO_WAIT_MS) > 0;
+        }
+    }
+    ++poll_fixture.turn;
+}
+
+static int tunnel_persistent_poll_case(void)
+{
+    int failures = 0;
+    memset(&poll_fixture, 0, sizeof(poll_fixture));
+    poll_fixture.first[0] = poll_fixture.first[1] = PLATFORM_SOCKET_INVALID;
+    poll_fixture.second[0] = poll_fixture.second[1] = PLATFORM_SOCKET_INVALID;
+    TEST("mesh tunnel: poll preserves tokens through interest changes and snapshot packing") {
+        ASSERT(mesh_tcp_poll_test_stopped());
+        ASSERT(platform_socket_pair(poll_fixture.second));
+        ASSERT(platform_socket_pair(poll_fixture.first));
+        ASSERT_EQ(platform_socket_send_nonblocking(poll_fixture.second[1], "s", 1), 1);
+        ASSERT(platform_socket_wait_readable(poll_fixture.second[0], TUNNEL_TEST_IO_WAIT_MS) > 0);
+        const struct mesh_tcp_poll_ops ops = {
+            .snapshot = tunnel_poll_fixture_snapshot,
+            .dispatch = tunnel_poll_fixture_dispatch,
+        };
+        ASSERT(mesh_tcp_poll_test_turns(&ops, 6, tunnel_poll_fixture_between));
+        ASSERT(poll_fixture.pinned_after_retire);
+        ASSERT(poll_fixture.first_removed);
+        ASSERT(poll_fixture.second_removed);
+        ASSERT(poll_fixture.replacement_ready);
+        const struct tunnel_poll_turn_result *results = poll_fixture.results;
+        const struct mesh_tcp_poll_test_counts expected[] = {
+            {2, 0, 0, 0}, {2, 0, 0, 0}, {2, 1, 0, 0},
+            {2, 2, 1, 0}, {2, 2, 1, 0}, {3, 2, 2, 0},
+        };
+        ASSERT(results[0].token != 0);
+        for (size_t i = 0; i < 6; ++i) {
+            ASSERT_EQ(results[i].calls.adds, expected[i].adds);
+            ASSERT_EQ(results[i].calls.modifies, expected[i].modifies);
+            ASSERT_EQ(results[i].calls.removes, expected[i].removes);
+            ASSERT_EQ(results[i].calls.closed_removes, 0u);
+            ASSERT_EQ(results[i].index, i < 4 ? (size_t)2 : (size_t)1);
+            short ready = PLATFORM_SOCKET_POLL_READ;
+            if (i == 2)
+                ready |= PLATFORM_SOCKET_POLL_WRITE;
+            ASSERT_EQ(results[i].ready, ready);
+            if (i < 5)
+                ASSERT_EQ(results[i].token, results[0].token);
+        }
+        ASSERT(results[5].token != 0 && results[5].token != results[0].token);
+        ASSERT(mesh_tcp_poll_test_stopped());
+        PASS();
+    }
+_test_next:
+    for (size_t i = 0; i < 2; ++i) {
+        tunnel_drop(&poll_fixture.first[i]);
+        tunnel_drop(&poll_fixture.second[i]);
+    }
+    return failures;
+}
+
 int tunnel_readiness_worker_case(struct tunnel_test_wire *wire,
                                         const char *listen_peer)
 {
-    int failures = 0;
+    int failures = tunnel_persistent_poll_case();
     platform_socket_t target = PLATFORM_SOCKET_INVALID;
     platform_socket_t served = PLATFORM_SOCKET_INVALID;
     platform_socket_t records[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
@@ -181,6 +314,23 @@ int tunnel_readiness_worker_case(struct tunnel_test_wire *wire,
         served = tunnel_accept_local(target);
         ASSERT(served != PLATFORM_SOCKET_INVALID);
         ASSERT(tunnel_worker_exchange(wire, records[1], served, id));
+
+        /* Retire the live listener concurrently while the readiness worker waits. */
+        for (int i = 0; i < TUNNEL_TEST_IO_WAIT_MS && !mesh_tcp_poll_test_wait_armed(); ++i)
+            platform_sleep_ms(1);
+        ASSERT(mesh_tcp_poll_test_wait_armed());
+        struct mesh_tcp_poll_test_counts before_calls = {0}, live_calls = {0};
+        (void)mesh_tcp_poll_test_registration(PLATFORM_SOCKET_INVALID, &before_calls);
+        ASSERT(mesh_tunnel_close(listener_id));
+        for (int i = 0; i < TUNNEL_TEST_IO_WAIT_MS; ++i) {
+            (void)mesh_tcp_poll_test_registration(PLATFORM_SOCKET_INVALID, &live_calls);
+            if (live_calls.removes > before_calls.removes)
+                break;
+            platform_sleep_ms(1);
+        }
+        ASSERT(live_calls.adds > 0u);
+        ASSERT(live_calls.removes > before_calls.removes);
+        ASSERT_EQ(live_calls.closed_removes, 0u);
 
         mesh_tunnel_shutdown();
         len = mesh_stream_test_close_frame(id, MESH_STREAM_ENDED_SHUTDOWN,

@@ -5,6 +5,9 @@
 
 #include "config/mesh_stream.h"
 #include "net/noise_transport.h"
+#ifdef ZCL_TESTING
+#include "platform/socket_compat.h"
+#endif
 
 #include <stdbool.h>
 #include <string.h>
@@ -27,6 +30,14 @@ struct p2p_node *mesh_stream_find_hinted(struct net_manager *nm, const struct me
 #ifdef ZCL_TESTING
 size_t mesh_stream_test_hint_hits(void);
 bool mesh_tcp_poll_test_uses_poll(void);
+struct mesh_tcp_poll_ops;
+struct mesh_tcp_poll_test_counts {
+    unsigned adds, modifies, removes, closed_removes;
+};
+uint64_t mesh_tcp_poll_test_registration(platform_socket_t fd,
+                                         struct mesh_tcp_poll_test_counts *calls);
+bool mesh_tcp_poll_test_turns(const struct mesh_tcp_poll_ops *ops, unsigned turns,
+                             void (*between)(unsigned));
 #endif
 
 struct stream_data_authority {

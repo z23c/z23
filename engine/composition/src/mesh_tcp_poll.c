@@ -21,9 +21,26 @@ static atomic_bool g_test_wait_armed;
 
 #define POLL_TAG "net.mesh_tunnel"
 
+struct mesh_tcp_poll_reg {
+    zcl_socket_event_token token;
+    platform_socket_t fd;
+    unsigned interests;
+    size_t snap_index;
+};
+
+struct mesh_tcp_poll_reg_table {
+    zcl_socket_events *events;
+    struct mesh_tcp_poll_reg slots[MESH_TCP_POLL_CAP];
+#ifdef ZCL_TESTING
+    struct mesh_tcp_poll_test_counts calls;
+#endif
+};
+
 static zcl_once_t g_poll_once = ZCL_ONCE_INIT;
 static zcl_mutex_t g_poll_lock;
 static struct mesh_tcp_poll_set *g_snapshot;
+/* Published and withdrawn under poll_lock by the worker or manual fixture. */
+static struct mesh_tcp_poll_reg_table *g_reg_table;
 static zcl_socket_events *g_events;
 static pthread_t g_thread;
 static bool g_started;
@@ -169,34 +186,87 @@ short mesh_tcp_poll_events(const struct mesh_tcp_poll_set *set,
     return set->fds[index].revents;
 }
 
+static size_t snapshot_index(const struct mesh_tcp_poll_set *set,
+                             platform_socket_t fd, size_t hint)
+{
+    if (!set)
+        return 0;
+    if (hint > 0 && hint < set->count && set->fds[hint].fd == fd)
+        return hint;
+    for (size_t i = 1; i < set->count; ++i)
+        if (set->fds[i].fd == fd)
+            return i;
+    return 0;
+}
+
+static struct mesh_tcp_poll_reg *find_registration(
+    struct mesh_tcp_poll_reg_table *table, platform_socket_t fd)
+{
+    for (size_t slot = 1; table && slot < MESH_TCP_POLL_CAP; ++slot) {
+        struct mesh_tcp_poll_reg *reg = &table->slots[slot];
+        if (reg->token.value && reg->fd == fd)
+            return reg;
+    }
+    return NULL;
+}
+
+static void remove_registration(struct mesh_tcp_poll_reg_table *table,
+                                struct mesh_tcp_poll_reg *reg)
+{
+#ifdef ZCL_TESTING
+    ++table->calls.removes;
+    int size = 0;
+    if (platform_socket_get_send_buffer(reg->fd, &size) != 0)
+        ++table->calls.closed_removes;
+#endif
+    /* Forced poll removal can fail only if the token is already stale. */
+    if (!zcl_socket_events_remove(table->events, reg->token)) {
+        LOG_ERROR(POLL_TAG, "stale tunnel socket registration on removal");
+        g_stopping = true;
+    }
+    *reg = (struct mesh_tcp_poll_reg){0};
+}
+
+/* Called under poll_lock. During wait, every registration is pinned by the
+ * snapshot. An unpinned fd can be unregistered immediately, before reuse. */
+static void close_unpinned(platform_socket_t *fd)
+{
+    struct mesh_tcp_poll_reg *reg = find_registration(g_reg_table, *fd);
+    if (reg)
+        remove_registration(g_reg_table, reg);
+    mesh_tcp_socket_close(fd);
+}
+
 void mesh_tcp_poll_retire(platform_socket_t *fd, size_t index)
 {
     poll_lock();
-    if (g_snapshot && index > 0 && index < g_snapshot->count &&
-        g_snapshot->fds[index].fd == *fd) {
+    index = snapshot_index(g_snapshot, *fd, index);
+    if (index) {
         g_snapshot->retired[index] = true;
         *fd = PLATFORM_SOCKET_INVALID;
     } else {
-        mesh_tcp_socket_close(fd);
+        close_unpinned(fd);
     }
     signal_locked();
     poll_unlock();
 }
 
-static bool release_snapshot(struct mesh_tcp_poll_set *set,
-    zcl_socket_events *events, const zcl_socket_event_token *tokens)
+static void release_snapshot(struct mesh_tcp_poll_set *set)
 {
-    bool ok = true;
-    for (size_t i = 1; tokens && i < set->count; ++i)
-        if (tokens[i].value && !zcl_socket_events_remove(events, tokens[i]))
-            ok = false;
     poll_lock();
     for (size_t i = 1; i < set->count; ++i)
         if (set->retired[i])
-            mesh_tcp_socket_close(&set->fds[i].fd);
+            close_unpinned(&set->fds[i].fd);
     g_snapshot = NULL;
     poll_unlock();
-    return ok;
+}
+
+static void clear_registrations(struct mesh_tcp_poll_reg_table *table)
+{
+    for (size_t slot = 1; slot < MESH_TCP_POLL_CAP; ++slot)
+        if (table->slots[slot].token.value)
+            remove_registration(table, &table->slots[slot]);
+    g_reg_table = NULL;
 }
 
 static bool process_wake(void)
@@ -211,17 +281,65 @@ static bool process_wake(void)
     return running;
 }
 
-static bool register_snapshot(const struct mesh_tcp_poll_set *set,
-    zcl_socket_events *events, zcl_socket_event_token *tokens)
+static unsigned snapshot_interests(short events)
 {
-    for (size_t i = 1; i < set->count; ++i) {
-        const platform_socket_pollfd *fd = &set->fds[i];
-        unsigned interests = 0;
-        if (fd->events & PLATFORM_SOCKET_POLL_READ) interests |= ZCL_SOCKET_EVENT_READ;
-        if (fd->events & PLATFORM_SOCKET_POLL_WRITE) interests |= ZCL_SOCKET_EVENT_WRITE;
-        tokens[i] = zcl_socket_events_add(events, i, fd->fd, interests);
-        if (!tokens[i].value)
+    unsigned interests = 0;
+    if (events & PLATFORM_SOCKET_POLL_READ) interests |= ZCL_SOCKET_EVENT_READ;
+    if (events & PLATFORM_SOCKET_POLL_WRITE) interests |= ZCL_SOCKET_EVENT_WRITE;
+    return interests;
+}
+
+static bool update_registration(struct mesh_tcp_poll_reg_table *table,
+                                struct mesh_tcp_poll_reg *reg, unsigned interests)
+{
+    if (reg->interests == interests)
+        return true;
+#ifdef ZCL_TESTING
+    ++table->calls.modifies;
+#endif
+    if (!zcl_socket_events_modify(table->events, reg->token, interests))
+        return false;
+    reg->interests = interests;
+    return true;
+}
+
+static bool reconcile_snapshot(const struct mesh_tcp_poll_set *set,
+                               struct mesh_tcp_poll_reg_table *table)
+{
+    bool matched[MESH_TCP_POLL_CAP] = {0};
+    for (size_t slot = 1; slot < MESH_TCP_POLL_CAP; ++slot) {
+        struct mesh_tcp_poll_reg *reg = &table->slots[slot];
+        if (!reg->token.value)
+            continue;
+        size_t i = snapshot_index(set, reg->fd, reg->snap_index);
+        if (!i) {
+            remove_registration(table, reg);
+            continue;
+        }
+        reg->snap_index = i;
+        matched[i] = true;
+        if (!update_registration(table, reg, snapshot_interests(set->fds[i].events)))
             return false;
+    }
+
+    size_t slot = 1;
+    for (size_t i = 1; i < set->count; ++i) {
+        if (matched[i])
+            continue;
+        while (table->slots[slot].token.value)
+            ++slot;
+        unsigned interests = snapshot_interests(set->fds[i].events);
+#ifdef ZCL_TESTING
+        ++table->calls.adds;
+#endif
+        zcl_socket_event_token token =
+            zcl_socket_events_add(table->events, slot, set->fds[i].fd, interests);
+        if (!token.value)
+            return false;
+        table->slots[slot++] = (struct mesh_tcp_poll_reg){
+            .token = token, .fd = set->fds[i].fd, .interests = interests,
+            .snap_index = i,
+        };
     }
     return true;
 }
@@ -240,20 +358,24 @@ static short mesh_poll_flags(unsigned flags)
 }
 
 static void apply_readiness(struct mesh_tcp_poll_set *set,
-    const zcl_socket_event_token *tokens, const zcl_socket_event *ready, int count)
+    const struct mesh_tcp_poll_reg_table *table, const zcl_socket_event *ready, int count)
 {
     for (int i = 0; i < count; ++i) {
         size_t slot = ready[i].slot;
-        if (slot < set->count && ready[i].token.value == tokens[slot].value)
-            set->fds[slot].revents |= mesh_poll_flags(ready[i].flags);
+        if (slot >= MESH_TCP_POLL_CAP)
+            continue;
+        const struct mesh_tcp_poll_reg *reg = &table->slots[slot];
+        if (ready[i].token.value == reg->token.value)
+            set->fds[reg->snap_index].revents |= mesh_poll_flags(ready[i].flags);
     }
 }
 
 static bool poll_turn(const struct mesh_tcp_poll_ops *ops, int timeout_ms,
-    zcl_socket_events *events, bool manual)
+    struct mesh_tcp_poll_reg_table *table, bool manual)
 {
     struct mesh_tcp_poll_set set = {.count = 1};
     poll_lock();
+    g_reg_table = table;
     g_snapshot = &set;
     poll_unlock();
     int64_t deadline_ms = ops->snapshot(&set);
@@ -263,25 +385,26 @@ static bool poll_turn(const struct mesh_tcp_poll_ops *ops, int timeout_ms,
             remaining = INT_MAX;
         timeout_ms = remaining > 0 ? (int)remaining : 0;
     }
-    /* Registrations share the lifetime of the snapshot descriptor pins. */
-    zcl_socket_event_token tokens[MESH_TCP_POLL_CAP] = {0};
-    bool registered = register_snapshot(&set, events, tokens);
+    poll_lock();
+    bool registered = reconcile_snapshot(&set, table);
+    poll_unlock();
     zcl_socket_event ready[ZCL_SOCKET_EVENTS_MAX];
     bool woke = false;
     int error = 0;
 #ifdef ZCL_TESTING
     atomic_store(&g_test_wait_armed, registered);
 #endif
-    int count = registered ? zcl_socket_events_wait(events, ready,
+    int count = registered ? zcl_socket_events_wait(table->events, ready,
         ZCL_SOCKET_EVENTS_MAX, timeout_ms, &woke, &error) : 0;
 #ifdef ZCL_TESTING
     atomic_store(&g_test_wait_armed, false);
 #endif
-    apply_readiness(&set, tokens, ready, count);
+    apply_readiness(&set, table, ready, count);
     bool running = manual || process_wake();
     if (running && (woke || count > 0))
         ops->dispatch(&set);
-    if (!release_snapshot(&set, events, tokens) || !registered) {
+    release_snapshot(&set);
+    if (!registered) {
         LOG_ERROR(POLL_TAG, "tunnel socket registration failed");
         return false;
     }
@@ -295,9 +418,11 @@ static bool poll_turn(const struct mesh_tcp_poll_ops *ops, int timeout_ms,
 static void *io_worker(void *arg)
 {
     const struct mesh_tcp_poll_ops *ops = arg;
-    while (poll_turn(ops, -1, g_events, false))
+    struct mesh_tcp_poll_reg_table table = {.events = g_events};
+    while (poll_turn(ops, -1, &table, false))
         ;
     poll_lock();
+    clear_registrations(&table);
     g_stopping = true;
     poll_unlock();
     return NULL;
@@ -311,7 +436,6 @@ bool mesh_tcp_poll_start(const struct mesh_tcp_poll_ops *ops)
         return false;
     }
     g_stopping = false;
-    /* Snapshot registrations live for one wait. Keep add/remove in userspace. */
     g_events = zcl_socket_events_create(MESH_TCP_POLL_CAP, true);
     bool ok = g_events != NULL;
     if (ok) {
@@ -383,18 +507,47 @@ bool mesh_tcp_poll_test_wait_armed(void)
 bool mesh_tcp_poll_test_stopped(void)
 {
     poll_lock();
-    bool stopped = !g_started && !g_snapshot && !g_events;
+    bool stopped = !g_started && !g_snapshot && !g_reg_table && !g_events;
     poll_unlock();
     return stopped;
 }
 
+uint64_t mesh_tcp_poll_test_registration(platform_socket_t fd,
+                                         struct mesh_tcp_poll_test_counts *calls)
+{
+    poll_lock();
+    struct mesh_tcp_poll_reg *reg = find_registration(g_reg_table, fd);
+    if (calls)
+        *calls = g_reg_table ? g_reg_table->calls : (struct mesh_tcp_poll_test_counts){0};
+    uint64_t token = reg ? reg->token.value : 0;
+    poll_unlock();
+    return token;
+}
+
+bool mesh_tcp_poll_test_turns(const struct mesh_tcp_poll_ops *ops, unsigned turns,
+                             void (*between)(unsigned))
+{
+    struct mesh_tcp_poll_reg_table table = {
+        .events = zcl_socket_events_create(MESH_TCP_POLL_CAP, true),
+    };
+    if (!table.events)
+        return false;
+    bool ok = true;
+    for (unsigned turn = 0; ok && turn < turns; ++turn) {
+        ok = poll_turn(ops, 0, &table, true);
+        if (ok && between)
+            between(turn);
+    }
+    poll_lock();
+    clear_registrations(&table);
+    zcl_socket_events_destroy(table.events);
+    poll_unlock();
+    return ok;
+}
+
 void mesh_tcp_poll_test_turn(const struct mesh_tcp_poll_ops *ops)
 {
-    zcl_socket_events *events = zcl_socket_events_create(MESH_TCP_POLL_CAP, true);
-    if (!events)
-        return;
-    (void)poll_turn(ops, 0, events, true);
-    zcl_socket_events_destroy(events);
+    (void)mesh_tcp_poll_test_turns(ops, 1, NULL);
 }
 
 /* The manual fixture owns the only listener and has no running worker. */
@@ -410,6 +563,6 @@ void mesh_tcp_poll_test_first_event(const struct mesh_tcp_poll_ops *ops,
         set.fds[1].revents = events;
         ops->dispatch(&set);
     }
-    (void)release_snapshot(&set, NULL, NULL);
+    release_snapshot(&set);
 }
 #endif
