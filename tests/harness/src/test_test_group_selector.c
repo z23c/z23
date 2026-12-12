@@ -1786,33 +1786,71 @@ static bool selector_output_contains(const char *out, const char *expected)
     return false;
 }
 
+static int tgs_remove_snapshot(const char *root)
+{
+    if (!root[0] || test_rm_rf_recursive(root) == 0) return 0;
+    fprintf(stderr, "selector: failed to remove snapshot %s\n", root);
+    return 1;
+}
+
+/* The cache probes need the same immutable compiler inputs. Let the
+ * first selected case create a private source tree and let the runner check
+ * its own derived index on every open. Each case starts a new verdict store.
+ * Never keep either directory across selector invocations. */
+static bool tgs_open_cache_probe(char source[PATH_MAX], char store[PATH_MAX],
+                                 const char *name)
+{
+    test_make_tmpdir(store, PATH_MAX, name, "cache");
+    if (!store[0] || strpbrk(store, "'\"\r\n")) return false;
+    if (source[0]) return true;
+    test_make_tmpdir(source, PATH_MAX, "tgs_runner", "source");
+    return test_nested_runner_inventory(source);
+}
+
+static int tgs_close_cache_probe(char source[PATH_MAX], const char *store,
+                                 int failures)
+{
+    failures += tgs_remove_snapshot(store);
+    if (failures) {
+        failures += tgs_remove_snapshot(source);
+        source[0] = '\0';
+    }
+    return failures;
+}
+
+/* A diagnostic --case selects this outer test. Its private child must run
+ * its own full group, without applying the parent's case name to it. */
+#define TGS_PROBE_ENV "env -u ZCL_TEST_CASE "
+
 /* Landing proofs start the runner with --no-cache so that no environment can
  * re-enable verdict reuse (tools/dev/dev_proof.c, dp_test_dimension_argv).
  * Control: ZCL_TEST_CACHE=1 alone turns the cache on, which prints its PLAN
- * (or its fail-safe downgrade) before dispatch. With --no-cache on the
- * command line the same environment must leave every cache path unexecuted
- * and the group must run. */
-static int test_runner_no_cache_outranks_env(void)
+ * before dispatch. With --no-cache on the command line the same environment
+ * must leave every cache path unexecuted and the group must run. */
+static int test_runner_no_cache_outranks_env(char source[PATH_MAX])
 {
     int failures = 0;
+    char root[PATH_MAX] = {0};
     TEST("test group selector: --no-cache outranks ZCL_TEST_CACHE=1") {
         static char out[1024 * 1024];
         char exe[PATH_MAX];
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         ASSERT(exe[0] != '\0');
-        char command[PATH_MAX + 320];
+        ASSERT(tgs_open_cache_probe(source, root, "tgs_env"));
+        char command[3 * PATH_MAX + 320];
         int n = snprintf(command, sizeof(command),
-                         "env ZCL_TEST_CACHE=1 '%s' --jobs=1 "
-                         "--exact=test_hex_codec 2>&1", exe);
+                         TGS_PROBE_ENV "ZCL_TEST_CACHE=1 ZCL_TESTCACHE_STORE_ROOT='%s' "
+                         "ZCL_DEV_SOURCE_ROOT='%s' '%s' --jobs=1 "
+                         "--exact=test_hex_codec 2>&1", root, source, exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         int rc = capture_command(command, out, sizeof(out));
         dump_bad_rc("nested env cache control", rc, 0, out);
         ASSERT(rc == 0);
-        ASSERT(strstr(out, "cache PLAN") != NULL ||
-               strstr(out, "cache probe failed") != NULL);
+        ASSERT(strstr(out, "cache PLAN") != NULL);
         n = snprintf(command, sizeof(command),
-                     "env ZCL_TEST_CACHE=1 '%s' --jobs=1 "
-                     "--exact=test_hex_codec --no-cache 2>&1", exe);
+                     TGS_PROBE_ENV "ZCL_TEST_CACHE=1 ZCL_TESTCACHE_STORE_ROOT='%s' "
+                     "ZCL_DEV_SOURCE_ROOT='%s' '%s' --jobs=1 "
+                     "--exact=test_hex_codec --no-cache 2>&1", root, source, exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         rc = capture_command(command, out, sizeof(out));
         dump_bad_rc("nested --no-cache over ZCL_TEST_CACHE=1", rc, 0, out);
@@ -1823,7 +1861,7 @@ static int test_runner_no_cache_outranks_env(void)
         ASSERT(strstr(out, "groups_ran=1 groups_cached=0") != NULL);
         PASS();
     } _test_next:;
-    return failures;
+    return tgs_close_cache_probe(source, root, failures);
 }
 
 /* Buffers and inputs shared by the nested-runner probes below. The buffers
@@ -1848,7 +1886,7 @@ static int tgs_runner_positive_control(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --jobs=1 --exact=test_hex_codec "
+                     TGS_PROBE_ENV "'%s' --jobs=1 --exact=test_hex_codec "
                      "--no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1909,7 +1947,7 @@ static int tgs_runner_positive_timing(void)
 static int tgs_runner_source_id(const struct tgs_runner_probe *p)
 {
     int failures = 0;
-    int n = snprintf(p->command, p->command_cap, "'%s' --source-id 2>&1",
+    int n = snprintf(p->command, p->command_cap, TGS_PROBE_ENV "'%s' --source-id 2>&1",
                      p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -1927,7 +1965,7 @@ static int tgs_runner_source_record(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --source-record 2>&1", p->exe);
+                     TGS_PROBE_ENV "'%s' --source-record 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     dump_bad_rc("nested --source-record", rc, 0, p->out);
@@ -1945,7 +1983,7 @@ static int tgs_runner_source_list(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --source-id --list 2>&1", p->exe);
+                     TGS_PROBE_ENV "'%s' --source-id --list 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     ASSERT(rc == 2);
@@ -1958,7 +1996,7 @@ static int tgs_runner_two_ids(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --jobs=1 "
+                     TGS_PROBE_ENV "'%s' --jobs=1 "
                      "--exact=test_hex_codec,test_byte_order_codec "
                      "--no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
@@ -2014,40 +2052,33 @@ static int tgs_runner_proof_run(const struct tgs_runner_probe *p, int proof_run,
     return failures;
 }
 
-static int tgs_remove_snapshot(const char *root)
-{
-    if (!root[0] || test_rm_rf_recursive(root) == 0) return 0;
-    fprintf(stderr, "selector: failed to remove snapshot %s\n", root);
-    return 1;
-}
-
-static int tgs_runner_proof_contract(const struct tgs_runner_probe *p)
+static int tgs_runner_proof_contract(const struct tgs_runner_probe *p,
+                                     char source[PATH_MAX])
 {
     int failures = 0;
     char first_proof_key[65] = {0};
     char root[PATH_MAX] = {0};
-    test_make_tmpdir(root, sizeof(root), "tgs_proof", "cache");
-    ASSERT(test_nested_runner_inventory(root));
+    ASSERT(tgs_open_cache_probe(source, root, "tgs_proof"));
     ASSERT(zcl_test_group_proof_contract("test_reducer_block_ingest_gate") ==
            ZCL_TEST_PROOF_STRESS);
     int n = snprintf(p->command, p->command_cap,
-                     "env ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
+                     TGS_PROBE_ENV "ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
                      "'%s' --jobs=1 "
                      "--exact=test_reducer_block_ingest_gate "
-                     "--activate-proof-contracts --cache 2>&1", root, root, p->exe);
+                     "--activate-proof-contracts --cache 2>&1", root, source, p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     for (int proof_run = 0; proof_run < 2; proof_run++)
         ASSERT(tgs_runner_proof_run(p, proof_run, first_proof_key,
                                     sizeof(first_proof_key)) == 0);
     _test_next:;
-    return failures + tgs_remove_snapshot(root);
+    return tgs_close_cache_probe(source, root, failures);
 }
 
 static int tgs_runner_stress_env_unset(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "env -u ZCL_STRESS_TESTS '%s' --jobs=1 "
+                     TGS_PROBE_ENV "-u ZCL_STRESS_TESTS '%s' --jobs=1 "
                      "--exact=test_reducer_block_ingest_gate --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -2071,7 +2102,7 @@ static int tgs_runner_activate_requires_exact(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --activate-proof-contracts --no-cache 2>&1",
+                     TGS_PROBE_ENV "'%s' --activate-proof-contracts --no-cache 2>&1",
                      p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
@@ -2087,14 +2118,14 @@ static int tgs_runner_exact_refusals(const struct tgs_runner_probe *p)
 {
     int failures = 0;
     int n = snprintf(p->command, p->command_cap,
-                     "'%s' --jobs=1 --exact=api --no-cache 2>&1", p->exe);
+                     TGS_PROBE_ENV "'%s' --jobs=1 --exact=api --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     int rc = capture_command(p->command, p->out, p->out_cap);
     ASSERT(rc == 2);
     ASSERT(strstr(p->out, "--exact contains no registered group: api") !=
            NULL);
     n = snprintf(p->command, p->command_cap,
-                 "'%s' --jobs=1 "
+                 TGS_PROBE_ENV "'%s' --jobs=1 "
                  "--exact=test_hex_codec,api --no-cache 2>&1", p->exe);
     ASSERT(n > 0 && (size_t)n < p->command_cap);
     rc = capture_command(p->command, p->out, p->out_cap);
@@ -2170,7 +2201,7 @@ static int tgs_runner_make_comma_list(const struct tgs_runner_probe *p)
     return failures;
 }
 
-static int test_runner_exact_selection(void)
+static int test_runner_exact_selection(char source[PATH_MAX])
 {
     int failures = 0;
     TEST("test group selector: runner exact mode executes exactly one id") {
@@ -2229,7 +2260,7 @@ static int test_runner_exact_selection(void)
          * 100-second reducer forward-progress acceptance twice only tested
          * that unrelated product behavior twice and dominated every exact
          * selector proof. */
-        ASSERT(tgs_runner_proof_contract(&probe) == 0);
+        ASSERT(tgs_runner_proof_contract(&probe, source) == 0);
         ASSERT(tgs_runner_stress_env_unset(&probe) == 0);
         ASSERT(tgs_runner_activate_requires_exact(&probe) == 0);
 
@@ -3030,7 +3061,7 @@ static int test_failure_priority_phase_barrier(void)
     return failures;
 }
 
-static int test_failure_priority_cached_groups(void)
+static int test_failure_priority_cached_groups(char source[PATH_MAX])
 {
     int failures = 0;
     static char first[1024 * 1024], out[1024 * 1024];
@@ -3038,17 +3069,17 @@ static int test_failure_priority_cached_groups(void)
     first[0] = out[0] = '\0';
     TEST("runner: priority never dispatches an already cached group") {
         char exe[PATH_MAX], command[4 * PATH_MAX];
-        test_make_tmpdir(root, sizeof(root), "tgs_priority", "cache");
-        ASSERT(test_nested_runner_inventory(root));
+        ASSERT(tgs_open_cache_probe(source, root, "tgs_priority"));
         ASSERT(os_proc_exe_path(exe, sizeof(exe)));
         int n = snprintf(command, sizeof(command),
-            "env ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
+            TGS_PROBE_ENV "ZCL_TESTCACHE_STORE_ROOT='%s' ZCL_DEV_SOURCE_ROOT='%s' "
             "'%s' --jobs=1 --verbose --cache --exact=test_hex_codec,test_codec_cursor "
-            "--failure-priority=test_hex_codec 2>&1", root, root, exe);
+            "--failure-priority=test_hex_codec 2>&1", root, source, exe);
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         char tail[8192];
         ASSERT(capture_command_ends_mode(command, first, sizeof(first), tail,
                                         sizeof(tail), "priority cache first run") == 0);
+        ASSERT(strstr(first, "groups_ran=2 groups_cached=0") != NULL);
         ASSERT(capture_command_ends_mode(command, out, sizeof(out), tail,
                                         sizeof(tail), "priority cache second run") == 0);
         ASSERT(strstr(out, "groups_cached=2") != NULL);
@@ -3056,7 +3087,7 @@ static int test_failure_priority_cached_groups(void)
         ASSERT(tgs_dispatch_pos(out, "test_hex_codec") == SIZE_MAX);
         ASSERT(tgs_dispatch_pos(out, "test_codec_cursor") == SIZE_MAX);
     } _test_next:;
-    failures += tgs_remove_snapshot(root);
+    failures = tgs_close_cache_probe(source, root, failures);
     if (failures) {
         fprintf(stderr, "priority cache first run:\n%s\nsecond run:\n%s\n", first, out);
     } else PASS();
@@ -5061,8 +5092,9 @@ int test_test_group_selector(void)
     failures += test_native_catalog_resolution();
     failures += test_mixed_plan_union();
     failures += test_process_sensitive_groups_are_catalog_exclusive();
-    failures += test_runner_exact_selection();
-    failures += test_runner_no_cache_outranks_env();
+    char source[PATH_MAX] = {0};
+    failures += test_runner_exact_selection(source);
+    failures += test_runner_no_cache_outranks_env(source);
     failures += test_dispatch_order_pure();
     failures += test_failure_priority_history();
 #if !defined(_WIN32)
@@ -5074,7 +5106,8 @@ int test_test_group_selector(void)
     failures += test_dispatch_weights_regenerate();
     failures += test_runner_dispatches_longest_first();
     failures += test_failure_priority_phase_barrier();
-    failures += test_failure_priority_cached_groups();
+    failures += test_failure_priority_cached_groups(source);
+    failures += tgs_remove_snapshot(source);
     failures += test_assert_macros_report_where_and_what();
     failures += test_assert_messages_name_file_line_and_values();
     failures += test_verdict_json_zero_failures();
