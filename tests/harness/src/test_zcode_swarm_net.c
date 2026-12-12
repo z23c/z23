@@ -143,6 +143,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5960,6 +5961,13 @@ static void zwn_focus_fill_root(uint8_t out[32], uint8_t value)
     memset(out, value, 32);
 }
 
+static void zwn_worker_keys(uint8_t value, uint8_t secret[32], uint8_t key[32])
+{
+    uint8_t seed[32];
+    zwn_focus_fill_root(seed, value);
+    ed25519_keypair(key, secret, seed);
+}
+
 static void zwn_focus_task(struct vcs_zcode_task_v1 *task,
                            const uint8_t write_scope_root[32])
 {
@@ -6335,13 +6343,12 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
          * task owner, signed admissions by each worker, and signed receipts
          * for the exact task/candidate/action/input tuple. */
         uint8_t requester_seed[32], requester_secret[32], requester_key[32];
-        uint8_t worker_a_seed[32], worker_a_secret[32], worker_a_key[32];
+        uint8_t worker_a_secret[32], worker_a_key[32];
         uint8_t worker_b_seed[32], worker_b_secret[32], worker_b_key[32];
         zwn_focus_fill_root(requester_seed, 0x91);
-        zwn_focus_fill_root(worker_a_seed, 0x92);
         zwn_focus_fill_root(worker_b_seed, 0x93);
         ed25519_keypair(requester_key, requester_secret, requester_seed);
-        ed25519_keypair(worker_a_key, worker_a_secret, worker_a_seed);
+        zwn_worker_keys(0x92, worker_a_secret, worker_a_key);
         ed25519_keypair(worker_b_key, worker_b_secret, worker_b_seed);
 
         struct vcs_zcode_work_request_v1 request_a, request_b;
@@ -10578,6 +10585,385 @@ static int zwn_t_boot_budget_retirement(const struct chain_params *params)
     return failures;
 }
 
+#ifdef ZCL_TESTING
+extern void (*boot_zcode_swarm_test_before_enqueue)(struct p2p_node *);
+
+/* A valid CANCEL is synchronous and has no inventory or allowance side effects.
+ * Time the installed hook through the hosted engine, excluding serialization. */
+enum { ZWN_DISPATCH_FRAMES = 16384 };
+static unsigned zwn_dispatch_batch(struct msg_processor *mp, struct p2p_node *peer,
+                                   const uint8_t *wire, size_t len)
+{
+    unsigned processed = 0;
+    /* check-no-wallclock-assertion forbids wall-clock timing thresholds. */
+    int64_t dispatch_start_us = platform_time_monotonic_us();
+    for (; processed < ZWN_DISPATCH_FRAMES; ++processed)
+        if (!mp->zcode_swarm_frame(mp, peer, wire, len, mp->zcode_swarm_ctx))
+            break;
+    int64_t dispatch_us = platform_time_monotonic_us() - dispatch_start_us;
+    printf("[swarm-dispatch] CANCEL frames=%u bytes=%zu elapsed_us=%lld\n",
+           processed, len, (long long)dispatch_us);
+    return processed;
+}
+
+static bool zwn_queue_work(void)
+{
+    uint8_t secret[32], key[32];
+    zwn_worker_keys(43, secret, key);
+    struct vcs_zcode_work_capability_v1 cap = {
+        .work_kinds = UINT32_C(1) << VCS_ZCODE_WORK_BUILD,
+        .target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3,
+        .confinement = VCS_ZCODE_WORK_CONFINEMENT_V1_MASK,
+        .max_cpu_seconds = 60, .max_memory_bytes = 256u << 20,
+        .max_output_bytes = 8u << 20, .max_lease_seconds = 120,
+        .slots = 1, .queue_headroom = 1,
+        .expires_unix = (int64_t)platform_time_wall_time_t() + 600,
+    };
+    memset(cap.toolchain_capsule_root, 43, 32);
+    return vcs_zcode_work_capability_seal(&cap, secret, key) &&
+           vcs_zcode_work_node_set_local_capability(vcs_zcode_work_node_global(), &cap);
+}
+
+static bool zwn_dispatch_segment(struct send_segment *seg, bool work, enum vcs_package_swarm_type expected)
+{
+    if (!seg || seg->size <= MSG_HEADER_SIZE) return false;
+    const uint8_t *data = seg->data + MSG_HEADER_SIZE;
+    size_t size = seg->size - MSG_HEADER_SIZE;
+    if (work) {
+        struct vcs_zcode_work_swarm_message msg;
+        return vcs_zcode_work_swarm_parse(data, size, &msg) &&
+               msg.type == VCS_ZCODE_WORK_SWARM_CAPABILITY;
+    }
+    struct vcs_package_swarm_message msg;
+    return vcs_package_swarm_parse(data, size, &msg) &&
+           msg.type == expected;
+}
+
+enum { ZWN_PRESSURE_BYTES = 512 };
+static void *zwn_competing_sender(void *arg)
+{
+    const uint8_t filler[ZWN_PRESSURE_BYTES] = {0};
+    p2p_node_queue_raw(arg, filler, sizeof(filler));
+    return NULL;
+}
+
+/* Complete the competing enqueue after the swarm dequeue and before its send. */
+static void zwn_fill_send_queue(struct p2p_node *peer)
+{
+    pthread_t writer;
+    if (!pthread_create(&writer, NULL, zwn_competing_sender, peer))
+        (void)pthread_join(writer, NULL);
+}
+
+static bool zwn_receive_cancel(struct msg_processor *mp, struct zwn_link *link,
+                               const uint8_t *wire, size_t len)
+{
+    return mp->zcode_swarm_frame(mp, link->node, wire, len, mp->zcode_swarm_ctx);
+}
+
+static bool zwn_refuse_dispatch(struct zwn_node *node, struct zwn_link *link,
+                                const uint8_t *wire, size_t len)
+{
+    const char *cap_env = "ZCL_MAX_SENDBUFFER_PEER_BYTES";
+    const char *previous = getenv(cap_env);
+    char *saved = previous ? strdup(previous) : NULL;
+    if (previous && !saved) return false;
+    bool ok = false;
+    if (setenv(cap_env, "256", 1) == 0) {
+        boot_zcode_swarm_test_before_enqueue = zwn_fill_send_queue;
+        ok = zwn_receive_cancel(&node->mp, link, wire, len);
+        boot_zcode_swarm_test_before_enqueue = NULL;
+        ok = (saved ? setenv(cap_env, saved, 1) : unsetenv(cap_env)) == 0 && ok;
+    }
+    free(saved);
+    struct send_segment *seg = link->sentinel->next;
+    return ok && seg && seg->size == ZWN_PRESSURE_BYTES && !seg->next &&
+           link->node->send_size == ZWN_PRESSURE_BYTES &&
+           atomic_load(&link->node->disconnect) &&
+           atomic_load(&link->node->disconnect_reason) == P2P_DISCONNECT_RESOURCE_LIMIT &&
+           zwn_playback_empty(node);
+}
+
+static void zwn_resume_dispatch(struct zwn_link *link)
+{
+    /* Resume an isolated inline-send fixture after its synthetic disconnect. */
+    zwn_drain_quiet(link);
+    atomic_store(&link->node->disconnect_reason, P2P_DISCONNECT_NONE);
+    atomic_store(&link->node->disconnect, false);
+}
+
+static bool zwn_dispatch_want_is(const struct zwn_link *link, const uint8_t root[32])
+{
+    const struct send_segment *seg = link->sentinel->next;
+    struct vcs_package_swarm_message msg;
+    return seg && !seg->next && seg->size > MSG_HEADER_SIZE &&
+           vcs_package_swarm_parse(seg->data + MSG_HEADER_SIZE,
+                                   seg->size - MSG_HEADER_SIZE, &msg) &&
+           msg.type == VCS_PACKAGE_SWARM_WANT &&
+           memcmp(msg.body.want.package_root, root, 32) == 0;
+}
+
+static bool zwn_concurrent_dispatch(struct zwn_node *node, struct zwn_link *link,
+                                    const uint8_t *wire, size_t len, const uint8_t root[32])
+{
+    /* Clear the synthetic soft-window accounting before the real enqueue. */
+    link->node->send_size = 0;
+    if (!zwn_refuse_dispatch(node, link, wire, len)) return false;
+    zwn_resume_dispatch(link);
+    if (!zwn_receive_cancel(&node->mp, link, wire, len) ||
+        !zwn_dispatch_want_is(link, root)) return false;
+    zwn_drain_quiet(link);
+    return zwn_receive_cancel(&node->mp, link, wire, len) && !link->sentinel->next &&
+           !atomic_load(&link->node->disconnect) && zwn_playback_empty(node);
+}
+
+/* Schedule and cancel two requests serially to release their manifest
+ * leases. Leave both CANCELs and the third WANT queued for this peer. */
+static bool zwn_package_backlog(struct zwn_node *node, uint64_t id, const struct zwn_pkg *pkg)
+{
+    uint64_t now = (uint64_t)platform_time_wall_time_t();
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t root[32];
+        memcpy(root, pkg->root, 32);
+        root[0] ^= (uint8_t)(2 - i);
+        if (!vcs_swarm_engine_peer_offer(node->engine, id, root, now + 600, now) ||
+            vcs_swarm_engine_fetch_from(node->engine, root, 0, now, &id, 1)
+                != VCS_SWARM_FETCH_OK) return false;
+        vcs_swarm_engine_schedule_ready(node->engine, 0, now);
+        if (i < 2 && !vcs_swarm_engine_cancel(node->engine, root, now)) return false;
+    }
+    return true;
+}
+
+static bool zwn_dispatch_pressure(struct zwn_node *node, struct zwn_link *link,
+    struct boot_svc_ctx *svc, const struct zwn_pkg *pkg,
+    const uint8_t *wire, size_t len)
+{
+    struct p2p_node *peer = link->node;
+    zwn_drain_quiet(link);
+    peer->send_size = net_send_peer_bytes_cap() + 1;
+    if (!zwn_package_backlog(node, boot_zcode_swarm_peer_id(peer), pkg) ||
+        !zwn_queue_work() || !zwn_queue_work() ||
+        !node->mp.zcode_swarm_frame(&node->mp, peer, wire, len, svc) ||
+        link->sentinel->next) return false;
+
+    /* One frame per window, with a package frame waiting at every work turn. */
+    for (unsigned i = 0; i < 4; ++i) {
+        peer->send_size = net_send_peer_bytes_cap();
+        if (i == 1) {
+            zcl_alloc_fault_fail_next("send_segment");
+            bool ok = node->mp.zcode_swarm_frame(&node->mp, peer, wire, len, svc);
+            bool refused = !zcl_alloc_fault_armed_label() && !link->sentinel->next;
+            zcl_alloc_fault_clear();
+            if (!ok || !refused) return false;
+        }
+        if (!node->mp.zcode_swarm_frame(&node->mp, peer, wire, len, svc) ||
+            !zwn_dispatch_segment(link->sentinel->next, i % 2 != 0, VCS_PACKAGE_SWARM_CANCEL) ||
+            link->sentinel->next->next) return false;
+        zwn_drain_quiet(link);
+    }
+    return zwn_concurrent_dispatch(node, link, wire, len, pkg->root);
+}
+
+static void zwn_dispatch_restart(struct boot_svc_ctx *svc)
+{
+    boot_zcode_swarm_wire_network(svc);
+    boot_zcode_swarm_test_set_frontend_ready(true);
+}
+
+static bool zwn_dispatch_fill_slots(struct zwn_node *node, const uint8_t *wire, size_t len)
+{
+    const unsigned slots = VCS_SWARM_MAX_PEERS + VCS_ZCODE_WORK_NODE_MAX_PEERS;
+    /* Install every slot except the last. Fixture peers are absent from cs_nodes,
+     * so membership sync retires them while leaving their drain slots occupied. */
+    for (unsigned i = 1; i < slots; ++i) {
+        struct zwn_link filler = {0};
+        if (!zwn_link(node, &filler, 192, 0, 2, 4, "retired-filler")) return false;
+        bool ok = zwn_receive_cancel(&node->mp, &filler, wire, len);
+        node->engine = vcs_swarm_engine_global();
+        boot_zcode_swarm_sync_membership(&node->mp, node->engine,
+                                         vcs_zcode_work_node_global());
+        zwn_link_free(&filler);
+        if (!ok || !node->engine) return false;
+    }
+    return true;
+}
+
+static bool zwn_dispatch_queue_want(struct zwn_node *node, struct zwn_link *link,
+                                    const uint8_t root[32])
+{
+    uint64_t peer = boot_zcode_swarm_peer_id(link->node);
+    uint64_t now = (uint64_t)platform_time_wall_time_t();
+    if (!vcs_swarm_engine_peer_offer(node->engine, peer, root, now + 600, now) ||
+        vcs_swarm_engine_fetch_from(node->engine, root, 0, now, &peer, 1) != VCS_SWARM_FETCH_OK)
+        return false;
+    vcs_swarm_engine_schedule_ready(node->engine, 0, now);
+    return true;
+}
+
+static bool zwn_dispatch_identity_only(struct zwn_link *link)
+{
+    const struct send_segment *seg = link->sentinel->next;
+    if (!seg || seg->next || seg->size != MSG_HEADER_SIZE + VCS_SWARM_RECEIPT_IDENTITY_BYTES ||
+        memcmp(seg->data + MSG_HEADER_SIZE, VCS_SWARM_RECEIPT_IDENTITY_MAGIC, 4) != 0)
+        return false;
+    zwn_drain_quiet(link);
+    return true;
+}
+
+struct zwn_dispatch_fixture {
+    struct zwn_node node;
+    struct zwn_link link;
+    struct zwn_pkg pkg;
+    char dir[256];
+    uint8_t wire[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t len;
+    bool opened;
+};
+
+static const char *const zwn_dispatch_args[] = {"z23-test", "-packagehost=1"};
+
+static bool zwn_dispatch_open(struct zwn_dispatch_fixture *f, const char *name)
+{
+    if (vcs_package_store_global()) return false;
+    test_make_tmpdir(f->dir, sizeof(f->dir), "zcode_swarm_net", name);
+    ParseParameters(2, zwn_dispatch_args);
+    if (!f->dir[0] || !SetDataDir(f->dir) ||
+        !(f->opened = vcs_package_store_open_global()) ||
+        !zwn_link(&f->node, &f->link, 192, 0, 2, 3, "dispatch-peer") ||
+        !zwn_make_package(&f->pkg, 1, 43)) return false;
+    struct vcs_package_swarm_message cancel = {.type = VCS_PACKAGE_SWARM_CANCEL};
+    cancel.body.cancel.request_id = 1;
+    memcpy(cancel.body.cancel.package_root, f->pkg.root, 32);
+    return vcs_package_swarm_serialize(&cancel, f->wire, sizeof(f->wire), &f->len);
+}
+
+static void zwn_dispatch_close(struct zwn_dispatch_fixture *f)
+{
+    (void)boot_zcode_swarm_shutdown();
+    if (f->opened) vcs_package_store_close_global();
+    ParseParameters(1, zwn_dispatch_args);
+    (void)SetDataDir("");
+    zwn_free_package(&f->pkg);
+    zwn_link_free(&f->link);
+    net_manager_free(&f->node.nm);
+    if (f->dir[0]) test_rm_rf_recursive(f->dir);
+}
+
+static int zwn_t_boot_dispatch_retirement(const struct chain_params *params)
+{
+    int failures = 0;
+    struct zwn_dispatch_fixture f = {0};
+    struct zwn_node *node = &f.node;
+    struct zwn_link *link = &f.link;
+    struct boot_svc_ctx svc = {.datadir = f.dir, .msg_processor = &node->mp};
+    struct boot_mesh_buffer_budget_ref *pin = NULL;
+    struct mesh_buffer_budget *budget = NULL;
+    net_manager_init(&node->nm);
+    node->mp.net_mgr = &node->nm;
+    node->mp.params = params;
+
+    TEST("boot dispatch recycles a refused frame's slot on reconnect and clears it on shutdown") {
+        ASSERT(zwn_dispatch_open(&f, "boot-dispatch-retirement"));
+        const uint8_t *wire = f.wire;
+        size_t len = f.len;
+        uint8_t root[32];
+        memcpy(root, f.pkg.root, sizeof(root));
+        root[0] ^= 0x80;
+        zwn_dispatch_restart(&svc);
+        pin = boot_mesh_buffer_budget_acquire();
+        ASSERT((budget = boot_mesh_buffer_budget_ptr(pin)) != NULL);
+        ASSERT(zwn_receive_cancel(&node->mp, link, wire, len));
+        ASSERT((node->engine = vcs_swarm_engine_global()) != NULL);
+        ASSERT(zwn_dispatch_identity_only(link));
+        ASSERT(zwn_dispatch_queue_want(node, link, root));
+        ASSERT(zwn_refuse_dispatch(node, link, wire, len));
+        ASSERT(zwn_dispatch_fill_slots(node, wire, len));
+
+        uint64_t retired = boot_zcode_swarm_peer_id(link->node);
+        boot_zcode_swarm_sync_membership(&node->mp, node->engine, vcs_zcode_work_node_global());
+        ASSERT(!vcs_swarm_engine_peer_known(node->engine, retired));
+        ASSERT(!vcs_zcode_work_node_peer_present(vcs_zcode_work_node_global(), retired));
+        ASSERT(zwn_budget_has(budget, 0, 0, 0));
+        zwn_link_free(link);
+
+        /* Reconnect to the same endpoint with a new connection id. In the full
+         * table, recycling scans to the first retired slot (slot 0), which holds the WANT. */
+        ASSERT(zwn_link(node, link, 192, 0, 2, 3, "dispatch-peer"));
+        ASSERT(boot_zcode_swarm_peer_id(link->node) != retired);
+        ASSERT(zwn_receive_cancel(&node->mp, link, wire, len));
+        ASSERT(zwn_dispatch_identity_only(link));
+        root[0] ^= 0x40;
+        ASSERT(zwn_dispatch_queue_want(node, link, root));
+        ASSERT(zwn_refuse_dispatch(node, link, wire, len));
+        ASSERT(boot_zcode_swarm_shutdown());
+        ASSERT(zwn_budget_has(budget, 0, 0, 0));
+
+        /* Keep the same fixture connection id so a stale shutdown slot would
+         * be selected by the first dispatch in the new boot session. */
+        zwn_resume_dispatch(link);
+        zwn_dispatch_restart(&svc);
+        ASSERT(zwn_receive_cancel(&node->mp, link, wire, len));
+        ASSERT(zwn_dispatch_identity_only(link));
+        ASSERT((node->engine = vcs_swarm_engine_global()) != NULL);
+        root[0] ^= 0x20;
+        ASSERT(zwn_dispatch_queue_want(node, link, root));
+        ASSERT(zwn_receive_cancel(&node->mp, link, wire, len));
+        ASSERT(zwn_dispatch_want_is(link, root));
+        ASSERT(boot_zcode_swarm_shutdown());
+        PASS();
+    } _test_next:
+    boot_mesh_buffer_budget_release(&pin);
+    zwn_dispatch_close(&f);
+    return failures;
+}
+
+static int zwn_t_boot_dispatch(const struct chain_params *params)
+{
+    int failures = 0;
+    struct zwn_dispatch_fixture f = {0};
+    struct zwn_node *node = &f.node;
+    struct zwn_link *link = &f.link;
+    struct msg_processor retired = {.params = params};
+    struct boot_svc_ctx old = {.datadir = f.dir, .msg_processor = &retired};
+    struct boot_svc_ctx svc = {.datadir = f.dir, .msg_processor = &node->mp};
+    net_manager_init(&node->nm);
+    node->mp.net_mgr = &node->nm;
+    node->mp.params = params;
+    TEST("boot dispatch rejects stale hooks and alternates paused package and work queues") {
+        ASSERT(zwn_dispatch_open(&f, "boot-dispatch"));
+        const uint8_t *wire = f.wire;
+        size_t len = f.len;
+        boot_zcode_swarm_wire_network(&old);
+        ASSERT(boot_zcode_swarm_shutdown());
+        zwn_dispatch_restart(&svc);
+        retired.zcode_swarm_tick(&retired, link->node, &old);
+        node->mp.zcode_swarm_tick(&node->mp, link->node, &old);
+        ASSERT(vcs_swarm_engine_global() == NULL && vcs_zcode_work_node_global() == NULL);
+        ASSERT(retired.zcode_swarm_frame(&retired, link->node, wire, len, &old));
+        ASSERT(node->mp.zcode_swarm_frame(&node->mp, link->node, wire, len, &old));
+        ASSERT(vcs_swarm_engine_global() == NULL);
+        atomic_store(&link->node->disconnect, true);
+        node->mp.zcode_swarm_tick(&node->mp, link->node, &svc);
+        ASSERT(vcs_swarm_engine_global() == NULL && vcs_zcode_work_node_global() == NULL);
+        ASSERT(node->mp.zcode_swarm_frame(&node->mp, link->node, wire, len, &svc));
+        ASSERT(vcs_swarm_engine_global() == NULL);
+        atomic_store(&link->node->disconnect, false);
+        ASSERT(node->mp.zcode_swarm_frame(&node->mp, link->node, wire, len, &svc));
+        ASSERT((node->engine = vcs_swarm_engine_global()) != NULL);
+        ASSERT(vcs_swarm_engine_peer_known(node->engine, boot_zcode_swarm_peer_id(link->node)));
+        ASSERT_EQ(zwn_dispatch_batch(&node->mp, link->node, wire, len), ZWN_DISPATCH_FRAMES);
+        ASSERT(!atomic_load(&link->node->disconnect));
+        ASSERT(zwn_dispatch_pressure(node, link, &svc, &f.pkg, wire, len));
+        ASSERT(boot_zcode_swarm_shutdown());
+        ASSERT(vcs_swarm_engine_global() == NULL);
+        PASS();
+    } _test_next:
+    zwn_dispatch_close(&f);
+    return failures;
+}
+#endif
+
 struct zwn_case {
     const char *name;
     int (*run)(const struct chain_params *params);
@@ -10585,6 +10971,10 @@ struct zwn_case {
 };
 #define ZWN_CASE(fn, owner) {#fn, fn, owner}
 static const struct zwn_case g_zwn_cases[] = {
+#ifdef ZCL_TESTING
+    ZWN_CASE(zwn_t_boot_dispatch, 0),
+    ZWN_CASE(zwn_t_boot_dispatch_retirement, 0),
+#endif
     ZWN_CASE(zwn_t_boot_shared_budget, 0),
     ZWN_CASE(zwn_t_boot_budget_retirement, 0),
     ZWN_CASE(zwn_t_playback_slow_tail, 0),
@@ -10632,6 +11022,10 @@ static const struct zwn_case g_zwn_cases[] = {
  * table: a row dropped from the table, or a sub-suite added to it without an
  * owner, fails the partition instead of silently going unrun. */
 static const char *const g_zwn_original[] = {
+#ifdef ZCL_TESTING
+    "zwn_t_boot_dispatch",
+    "zwn_t_boot_dispatch_retirement",
+#endif
     "zwn_t_boot_shared_budget",
     "zwn_t_boot_budget_retirement",
     "zwn_t_playback_slow_tail",

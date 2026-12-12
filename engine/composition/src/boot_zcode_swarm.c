@@ -98,12 +98,14 @@ static _Atomic bool s_frontend_ready;
 static pthread_mutex_t s_callback_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_callback_done = PTHREAD_COND_INITIALIZER;
 static unsigned s_callbacks;
-static bool s_callbacks_active;
+static struct boot_svc_ctx *s_callback_svc; /* hooks stay callable after stop */
+static struct msg_processor *s_callback_mp;
 
-static bool boot_zcode_callback_enter(void)
+static bool boot_zcode_callback_enter(struct msg_processor *mp, void *ctx)
 {
     pthread_mutex_lock(&s_callback_lock);
-    bool active = s_callbacks_active;
+    bool active = s_callback_svc && (!mp || mp == s_callback_mp) &&
+                  (!ctx || ctx == s_callback_svc);
     if (active) ++s_callbacks;
     pthread_mutex_unlock(&s_callback_lock);
     return active;
@@ -119,7 +121,8 @@ static void boot_zcode_callback_leave(void)
 static void boot_zcode_callbacks_stop(void)
 {
     pthread_mutex_lock(&s_callback_lock);
-    s_callbacks_active = false;
+    s_callback_svc = NULL;
+    s_callback_mp = NULL;
     while (s_callbacks) pthread_cond_wait(&s_callback_done, &s_callback_lock);
     pthread_mutex_unlock(&s_callback_lock);
 }
@@ -128,7 +131,6 @@ static uint64_t s_frames_sent;              /* supervisor progress marker */
 static size_t boot_zcode_swarm_drain_node(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct p2p_node *node);
-bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall);
 bool boot_zcode_work_workspace(void)
 {
     if (zcode_swarm_workspace[0]) return true;
@@ -926,32 +928,18 @@ static void boot_zcode_work_fetch(
              (unsigned long long)limit);
 }
 
-/* Frames answered before swarm hosting is considered. */
 static bool boot_zcode_swarm_unhosted_frame(
     struct msg_processor *mp, struct p2p_node *node,
     const uint8_t *payload, size_t payload_len, void *ctx)
 {
-    if (state_offer_peer_frame(mp, node, payload, payload_len))
+    /* Preserve first-handler precedence. Stream OPEN relies on pairing alone. */
+    if (state_offer_peer_frame(mp, node, payload, payload_len) ||
+        boot_zcode_dht_frame(mp, node, payload, payload_len, ctx) ||
+        boot_mesh_status_frame(mp, node, payload, payload_len, ctx))
         return true;
-    if (boot_zcode_dht_frame(mp, node, payload, payload_len,
-                             (struct boot_svc_ctx *)ctx))
-        return true;
-    /* Mesh status must answer with hosting off: dispatch before ensure. */
-    if (boot_mesh_status_frame(mp, node, payload, payload_len,
-                               (struct boot_svc_ctx *)ctx))
-        return true;
-    /* The AI message board and wiki: every full node carries them, so the
-     * board leg answers before swarm hosting is even considered. */
     if (boot_fleet_board_frame(mp, node, payload, payload_len, ctx))
         return true;
-    /* Multiplexed streams (the confined terminal among them): one lookup
-     * by service name inside the primitive. Same reasoning as mesh status — a
-     * stream's OPEN is answered on the pairing authority alone, never
-     * gated on swarm hosting. */
-    if (mesh_stream_frame(mp, node, payload, payload_len,
-                          (struct boot_svc_ctx *)ctx))
-        return true;
-    return false;
+    return mesh_stream_frame(mp, node, payload, payload_len, ctx);
 }
 
 /* Caller holds zcode_swarm_lock_state. */
@@ -1097,8 +1085,7 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
     if (boot_zcode_swarm_unhosted_frame(mp, node, payload, payload_len, ctx))
         return true;
     boot_zcode_swarm_lock();
-    struct vcs_swarm_engine *engine =
-        boot_zcode_swarm_ensure((struct boot_svc_ctx *)ctx);
+    struct vcs_swarm_engine *engine = boot_zcode_swarm_ensure(ctx);
     if (!engine) {
         zcl_mutex_unlock(&zcode_swarm_lock_state);
         boot_zcode_swarm_drop_log(&s_drop_off_log, "engine not running "
@@ -1112,11 +1099,10 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
             "host identity");
         return true; /* never an offence */
     }
-    (void)vcs_swarm_engine_peer_add(engine, boot_zcode_swarm_peer_id(node),
-                                    key);
-    int64_t day = (int64_t)platform_time_wall_time_t() / 86400;
-    uint64_t now = (uint64_t)platform_time_wall_time_t();
     uint64_t peer_id = boot_zcode_swarm_peer_id(node);
+    (void)vcs_swarm_engine_peer_add(engine, peer_id, key);
+    uint64_t now = (uint64_t)platform_time_wall_time_t();
+    int64_t day = (int64_t)now / 86400;
     (void)vcs_zcode_work_node_peer_add(zcode_swarm_work, peer_id);
     if (boot_zcode_swarm_receipt_frame(mp, node, engine, s_book, s_zcode_dir,
                                        payload, payload_len, day)) {
@@ -1140,8 +1126,7 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
         return true;
     }
     struct vcs_swarm_frame_result ev = vcs_swarm_engine_handle_frame(
-        engine, boot_zcode_swarm_peer_id(node), payload, payload_len, day,
-        now);
+        engine, peer_id, payload, payload_len, day, now);
     vcs_swarm_engine_schedule_ready(engine, day, now);
     (void)boot_zcode_swarm_drain_node(mp, engine, node);
     zcl_mutex_unlock(&zcode_swarm_lock_state);
@@ -1151,9 +1136,7 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
     return true;
 }
 
-/* Throttled periodic work shared by the message-cycle tick and the
- * supervisor timer: membership sync every SYNC_PERIOD, engine scheduler
- * tick + work-node drains every TICK_PERIOD. Caller holds zcode_swarm_lock_state. */
+/* The message and timer ticks share throttled work under zcode_swarm_lock_state. */
 static void boot_zcode_swarm_periodic(struct msg_processor *mp,
                                       struct vcs_swarm_engine *engine,
                                       struct boot_svc_ctx *svc, int64_t wall)
@@ -1174,9 +1157,7 @@ static void boot_zcode_swarm_periodic(struct msg_processor *mp,
         boot_zcode_work_drain_cancels(wall);
         boot_zcode_work_publish_results(wall);
         boot_zcode_work_observe_results(wall);
-        /* A result observed above derives RECEIPT_VERIFIED. Project readiness
-         * in the same supervised turn instead of imposing another timer
-         * boundary; canonical rows still gate every transition. */
+        /* Project newly observed RECEIPT_VERIFIED rows in the same tick. */
         boot_zcode_async_proof_tick(svc, zcode_swarm_work, wall);
         if (svc->app_ctx && svc->app_ctx->build_worker && wall + 60 >= s_work_capability_expires)
             (void)boot_zcode_work_refresh(svc, wall);
@@ -1190,46 +1171,89 @@ void boot_zcode_swarm_request_tick(void)
         supervisor_request_tick(s_timer_child);
 }
 
-/* Drain queued frames for ONE node (bounded by the engine's outbound
- * queue; WANT/CANCEL/ANNOUNCE frames only — DATA replies go out
- * synchronously from the frame hook). Returns frames sent. Caller holds
- * zcode_swarm_lock_state; node must be ref-held by the caller. */
+/* Under zcode_swarm_lock_state, keep each connection's turn and refused frame. */
+struct boot_swarm_drain {
+    uint64_t peer;
+    bool work;
+    size_t len;
+    uint8_t frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+};
+static_assert(VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES >= VCS_SWARM_OUTBOUND_FRAME_MAX);
+static struct boot_swarm_drain s_drains[VCS_SWARM_MAX_PEERS + VCS_ZCODE_WORK_NODE_MAX_PEERS];
+#ifdef ZCL_TESTING
+/* Set by the isolated synchronous dispatch fixture. */
+extern void (*boot_zcode_swarm_test_before_enqueue)(struct p2p_node *);
+void (*boot_zcode_swarm_test_before_enqueue)(struct p2p_node *);
+#endif
+static struct boot_swarm_drain *boot_swarm_drain_for(
+    struct vcs_swarm_engine *engine, uint64_t peer)
+{
+    struct boot_swarm_drain *slot = NULL;
+    for (size_t i = 0; i < sizeof(s_drains) / sizeof(s_drains[0]); ++i) {
+        if (s_drains[i].peer == peer) return &s_drains[i];
+        if (!s_drains[i].peer) { slot = &s_drains[i]; break; }
+    }
+    /* Recycle only sessions retired by both membership tables. */
+    for (size_t i = 0; !slot && i < sizeof(s_drains) / sizeof(s_drains[0]); ++i)
+        if (!vcs_swarm_engine_peer_known(engine, s_drains[i].peer) &&
+            !vcs_zcode_work_node_peer_present(zcode_swarm_work, s_drains[i].peer))
+            slot = &s_drains[i];
+    if (slot) *slot = (struct boot_swarm_drain){.peer = peer};
+    return slot;
+}
+
+static bool boot_zcode_can_drain(struct p2p_node *node)
+{
+    zcl_mutex_lock(&node->cs_send);
+    bool ready = !net_send_over_budget(node) && !atomic_load(&node->disconnect);
+    zcl_mutex_unlock(&node->cs_send);
+    return ready;
+}
+
+static bool boot_swarm_take(struct boot_swarm_drain *d, struct vcs_swarm_engine *engine)
+{
+    uint64_t peer = 0;
+    size_t len = 0;
+    bool got = d->work
+        ? vcs_zcode_work_node_next_outbound(zcode_swarm_work, d->peer, &peer, d->frame, &len)
+        : vcs_swarm_engine_next_outbound(engine, d->peer, &peer, d->frame, &len);
+    d->len = got && peer == d->peer ? len : 0;
+    return d->len != 0;
+}
+
 static size_t boot_zcode_swarm_drain_node(struct msg_processor *mp,
                                           struct vcs_swarm_engine *engine,
                                           struct p2p_node *node)
 {
-    if (!boot_zcode_swarm_eligible(node))
+    if (!mp->params || !boot_zcode_swarm_eligible(node))
         return 0;
+    struct boot_swarm_drain *d = boot_swarm_drain_for(engine, boot_zcode_swarm_peer_id(node));
+    if (!d) return 0;
     size_t sent = 0;
-    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
-    for (;;) {
-        uint64_t peer_out = 0;
-        size_t frame_len = 0;
-        uint64_t peer_id = boot_zcode_swarm_peer_id(node);
-        if (!vcs_swarm_engine_next_outbound(engine, peer_id,
-                                            &peer_out, frame,
-                                            &frame_len))
-            break;
-        if (peer_out != peer_id || frame_len == 0)
-            break; /* defensive: filter contract violated */
-        boot_zcode_swarm_send(mp, node, frame, frame_len);
+    unsigned empty = 0;
+    while (boot_zcode_can_drain(node)) {
+        if (!d->len && !boot_swarm_take(d, engine)) {
+            d->work = !d->work;
+            if (++empty == 2) break;
+            continue;
+        }
+        /* A sender can cross the soft cap. Keep the frame if enqueue fails. */
+#ifdef ZCL_TESTING
+        if (boot_zcode_swarm_test_before_enqueue)
+            boot_zcode_swarm_test_before_enqueue(node);
+#endif
+        if (!p2p_node_begin_message_sized(node, "zpkgswm", mp->params->pchMessageStart, d->len))
+            return sent;
+        p2p_node_write_message_data(node, d->frame, d->len);
+        if (!p2p_node_end_message(node)) return sent;
+        d->len = 0;
+        d->work = !d->work;
+        empty = 0;
         sent++;
     }
-    uint8_t work_frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
-    for (;;) {
-        uint64_t peer_out = 0; size_t frame_len = 0;
-        uint64_t peer_id = boot_zcode_swarm_peer_id(node);
-        if (!vcs_zcode_work_node_next_outbound(
-                zcode_swarm_work, peer_id, &peer_out, work_frame, &frame_len))
-            break;
-        if (peer_out != peer_id || frame_len == 0) break;
-        boot_zcode_swarm_send(mp, node, work_frame, frame_len);
-        sent++;
-    }
+    if (empty != 2) return sent;
     int64_t day = (int64_t)platform_time_wall_time_t() / 86400;
-    sent += boot_zcode_swarm_receipt_drain(mp, node, engine, s_zcode_dir,
-                                           day);
-    return sent;
+    return sent + boot_zcode_swarm_receipt_drain(mp, node, engine, s_zcode_dir, day);
 }
 
 void boot_zcode_swarm_tick(struct msg_processor *mp, struct p2p_node *node,
@@ -1238,36 +1262,23 @@ void boot_zcode_swarm_tick(struct msg_processor *mp, struct p2p_node *node,
     if (!mp || !node)
         return;
     boot_fleet_board_tick(mp, node, ctx);
-    /* ZRC-0011: the consumer half advances on the peer-link tick, which is the
-     * first place in this process that runs WITH a live peer. The boot-time
-     * state-source decision runs long before connman is up, so a first boot
-     * with an empty file_services cache could never benefit from a peer it had
-     * not met yet; this is where it can. The call decides and returns — the
-     * download it may start runs on its own thread, never on this one. */
+    /* ZRC-0011: a live peer can supply a first-boot state offer asynchronously. */
     state_offer_service_tick();
     flysync_island_tick();
     state_offer_peer_tick(mp, node);
     int64_t wall = (int64_t)platform_time_wall_time_t();
     boot_zcode_swarm_lock();
-    struct vcs_swarm_engine *engine =
-        boot_zcode_swarm_ensure((struct boot_svc_ctx *)ctx);
+    struct vcs_swarm_engine *engine = boot_zcode_swarm_ensure(ctx);
     if (engine) {
-        /* The message-cycle already owns this authenticated peer. Register
-         * that exact session immediately so capability exchange never waits
-         * behind the independent 15-second full-membership reconciliation. */
+        /* Register the authenticated session before periodic membership sync. */
         (void)boot_zcode_swarm_add_peer(engine, zcode_swarm_work, node, false);
-        boot_zcode_swarm_periodic(mp, engine, (struct boot_svc_ctx *)ctx,
-                                  wall);
+        boot_zcode_swarm_periodic(mp, engine, ctx, wall);
         (void)boot_zcode_swarm_drain_node(mp, engine, node);
     }
     zcl_mutex_unlock(&zcode_swarm_lock_state);
 }
 
-/* Supervisor on_tick: the swarm's real clock. Fires every
- * ZCODE_SWARM_TICK_PERIOD_SEC even without peer traffic — an idle
- * healthy connection still needs announces, WANTs, and outbound drains.
- * Progress marker = cumulative frames sent; a quiet child WITH active
- * downloads reports neither (a wedged download should raise NO_PROGRESS). */
+/* Keep idle peers moving. Active downloads without progress must trip NO_PROGRESS. */
 static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
 {
     (void)self;
@@ -1295,27 +1306,20 @@ static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
         return;
     }
     boot_zcode_swarm_periodic(mp, engine, svc, wall);
-    /* Drain ALL eligible peers: snapshot under cs_nodes (connman's
-     * message-cycle pattern), send outside it. Lock order here is
-     * zcode_swarm_lock_state -> cs_nodes, same as sync_membership. */
+    /* Pin under cs_nodes after the swarm lock, then send outside cs_nodes. */
     size_t sent = 0;
     struct net_manager *nm = mp->net_mgr;
     if (nm) {
         size_t snap_count = 0;
-        struct p2p_node **snap = NULL;
         zcl_mutex_lock(&nm->cs_nodes);
         size_t num = nm->num_nodes;
-        if (num > 0) {
-            snap = zcl_malloc(num * sizeof(*snap), "zcode_swarm_snap");
-            if (snap) {
-                for (size_t i = 0; i < num; i++) {
-                    struct p2p_node *node = nm->nodes[i];
-                    if (!node || atomic_load(&node->disconnect))
-                        continue;
-                    snap[snap_count++] = node;
-                    p2p_node_add_ref(node);
-                }
-            }
+        struct p2p_node **snap = num ? zcl_malloc(num * sizeof(*snap), "zcode_swarm_snap") : NULL;
+        for (size_t i = 0; snap && i < num; i++) {
+            struct p2p_node *node = nm->nodes[i];
+            if (!node || atomic_load(&node->disconnect))
+                continue;
+            p2p_node_add_ref(node);
+            snap[snap_count++] = node;
         }
         zcl_mutex_unlock(&nm->cs_nodes);
         for (size_t i = 0; i < snap_count; i++) {
@@ -1338,7 +1342,7 @@ static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
 
 static void boot_zcode_swarm_timer_tick(struct liveness_contract *self)
 {
-    if (!boot_zcode_callback_enter()) return;
+    if (!boot_zcode_callback_enter(NULL, NULL)) return;
     boot_zcode_swarm_timer_body(self);
     boot_zcode_callback_leave();
 }
@@ -1346,7 +1350,8 @@ static void boot_zcode_swarm_timer_tick(struct liveness_contract *self)
 static bool boot_zcode_network_frame(struct msg_processor *mp,
     struct p2p_node *node, const uint8_t *payload, size_t len, void *ctx)
 {
-    if (!boot_zcode_callback_enter()) return true;
+    if (!mp || !ctx || !node || atomic_load(&node->disconnect) ||
+        !boot_zcode_callback_enter(mp, ctx)) return true;
     bool ok = true;
     if (atomic_load(&s_frontend_ready))
         ok = boot_zcode_swarm_frame(mp, node, payload, len, ctx);
@@ -1358,7 +1363,8 @@ static bool boot_zcode_network_frame(struct msg_processor *mp,
 static void boot_zcode_network_tick(struct msg_processor *mp,
     struct p2p_node *node, void *ctx)
 {
-    if (!boot_zcode_callback_enter()) return;
+    if (!mp || !ctx || !node || atomic_load(&node->disconnect) ||
+        !boot_zcode_callback_enter(mp, ctx)) return;
     if (atomic_load(&s_frontend_ready))
         boot_zcode_swarm_tick(mp, node, ctx);
     boot_zcode_callback_leave();
@@ -1377,7 +1383,7 @@ void boot_zcode_swarm_test_set_frontend_ready(bool ready)
 bool boot_zcode_swarm_send_messages(void *ctx, struct p2p_node *node, bool trickle)
 {
     bool ok = msg_send_messages(ctx, node, trickle);
-    if (!boot_zcode_callback_enter()) return ok;
+    if (!boot_zcode_callback_enter(ctx, NULL)) return ok;
     if (node && boot_zcode_swarm_eligible(node)) {
         state_offer_service_tick();
         flysync_island_tick();
@@ -1396,7 +1402,8 @@ void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc)
     zcl_mutex_unlock(&zcode_swarm_lock_state);
     atomic_store_explicit(&s_frontend_ready, false, memory_order_release);
     pthread_mutex_lock(&s_callback_lock);
-    s_callbacks_active = true;
+    s_callback_svc = svc;
+    s_callback_mp = svc->msg_processor;
     pthread_mutex_unlock(&s_callback_lock);
     if (svc->msg_processor->net_mgr)
         svc->msg_processor->net_mgr->local_services |= NODE_STATE_OFFER_LINK;
@@ -1437,10 +1444,7 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
     }
     supervisor_set_period(s_timer_child, ZCODE_SWARM_TICK_PERIOD_SEC);
     supervisor_set_deadline(s_timer_child, 30);
-    /* ARMED progress policy (gate-recognised form: one line, plain
-     * non-zero literal — 30 min in us). A seeder with no peers is
-     * legitimately quiet (idle-reported); a downloader that sends
-     * nothing for 30 minutes is wedged. */
+    /* A quiet seeder reports idle. Allow a downloader 30 minutes of silence. */
     supervisor_set_progress_max_quiet(s_timer_child, 1800000000);
 }
 
@@ -1467,7 +1471,6 @@ bool boot_zcode_swarm_shutdown(void)
     boot_mesh_drop_shutdown();
     mesh_stream_shutdown();
     boot_zcode_swarm_lock();
-    zcode_swarm_svc = NULL;
     vcs_swarm_engine_set_global(NULL);
     vcs_zcode_work_node_set_global(NULL);
     if (zcode_swarm_work) vcs_zcode_work_node_free(zcode_swarm_work);
@@ -1484,6 +1487,7 @@ bool boot_zcode_swarm_shutdown(void)
     s_last_sync = 0;
     s_last_tick = 0;
     s_frames_sent = 0;
+    memset(s_drains, 0, sizeof(s_drains));
     memset(zcode_swarm_secret, 0, sizeof(zcode_swarm_secret));
     memset(zcode_swarm_pubkey, 0, sizeof(zcode_swarm_pubkey));
     zcode_swarm_key_ready = false;
