@@ -4,6 +4,10 @@
  * Landlock or seccomp) is asserted to refuse with LAB_UNCONFINED; it is never
  * skipped and the program is never run unconfined. */
 
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
+
 #include "test/test_core.h"
 
 #include "base/safe_alloc.h"
@@ -430,9 +434,22 @@ static int test_lab_stdin_args(void)
         ASSERT(lt_run("echo.c", "\"stdin\":\"line one\\nline two\\n\","
                                 "\"args\":[\"a\",\"b c\"]", &r));
         ASSERT(lt_refused_or_ok(&r));
-        if (lab_confinement_available())
+        if (lab_confinement_available()) {
             ASSERT(lt_streq(lt_at(&r.data, "run", "stdout"),
                             "args=2 [a] [b c]\nline one\nline two\n"));
+            struct zcl_command_reply again;
+            size_t runs = lab_run_count();
+            ASSERT(lt_run("echo.c", "\"stdin\":\"changed\","
+                                    "\"args\":[\"a\",\"b c\"]", &again));
+            ASSERT_EQ(again.status, ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_EQ(lab_run_count(), runs + 1);
+            ASSERT(!lt_flag(&again.data, "cache", "hit"));
+            ASSERT(!lt_streq(json_get(&again.data, "root"),
+                             json_get_str(json_get(&r.data, "root"))));
+            ASSERT(lt_streq(lt_at(&again.data, "run", "stdout"),
+                            "args=2 [a] [b c]\nchanged"));
+            zcl_command_reply_free(&again);
+        }
         zcl_command_reply_free(&r);
         PASS();
     } _test_next:;
@@ -1792,6 +1809,46 @@ static bool lt_read_all_file(const char *path, uint8_t **out, size_t *len_out)
     return true;
 }
 
+static int test_lab_debug_directory(void)
+{
+    int failures = 0;
+    struct lab_dirs dirs;
+    bool opened = lab_dirs_open(&dirs) == LAB_OK;
+    uint8_t *a = NULL, *b = NULL;
+    TEST("lab: cached debug builds are independent of the private receipt directory") {
+        if (!lab_confinement_available()) { PASS(); }
+        struct lab_toolchain tc;
+        ASSERT(opened && lab_toolchain_find(&tc) == LAB_OK);
+        static const char text[] =
+            "#include <stdio.h>\nint main(void) { puts(__FILE__); return 0; }\n";
+        struct lab_source src = { .base = "map.c", .bytes = (uint8_t *)text,
+                                  .len = sizeof(text) - 1 };
+        struct lab_compile out;
+        char parent[PATH_MAX];
+        ASSERT(realpath(dirs.cc, parent) != NULL);
+        if (tc.zcc[0] && !strchr(parent, '=')) {
+            size_t na, nb;
+            lab_compile_source(&dirs, &tc, &src, "debug a", false, NULL, &out);
+            ASSERT(out.ok && lt_read_all_file(out.binary, &a, &na));
+            lab_compile_source(&dirs, &tc, &src, "debug b", false, NULL, &out);
+            ASSERT(out.ok && lt_read_all_file(out.binary, &b, &nb));
+            ASSERT(na == nb && memcmp(a, b, na) == 0);
+        }
+        tc.zcc[0] = '\0';
+        lab_compile_source(&dirs, &tc, &src, "debug plain", false, NULL, &out);
+        ASSERT(out.ok && !strstr(out.command, "-fdebug-prefix-map="));
+        PASS();
+    } _test_next:;
+    free(a);
+    free(b);
+    if (opened) {
+        lab_compile_cleanup(&dirs, "debug a");
+        lab_compile_cleanup(&dirs, "debug b");
+        lab_compile_cleanup(&dirs, "debug plain");
+    }
+    return failures;
+}
+
 static bool lt_seal_single_cc_kit(const uint8_t *bin, size_t len,
                                   struct app_toolchain *kit,
                                   struct vcs_entry *ent,
@@ -2157,6 +2214,7 @@ int test_lab(void)
     failures += test_lab_text_allocation();
     failures += test_lab_hello();
 #if defined(__linux__)
+    failures += test_lab_debug_directory();
     failures += test_lab_kit_handles();
     failures += test_lab_kit_slices();
     failures += test_lab_release_kit();

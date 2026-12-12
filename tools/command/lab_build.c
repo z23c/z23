@@ -175,6 +175,9 @@ enum lab_err lab_toolchain_find(struct lab_toolchain *tc)
         return LAB_E_STATE;
     lab_identity_of(h, "cc", tc->cc);
     lab_identity_of(h, "zcc", tc->zcc);
+    /* Receipts from before debug-directory normalization used other flags. */
+    if (tc->zcc[0])
+        lab_hasher_field(h, "debug-prefix-map", ".", 1);
     lab_hasher_finish(h, tc->identity);
     return LAB_OK;
 }
@@ -308,17 +311,31 @@ static bool lab_write_source(const char *dir, const struct lab_source *src)
 struct lab_cc_args {
     const char *argv[LAB_CC_ARGS_MAX];
     char binary_rel[96];
+    char debug_map[PATH_MAX + sizeof("-fdebug-prefix-map==.")];
 };
 
-/* zcc, cc, 7 flags, 2 sanitizer flags, -I and its path plus LAB_DEP_LIBS_MAX
- * archives per dependency, source, -o, binary, 2 group markers, -lm and the
- * NULL: 18 + 16 x (2 + 4) = 114 of LAB_CC_ARGS_MAX. */
-static_assert(2u + 7u + 2u + LAB_DEP_ITEMS_MAX * (2u + LAB_DEP_LIBS_MAX) +
+/* Each receipt keeps its private compile directory. Map only its debug
+ * path so changing stdin or cases can reuse the same zcc artifact. Leave
+ * __FILE__ alone. Compilers disagree on '=' inside the old prefix. */
+static bool lab_debug_map(const char *dir, struct lab_cc_args *a)
+{
+    char cwd[PATH_MAX];
+    if (!realpath(dir, cwd) || strchr(cwd, '='))
+        return false;
+    int n = snprintf(a->debug_map, sizeof(a->debug_map),
+                     "-fdebug-prefix-map=%s=.", cwd);
+    return n > 0 && (size_t)n < sizeof(a->debug_map);
+}
+
+/* zcc, cc, 7 flags, debug map, 2 sanitizer flags, -I and its path plus
+ * LAB_DEP_LIBS_MAX archives per dependency, source, -o, binary, 2 group
+ * markers, -lm and the NULL: 19 + 16 x (2 + 4) = 115 of LAB_CC_ARGS_MAX. */
+static_assert(2u + 7u + 1u + 2u + LAB_DEP_ITEMS_MAX * (2u + LAB_DEP_LIBS_MAX) +
                   3u + 2u + 1u + 1u <= LAB_CC_ARGS_MAX,
               "the argument table holds every dependency path");
 
 static void lab_cc_argv(const struct lab_toolchain *tc,
-                        const struct lab_source *src, bool sanitize,
+                        const struct lab_source *src, const char *dir, bool sanitize,
                         bool release, const struct lab_deps *deps,
                         struct lab_cc_args *a)
 {
@@ -336,6 +353,8 @@ static void lab_cc_argv(const struct lab_toolchain *tc,
     };
     for (size_t i = 0; i < sizeof(flags[0]) / sizeof(flags[0][0]); i++)
         a->argv[n++] = flags[release][i];
+    if (!release && tc->zcc[0] && lab_debug_map(dir, a))
+        a->argv[n++] = a->debug_map;
     if (sanitize) {
         a->argv[n++] = "-fsanitize=address,undefined";
         a->argv[n++] = "-fno-omit-frame-pointer";
@@ -445,7 +464,7 @@ static void lab_compile_once(const struct lab_dirs *d,
     snprintf(zdir, sizeof(zdir), "ZCC_DIR=%s", d->zcc);
     const char *env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", tmpdir, zdir,
                           "ZCC_MAX_MB=64", NULL };
-    lab_cc_argv(tc, src, sanitize, release, deps, &args);
+    lab_cc_argv(tc, src, dir, sanitize, release, deps, &args);
     struct lab_spawn spawn = {
         .profile = LAB_PROFILE_COMPILE, .confine = lab_sandbox_available(),
         .argv = args.argv, .env = env,
