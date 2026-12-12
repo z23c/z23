@@ -28,13 +28,18 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#if defined(_WIN32)
+#include "lintc_glob.h"
+#else
 #include <fnmatch.h>
+#include <sys/wait.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
 #include "gate_status_reason_single_priv.h"
 
 enum { SRS_MAXFILES = 4096, SRS_PATH = 1024, SRS_LINE = 8192,
@@ -303,7 +308,25 @@ int srs_scan_file(const char *path, int *count)
 {
     struct srs_fctx f;
     memset(&f, 0, sizeof f);
+#if defined(_WIN32)
+    FILE *in = lintc_read_regular(path);
+    if (!in)
+        return die("check_status_reason_single: cannot open %s\n", path);
+    int rc = 0;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    while (!rc && (len = getline(&line, &cap, in)) >= 0) {
+        if (len >= 2 && line[len - 1] == '\n' && line[len - 2] == '\r') {
+            len--;
+            line[len - 1] = '\n';
+        }
+        rc = memchr(line, 0, (size_t)len) ? 2 : srs_scan_line(&f, line, (size_t)len);
+    }
+    rc = fin(in, line, path, rc);
+#else
     int rc = lc_each_line(path, srs_scan_line, &f, 1);
+#endif
     if (rc != 0) {
         fprintf(stderr, "%s: could not scan %s\n", k_srs_gate, path);
         return 2;
@@ -373,24 +396,46 @@ static int srs_base_row(struct srs_baselist *bl, char *line)
 static int srs_base_load(const char *path, struct srs_baselist *bl)
 {
     bl->n = 0;
-    FILE *f = fopen(path, "r");
-    if (!f)
+    FILE *f = lintc_read_regular(path);
+    if (!f) {
+#if defined(_WIN32)
+        enum lint_path_kind kind;
+        if (!lint_path_classify(path, &kind) || errno != ENOENT)
+            return die("check_status_reason_single: cannot read baseline %s\n", path);
+#endif
         return 0;
+    }
     char line[SRS_PATH * 2];
     int rc = 0;
+#if defined(_WIN32)
+    int64_t read_bytes = 0;
+#endif
     while (rc == 0 && fgets(line, sizeof line, f)) {
+#if defined(_WIN32)
+        read_bytes += (long)strlen(line);
+        if (ftell(f) != read_bytes || (!strchr(line, '\n') && !feof(f)))
+            return fin(f, NULL, path, die("check_status_reason_single: invalid baseline row in %s\n", path));
+#endif
         char *h = strchr(line, '#');
         if (h)
             *h = '\0';
         srs_trim(line);
         if (!line[0])
             continue;
-        if (bl->n >= SRS_BASE)
+        if (bl->n >= SRS_BASE) {
+#if defined(_WIN32)
+            rc = die("check_status_reason_single: too many baseline rows in %s\n", path);
+#endif
             break;
+        }
         rc = srs_base_row(bl, line);
     }
+#if defined(_WIN32)
+    return fin(f, NULL, path, rc);
+#else
     fclose(f);
     return rc;
+#endif
 }
 
 static int srs_base_find(const struct srs_baselist *bl, const char *path)
@@ -445,6 +490,42 @@ static int srs_add_file(char files[][SRS_PATH], size_t *n, const char *p)
     return 0;
 }
 
+#if defined(_WIN32)
+struct srs_index {
+    char (*files)[SRS_PATH];
+    size_t n, bytes;
+};
+
+/* Keep the five production roots and the original whole-list byte cap.
+ * The shared index reader refuses sparse, split or partial observations. */
+static int srs_index_entry(const char *path, int stage, void *opaque)
+{
+    struct srs_index *ix = opaque;
+    if (strncmp(path, "core/", 5) && strncmp(path, "engine/", 7) &&
+        strncmp(path, "contexts/", 9) && strncmp(path, "cognition/", 10) &&
+        strncmp(path, "platform/", 9))
+        return 0;
+    size_t len = strlen(path);
+    ix->bytes += len + 1;
+    if (stage || ix->bytes >= SRS_GITBUF - 1)
+        return 2;
+    if (strcmp(path + len - 2, ".c") || srs_excluded(path))
+        return 0;
+    if (lint_glob_index_file(path))
+        return 2;
+    return srs_add_file(ix->files, &ix->n, path);
+}
+
+static int srs_git_files(char files[][SRS_PATH], size_t *n)
+{
+    struct srs_index ix = { .files = files };
+    *n = 0;
+    if (!lint_glob_index_scope() || lint_git_index_foreach(srs_index_entry, &ix, NULL))
+        return die("%s: incomplete or invalid git index scan\n", k_srs_gate);
+    *n = ix.n;
+    return 0;
+}
+#else
 /* Reads `git ls-files core engine ...` over a pipe and returns its bytes
  * in buf (NUL-terminated). 0 ok, 2 error. A failed git leaves an empty
  * set, which the floor refuses. */
@@ -513,6 +594,8 @@ static int srs_git_files(char files[][SRS_PATH], size_t *n)
     return 0;
 }
 
+#endif
+
 /* Sandbox path: a literal glob (a dir plus a *.c pattern) over a temp tree. */
 static int srs_glob_files(const char *pat, char files[][SRS_PATH], size_t *n)
 {
@@ -526,6 +609,17 @@ static int srs_glob_files(const char *pat, char files[][SRS_PATH], size_t *n)
         *slash = '\0';
         d = dir;
     }
+#if defined(_WIN32)
+    struct lint_glob_list g = {0};
+    int rc = lint_glob_flat(&g, d, pat, true, SRS_MAXFILES) ? 0 : 2;
+    size_t used = 0;
+    for (size_t i = 0; !rc && i < g.count; i++)
+        rc = srs_add_file(files, &used, g.paths[i]);
+    lintc_strv_free(g.paths, g.count);
+    if (rc)
+        return die("check_status_reason_single: incomplete scan for %s\n", pat);
+    *n = used;
+#else
     DIR *dp = opendir(d);
     if (!dp)
         return 0;
@@ -543,6 +637,7 @@ static int srs_glob_files(const char *pat, char files[][SRS_PATH], size_t *n)
         }
     }
     closedir(dp);
+#endif
     return 0;
 }
 
@@ -551,11 +646,13 @@ static int srs_cmp_str(const void *a, const void *b)
     return strcmp((const char *)a, (const char *)b);
 }
 
+#if !defined(_WIN32)
 static int srs_cmp_row(const void *a, const void *b)
 {
     return strcmp(((const struct srs_row *)a)->path,
                   ((const struct srs_row *)b)->path);
 }
+#endif
 
 /* Classifies one measured row against its baseline pin. */
 static void srs_classify_row(struct srs_run *r, const struct srs_row *row)
@@ -616,6 +713,11 @@ static void srs_ceiling_check(struct srs_run *r, FILE *out)
 
 static int srs_write_baseline(const char *path, const struct srs_rows *rs)
 {
+#if defined(_WIN32)
+    (void)path;
+    (void)rs;
+    return die("%s: baseline UPDATE is unavailable on Windows\n", k_srs_gate);
+#else
     struct srs_rows sorted = *rs;
     qsort(sorted.r, (size_t)sorted.n, sizeof sorted.r[0], srs_cmp_row);
     FILE *f = fopen(path, "w");
@@ -634,6 +736,7 @@ static int srs_write_baseline(const char *path, const struct srs_rows *rs)
         fprintf(f, "%s %d\n", sorted.r[i].path, sorted.r[i].debt);
     fclose(f);
     return 0;
+#endif
 }
 
 /* Reads the gate knobs from the environment, with the shell defaults. */

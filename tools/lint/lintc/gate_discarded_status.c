@@ -33,16 +33,21 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <dirent.h>
+#if defined(_WIN32)
+#include "lintc_glob.h"
+#else
 #include <fnmatch.h>
+#include <sys/wait.h>
+#endif
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_read_regular.h"
 #include "lintc_text.h"
 #include "gate_discarded_status_priv.h"
 #include "gate_no_wallclock_assertion_priv.h"
@@ -133,6 +138,17 @@ static int cds_getline(FILE *fp, char *buf, size_t cap, size_t *len)
     size_t n = 0;
     int c;
     while ((c = fgetc(fp)) != EOF) {
+#if defined(_WIN32)
+        if (!c)
+            return -1;
+        if (c == '\r') {
+            int next = fgetc(fp);
+            if (next == '\n')
+                c = next;
+            else if (next != EOF && ungetc(next, fp) == EOF)
+                return -1;
+        }
+#endif
         if (c == '\n') {
             buf[n] = 0;
             *len = n;
@@ -229,7 +245,7 @@ static int cds_preread(struct cds_file *f, const char *path)
     char line[CDS_LINE];
     size_t len;
     int st;
-    FILE *fp = fopen(path, "r");
+    FILE *fp = lintc_read_regular(path);
     if (!fp) {
         fprintf(stderr, "%s: cannot read %s\n", k_cds_gate, path);
         return 2;
@@ -240,7 +256,12 @@ static int cds_preread(struct cds_file *f, const char *path)
         if (st < 0)
             break;
     }
+#if defined(_WIN32)
+    if (fclose(fp) || st == -3)
+        return 2;
+#else
     fclose(fp);
+#endif
     if (st == -2) {
         fprintf(stderr, "%s: line of %s exceeds %d bytes\n", k_cds_gate, path,
                 CDS_LINE);
@@ -902,7 +923,7 @@ static int cds_scan_pass(struct cds_file *f, const char *path)
     char raw[CDS_LINE], out[CDS_LINE], joined[CDS_LINE];
     size_t len;
     int st, fnr = 0;
-    FILE *fp = fopen(path, "r");
+    FILE *fp = lintc_read_regular(path);
     if (!fp) {
         fprintf(stderr, "%s: cannot read %s\n", k_cds_gate, path);
         return 2;
@@ -916,7 +937,12 @@ static int cds_scan_pass(struct cds_file *f, const char *path)
             return rc;
         }
     }
+#if defined(_WIN32)
+    if (fclose(fp))
+        return 2;
+#else
     fclose(fp);
+#endif
     if (st == -2) {
         fprintf(stderr, "%s: line of %s exceeds %d bytes\n", k_cds_gate,
                 path, CDS_LINE);
@@ -987,6 +1013,25 @@ static int cds_store_path(char out[][CDS_PATH], size_t cap, size_t *n,
 static int cds_glob_dir(const char *dir, const char *pat,
                         char out[][CDS_PATH], size_t cap, size_t *n)
 {
+#if defined(_WIN32)
+    struct lint_glob_list g = {0};
+    int rc = lint_glob_flat(&g, dir, pat, false, CDS_NAMES) ? 0 : 2;
+    size_t used = 0;
+    *n = 0;
+    for (size_t i = 0; !rc && i < g.count; i++) {
+        const char *name = strrchr(g.paths[i], '/');
+        if (!name || strlen(name + 1) >= CDS_NAMELEN)
+            rc = 2;
+        else
+            rc = cds_store_path(out, cap, &used, g.paths[i]);
+    }
+    lintc_strv_free(g.paths, g.count);
+    if (rc)
+        return die("check_discarded_status: incomplete scan under %s\n", dir);
+    qsort(out, used, CDS_PATH, cds_cmp);
+    *n = used;
+    return 0;
+#else
     static char names[CDS_NAMES][CDS_NAMELEN];
     size_t nn = 0, i;
     DIR *d = opendir(dir);
@@ -1022,6 +1067,7 @@ static int cds_glob_dir(const char *dir, const char *pat,
             return 2;
     }
     return 0;
+#endif
 }
 
 static int cds_collect_glob(char out[][CDS_PATH], size_t cap, size_t *n)
@@ -1057,6 +1103,38 @@ static int cds_collect_glob(char out[][CDS_PATH], size_t cap, size_t *n)
     return cds_glob_dir(dir, pat, out, cap, n);
 }
 
+#if defined(_WIN32)
+struct cds_index {
+    char (*files)[CDS_PATH];
+    size_t cap, n;
+};
+
+/* git ls-files '*.sh' includes nested names. Only an absent tracked
+ * script may be omitted. A refused read must not lower the scan count. */
+static int cds_index_entry(const char *path, int stage, void *opaque)
+{
+    struct cds_index *ix = opaque;
+    size_t len = strlen(path);
+    if (len < 3 || strcmp(path + len - 3, ".sh"))
+        return 0;
+    if (stage || len >= CDS_PATH)
+        return 2;
+    int kind = lint_glob_index_file(path);
+    if (kind)
+        return kind == 1 ? 0 : 2;
+    return cds_store_path(ix->files, ix->cap, &ix->n, path);
+}
+
+static int cds_collect_git(char out[][CDS_PATH], size_t cap, size_t *n)
+{
+    struct cds_index ix = { .files = out, .cap = cap };
+    *n = 0;
+    if (!lint_glob_index_scope() || lint_git_index_foreach(cds_index_entry, &ix, NULL))
+        return die("%s: incomplete or invalid git index scan\n", k_cds_gate);
+    *n = ix.n;
+    return 0;
+}
+#else
 static void cds_git_child(int wfd, int rfd)
 {
     char *av[4];
@@ -1132,6 +1210,7 @@ static int cds_collect_git(char out[][CDS_PATH], size_t cap, size_t *n)
     }
     return status;
 }
+#endif
 
 int cds_files_collect(char out[][CDS_PATH], size_t cap, size_t *n,
                       int *floor_out)

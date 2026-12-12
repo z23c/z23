@@ -5,6 +5,7 @@
 #include "lintc.h"
 #if defined(_WIN32)
 #include "lintc_scan.h"
+#include "platform/directory_compat.h"
 #include "platform/glob_match.h"
 
 struct lint_glob_list { char **paths; size_t count, cap; };
@@ -44,6 +45,129 @@ static inline bool lint_glob_entry(struct lint_glob_list *out, const char *prefi
     return (dirs && kind != LINT_PATH_DIRECTORY) || lint_glob_push(out, path);
 }
 
+static inline void lint_glob_names_free(struct dirent **names, int count)
+{
+    for (int i = 0; i < count; i++)
+        free(names[i]);
+    free(names);
+}
+
+/* The shared index locator supports GIT_INDEX_FILE or a local .git.
+ * Refuse a different repository authority and stale/lossy CRT paths. */
+static inline bool lint_glob_index_scope(void)
+{
+    static const char *const keys[] = { "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR" };
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        if (getenv(keys[i]))
+            return false;
+        SetLastError(ERROR_SUCCESS);
+        if (GetEnvironmentVariableA(keys[i], NULL, 0) ||
+            GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+            return false;
+    }
+    const char *index = getenv("GIT_INDEX_FILE");
+    wchar_t native[4608], decoded[4608];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(L"GIT_INDEX_FILE", native, 4608);
+    if (!n)
+        return !index && GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    return n < 4608 && index &&
+           MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, index, -1,
+                               decoded, 4608) == (int)n + 1 &&
+           !wcscmp(native, decoded);
+}
+
+/* Opening the spelling is insufficient on Windows. An alternate case
+ * or 8.3 spelling must not count one entry twice towards the floor. */
+static inline bool lint_glob_exact_name(const char *path, const char *name)
+{
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide))
+        return false;
+    WIN32_FIND_DATAW entry;
+    HANDLE h = FindFirstFileW(wide, &entry);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    char actual[PLATFORM_GLOB_INPUT_MAX + 1];
+    return FindClose(h) && !(entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           platform_windows_copy_utf8(entry.cFileName, actual, sizeof actual) &&
+           !strcmp(name, actual);
+}
+
+/* A selected index name is repository-relative. Distinguish absence (1)
+ * from a refused path (2), including each intermediate reparse point. */
+static inline int lint_glob_index_file(const char *path)
+{
+    char file[PLATFORM_GLOB_INPUT_MAX + 1];
+    if (!lint_path_spelling_ok(path) || !zcl_windows_path_utf8_valid(path) ||
+        strpbrk(path, ":\\?*<>\"|") || strlen(path) >= sizeof file)
+        return 2;
+    /* Even a missing prefix must not hide navigation in the suffix. */
+    for (const char *p = path; ; ) {
+        size_t n = strcspn(p, "/");
+        if (!n || (n == 1 && p[0] == '.') || (n == 2 && !strncmp(p, "..", 2)))
+            return 2;
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char)p[i] < 32)
+                return 2;
+        if (!p[n])
+            break;
+        p += n + 1;
+    }
+    strcpy(file, path);
+    for (char *part = file; ; ) {
+        char *end = strchr(part, '/');
+        if (end)
+            *end = '\0';
+        enum lint_path_kind kind;
+        if (lint_path_classify(file, &kind))
+            return errno == ENOENT ? 1 : 2;
+        if (!lint_glob_exact_name(file, part))
+            return 2;
+        if (!end)
+            return kind == LINT_PATH_REGULAR ? 0 : 2;
+        if (kind != LINT_PATH_DIRECTORY)
+            return 2;
+        *end = '/';
+        part = end + 1;
+    }
+}
+
+/* One literal directory, fnmatch flags 0. Dotfiles participate and '*'
+ * may cross a slash when the caller compares the entire joined name.
+ * Refuse ambiguous byte/locale patterns before publishing any matches. */
+static inline bool lint_glob_flat(struct lint_glob_list *g, const char *dir,
+                                  const char *pattern, bool full, size_t limit)
+{
+    char path[PLATFORM_GLOB_INPUT_MAX + 1];
+    if (!lint_path_spelling_ok(dir) || !zcl_windows_path_utf8_valid(pattern) ||
+        strpbrk(pattern, "\\[") || strlen(pattern) > PLATFORM_GLOB_INPUT_MAX ||
+        !platform_directory_canonical_real(dir, path, sizeof path))
+        return false;
+    struct dirent **names = NULL;
+    int count = lint_scan_names(dir, &names);
+    bool ok = count >= 0;
+    for (int i = 0; ok && i < count; i++) {
+        const char *name = names[i]->d_name;
+        if (ovf(snprintf(path, sizeof path, "%s/%s", dir, name), sizeof path)) {
+            ok = false;
+            break;
+        }
+        const char *subject = full ? path : name;
+        if (strchr(pattern, '?'))
+            for (const unsigned char *p = (const unsigned char *)subject; *p; p++)
+                if (*p >= 128)
+                    ok = false;
+        if (ok && platform_glob_match(pattern, subject, false)) {
+            enum lint_path_kind kind;
+            ok = g->count < limit && !lint_path_classify(path, &kind) &&
+                 kind == LINT_PATH_REGULAR && lint_glob_push(g, path);
+        }
+    }
+    lint_glob_names_free(names, count);
+    return ok;
+}
+
 static inline bool lint_glob_part(struct lint_glob_list *out, const char *prefix,
                                   const char *part, bool dirs)
 {
@@ -69,9 +193,8 @@ static inline bool lint_glob_part(struct lint_glob_list *out, const char *prefix
             matched = true;
             ok = lint_glob_entry(out, prefix, name, dirs, false);
         }
-        free(names[i]);
     }
-    free(names);
+    lint_glob_names_free(names, count);
     /* A literal missing from the exact name list must also be absent to
      * Windows. Reject a case variant or short-name alias, even after '*'. */
     if (ok && !matched && !strpbrk(part, "*?"))
