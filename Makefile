@@ -4254,7 +4254,7 @@ LINTC_RUN_CORE_SRCS = tools/lint/lintc/run_table.c tools/lint/lintc/run_cmd.c \
 	tools/lint/lintc/run_drive.c tools/lint/lintc/run_report.c
 # precheck.c is the fork/waitpid runner behind `z23-lint precheck`; its test
 # supplies its own gate table, so the test binary never links the real gates.
-TEST_LINT_SELECTION_SRCS = $(if $(ZCL_HOST_WINDOWS),,$(LINTC_PREMISE_CORE_SRCS) $(LINTC_RUN_CORE_SRCS) tools/lint/lintc/precheck.c tools/lint/lintc/precheck_base.c tools/lint/lintc/fast_narrow.c tools/lint/lintc/lib.c)
+TEST_LINT_SELECTION_SRCS = $(if $(ZCL_HOST_WINDOWS),,$(LINTC_PREMISE_CORE_SRCS) $(LINTC_RUN_CORE_SRCS) tools/lint/lintc/precheck.c tools/lint/lintc/precheck_base.c tools/lint/lintc/fast_narrow.c tools/lint/lintc/lib.c tools/lint/lintc/lib_repo_shape.c)
 
 # test.c and test_parallel.c each own their own main() — never both in
 # one binary. test_parallel_zcl uses the latter + the same test/spec

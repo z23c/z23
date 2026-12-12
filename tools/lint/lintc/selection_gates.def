@@ -114,6 +114,7 @@ SELECTION_GATE("check-windows-platform-seam", SELECTION_UNITS_TUS,
  * unit-selected run scans them fresh every time. */
 SELECTION_GATE("check-fortify-masked-decls", SELECTION_UNITS_FILES, "\\.c$",
     "tools/lint/lintc/gate_fortify_masked_decls.c tools/lint/lintc/lib.c "
+    "tools/lint/lintc/lib_repo_shape.c "
     SELECTION_DRIVER,
     "check-fortify-masked-decls:",
     "")

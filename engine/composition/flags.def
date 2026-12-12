@@ -2162,11 +2162,11 @@ Z23_FLAG("ZCL_REORG_RATCHET_FILES", "env_build", "-", "-",
 Z23_FLAG("ZCL_REPLAY_COUNT_ONLY", "env_runtime", "-", "-",
           "first use engine/jobs/src/replay_count_only.c:auto")
 Z23_FLAG("ZCL_REPO_SHAPE_MAKEFILE", "env_runtime", "-", "-",
-          "undocumented; first use tools/lint/lintc/lib.c:auto")
+          "undocumented; first use tools/lint/lintc/lib_repo_shape.c:auto")
 Z23_FLAG("ZCL_REPO_SHAPE_MODULE_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/repo_shape.sh:auto")
 Z23_FLAG("ZCL_REPO_SHAPE_ROOT", "env_runtime", "-", "-",
-          "undocumented; first use tools/lint/lintc/lib.c:auto")
+          "undocumented; first use tools/lint/lintc/lib_repo_shape.c:auto")
 Z23_FLAG("ZCL_REPRO_BUILD_DIR", "env_build", "-", "-",
           "undocumented; first use tools/scripts/repro_build.sh:auto")
 Z23_FLAG("ZCL_REPRO_CAPTURE_NAME", "env_build", "-", "-",

@@ -148,6 +148,7 @@ static const char *const k_fast_clk[] = {
     "tools/lint/lintc/gate_tree_walk_priv.h",
     "tools/lint/lintc/gate_tree_walk_selftests.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 static const char *const k_fast_cyc[] = {
@@ -163,6 +164,7 @@ static const char *const k_fast_hrl[] = {
     "tools/lint/lintc/gate_hidden_return_under_lock_priv.h",
     "tools/lint/lintc/gate_hidden_return_under_lock_selftest.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     "tools/lint/lintc/lintc_text.c",
     NULL
 };
@@ -172,6 +174,7 @@ static const char *const k_fast_lmr[] = {
     "tools/lint/lintc/gate_log_macro_return_type_priv.h",
     "tools/lint/lintc/gate_log_macro_return_type_selftest.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 static const char *const k_fast_pt[] = {
@@ -179,18 +182,21 @@ static const char *const k_fast_pt[] = {
     "tools/lint/lintc/gate_pattern_small.c",
     "tools/lint/lintc/gate_pattern_guard.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 static const char *const k_fast_ntf[] = {
     "tools/lint/lintc/lint_narrow_hook.h",
     "tools/lint/lintc/gate_no_bare_tmp_fixture.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 static const char *const k_fast_jvi[] = {
     "tools/lint/lintc/lint_narrow_hook.h",
     "tools/lint/lintc/gate_state_hygiene_fences.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 static const char *const k_fast_cph[] = {
@@ -199,6 +205,7 @@ static const char *const k_fast_cph[] = {
     "tools/lint/lintc/gate_controller_private_headers_scan.c",
     "tools/lint/lintc/gate_controller_private_headers_workers.c",
     "tools/lint/lintc/lib.c",
+    "tools/lint/lintc/lib_repo_shape.c",
     NULL
 };
 

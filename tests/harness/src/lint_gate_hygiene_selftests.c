@@ -1115,6 +1115,7 @@ static int clock_env_script(const char *cpath, const char *script, const char *b
         "-Itools/lint/lintc -Iplatform/modules/base/include "
         "-Iplatform/modules/platform/include "
         "'%s' tools/lint/lintc/gate_tree_walk.c tools/lint/lintc/lib.c "
+        "tools/lint/lintc/lib_repo_shape.c "
         "-o '%s' >/dev/null 2>&1\nexec '%s' >/dev/null 2>&1\n",
         linker, cpath, binary, binary) < 0;
     if (fclose(f)) err = 1;
