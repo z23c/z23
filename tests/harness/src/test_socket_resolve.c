@@ -623,6 +623,442 @@ static int socket_wake_test(bool force_poll)
     return failures;
 }
 
+#ifndef _WIN32
+struct live_waker {
+    zcl_socket_events *events;
+    atomic_int consumed;
+    atomic_bool paused;
+};
+
+enum { live_burst = 128, live_end = live_burst + 64 };
+
+static void *socket_live_waker(void *arg)
+{
+    struct live_waker *w = arg;
+    int n;
+    while ((n = atomic_load(&w->consumed)) >= 0 && n < live_burst) {
+        if (!zcl_socket_events_wake(w->events))
+            return arg;
+    }
+    atomic_store(&w->paused, true);
+    /* After the burst, issue exactly one wake per consumer acknowledgement. */
+    for (int i = live_burst + 1; i <= live_end; ++i) {
+        while (atomic_load(&w->consumed) < i) {
+            if (atomic_load(&w->consumed) < 0)
+                return arg;
+        }
+        if (!zcl_socket_events_wake(w->events))
+            return arg;
+    }
+    return NULL;
+}
+
+static int socket_live_wake_test(bool force_poll)
+{
+    int failures = 0;
+    struct live_waker w = {.events = zcl_socket_events_create(1, force_poll)};
+    pthread_t thread;
+    bool started = false;
+    TEST("socket events: consume live burst then acknowledge individual wakes") {
+        ASSERT(w.events);
+        // thread-supervision-ok: negative acknowledgement stops the producer on failure
+        ASSERT_EQ(pthread_create(&thread, NULL, socket_live_waker, &w), 0);
+        started = true;
+        zcl_socket_event ready;
+        bool woke;
+        int error;
+        for (int i = 1; i <= live_burst; ++i) {
+            ASSERT_EQ(zcl_socket_events_wait(w.events, &ready, 1, 1000, &woke, &error), 0);
+            ASSERT(woke && !error);
+            atomic_store(&w.consumed, i);
+        }
+        int64_t deadline = platform_time_monotonic_ms() + 1000;
+        while (!atomic_load(&w.paused))
+            ASSERT(platform_time_monotonic_ms() < deadline);
+        /* Drain any last coalesced wake so it cannot mask a lost follow-up. */
+        ASSERT_EQ(zcl_socket_events_wait(w.events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(!error);
+        for (int i = live_burst + 1; i <= live_end; ++i) {
+            atomic_store(&w.consumed, i);
+            ASSERT_EQ(zcl_socket_events_wait(w.events, &ready, 1, 1000, &woke, &error), 0);
+            ASSERT(woke && !error);
+        }
+        ASSERT_EQ(zcl_socket_events_wait(w.events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(!woke && !error);
+        PASS();
+    } _test_next:;
+    atomic_store(&w.consumed, -1);
+    void *result = NULL;
+    if (started && (pthread_join(thread, &result) != 0 || result))
+        ++failures;
+    zcl_socket_events_destroy(w.events);
+    return failures;
+}
+
+static volatile sig_atomic_t socket_signal_seen;
+
+static void socket_wait_signal(int signo)
+{
+    socket_signal_seen = signo;
+}
+
+enum { wait_budget_ms = 240 };
+
+static int socket_retry_deadline_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = zcl_socket_events_create(1, force_poll);
+    TEST("socket events: EINTR retry uses remaining budget and polls at expiry") {
+        ASSERT(events);
+        const int elapsed_ms[] = {100, wait_budget_ms, wait_budget_ms + 1};
+        const int expected_ms[] = {wait_budget_ms - 100, 0, 0};
+        for (size_t i = 0; i < sizeof(elapsed_ms) / sizeof(elapsed_ms[0]); ++i) {
+            zcl_socket_event ready;
+            bool woke;
+            int error;
+            ASSERT(zcl_socket_events_wake(events));
+            zcl_socket_events_test_inject_eintr(events, elapsed_ms[i]);
+            ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, wait_budget_ms, &woke, &error), 0);
+            ASSERT(woke && !error);
+            ASSERT_EQ(zcl_socket_events_last_wait_ms(events), expected_ms[i]);
+            ASSERT_EQ(zcl_socket_events_eintr_retries(events), i + 1);
+        }
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    return failures;
+}
+
+struct socket_interrupt {
+    pthread_t waiter;
+    zcl_socket_events *events;
+    platform_socket_t sender;
+    int timeout;
+};
+
+static void *socket_interrupt_wait(void *arg)
+{
+    struct socket_interrupt *job = arg;
+    bool ok = true;
+    int interval = job->timeout == wait_budget_ms ? wait_budget_ms / 4 : 10;
+    for (int i = 0; i < 3; ++i) {
+        platform_sleep_ms(interval); /* real-clock: space signals across the kernel wait */
+        if (pthread_kill(job->waiter, SIGUSR1) != 0)
+            ok = false;
+    }
+    platform_sleep_ms(10);
+    if (job->timeout < 0)
+        ok = zcl_socket_events_wake(job->events) && ok;
+    else if (job->timeout != wait_budget_ms)
+        ok = platform_socket_send(job->sender, "x", 1) == 1 && ok;
+    return ok ? NULL : arg;
+}
+
+static int socket_wait_under_signals(struct socket_interrupt *job, zcl_socket_event *ready,
+                                     bool *woke, int *error)
+{
+    int64_t deadline = platform_time_monotonic_ms() + 1000;
+    int count = zcl_socket_events_wait(job->events, ready, 1, job->timeout, woke, error);
+    if (job->timeout)
+        return count;
+    /* A zero timeout must return empty before the sender makes the socket readable. */
+    if (count || *woke || *error)
+        return -1;
+    do {
+        count = zcl_socket_events_wait(job->events, ready, 1, 0, woke, error);
+    } while (!count && !*woke && !*error && platform_time_monotonic_ms() < deadline);
+    return count;
+}
+
+static int socket_interrupted_wait_test(bool force_poll, int timeout)
+{
+    int failures = 0;
+    platform_socket_t pair[2] = {-1, -1};
+    zcl_socket_events *events = zcl_socket_events_create(1, force_poll);
+    TEST("socket events: interrupted wait preserves deadline, readiness and wake") {
+        ASSERT(events && platform_socket_pair(pair));
+        zcl_socket_event_token token = zcl_socket_events_add(events, 0, pair[0],
+                                                             ZCL_SOCKET_EVENT_READ);
+        ASSERT(token.value);
+#if defined(__linux__)
+        ASSERT_EQ(zcl_socket_events_backend(events),
+                  force_poll ? ZCL_SOCKET_EVENTS_POLL : ZCL_SOCKET_EVENTS_EPOLL);
+#endif
+        zcl_socket_event ready;
+        bool woke;
+        int error;
+        ASSERT_EQ(zcl_socket_events_eintr_retries(events), 0);
+        if (!timeout) {
+            /* Isolate one retry from signals that can land between nonblocking calls.
+             * The queued wake proves the retry actually polled the backend. */
+            ASSERT(zcl_socket_events_wake(events));
+            zcl_socket_events_test_inject_eintr(events, 0);
+            ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+            ASSERT(woke && !error);
+            ASSERT_EQ(zcl_socket_events_eintr_retries(events), 1);
+        }
+        struct socket_interrupt job = {pthread_self(), events, pair[1], timeout};
+        pthread_t thread;
+        socket_signal_seen = 0;
+        // thread-supervision-ok: join before assertions or fixture teardown
+        ASSERT_EQ(pthread_create(&thread, NULL, socket_interrupt_wait, &job), 0);
+        int64_t start = platform_time_monotonic_ms();
+        if (timeout)
+            zcl_socket_events_test_inject_eintr(events, 0);
+        int count = socket_wait_under_signals(&job, &ready, &woke, &error);
+        int64_t elapsed = platform_time_monotonic_ms() - start;
+        void *result = NULL;
+        ASSERT_EQ(pthread_join(thread, &result), 0);
+        sig_atomic_t seen = socket_signal_seen;
+        ASSERT(!result && seen == SIGUSR1 && !error);
+        if (timeout)
+            ASSERT(zcl_socket_events_eintr_retries(events) >= 1);
+        ASSERT_EQ(woke, timeout < 0);
+        if (timeout == wait_budget_ms) {
+            ASSERT_EQ(count, 0);
+            ASSERT(elapsed >= wait_budget_ms - 1);
+        } else if (timeout < 0) {
+            ASSERT_EQ(count, 0);
+        } else {
+            ASSERT_EQ(count, 1);
+            ASSERT_EQ(ready.token.value, token.value);
+            ASSERT(ready.flags & ZCL_SOCKET_EVENT_READ);
+        }
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+
+static int socket_interrupt_tests(void)
+{
+    struct sigaction action = {.sa_handler = socket_wait_signal}, previous;
+    sigset_t signals, original;
+    sigemptyset(&action.sa_mask);
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGUSR1);
+    if (sigaction(SIGUSR1, &action, &previous) != 0)
+        return 1;
+    int failures = 0;
+    if (pthread_sigmask(SIG_UNBLOCK, &signals, &original) == 0) {
+        for (int poll = 0; poll <= 1; ++poll) {
+            failures += socket_retry_deadline_test(poll);
+            failures += socket_interrupted_wait_test(poll, wait_budget_ms);
+            failures += socket_interrupted_wait_test(poll, 1000);
+            failures += socket_interrupted_wait_test(poll, 0);
+            failures += socket_interrupted_wait_test(poll, -1);
+        }
+        if (pthread_sigmask(SIG_SETMASK, &original, NULL) != 0)
+            ++failures;
+    } else {
+        ++failures;
+    }
+    if (sigaction(SIGUSR1, &previous, NULL) != 0)
+        ++failures;
+    return failures;
+}
+#endif
+
+static int socket_modify_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pair[2] = {PLATFORM_SOCKET_INVALID, PLATFORM_SOCKET_INVALID};
+    TEST("socket events: stable interests, writable transitions and stale updates") {
+        unsigned read_mask = ZCL_SOCKET_EVENT_READ;
+        unsigned both = read_mask | ZCL_SOCKET_EVENT_WRITE;
+        events = zcl_socket_events_create(1, force_poll);
+        ASSERT(events && platform_socket_pair(pair));
+        ASSERT(!zcl_socket_events_add(events, 1, pair[0], read_mask).value);
+        zcl_socket_event_token token = zcl_socket_events_add(events, 0, pair[0], read_mask);
+        ASSERT(token.value);
+        ASSERT(!zcl_socket_events_modify(events, token, 0));
+        ASSERT(!zcl_socket_events_modify(events, token, both | ZCL_SOCKET_EVENT_ERR));
+        zcl_socket_event ready;
+        bool woke;
+        int error;
+        for (unsigned i = 0; i < 64; ++i)
+            ASSERT(zcl_socket_events_modify(events, token, read_mask));
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(zcl_socket_events_modify(events, token, both));
+        ASSERT(zcl_socket_events_modify(events, token, both));
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 1000, &woke, &error), 1);
+        ASSERT_EQ(ready.token.value, token.value);
+        ASSERT_EQ(ready.flags, (unsigned)ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(zcl_socket_events_modify(events, token, read_mask));
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(zcl_socket_events_remove(events, token));
+        ASSERT(zcl_socket_events_add(events, 0, pair[0], read_mask).value);
+        ASSERT(!zcl_socket_events_modify(events, token, both));
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+
+#if defined(__linux__)
+static int socket_close_churn_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pair[2] = {-1, -1};
+    TEST("socket events: distinguish peer EOF, full close and unread reset on slot reuse") {
+        events = zcl_socket_events_create(1, force_poll);
+        ASSERT(events);
+        zcl_socket_event_token previous = {0};
+        for (unsigned i = 0; i < 32; ++i) {
+            ASSERT(platform_socket_pair(pair));
+            zcl_socket_event_token token = zcl_socket_events_add(events, 0, pair[0],
+                                                                  ZCL_SOCKET_EVENT_READ);
+            ASSERT(token.value && !zcl_socket_events_current(events, previous));
+            zcl_socket_event ready;
+            bool woke;
+            int error;
+            ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+            ASSERT_EQ(shutdown(pair[1], SHUT_WR), 0);
+            ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 1);
+            unsigned closed = ZCL_SOCKET_EVENT_HUP | ZCL_SOCKET_EVENT_READ;
+            ASSERT_EQ(ready.flags, closed | ZCL_SOCKET_EVENT_PEER_EOF);
+            /* Closing with unread AF_UNIX data sets ECONNRESET at the sender. */
+            if (i & 1u)
+                ASSERT_EQ(platform_socket_send(pair[0], "x", 1), 1);
+            test_socket_close(pair[1]);
+            pair[1] = -1;
+            ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 1);
+            ASSERT_EQ(ready.token.value, token.value);
+            ASSERT_EQ(ready.flags, closed | ((i & 1u) ? ZCL_SOCKET_EVENT_ERR : 0u));
+            ASSERT(zcl_socket_events_remove(events, token));
+            previous = token;
+            test_socket_close(pair[0]);
+            pair[0] = -1;
+        }
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+
+static int socket_wake_batch_test(bool force_poll)
+{
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pair[2] = {-1, -1};
+    atomic_bool start = false;
+    struct socket_waker wakers[2] = {0};
+    pthread_t threads[2];
+    size_t started = 0;
+    TEST("socket events: simultaneous wake bursts share a full readiness batch") {
+        events = zcl_socket_events_create(1, force_poll);
+        ASSERT(events && platform_socket_pair(pair));
+        zcl_socket_event_token token = zcl_socket_events_add(events, 0, pair[0],
+                                                              ZCL_SOCKET_EVENT_WRITE);
+        ASSERT(token.value);
+        for (size_t i = 0; i < 2; ++i) {
+            wakers[i].events = events;
+            wakers[i].start = &start;
+            // thread-supervision-ok: join both producers before consuming the burst
+            ASSERT_EQ(pthread_create(&threads[i], NULL, socket_test_waker, &wakers[i]), 0);
+            ++started;
+        }
+        atomic_store(&start, true);
+        while (started) {
+            size_t i = --started;
+            ASSERT_EQ(pthread_join(threads[i], NULL), 0);
+            ASSERT(!atomic_load(&wakers[i].failed));
+            ASSERT_EQ(atomic_load(&wakers[i].completed), 500u);
+        }
+        zcl_socket_event ready;
+        bool woke;
+        int error;
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 1);
+        ASSERT(woke && !error && ready.token.value == token.value);
+        ASSERT(zcl_socket_events_remove(events, token));
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(!woke && !error);
+        ASSERT(zcl_socket_events_wake(events));
+        ASSERT_EQ(zcl_socket_events_wait(events, &ready, 1, 0, &woke, &error), 0);
+        ASSERT(woke && !error);
+        PASS();
+    } _test_next:;
+    atomic_store(&start, true);
+    while (started)
+        if (pthread_join(threads[--started], NULL) != 0)
+            ++failures;
+    zcl_socket_events_destroy(events);
+    test_socket_close(pair[0]);
+    test_socket_close(pair[1]);
+    return failures;
+}
+
+static void socket_event_rate(const char *label, int64_t start, unsigned count)
+{
+    int64_t ns = clock_now_monotonic_ns() - start;
+    if (ns > 0)
+        printf("epoll %s (%u events) %.0f events/s %.2f ns/event\n",
+               label, count, 1e9 * count / (double)ns, (double)ns / count);
+}
+
+static int socket_epoll_benchmark(void)
+{
+    enum { batch = 32, rounds = 2048, burst = 16 };
+    int failures = 0;
+    zcl_socket_events *events = NULL;
+    platform_socket_t pairs[batch][2];
+    zcl_socket_event_token tokens[batch];
+    zcl_socket_event ready[batch];
+    unsigned opened = 0;
+    TEST("socket events: epoll batch dispatch, repeated interests and wake bursts") {
+        events = zcl_socket_events_create(batch, false);
+        ASSERT(events && zcl_socket_events_backend(events) == ZCL_SOCKET_EVENTS_EPOLL);
+        for (unsigned i = 0; i < batch; ++i) {
+            ASSERT(platform_socket_pair(pairs[i]));
+            ++opened;
+            tokens[i] = zcl_socket_events_add(events, i, pairs[i][0], ZCL_SOCKET_EVENT_WRITE);
+            ASSERT(tokens[i].value);
+        }
+        bool woke;
+        int error;
+        for (unsigned update = 0; update < 2; ++update) {
+            int64_t start = clock_now_monotonic_ns();
+            for (unsigned r = 0; r < rounds; ++r) {
+                if (update) {
+                    for (unsigned i = 0; i < batch; ++i)
+                        ASSERT(zcl_socket_events_modify(events, tokens[i], ZCL_SOCKET_EVENT_WRITE));
+                }
+                ASSERT_EQ(zcl_socket_events_wait(events, ready, batch, 0, &woke, &error), batch);
+                ASSERT(!woke && !error);
+            }
+            socket_event_rate(update ? "refresh+dispatch" : "dispatch", start, rounds * batch);
+        }
+        for (unsigned i = 0; i < batch; ++i)
+            ASSERT(zcl_socket_events_remove(events, tokens[i]));
+        int64_t start = clock_now_monotonic_ns();
+        for (unsigned r = 0; r < rounds; ++r) {
+            for (unsigned i = 0; i < burst; ++i)
+                ASSERT(zcl_socket_events_wake(events));
+            ASSERT_EQ(zcl_socket_events_wait(events, ready, batch, 0, &woke, &error), 0);
+            ASSERT(woke && !error);
+        }
+        socket_event_rate("16 wakes per delivery", start, rounds);
+        ASSERT_EQ(zcl_socket_events_wait(events, ready, batch, 0, &woke, &error), 0);
+        ASSERT(!woke && !error);
+        PASS();
+    } _test_next:;
+    zcl_socket_events_destroy(events);
+    for (unsigned i = 0; i < opened; ++i) {
+        test_socket_close(pairs[i][0]);
+        test_socket_close(pairs[i][1]);
+    }
+    return failures;
+}
+#endif
+
 int test_socket_resolve(void)
 {
     int failures = 0;
@@ -638,6 +1074,15 @@ int test_socket_resolve(void)
     failures += socket_resolve_addresses_test();
     failures += socket_vector_test();
     failures += socket_batch_test();
+    failures += socket_modify_test(false);
+#if defined(__linux__)
+    failures += socket_modify_test(true);
+    failures += socket_close_churn_test(false);
+    failures += socket_close_churn_test(true);
+    failures += socket_wake_batch_test(false);
+    failures += socket_wake_batch_test(true);
+    failures += socket_epoll_benchmark();
+#endif
     failures += socket_events_test(false);
 #if defined(__APPLE__)
     failures += socket_kqueue_batch_test();
@@ -648,6 +1093,9 @@ int test_socket_resolve(void)
     failures += socket_wake_test(true);
 #endif
 #if !defined(_WIN32)
+    failures += socket_live_wake_test(false);
+    failures += socket_live_wake_test(true);
+    failures += socket_interrupt_tests();
     failures += socket_sigpipe_test();
 #endif
 

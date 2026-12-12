@@ -5,6 +5,7 @@
 #endif
 #include "platform/socket_events.h"
 #include "base/safe_alloc.h"
+#include "platform/clock.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -33,7 +34,14 @@ struct zcl_socket_events {
     enum zcl_socket_event_backend backend;
     size_t capacity;
     size_t poll_start;
+    size_t poll_count;
     uint64_t generation;
+    uint64_t eintr_retries;
+#ifndef _WIN32
+    bool inject_eintr;
+    int inject_elapsed_ms;
+    int last_wait_ms;
+#endif
     platform_socket_t wake_pair[2];
     atomic_bool wake_pending;
     int queue_fd;
@@ -41,7 +49,7 @@ struct zcl_socket_events {
     struct socket_registration slots[ZCL_SOCKET_EVENTS_MAX];
     platform_socket_pollfd pollfds[ZCL_SOCKET_EVENTS_MAX + 1];
 #if defined(__linux__)
-    struct epoll_event ready[ZCL_SOCKET_EVENTS_MAX];
+    struct epoll_event ready[ZCL_SOCKET_EVENTS_MAX + 1];
 #elif defined(ZCL_HAVE_KQUEUE)
     struct kevent ready[ZCL_SOCKET_EVENTS_MAX];
 #ifdef EV_RECEIPT
@@ -255,7 +263,8 @@ static bool flush_kqueue(zcl_socket_events *events)
 static bool change_kqueue(zcl_socket_events *events, platform_socket_t sock,
     unsigned interests, unsigned short action, zcl_socket_event_token token)
 {
-    if (events->pending > (int)ZCL_SOCKET_EVENTS_MAX - 2 && !flush_kqueue(events))
+    int needed = interests == (ZCL_SOCKET_EVENT_READ | ZCL_SOCKET_EVENT_WRITE) ? 2 : 1;
+    if (events->pending > (int)ZCL_SOCKET_EVENTS_MAX - needed && !flush_kqueue(events))
         return false;
     struct kevent *next = events->changes + events->pending;
     if (interests & ZCL_SOCKET_EVENT_READ) {
@@ -310,8 +319,35 @@ static bool change_kqueue(zcl_socket_events *events, platform_socket_t sock,
 #endif
 #endif
 
+static bool valid_interests(unsigned interests)
+{
+    return interests && !(interests & ~(unsigned)(ZCL_SOCKET_EVENT_READ | ZCL_SOCKET_EVENT_WRITE));
+}
+
+#ifdef ZCL_HAVE_KQUEUE
+static bool update_kqueue(zcl_socket_events *events, platform_socket_t sock,
+    unsigned old, unsigned interests, zcl_socket_event_token token)
+{
+    unsigned add = interests & ~old;
+    unsigned drop = old & ~interests;
+#ifdef EV_RECEIPT
+    /* Reserve both entries for a filter swap before queuing either one. */
+    if (add && drop && events->pending > (int)ZCL_SOCKET_EVENTS_MAX - 2 &&
+        !flush_kqueue(events))
+        return false;
+#endif
+    if (add && !change_kqueue(events, sock, add, EV_ADD, token))
+        return false;
+    if (!drop || change_kqueue(events, sock, drop, EV_DELETE, token))
+        return true;
+    if (add)
+        (void)change_kqueue(events, sock, add, EV_DELETE, token);
+    return false;
+}
+#endif
+
 static bool register_native(zcl_socket_events *events, platform_socket_t sock,
-    unsigned interests, zcl_socket_event_token token)
+    unsigned old, unsigned interests, zcl_socket_event_token token)
 {
 #if defined(__linux__)
     if (events->backend == ZCL_SOCKET_EVENTS_EPOLL) {
@@ -320,16 +356,32 @@ static bool register_native(zcl_socket_events *events, platform_socket_t sock,
             registration.events |= EPOLLIN | EPOLLRDHUP;
         if (interests & ZCL_SOCKET_EVENT_WRITE)
             registration.events |= EPOLLOUT;
-        return epoll_ctl(events->queue_fd, EPOLL_CTL_ADD, sock, &registration) == 0;
+        int op = old ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+        return epoll_ctl(events->queue_fd, op, sock, &registration) == 0;
     }
 #elif defined(ZCL_HAVE_KQUEUE)
     if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE)
-        return change_kqueue(events, sock, interests, EV_ADD, token);
+        return update_kqueue(events, sock, old, interests, token);
 #endif
-    (void)events;
     (void)sock;
+    (void)old;
     (void)interests;
     (void)token;
+    events->poll_count = 0;
+    return true;
+}
+
+bool zcl_socket_events_modify(zcl_socket_events *events, zcl_socket_event_token token,
+    unsigned interests)
+{
+    if (!zcl_socket_events_current(events, token) || !valid_interests(interests))
+        return false;
+    struct socket_registration *slot = &events->slots[token_slot(token)];
+    if (slot->interests == interests)
+        return true;
+    if (!register_native(events, slot->sock, slot->interests, interests, token))
+        return false;
+    slot->interests = interests;
     return true;
 }
 
@@ -338,8 +390,7 @@ zcl_socket_event_token zcl_socket_events_add(zcl_socket_events *events,
 {
     zcl_socket_event_token invalid = {0};
     if (slot >= events->capacity || events->slots[slot].token.value ||
-        sock == PLATFORM_SOCKET_INVALID || !interests ||
-        (interests & ~(unsigned)(ZCL_SOCKET_EVENT_READ | ZCL_SOCKET_EVENT_WRITE)) ||
+        sock == PLATFORM_SOCKET_INVALID || !valid_interests(interests) ||
         events->generation == (UINT64_MAX >> 16))
         return invalid;
 
@@ -350,7 +401,7 @@ zcl_socket_event_token zcl_socket_events_add(zcl_socket_events *events,
     }
 
     zcl_socket_event_token token = {(++events->generation << 16) | slot};
-    if (!register_native(events, sock, interests, token))
+    if (!register_native(events, sock, 0, interests, token))
         return invalid;
     events->slots[slot] = (struct socket_registration){
         .token = token, .interests = interests, .sock = sock,
@@ -373,6 +424,7 @@ bool zcl_socket_events_remove(zcl_socket_events *events, zcl_socket_event_token 
         !change_kqueue(events, slot->sock, slot->interests, EV_DELETE, token))
         return false;
 #endif
+    events->poll_count = 0;
     slot->token.value = 0;
     return true;
 }
@@ -381,6 +433,8 @@ bool zcl_socket_events_wake(zcl_socket_events *events)
 {
 #if defined(__linux__)
     if (events->backend == ZCL_SOCKET_EVENTS_EPOLL) {
+        if (atomic_exchange_explicit(&events->wake_pending, true, memory_order_acq_rel))
+            return true;
         uint64_t one = 1;
         ssize_t n;
         int error;
@@ -388,7 +442,10 @@ bool zcl_socket_events_wake(zcl_socket_events *events)
             n = write(events->wake_fd, &one, sizeof(one));
             error = n < 0 ? errno : 0;
         } while (error == EINTR);
-        return n == sizeof(one) || platform_socket_error_would_block(error);
+        if (n == sizeof(one) || platform_socket_error_would_block(error))
+            return true;
+        atomic_store_explicit(&events->wake_pending, false, memory_order_release);
+        return false;
     }
 #elif defined(ZCL_HAVE_KQUEUE) && defined(EVFILT_USER)
     if (events->backend == ZCL_SOCKET_EVENTS_KQUEUE) {
@@ -500,7 +557,9 @@ static int poll_descriptors(platform_socket_pollfd *fds, size_t active, int time
 static int wait_poll(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout, bool *woke, int *error)
 {
-    size_t active = prepare_pollfds(events);
+    if (!events->poll_count)
+        events->poll_count = prepare_pollfds(events);
+    size_t active = events->poll_count;
     platform_socket_pollfd *fds = events->pollfds;
     int n = poll_descriptors(fds, active, timeout);
     if (n < 0)
@@ -531,10 +590,27 @@ static int wait_poll(zcl_socket_events *events, zcl_socket_event *out,
 }
 
 #if defined(__linux__)
+static unsigned epoll_flags(uint32_t ready, unsigned interests)
+{
+    unsigned flags = 0;
+    if (ready & EPOLLIN) flags |= ZCL_SOCKET_EVENT_READ;
+    if (ready & EPOLLOUT) flags |= ZCL_SOCKET_EVENT_WRITE;
+    if (ready & EPOLLERR) flags |= ZCL_SOCKET_EVENT_ERR;
+    if (ready & EPOLLHUP) {
+        flags |= ZCL_SOCKET_EVENT_HUP;
+        if (interests & ZCL_SOCKET_EVENT_READ)
+            flags |= ZCL_SOCKET_EVENT_READ;
+    } else if (ready & EPOLLRDHUP)
+        flags |= ZCL_SOCKET_EVENT_HUP | ZCL_SOCKET_EVENT_PEER_EOF | ZCL_SOCKET_EVENT_READ;
+    return flags;
+}
+
 static int wait_epoll(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout, bool *woke, int *error)
 {
-    int n = epoll_wait(events->queue_fd, events->ready, (int)capacity, timeout);
+    /* With room for every slot, a wake need not displace socket readiness. */
+    int limit = (int)capacity + (capacity >= events->capacity);
+    int n = epoll_wait(events->queue_fd, events->ready, limit, timeout);
     if (n < 0)
         *error = errno;
     if (n <= 0)
@@ -552,18 +628,12 @@ static int wait_epoll(zcl_socket_events *events, zcl_socket_event *out,
             } while (*error == EINTR);
             if (bytes != sizeof(pending))
                 return -1;
+            /* Producers before the exchange join this wake. A later producer
+             * writes a fresh count that this read cannot consume. */
+            (void)atomic_exchange_explicit(&events->wake_pending, false, memory_order_acq_rel);
             *woke = true;
         } else if (zcl_socket_events_current(events, token)) {
-            unsigned flags = 0;
-            if (ready.events & EPOLLIN) flags |= ZCL_SOCKET_EVENT_READ;
-            if (ready.events & EPOLLOUT) flags |= ZCL_SOCKET_EVENT_WRITE;
-            if (ready.events & EPOLLERR) flags |= ZCL_SOCKET_EVENT_ERR;
-            if (ready.events & EPOLLHUP) {
-                flags |= ZCL_SOCKET_EVENT_HUP;
-                if (events->slots[token_slot(token)].interests & ZCL_SOCKET_EVENT_READ)
-                    flags |= ZCL_SOCKET_EVENT_READ;
-            } else if (ready.events & EPOLLRDHUP)
-                flags |= ZCL_SOCKET_EVENT_HUP | ZCL_SOCKET_EVENT_PEER_EOF | ZCL_SOCKET_EVENT_READ;
+            unsigned flags = epoll_flags(ready.events, events->slots[token_slot(token)].interests);
             out[count++] = (zcl_socket_event){token, token_slot(token), flags};
         }
     }
@@ -610,15 +680,37 @@ static int wait_kqueue(zcl_socket_events *events, zcl_socket_event *out,
 }
 #endif
 
-int zcl_socket_events_wait(zcl_socket_events *events, zcl_socket_event *out,
+uint64_t zcl_socket_events_eintr_retries(const zcl_socket_events *events)
+{
+    return events->eintr_retries;
+}
+
+#ifndef _WIN32
+void zcl_socket_events_test_inject_eintr(zcl_socket_events *events, int elapsed_ms)
+{
+    events->inject_eintr = true;
+    events->inject_elapsed_ms = elapsed_ms;
+}
+
+int zcl_socket_events_last_wait_ms(const zcl_socket_events *events)
+{
+    return events->last_wait_ms;
+}
+#endif
+
+static int wait_once(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout_ms, bool *woke, int *native_error)
 {
     *woke = false;
     *native_error = 0;
-    if (!out || !capacity)
+#ifndef _WIN32
+    events->last_wait_ms = timeout_ms;
+    if (events->inject_eintr) {
+        events->inject_eintr = false;
+        *native_error = EINTR;
         return -1;
-    if (capacity > ZCL_SOCKET_EVENTS_MAX)
-        capacity = ZCL_SOCKET_EVENTS_MAX;
+    }
+#endif
 #if defined(__linux__)
     if (events->backend == ZCL_SOCKET_EVENTS_EPOLL)
         return wait_epoll(events, out, capacity, timeout_ms, woke, native_error);
@@ -627,4 +719,38 @@ int zcl_socket_events_wait(zcl_socket_events *events, zcl_socket_event *out,
         return wait_kqueue(events, out, capacity, timeout_ms, woke, native_error);
 #endif
     return wait_poll(events, out, capacity, timeout_ms, woke, native_error);
+}
+
+int zcl_socket_events_wait(zcl_socket_events *events, zcl_socket_event *out,
+    size_t capacity, int timeout_ms, bool *woke, int *native_error)
+{
+    if (!out || !capacity) {
+        *woke = false;
+        *native_error = 0;
+        return -1;
+    }
+    if (capacity > ZCL_SOCKET_EVENTS_MAX)
+        capacity = ZCL_SOCKET_EVENTS_MAX;
+#ifdef _WIN32
+    /* WSAEINTR indicates cancellation of a blocking Winsock call. */
+    return wait_once(events, out, capacity, timeout_ms, woke, native_error);
+#else
+    int64_t start = timeout_ms > 0 ? clock_now_monotonic_raw_us() : 0;
+    int remaining = timeout_ms;
+    for (;;) {
+        int count = wait_once(events, out, capacity, remaining, woke, native_error);
+        if (count >= 0 || *native_error != EINTR)
+            return count;
+        ++events->eintr_retries;
+        int injected_ms = events->inject_elapsed_ms;
+        events->inject_elapsed_ms = 0;
+        if (timeout_ms > 0) {
+            int64_t elapsed = injected_ms > 0 ? (int64_t)injected_ms * 1000
+                                              : clock_now_monotonic_raw_us() - start;
+            int64_t left = (int64_t)timeout_ms * 1000 - elapsed;
+            /* Even at expiry perform a nonblocking check for pending events. */
+            remaining = left > 0 ? (int)((left + 999) / 1000) : 0;
+        }
+    }
+#endif
 }

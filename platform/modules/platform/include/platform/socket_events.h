@@ -48,12 +48,16 @@ enum zcl_socket_event_backend zcl_socket_events_backend(const zcl_socket_events 
 zcl_socket_event_capabilities zcl_socket_events_probe(const zcl_socket_events *events);
 
 /* The owner chooses a vacant slot below capacity. Each socket descriptor may
- * have at most one active registration per set. To change interests, remove
- * the registration and add it again. Token value zero indicates failure.
+ * have at most one active registration per set. Token value zero indicates failure.
  * Only READ and WRITE are valid interests. After removal, a token cannot
  * validate against a new registration in the same slot. */
 zcl_socket_event_token zcl_socket_events_add(zcl_socket_events *events,
     size_t slot, platform_socket_t sock, unsigned interests);
+/* Preserve the token and replace READ/WRITE interests for subsequent waits.
+ * An unchanged mask succeeds without a kernel update. As for add, batched
+ * kqueue errors surface at wait and may invalidate the registration. */
+bool zcl_socket_events_modify(zcl_socket_events *events, zcl_socket_event_token token,
+    unsigned interests);
 bool zcl_socket_events_remove(zcl_socket_events *events, zcl_socket_event_token token);
 bool zcl_socket_events_current(const zcl_socket_events *events, zcl_socket_event_token token);
 
@@ -64,5 +68,13 @@ bool zcl_socket_events_current(const zcl_socket_events *events, zcl_socket_event
 int zcl_socket_events_wait(zcl_socket_events *events, zcl_socket_event *out,
     size_t capacity, int timeout_ms, bool *woke, int *native_error);
 bool zcl_socket_events_wake(zcl_socket_events *events);
+
+/* Owner only. Cumulative interrupted wait retries, always zero on Windows. */
+uint64_t zcl_socket_events_eintr_retries(const zcl_socket_events *events);
+#ifndef _WIN32
+/* Test only. Interrupt the next attempt, using real elapsed time if elapsed_ms is zero. */
+void zcl_socket_events_test_inject_eintr(zcl_socket_events *events, int elapsed_ms);
+int zcl_socket_events_last_wait_ms(const zcl_socket_events *events);
+#endif
 
 #endif
