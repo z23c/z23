@@ -483,7 +483,7 @@ struct zcl_result package_lifecycle_receipt_read(
         return ZCL_ERR(-1, "receipt id and output are required");
     memset(out, 0, sizeof(*out));
     struct pkgl_ctx ctx;
-    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    ZCL_CHECK(pkgl_ctx_open_paths(&ctx, datadir));
     char id_hex[65], relative[96], path[PKGL_PATH_MAX];
     zcl_hex_encode(receipt_id, 32, id_hex);
     (void)snprintf(relative, sizeof(relative), "receipts/%s", id_hex);
@@ -1373,7 +1373,7 @@ struct zcl_result package_lifecycle_data_dir(const char *datadir,
         return ZCL_ERR(-1, "null argument reading a package data directory");
     out[0] = '\0';
     struct pkgl_ctx ctx;
-    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    ZCL_CHECK(pkgl_ctx_open_paths(&ctx, datadir));
     struct zcl_result r = pkgl_data_dir(&ctx, name, out, cap);
     pkgl_ctx_close(&ctx);
     if (!r.ok)
@@ -1392,7 +1392,7 @@ struct zcl_result package_lifecycle_active(
     *present_out = false;
 
     struct pkgl_ctx ctx;
-    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    ZCL_CHECK(pkgl_ctx_open_paths(&ctx, datadir));
     struct vcs_package_generations gens = {0};
     struct zcl_result r = pkgl_generations_load(&ctx, name, &gens);
     if (r.ok)

@@ -67,7 +67,9 @@ static struct zcl_result pkgl_releases_parent_shape(const char *zcode_dir)
 }
 #endif
 
-struct zcl_result pkgl_ctx_open(struct pkgl_ctx *ctx, const char *datadir)
+static struct zcl_result pkgl_ctx_open_bounded(struct pkgl_ctx *ctx,
+                                                const char *datadir,
+                                                size_t release_cap)
 {
     if (!ctx || !datadir || !datadir[0])
         return ZCL_ERR(-1, "package lifecycle needs a datadir");
@@ -81,19 +83,31 @@ struct zcl_result pkgl_ctx_open(struct pkgl_ctx *ctx, const char *datadir)
 #if !defined(_WIN32)
     ZCL_CHECK(pkgl_releases_parent_shape(ctx->zcode_dir));
 #endif
-    ctx->releases = zcl_malloc(
-        sizeof(*ctx->releases) * VCS_PACKAGE_PUBLISH_MAX_RELEASES,
-        "pkgl.releases");
+    /* The loader requires a non-null output even at zero capacity. */
+    size_t slots = release_cap ? release_cap : 1u;
+    ctx->releases = zcl_malloc(sizeof(*ctx->releases) * slots, "pkgl.releases");
     if (!ctx->releases)
         return ZCL_ERR(-1, "cannot allocate the release table");
     size_t skipped = 0;
     if (!vcs_package_publish_load_releases(ctx->zcode_dir, ctx->releases,
-                                           VCS_PACKAGE_PUBLISH_MAX_RELEASES,
+                                           release_cap,
                                            &ctx->release_count, &skipped)) {
         pkgl_ctx_close(ctx);
         return ZCL_ERR(-1, "cannot read %s/releases", ctx->zcode_dir);
     }
     return ZCL_OK;
+}
+
+struct zcl_result pkgl_ctx_open(struct pkgl_ctx *ctx, const char *datadir)
+{
+    return pkgl_ctx_open_bounded(ctx, datadir, VCS_PACKAGE_PUBLISH_MAX_RELEASES);
+}
+
+struct zcl_result pkgl_ctx_open_paths(struct pkgl_ctx *ctx, const char *datadir)
+{
+    /* A zero-capacity scan retains directory open, enumeration and close
+     * failures while leaving individual release envelopes unopened. */
+    return pkgl_ctx_open_bounded(ctx, datadir, 0);
 }
 
 void pkgl_ctx_close(struct pkgl_ctx *ctx)

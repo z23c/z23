@@ -46,8 +46,8 @@
  * Shared by the install and the reproduce worker spawns. */
 #define PKGL_BUILD_TIMEOUT_MS 600000
 
-/* One open lifecycle context: the paths plus every persisted release
- * envelope, loaded once so a plan or a commit sees one consistent view. */
+/* A full context loads the persisted release envelopes once so a plan or
+ * a commit sees one consistent view. Path-only reads leave the table empty. */
 struct pkgl_ctx {
     char datadir[PKGL_PATH_MAX];
     char zcode_dir[PKGL_PATH_MAX];
@@ -56,6 +56,8 @@ struct pkgl_ctx {
 };
 
 struct zcl_result pkgl_ctx_open(struct pkgl_ctx *ctx, const char *datadir);
+/* For projections that require no release lookup. Close as for a full open. */
+struct zcl_result pkgl_ctx_open_paths(struct pkgl_ctx *ctx, const char *datadir);
 void pkgl_ctx_close(struct pkgl_ctx *ctx);
 
 /* Join <zcode_dir>/<rel> into out; fails rather than truncating. */

@@ -1272,7 +1272,7 @@ struct zcl_result package_lifecycle_installed_programs(
         return ZCL_ERR(-1, "null package root");
     ZCL_CHECK(pkgl_programs_check_install(datadir, root));
     struct pkgl_ctx ctx;
-    ZCL_CHECK(pkgl_ctx_open(&ctx, datadir));
+    ZCL_CHECK(pkgl_ctx_open_paths(&ctx, datadir));
     char installed[PKGL_PATH_MAX];
     struct zcl_result r =
         pkgl_installed_dir(&ctx, root, installed, sizeof(installed));

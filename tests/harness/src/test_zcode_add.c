@@ -166,12 +166,21 @@ static DIR *za_pkgl_opendir(const char *path)
 
 /* Count the twin's actual release table opens, including nested inspections. */
 static _Thread_local size_t za_ctx_opens;
+static _Thread_local size_t za_empty_path_opens;
 
 static struct zcl_result za_counted_ctx_open(struct pkgl_ctx *ctx,
                                               const char *datadir)
 {
     za_ctx_opens++;
     return pkgl_ctx_open(ctx, datadir);
+}
+
+static struct zcl_result za_counted_paths_open(struct pkgl_ctx *ctx,
+                                                const char *datadir)
+{
+    struct zcl_result r = pkgl_ctx_open_paths(ctx, datadir);
+    if (r.ok && ctx->release_count == 0) za_empty_path_opens++;
+    return r;
 }
 
 #define pkgl_worker_path_for_executable za_retained_twin_pkgl_worker_path_for_executable
@@ -290,12 +299,14 @@ struct zcl_result package_lifecycle_data_dir(const char *datadir,
 struct zcl_result package_lifecycle_active(
     const char *datadir, const char *name, uint8_t out_root[32],
     size_t *generation_count_out, bool *present_out);
+#define pkgl_ctx_open za_counted_ctx_open
+#define pkgl_ctx_open_paths za_counted_paths_open
 #define pkgl_parent_shape za_retained_install_parent_shape
 #include "../../../contexts/commons/services/src/package_lifecycle_install.c"
 #undef pkgl_parent_shape
 #define opendir za_pkgl_opendir
-#define pkgl_ctx_open za_counted_ctx_open
 #include "../../../contexts/commons/services/src/package_lifecycle.c"
+#undef pkgl_ctx_open_paths
 #undef pkgl_ctx_open
 #undef opendir
 #undef platform_positioned_file_read
@@ -3633,6 +3644,36 @@ static int za_e2e_header_tamper(struct za_e2e_fix *fx)
     return failures;
 }
 
+static int za_installed_projections(const char *base, const uint8_t root[32],
+                                    const uint8_t receipt_id[32])
+{
+    int failures = 0;
+    struct vcs_package_build_receipt receipt;
+    struct package_lifecycle_programs programs;
+    uint8_t active[32];
+    size_t generations = 0;
+    bool present = false;
+    char data[PACKAGE_LIFECYCLE_DATA_DIR_MAX + 1u];
+    za_ctx_opens = za_empty_path_opens = 0;
+    ZA_CHECK("filed receipt still names the installed root",
+             za_retained_twin_package_lifecycle_receipt_read(
+                 base, receipt_id, &receipt).ok &&
+                 memcmp(receipt.package_root, root, 32) == 0);
+    ZA_CHECK("active generation still points to that root",
+             za_retained_twin_package_lifecycle_active(
+                 base, "alice/ringbuffer", active, &generations, &present).ok &&
+                 present && generations == 1 && memcmp(active, root, 32) == 0);
+    ZA_CHECK("the library has a data path and no programs",
+             za_retained_twin_package_lifecycle_data_dir(
+                 base, "alice/ringbuffer", data, sizeof(data)).ok &&
+                 data[0] && za_retained_twin_package_lifecycle_installed_programs(
+                     base, root, &programs).ok &&
+                 programs.install_dir[0] && programs.count == 0);
+    ZA_CHECK("only program verification needs the release table",
+             za_ctx_opens == 1 && za_empty_path_opens == 4);
+    return failures;
+}
+
 static int za_e2e_receipt_and_reproduce(struct za_e2e_fix *fx)
 {
     int failures = 0;
@@ -3647,6 +3688,7 @@ static int za_e2e_receipt_and_reproduce(struct za_e2e_fix *fx)
     uint8_t *active = fx->active;
 
     memcpy(ring_receipt, commit->steps[0].receipt_id, sizeof(fx->ring_receipt));
+    failures += za_installed_projections(base, ring_root, ring_receipt);
     struct zcl_result inspected = package_lifecycle_receipt_read(
         base, ring_receipt, inspected_receipt);
     ZA_CHECK("the filed receipt is readable only through its rederived exact id",
@@ -4771,6 +4813,16 @@ static bool za_release_plan_refuses(const char *base, int64_t now,
            strstr(planned.message, second) != NULL;
 }
 
+static bool za_paths_refuse_like_catalog(const char *base)
+{
+    struct pkgl_ctx ctx;
+    struct zcl_result full = pkgl_ctx_open(&ctx, base);
+    if (full.ok) { pkgl_ctx_close(&ctx); return false; }
+    struct zcl_result paths = pkgl_ctx_open_paths(&ctx, base);
+    if (paths.ok) { pkgl_ctx_close(&ctx); return false; }
+    return strcmp(paths.message, full.message) == 0;
+}
+
 static int t_release_parent_shape(void)
 {
     int failures = 0;
@@ -4786,17 +4838,23 @@ static int t_release_parent_shape(void)
     ZA_CHECK("package plan refuses a linked local releases directory",
              prepared && za_release_plan_refuses(base, 1000, "releases",
                                                   "linked"));
+    ZA_CHECK("path reads reject the same linked releases directory",
+             za_paths_refuse_like_catalog(base));
     bool blocked = prepared && unlink(releases) == 0 &&
                    za_write_file(releases, "blocked", 7, 0600);
     ZA_CHECK("package plan names a non-directory releases blocker",
              blocked && za_release_plan_refuses(base, 1001, "releases",
                                                  "directory"));
+    ZA_CHECK("path reads reject the same releases blocker",
+             za_paths_refuse_like_catalog(base));
     bool root_linked = blocked && unlink(releases) == 0 &&
                        rmdir(zcode) == 0 &&
                        symlink(outside_abs, zcode) == 0;
     ZA_CHECK("package plan refuses a linked local zcode root",
              root_linked && za_release_plan_refuses(base, 1002, "zcode",
                                                      "linked"));
+    ZA_CHECK("path reads reject the same linked zcode root",
+             za_paths_refuse_like_catalog(base));
     ZA_CHECK("release parent fixture removed", za_rm_rf(base));
     return failures;
 }
