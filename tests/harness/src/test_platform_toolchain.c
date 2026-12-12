@@ -8,6 +8,7 @@
 #include "test/test_core.h"
 
 #include "platform/toolchain.h"
+#include "platform/media_caps.h"
 #include "platform/directory_compat.h"
 #include "platform/host_admit.h"
 #include "platform/path_replace.h"
@@ -736,10 +737,13 @@ static int test_platform_path_bounds(void)
            pt_path_replace_live() + pt_host_admit_checks();
 }
 
+static int pt_media_checks(void);
+
 int test_platform_toolchain(void)
 {
     int failures = 0;
     failures += test_platform_path_bounds();
+    failures += pt_media_checks();
     char target[ZCL_TOOLCHAIN_TARGET_SIZE];
     char arch[128];
 
@@ -769,5 +773,156 @@ int test_platform_toolchain(void)
         printf("=== platform_toolchain tests: ALL PASS ===\n");
     else
         printf("=== platform_toolchain tests: %d FAILURE(S) ===\n", failures);
+    return failures;
+}
+
+static struct platform_media_adapter pt_media_adapter(void *ctx, unsigned index)
+{
+    return index == 2 ? *(struct platform_media_adapter *)ctx :
+                        (struct platform_media_adapter){0};
+}
+
+static int pt_media_probes(void)
+{
+    int failures = 0;
+    static const struct {
+        enum platform_media_source source;
+        uint16_t vendor;
+        enum platform_media_backend expected;
+        const char *name;
+    } cases[] = {
+        {PLATFORM_MEDIA_LINUX_NVIDIA, 0, PLATFORM_MEDIA_NVENC_NVDEC, "nvidia node"},
+        {PLATFORM_MEDIA_LINUX_DRM, 0x10de, PLATFORM_MEDIA_NVENC_NVDEC, "DRM NVIDIA"},
+        {PLATFORM_MEDIA_LINUX_DRM, 0x8086, PLATFORM_MEDIA_QSV, "DRM Intel"},
+        {PLATFORM_MEDIA_LINUX_DRM, 0x1002, PLATFORM_MEDIA_AMF, "DRM AMD"},
+        {PLATFORM_MEDIA_DXGI, 0x10de, PLATFORM_MEDIA_NVENC_NVDEC, "DXGI NVIDIA"},
+        {PLATFORM_MEDIA_DXGI, 0x8086, PLATFORM_MEDIA_QSV, "DXGI Intel"},
+        {PLATFORM_MEDIA_DXGI, 0x1002, PLATFORM_MEDIA_AMF, "DXGI AMD"},
+        {PLATFORM_MEDIA_DARWIN_ARM64, 0, PLATFORM_MEDIA_VIDEOTOOLBOX, "Apple Silicon"},
+        {PLATFORM_MEDIA_DARWIN_INTEL, 0, PLATFORM_MEDIA_VIDEOTOOLBOX, "Intel Mac"},
+        {PLATFORM_MEDIA_ANDROID, 0, PLATFORM_MEDIA_MEDIACODEC, "Android MediaCodec"}
+    };
+    struct platform_media_adapter a = {
+        .confirmed = {2, 3, 3, PLATFORM_MEDIA_ZERO_COPY, 3840, 2160, 60}
+    };
+    struct platform_media_probe_ops ops = {&a, pt_media_adapter, {0}};
+    struct platform_media_caps caps;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        a.source = cases[i].source;
+        a.vendor = cases[i].vendor;
+        unsigned mask = platform_media_probe(&ops, &caps);
+        PT_CHECK("stable fixture candidates", platform_media_probe(&ops, &caps) == mask);
+        struct platform_media_profile p = caps.backend[cases[i].expected];
+        PT_CHECK(cases[i].name, mask == (1u << cases[i].expected) &&
+                 p.encode == 2 && p.decode == 3 && p.depths == 3 &&
+                 p.flags == PLATFORM_MEDIA_ZERO_COPY && p.max_width == 3840);
+    }
+    a = (struct platform_media_adapter){.source = PLATFORM_MEDIA_ANDROID};
+    PT_CHECK("unconfirmed adapter is candidate only",
+             platform_media_probe(&ops, &caps) == (1u << PLATFORM_MEDIA_MEDIACODEC) &&
+             !caps.backend[PLATFORM_MEDIA_MEDIACODEC].encode &&
+             !caps.backend[PLATFORM_MEDIA_MEDIACODEC].decode);
+    a.source = PLATFORM_MEDIA_DXGI;
+    a.vendor = 0xffff;
+    PT_CHECK("unknown vendor ignored", platform_media_probe(&ops, &caps) == 0);
+    ops.adapter = NULL;
+    ops.software = (struct platform_media_profile){6, 6, 1, 0, 1280, 720, 30};
+    unsigned mask = platform_media_probe(&ops, &caps);
+    struct platform_media_choice c = platform_media_negotiate(&caps, &caps, PLATFORM_MEDIA_BULK);
+    PT_CHECK("headless software", !mask && c.reason == PLATFORM_MEDIA_OK &&
+             c.local == PLATFORM_MEDIA_SOFTWARE && c.video == PLATFORM_MEDIA_H264);
+    return failures;
+}
+
+static int pt_media_selection(void)
+{
+    int failures = 0;
+    struct platform_media_caps a = {0}, b = {0};
+    a.backend[PLATFORM_MEDIA_NVENC_NVDEC] = (struct platform_media_profile){
+        3, 3, 3, 0, 3840, 2160, 60};
+    b.backend[PLATFORM_MEDIA_QSV] = (struct platform_media_profile){
+        3, 3, 1, PLATFORM_MEDIA_LOW_LATENCY, 1920, 1080, 120};
+    a.backend[PLATFORM_MEDIA_SOFTWARE] = b.backend[PLATFORM_MEDIA_SOFTWARE] =
+        (struct platform_media_profile){4, 4, 0, 0, 0, 0, 0};
+    a.backend[PLATFORM_MEDIA_AMF] = (struct platform_media_profile){
+        2, 2, 1, PLATFORM_MEDIA_LOW_LATENCY, 1280, 720, 30};
+    struct platform_media_choice c = platform_media_negotiate(&a, &b, PLATFORM_MEDIA_BULK);
+    PT_CHECK("bulk hardware AV1 and Opus", c.reason == PLATFORM_MEDIA_OK &&
+             c.video == PLATFORM_MEDIA_AV1 && c.audio == PLATFORM_MEDIA_OPUS &&
+             c.local == PLATFORM_MEDIA_NVENC_NVDEC && c.remote == PLATFORM_MEDIA_QSV);
+    PT_CHECK("shared envelope", c.width == 1920 && c.height == 1080 &&
+             c.fps == 60 && c.depths == PLATFORM_MEDIA_8BIT);
+    c = platform_media_negotiate(&a, &b, PLATFORM_MEDIA_INTERACTIVE);
+    PT_CHECK("interactive latency", c.local == PLATFORM_MEDIA_AMF && c.video == PLATFORM_MEDIA_H264);
+    struct platform_media_caps left = a, right = b;
+    left.backend[PLATFORM_MEDIA_SOFTWARE].encode = 0;
+    left.backend[PLATFORM_MEDIA_AMF].encode |= PLATFORM_MEDIA_OPUS;
+    right.backend[PLATFORM_MEDIA_SOFTWARE].decode = 0;
+    right.backend[PLATFORM_MEDIA_QSV].decode |= PLATFORM_MEDIA_OPUS;
+    c = platform_media_negotiate(&left, &right, PLATFORM_MEDIA_BULK);
+    PT_CHECK("split Opus backends at both endpoints", c.reason == PLATFORM_MEDIA_OK &&
+             c.audio == PLATFORM_MEDIA_OPUS && c.video == PLATFORM_MEDIA_AV1);
+    left.backend[PLATFORM_MEDIA_AMF].encode = PLATFORM_MEDIA_H264;
+    PT_CHECK("missing local Opus encoder",
+             platform_media_negotiate(&left, &right, PLATFORM_MEDIA_BULK).reason == PLATFORM_MEDIA_NO_OPUS);
+    b.backend[PLATFORM_MEDIA_QSV].encode = PLATFORM_MEDIA_H264;
+    c = platform_media_negotiate(&a, &b, PLATFORM_MEDIA_BULK);
+    PT_CHECK("decode-only AV1", c.video == PLATFORM_MEDIA_H264 && c.local == PLATFORM_MEDIA_NVENC_NVDEC);
+    a.backend[PLATFORM_MEDIA_NVENC_NVDEC].encode = PLATFORM_MEDIA_AV1;
+    a.backend[PLATFORM_MEDIA_AMF].depths = PLATFORM_MEDIA_10BIT;
+    c = platform_media_negotiate(&a, &b, PLATFORM_MEDIA_BULK);
+    PT_CHECK("no shared depth", c.reason == PLATFORM_MEDIA_NO_VIDEO);
+    a.backend[PLATFORM_MEDIA_AMF] = (struct platform_media_profile){0};
+    c = platform_media_negotiate(&a, &b, PLATFORM_MEDIA_BULK);
+    PT_CHECK("disjoint video", c.reason == PLATFORM_MEDIA_NO_VIDEO && !c.video && !c.audio);
+    b.backend[PLATFORM_MEDIA_SOFTWARE].decode = 0;
+    PT_CHECK("one-way Opus refused",
+             platform_media_negotiate(&a, &b, PLATFORM_MEDIA_BULK).reason == PLATFORM_MEDIA_NO_OPUS);
+    return failures;
+}
+
+static int pt_media_wire(void)
+{
+    int failures = 0;
+    struct platform_media_caps a = {0}, b = {0};
+    a.backend[0] = (struct platform_media_profile){1, 3, 3, 2, 3840, 2160, 300};
+    const uint8_t expected[64] = {1, 0, 0, 0, 1, 3, 3, 2, 15, 0, 8, 112, 1, 44};
+    uint8_t wire[PLATFORM_MEDIA_WIRE_SIZE] = {0}, copy[PLATFORM_MEDIA_WIRE_SIZE] = {0};
+    PT_CHECK("canonical big endian", platform_media_encode(&a, wire, sizeof(wire)) &&
+             !memcmp(wire, expected, sizeof(expected)));
+    PT_CHECK("wire round trip", platform_media_decode(wire, sizeof(wire), &b) &&
+             platform_media_encode(&b, copy, sizeof(copy)) && !memcmp(wire, copy, sizeof(copy)));
+    PT_CHECK("exact size", !platform_media_decode(wire, sizeof(wire)-1, &b) &&
+             !platform_media_decode(wire, sizeof(wire)+1, &b));
+    static const uint8_t corrupt[][2] = {
+        {0, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 8}, {5, 128}, {6, 4}, {7, 4},
+        {8, 65}, {10, 255}, {12, 2}, {63, 1}
+    };
+    for (size_t i = 0; i < sizeof(corrupt)/sizeof(corrupt[0]); ++i) {
+        memcpy(copy, expected, sizeof(copy));
+        copy[corrupt[i][0]] = corrupt[i][1];
+        PT_CHECK("invalid media wire refused", !platform_media_decode(copy, sizeof(copy), &b));
+    }
+    PT_CHECK("failed decode preserves output", platform_media_encode(&b, copy, sizeof(copy)) &&
+             !memcmp(copy, expected, sizeof(copy)));
+    a.backend[0].max_fps = 481;
+    PT_CHECK("invalid local profile", !platform_media_encode(&a, wire, sizeof(wire)));
+    return failures;
+}
+
+static int pt_media_checks(void)
+{
+    int failures = pt_media_probes() + pt_media_selection() + pt_media_wire();
+    struct platform_media_caps a;
+    unsigned mask = platform_media_probe(NULL, &a);
+    printf("platform_toolchain: media candidates=0x%x\n", mask);
+    PT_CHECK("valid live probe", platform_media_valid(&a));
+    PT_CHECK("hardware candidates only", mask < (1u << PLATFORM_MEDIA_SOFTWARE));
+    for (unsigned i = 0; i < PLATFORM_MEDIA_COUNT; ++i)
+        PT_CHECK("no unverified codecs", !a.backend[i].encode && !a.backend[i].decode);
+    uint8_t wire[PLATFORM_MEDIA_WIRE_SIZE];
+    const uint8_t empty[PLATFORM_MEDIA_WIRE_SIZE] = {1};
+    PT_CHECK("live probe advertises empty v1 profiles",
+             platform_media_encode(&a, wire, sizeof(wire)) && !memcmp(wire, empty, sizeof(wire)));
     return failures;
 }
