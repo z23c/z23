@@ -1568,83 +1568,70 @@ static bool append_group_array(char *out, size_t out_sz, size_t *pos,
                    listed < len ? "true" : "false", name, digest_string);
 }
 
-static bool plan_path_selects_full_group(const struct zcl_devloop_plan *plan,
-                                         const char *full_id)
-{
-    for (size_t i = 0; i < plan->path_groups_len; i++)
-        if (zcl_test_group_plan_selects(plan->path_groups[i], full_id))
-            return true;
-    return false;
-}
+struct plan_execution_view {
+    char *out;
+    size_t out_sz;
+    size_t *pos;
+    size_t total, listed, immediate, path_immediate;
+    bool abridged;
+    struct sha3_256_ctx sha;
+};
 
-/* Count restart tiers for one member of the complete execution set, before
- * presentation abridgement can omit any of its members. */
-static void plan_count_execution_tier(const struct zcl_devloop_plan *plan,
-                                      const char *full, size_t *immediate,
-                                      size_t *path_immediate)
+/* Hash every selected name and count every restart tier, even after
+ * the optional display reaches its byte budget. */
+static void plan_execution_member(const char *full, bool from_path, void *ctx)
 {
-    if (zcl_test_group_is_integration_only(full))
+    struct plan_execution_view *view = ctx;
+    sha3_256_write(&view->sha, (const unsigned char *)full, strlen(full));
+    const unsigned char newline = '\n';
+    sha3_256_write(&view->sha, &newline, 1);
+    view->total++;
+    if (!zcl_test_group_is_integration_only(full)) {
+        view->immediate++;
+        if (from_path) view->path_immediate++;
+    }
+    if (view->abridged) return;
+    size_t saved = *view->pos;
+    if (view->out_sz - saved < PLAN_TAIL_RESERVE ||
+        (view->listed && !appendf(view->out, view->out_sz, view->pos, ",")) ||
+        !append_json_string(view->out, view->out_sz, view->pos, full)) {
+        *view->pos = saved;
+        view->out[saved] = '\0';
+        view->abridged = true;
         return;
-    (*immediate)++;
-    if (plan_path_selects_full_group(plan, full))
-        (*path_immediate)++;
+    }
+    view->listed++;
 }
 
-/* Materialize the C-owned proof plan as canonical full IDs. The catalog is
- * already deterministic and unique, so iterating it gives stable order and
- * deduplication without a second registry or a large scratch array. The SHA3
- * commits the COMPLETE set even when the bounded JSON view is abridged. */
 static bool append_execution_set(const struct zcl_devloop_plan *plan,
                                  char *out, size_t out_sz, size_t *pos)
 {
     static const unsigned char domain[] = "zcl.dev_execution_set.v1\0";
-    bool valid = plan_group_ids_valid(plan);
-    size_t total = 0;
-    size_t immediate = 0, path_immediate = 0;
-    struct sha3_256_ctx ctx;
-    sha3_256_init(&ctx);
-    sha3_256_write(&ctx, domain, sizeof(domain) - 1);
-    if (valid) {
-        for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
-            const char *full = zcl_test_group_catalog_at(i);
-            if (!plan_selects_full_group(plan, full))
-                continue;
-            sha3_256_write(&ctx, (const unsigned char *)full, strlen(full));
-            const unsigned char newline = '\n';
-            sha3_256_write(&ctx, &newline, 1);
-            total++;
-            plan_count_execution_tier(plan, full, &immediate, &path_immediate);
-        }
-    }
-    unsigned char digest[32];
-    char digest_string[65];
-    sha3_256_finalize(&ctx, digest);
-    zcl_hex_encode(digest, sizeof(digest), digest_string);
-
+    if (plan->path_groups_len > ZCL_DEVLOOP_MAX_PLAN_GROUPS ||
+        plan->closure_groups_len > ZCL_DEVLOOP_MAX_CLOSURE_GROUPS)
+        return false;
     if (!appendf(out, out_sz, pos,
                  ",\"execution_selector\":\"%s\","
                  "\"execution_groups\":[",
                  plan->closure_universal ? "universal" : "exact"))
         return false;
-    size_t listed = 0;
-    bool abridged = false;
-    if (valid) {
-        for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
-            const char *full = zcl_test_group_catalog_at(i);
-            if (!plan_selects_full_group(plan, full))
-                continue;
-            size_t saved = *pos;
-            if (out_sz - *pos < PLAN_TAIL_RESERVE ||
-                (listed > 0 && !appendf(out, out_sz, pos, ",")) ||
-                !append_json_string(out, out_sz, pos, full)) {
-                *pos = saved;
-                out[*pos] = '\0';
-                abridged = true;
-                break;
-            }
-            listed++;
-        }
-    }
+    const char *ids[ZCL_DEVLOOP_MAX_PLAN_SELECTIONS];
+    size_t count = 0;
+    for (size_t i = 0; i < plan->path_groups_len; i++)
+        ids[count++] = plan->path_groups[i];
+    for (size_t i = 0; i < plan->closure_groups_len; i++)
+        ids[count++] = plan->closure_groups[i];
+
+    struct plan_execution_view view = {.out = out, .out_sz = out_sz, .pos = pos};
+    sha3_256_init(&view.sha);
+    sha3_256_write(&view.sha, domain, sizeof(domain) - 1);
+    bool valid = zcl_test_group_visit_plan_union(
+        ids, count, plan->path_groups_len, plan->closure_universal,
+        plan_execution_member, &view);
+    unsigned char digest[32];
+    char digest_string[65];
+    sha3_256_finalize(&view.sha, digest);
+    zcl_hex_encode(digest, sizeof(digest), digest_string);
     return appendf(out, out_sz, pos,
                    "],\"execution_groups_listed\":%zu,"
                    "\"execution_groups_total\":%zu,"
@@ -1653,8 +1640,9 @@ static bool append_execution_set(const struct zcl_devloop_plan *plan,
                    "\"execution_path_immediate_total\":%zu,"
                    "\"execution_set_valid\":%s,"
                    "\"execution_set_sha3\":\"%s\"",
-                   listed, total, abridged ? "true" : "false", immediate,
-                   path_immediate, valid ? "true" : "false", digest_string);
+                   view.listed, view.total, view.abridged ? "true" : "false",
+                   view.immediate, view.path_immediate,
+                   valid ? "true" : "false", digest_string);
 }
 
 static const char *plan_first_non_live_path(const struct zcl_devloop_plan *plan,

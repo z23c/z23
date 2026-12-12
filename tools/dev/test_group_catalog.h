@@ -63,6 +63,16 @@ bool zcl_test_group_resolve_exact(
  * exist or this returns false. */
 bool zcl_test_group_plan_selects(const char *plan_id, const char *full_id);
 
+/* Visit the complete plan in registry order before umbrella folding or
+ * integration filtering. The first path_count tokens are path selections.
+ * A universal closure selects every row and still validates every ID.
+ * An invalid or ambiguous token fails before the first callback. */
+typedef void (*zcl_test_group_member_fn)(const char *full_id, bool from_path,
+                                         void *ctx);
+bool zcl_test_group_visit_plan_union(const char *const *ids, size_t count,
+                                     size_t path_count, bool universal,
+                                     zcl_test_group_member_fn visit, void *ctx);
+
 /* Visitor for one expanded execution-set member. Return false to abort the
  * walk; the expansion then reports failure so a caller that ran out of room
  * refuses instead of silently running a narrower set. */

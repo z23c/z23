@@ -2399,6 +2399,50 @@ static bool ic_json_boolean_equals(const struct json_value *root,
     return value && value->type == JSON_BOOL && json_get_bool(value) == expected;
 }
 
+/* Independent scalar membership checks cover the raw set before umbrella
+ * folding. The listing can stop early, but its digest must cover every row. */
+static bool ic_plan_member(const struct zcl_devloop_plan *plan, const char *name)
+{
+    if (plan->closure_universal) return true;
+    for (size_t j = 0; j < plan->path_groups_len; j++)
+        if (zcl_test_group_plan_selects(plan->path_groups[j], name)) return true;
+    for (size_t j = 0; j < plan->closure_groups_len; j++)
+        if (zcl_test_group_plan_selects(plan->closure_groups[j], name)) return true;
+    return false;
+}
+
+static bool ic_render_members_match(const struct zcl_devloop_plan *plan,
+                                    const struct json_value *root, bool valid)
+{
+    static const unsigned char domain[] = "zcl.dev_execution_set.v1";
+    const struct json_value *list = json_get(root, "execution_groups");
+    const char *hex = json_get_str(json_get(root, "execution_set_sha3"));
+    if (!list || list->type != JSON_ARR || !hex) return false;
+    struct sha3_256_ctx sha;
+    sha3_256_init(&sha);
+    sha3_256_write(&sha, domain, sizeof(domain));
+    size_t total = 0;
+    for (size_t i = 0; valid && i < zcl_test_group_catalog_count(); i++) {
+        const char *name = zcl_test_group_catalog_at(i);
+        if (!ic_plan_member(plan, name)) continue;
+        if (total < list->num_children) {
+            const char *row = json_get_str(json_at(list, total));
+            if (!row || strcmp(row, name)) return false;
+        }
+        sha3_256_write(&sha, (const unsigned char *)name, strlen(name));
+        sha3_256_write(&sha, (const unsigned char *)"\n", 1);
+        total++;
+    }
+    unsigned char digest[32];
+    char expected[65];
+    sha3_256_finalize(&sha, digest);
+    zcl_hex_encode(digest, sizeof(digest), expected);
+    return list->num_children <= total && strcmp(hex, expected) == 0 &&
+           ic_json_integer_equals(root, "execution_groups_total", total) &&
+           ic_json_integer_equals(root, "execution_groups_listed", list->num_children) &&
+           ic_json_boolean_equals(root, "execution_groups_abridged", list->num_children < total);
+}
+
 static bool ic_render_tier_counts(const struct zcl_devloop_plan *plan,
                                   size_t total, size_t immediate,
                                   size_t path_immediate, bool valid,
@@ -2414,7 +2458,8 @@ static bool ic_render_tier_counts(const struct zcl_devloop_plan *plan,
         ic_json_integer_equals(&root, "execution_immediate_total", immediate) &&
         ic_json_integer_equals(&root, "execution_path_immediate_total", path_immediate) &&
         ic_json_boolean_equals(&root, "execution_set_valid", valid) &&
-        ic_json_boolean_equals(&root, "execution_groups_abridged", abridged);
+        ic_json_boolean_equals(&root, "execution_groups_abridged", abridged) &&
+        ic_render_members_match(plan, &root, valid);
     json_free(&root);
     return match;
 }
@@ -2436,6 +2481,8 @@ static int test_ic_render_exact_tiers(void)
         ASSERT(ic_render_tier_counts(&plan, 3, 2, 1, true, false));
         snprintf(plan.closure_groups[0], sizeof(plan.closure_groups[0]), "unknown_tier_group");
         ASSERT(ic_render_tier_counts(&plan, 0, 0, 0, false, false));
+        plan.closure_universal = true;
+        ASSERT(ic_render_tier_counts(&plan, 0, 0, 0, false, false));
         PASS();
     } _test_next:;
     return failures;
@@ -2456,6 +2503,17 @@ static int test_ic_render_universal_tiers(void)
                 immediate++;
         ASSERT(ic_render_tier_counts(&plan, zcl_test_group_catalog_count(),
                                      immediate, 1, true, true));
+        snprintf(plan.path_groups[1], sizeof(plan.path_groups[1]), "dev_land");
+        plan.path_groups_len = 2;
+        size_t path_immediate = 1;
+        for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
+            const char *name = zcl_test_group_catalog_at(i);
+            if (zcl_test_group_plan_selects("dev_land", name) &&
+                !zcl_test_group_is_integration_only(name))
+                path_immediate++;
+        }
+        ASSERT(ic_render_tier_counts(&plan, zcl_test_group_catalog_count(),
+                                     immediate, path_immediate, true, true));
         char tiny[16];
         ASSERT(zcl_devloop_plan_json_render(&plan, NULL, 0, tiny, sizeof(tiny)) == 0);
         PASS();

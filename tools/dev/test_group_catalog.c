@@ -76,39 +76,38 @@ const char *zcl_test_group_catalog_at(size_t index)
     return index < zcl_test_group_catalog_count() ? g_test_groups[index] : NULL;
 }
 
-/* Plan selection asks "is this id in the catalog" and "which catalog row does
- * this id name" once per (catalog row x plan group) pair. A linear strcmp scan
- * per question made one plan ~3e9 instructions (1178 rows). The catalog is
- * immutable, so sort row pointers once and answer by binary search. */
+/* Sort indices once. A successful lookup can mark the exact registry row
+ * directly while output always follows the original catalog order. */
 #define CATALOG_ROWS (sizeof(g_test_groups) / sizeof(g_test_groups[0]))
-static const char *g_sorted_groups[CATALOG_ROWS];
+static size_t g_sorted_groups[CATALOG_ROWS];
 static pthread_once_t g_sorted_once = PTHREAD_ONCE_INIT;
 
 static int catalog_row_cmp(const void *a, const void *b)
 {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
+    return strcmp(g_test_groups[*(const size_t *)a],
+                  g_test_groups[*(const size_t *)b]);
 }
 
 static void catalog_sort_once(void)
 {
     for (size_t i = 0; i < CATALOG_ROWS; i++)
-        g_sorted_groups[i] = g_test_groups[i];
+        g_sorted_groups[i] = i;
     qsort(g_sorted_groups, CATALOG_ROWS, sizeof(g_sorted_groups[0]),
           catalog_row_cmp);
 }
 
 /* Rows equal to `id`, so a duplicated catalog row still reads as ambiguous. */
-static size_t catalog_matches(const char *id, const char **hit)
+static size_t catalog_matches(const char *id, size_t *hit)
 {
     pthread_once(&g_sorted_once, catalog_sort_once);
     size_t lo = 0, hi = CATALOG_ROWS;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (strcmp(g_sorted_groups[mid], id) < 0) lo = mid + 1;
+        if (strcmp(g_test_groups[g_sorted_groups[mid]], id) < 0) lo = mid + 1;
         else hi = mid;
     }
     size_t n = 0;
-    while (lo + n < CATALOG_ROWS && strcmp(g_sorted_groups[lo + n], id) == 0)
+    while (lo + n < CATALOG_ROWS && strcmp(g_test_groups[g_sorted_groups[lo + n]], id) == 0)
         n++;
     if (n > 0 && hit)
         *hit = g_sorted_groups[lo];
@@ -249,25 +248,30 @@ bool zcl_test_group_source_is_semantic_leaf(const char *path)
     return false;
 }
 
-bool zcl_test_group_resolve_exact(
-    const char *id, char out[ZCL_TEST_GROUP_FULL_MAX])
+static bool catalog_resolve_row(const char *id, size_t *hit)
 {
-    if (!id || !id[0] || !out)
+    if (!id || !id[0])
         return false;
-    const char *hit = NULL;
     size_t hits = 0;
     char test_id[ZCL_TEST_GROUP_FULL_MAX];
     char spec_id[ZCL_TEST_GROUP_FULL_MAX];
     int tn = snprintf(test_id, sizeof(test_id), "test_%s", id);
     int sn = snprintf(spec_id, sizeof(spec_id), "spec_%s", id);
-    hits += catalog_matches(id, &hit);
+    hits += catalog_matches(id, hit);
     if (tn > 0 && (size_t)tn < sizeof(test_id) && strcmp(test_id, id) != 0)
-        hits += catalog_matches(test_id, &hit);
+        hits += catalog_matches(test_id, hit);
     if (sn > 0 && (size_t)sn < sizeof(spec_id) && strcmp(spec_id, id) != 0)
-        hits += catalog_matches(spec_id, &hit);
-    if (hits != 1 || strlen(hit) >= ZCL_TEST_GROUP_FULL_MAX)
+        hits += catalog_matches(spec_id, hit);
+    return hits == 1 && strlen(g_test_groups[*hit]) < ZCL_TEST_GROUP_FULL_MAX;
+}
+
+bool zcl_test_group_resolve_exact(
+    const char *id, char out[ZCL_TEST_GROUP_FULL_MAX])
+{
+    size_t hit;
+    if (!out || !catalog_resolve_row(id, &hit))
         return false;
-    snprintf(out, ZCL_TEST_GROUP_FULL_MAX, "%s", hit);
+    snprintf(out, ZCL_TEST_GROUP_FULL_MAX, "%s", g_test_groups[hit]);
     return true;
 }
 
@@ -356,23 +360,21 @@ bool zcl_test_group_umbrellas_valid(void)
 
 /* The caller has validated both IDs. A legacy token keeps its substring
  * union even if it happens to start with "test_" or "spec_". */
-static bool resolved_plan_selects(const char *plan_id, bool exact,
-                                  const char *full_id)
+static bool legacy_plan_selects(const char *plan_id, const char *full_id)
 {
-    if (exact) return strcmp(full_id, plan_id) == 0;
     return strstr(full_id, plan_id) != NULL ||
            declared_family_selects(plan_id, full_id);
 }
 
 bool zcl_test_group_plan_selects(const char *plan_id, const char *full_id)
 {
-    char primary[ZCL_TEST_GROUP_FULL_MAX];
-    if (!plan_id || !full_id ||
-        !zcl_test_group_resolve_exact(plan_id, primary) ||
+    size_t primary;
+    if (!catalog_resolve_row(plan_id, &primary) ||
         !zcl_test_group_catalog_contains(full_id))
         return false;
-    return resolved_plan_selects(plan_id, strcmp(plan_id, primary) == 0,
-                                 full_id);
+    if (strcmp(plan_id, g_test_groups[primary]) == 0)
+        return strcmp(plan_id, full_id) == 0;
+    return legacy_plan_selects(plan_id, full_id);
 }
 
 struct family_token {
@@ -475,12 +477,16 @@ struct plan_set {
  * known, since separate tokens can supply different shards. */
 static bool plan_set_add(struct plan_set *set, const char *id, bool immediate)
 {
-    char primary[ZCL_TEST_GROUP_FULL_MAX];
-    if (!zcl_test_group_resolve_exact(id, primary)) return false;
-    bool exact = strcmp(id, primary) == 0;
+    size_t primary;
+    if (!catalog_resolve_row(id, &primary)) return false;
+    if (strcmp(id, g_test_groups[primary]) == 0) {
+        if (!immediate || !zcl_test_group_is_integration_only(id))
+            set->selected[primary] = true;
+        return true;
+    }
     for (size_t i = 0; i < CATALOG_ROWS; i++) {
         const char *full = g_test_groups[i];
-        if (set->selected[i] || !resolved_plan_selects(id, exact, full))
+        if (set->selected[i] || !legacy_plan_selects(id, full))
             continue;
         if (!immediate || !zcl_test_group_is_integration_only(full))
             set->selected[i] = true;
@@ -488,13 +494,34 @@ static bool plan_set_add(struct plan_set *set, const char *id, bool immediate)
     return true;
 }
 
-/* The umbrella walker passes the catalog's own shard pointers. */
+bool zcl_test_group_visit_plan_union(const char *const *ids, size_t count,
+                                     size_t path_count, bool universal,
+                                     zcl_test_group_member_fn visit, void *ctx)
+{
+    struct plan_set paths = {0};
+    if (!visit || (!ids && count) || path_count > count) return false;
+    for (size_t i = 0; i < path_count; i++)
+        if (!plan_set_add(&paths, ids[i], false)) return false;
+    struct plan_set all = paths;
+    for (size_t i = path_count; i < count; i++) {
+        size_t row;
+        if (universal) {
+            if (!catalog_resolve_row(ids[i], &row)) return false;
+        } else if (!plan_set_add(&all, ids[i], false)) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i < CATALOG_ROWS; i++)
+        if (universal || all.selected[i])
+            visit(g_test_groups[i], paths.selected[i], ctx);
+    return true;
+}
+
 static bool plan_set_carries(const char *full_id, void *ctx)
 {
     const struct plan_set *set = ctx;
-    for (size_t i = 0; i < CATALOG_ROWS; i++)
-        if (g_test_groups[i] == full_id) return set->selected[i];
-    return false;
+    size_t row;
+    return catalog_matches(full_id, &row) && set->selected[row];
 }
 
 static size_t expand_plan(
