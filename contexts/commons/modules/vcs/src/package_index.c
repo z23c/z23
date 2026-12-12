@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * package_index — implementation of the rebuildable search projection
- * declared in vcs/package_index.h. Every build re-reads the persisted
- * release envelopes and manifest wires; nothing is cached across builds. */
+ * declared in vcs/package_index.h. Every build re-reads the releases and
+ * the manifests in scope. Nothing is cached across builds. */
 
 #include "vcs/package_index.h"
 
@@ -118,7 +118,8 @@ static int index_entry_cmp(const void *a, const void *b)
     return strcmp(ea->release_id_hex, eb->release_id_hex);
 }
 
-struct vcs_package_index *vcs_package_index_build(const char *zcode_dir)
+static struct vcs_package_index *index_build(const char *zcode_dir,
+                                             const uint8_t *package_root)
 {
     if (!zcode_dir)
         LOG_RETURN(NULL, INDEX_LOG, "null zcode_dir");
@@ -155,13 +156,15 @@ struct vcs_package_index *vcs_package_index_build(const char *zcode_dir)
     }
     for (size_t i = 0; i < count; i++) {
         const struct vcs_package_release *r = &releases[i];
-        struct vcs_package_index_entry *e = &index->entries[index->count];
-        memset(e, 0, sizeof(*e));
         uint8_t id[VCS_PACKAGE_RELEASE_ID_BYTES];
         if (vcs_package_release_id(r, id) != VCS_PACKAGE_RELEASE_OK) {
             LOG_ERROR(INDEX_LOG, "persisted release %zu has no id", i);
             continue;
         }
+        if (package_root && memcmp(package_root, r->package_root, 32) != 0)
+            continue;
+        struct vcs_package_index_entry *e = &index->entries[index->count];
+        memset(e, 0, sizeof(*e));
         zcl_hex_encode(id, 32, e->release_id_hex);
         zcl_hex_encode(r->package_root, 32, e->package_root_hex);
         snprintf(e->name, sizeof(e->name), "%s", r->name);
@@ -189,6 +192,19 @@ struct vcs_package_index *vcs_package_index_build(const char *zcode_dir)
         qsort(index->entries, index->count, sizeof(*index->entries),
               index_entry_cmp);
     return index;
+}
+
+struct vcs_package_index *vcs_package_index_build(const char *zcode_dir)
+{
+    return index_build(zcode_dir, NULL);
+}
+
+struct vcs_package_index *vcs_package_index_build_for_root(
+    const char *zcode_dir, const uint8_t package_root[32])
+{
+    if (!package_root)
+        LOG_RETURN(NULL, INDEX_LOG, "null package root");
+    return index_build(zcode_dir, package_root);
 }
 
 void vcs_package_index_free(struct vcs_package_index *index)

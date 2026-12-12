@@ -1946,7 +1946,8 @@ void zcl_native_handle_zcode_package_verify(
                                "datadir path too long", datadir);
         return;
     }
-    struct vcs_package_index *index = vcs_package_index_build(zcode_dir);
+    struct vcs_package_index *index =
+        vcs_package_index_build_for_root(zcode_dir, root);
     if (!index) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "INDEX_BUILD",

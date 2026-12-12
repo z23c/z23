@@ -55,6 +55,13 @@ struct vcs_package_index; /* opaque */
  * <datadir>/zcode). A missing/empty store yields an empty index. NULL on
  * hard I/O or allocation failure (logged). */
 struct vcs_package_index *vcs_package_index_build(const char *zcode_dir);
+
+/* Same bounded release scan and skipped count as a full build. Only releases
+ * naming package_root enter the index, in the usual (name, release id) order.
+ * Only their manifests are read. An unknown root gives an empty index.
+ * NULL on invalid input or build failure. Free with vcs_package_index_free. */
+struct vcs_package_index *vcs_package_index_build_for_root(
+    const char *zcode_dir, const uint8_t package_root[32]);
 void vcs_package_index_free(struct vcs_package_index *index);
 
 size_t vcs_package_index_count(const struct vcs_package_index *index);

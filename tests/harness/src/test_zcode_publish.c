@@ -2687,6 +2687,32 @@ static int zp_rebuild_projection(const char *zcode_dir)
     return failures;
 }
 
+/* A root may have multiple releases. The scoped lookup must return all of
+ * them in the same order, with the same selected manifest state. */
+static bool zp_index_target_matches(const char *dir, const uint8_t root[32],
+                                    size_t expected)
+{
+    struct vcs_package_index *full = vcs_package_index_build(dir);
+    struct vcs_package_index *only = vcs_package_index_build_for_root(dir, root);
+    char hex[65];
+    zcl_hex_encode(root, 32, hex);
+    bool ok = full && only && vcs_package_index_count(only) == expected &&
+        vcs_package_index_skipped_count(only) == vcs_package_index_skipped_count(full);
+    size_t matched = 0;
+    for (size_t i = 0; ok && i < vcs_package_index_count(full); i++) {
+        const struct vcs_package_index_entry *a = vcs_package_index_at(full, i);
+        if (strcmp(a->package_root_hex, hex) != 0)
+            continue;
+        const struct vcs_package_index_entry *b = vcs_package_index_at(only, matched++);
+        ok = b && strcmp(a->release_id_hex, b->release_id_hex) == 0 &&
+            a->manifest_present == b->manifest_present &&
+            a->file_count == b->file_count && a->total_bytes == b->total_bytes;
+    }
+    vcs_package_index_free(only);
+    vcs_package_index_free(full);
+    return ok && matched == expected;
+}
+
 /* find_root on the rebuilt index (search-by-root used by show). */
 static int zp_rebuild_find_root(const char *zcode_dir)
 {
@@ -2711,6 +2737,11 @@ static int zp_rebuild_find_root(const char *zcode_dir)
         ZP_CHECK("rebuild: find_root round-trips",
                  found && e0 &&
                  strcmp(found->release_id_hex, e0->release_id_hex) == 0);
+        ZP_CHECK("index: one root omits unrelated releases",
+                 decoded && zp_index_target_matches(zcode_dir, root, 1));
+        const uint8_t unknown[32] = {0};
+        ZP_CHECK("index: unknown root yields an empty index",
+                 zp_index_target_matches(zcode_dir, unknown, 0));
         vcs_package_index_free(idx);
     }
     return failures;
@@ -3297,6 +3328,8 @@ static int zp_check_linked_release_load(const char *zcode, const char *outside,
         zcode, &loaded_release, 1, &count, &skipped);
     ZP_CHECK("load: linked release leaf does not enter the install table",
              loaded && count == 0 && skipped == 1);
+    ZP_CHECK("index: scoped lookup preserves the skipped release",
+             zp_index_target_matches(zcode, package_root, 0));
     bool moved = unlink(leaf) == 0 && rename(outside, leaf) == 0;
     count = skipped = 0;
     loaded = moved && vcs_package_publish_load_releases(
@@ -3541,6 +3574,10 @@ static int t_publisher_head_verify(void)
     zp_pkg_free(&pkg);
     ZP_CHECK("head: signed publisher history seeded", seeded);
     if (seeded) {
+        char zcode[sizeof(fixture.datadir) + sizeof("/zcode")];
+        (void)snprintf(zcode, sizeof(zcode), "%s/zcode", fixture.datadir);
+        ZP_CHECK("index: one root retains both releases in order without a manifest",
+                 zp_index_target_matches(zcode, fixture.latest.package_root, 2));
         ZP_CHECK("head: exact signed release advances sequence",
                  zp_head_check(&fixture, fixture.latest_id, 1, NULL));
         failures += zp_head_pin_cases(&fixture);
