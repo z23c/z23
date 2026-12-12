@@ -39,6 +39,9 @@ struct swarm_req {
     uint64_t peer;
     uint64_t deadline;
     uint64_t issued_us;
+    uint64_t dispatch_tick;
+    bool dispatch_timed;
+    bool dispatched;
     uint64_t predicted_us;
     uint64_t bytes;
     void *lease;
@@ -140,6 +143,8 @@ struct swarm_peer {
     size_t ann_ring_count;
     uint32_t inflight;
     uint64_t queued_bytes, queued_chunk_bytes;
+    uint64_t latency_us, error_us, last_assignment;
+    uint64_t denied_bytes;
     uint64_t service_rtt_us, goodput_bps;
     uint64_t timeout_penalty_us, last_timeout_us;
     uint64_t burst_start;
@@ -168,6 +173,7 @@ struct swarm_peer {
 struct swarm_outbound {
     uint64_t peer;
     uint64_t want_id;
+    struct swarm_req *pending; /* stable slot until drain or req_finish */
     uint8_t len;
     uint8_t bytes[VCS_SWARM_OUTBOUND_FRAME_MAX];
 };
@@ -226,6 +232,8 @@ struct vcs_swarm_engine {
     size_t outq_count;
     uint32_t inflight;
     uint64_t last_tick;
+    uint64_t dispatch_clock, assignments;
+    int64_t schedule_day;
     bool ticked;
     uint64_t monotonic_us, last_tick_us;
     struct package_swarm_budget_ops budget;
@@ -330,6 +338,11 @@ void vcs_swarm_dl_fail(struct vcs_swarm_engine *engine, struct swarm_download *d
 uint32_t vcs_swarm_dl_inflight(const struct swarm_download *dl);
 uint32_t vcs_swarm_global_inflight(const struct vcs_swarm_engine *engine);
 uint64_t vcs_swarm_chunk_len(const struct swarm_download *dl, uint32_t chunk);
+struct swarm_peer *vcs_swarm_reserve_chunk(struct vcs_swarm_engine *engine,
+    const struct swarm_download *dl, struct swarm_peer *original, uint32_t chunk,
+    uint64_t bytes, bool timed, void **lease);
+void vcs_swarm_tick_verified(struct swarm_peer *peer, const struct swarm_req *req, uint64_t now);
+void vcs_swarm_schedule_ready_locked(struct vcs_swarm_engine *engine, int64_t day, uint64_t now);
 bool vcs_swarm_issue_want(struct vcs_swarm_engine *engine,
     struct swarm_download *dl, struct swarm_peer *peer, uint32_t chunk,
     uint64_t now, uint64_t predicted_us, bool timed, bool speculative);

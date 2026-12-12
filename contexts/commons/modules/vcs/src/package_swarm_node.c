@@ -99,26 +99,6 @@ bool vcs_swarm_peer_offers_download(const struct swarm_download *dl,
            (dl->provider_restricted || peer_advertises(peer, dl->root));
 }
 
-uint32_t advertisers_of(const struct vcs_swarm_engine *engine,
-                        const struct swarm_download *dl)
-{
-    uint32_t n = 0;
-    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++)
-        if (vcs_swarm_peer_offers_download(dl, &engine->peers[i]))
-            n++;
-    return n;
-}
-
-uint32_t vcs_swarm_dl_inflight(const struct swarm_download *dl)
-{
-    return dl->inflight;
-}
-
-uint32_t vcs_swarm_global_inflight(const struct vcs_swarm_engine *engine)
-{
-    return engine->inflight;
-}
-
 static struct swarm_download *dl_find(struct vcs_swarm_engine *engine,
                                       const uint8_t root[32])
 {
@@ -289,6 +269,7 @@ bool vcs_swarm_queue_frame(struct vcs_swarm_engine *engine, uint64_t peer,
     }
     size_t slot = engine->outq_count;
     engine->outq[slot].peer = peer;
+    engine->outq[slot].pending = NULL;
     engine->outq[slot].want_id = message->type == VCS_PACKAGE_SWARM_WANT
         ? message->body.want.request_id : 0;
     engine->outq[slot].len = (uint8_t)len;
@@ -407,9 +388,8 @@ bool vcs_swarm_issue_want(struct vcs_swarm_engine *engine,
     uint64_t bytes = global_chunk == SWARM_MANIFEST_CHUNK
         ? VCS_PACKAGE_MANIFEST_MAX_WIRE_BYTES : vcs_swarm_chunk_len(dl, global_chunk);
     void *lease = NULL;
-    if (engine->budget.reserve &&
-        !engine->budget.reserve(engine->budget_ctx, peer->id, bytes, timed, &lease))
-        return false;
+    peer = vcs_swarm_reserve_chunk(engine, dl, peer, global_chunk, bytes, timed, &lease);
+    if (!peer) return false;
     struct vcs_package_swarm_message msg;
     memset(&msg, 0, sizeof(msg));
     msg.type = VCS_PACKAGE_SWARM_WANT;
@@ -447,6 +427,9 @@ bool vcs_swarm_issue_want(struct vcs_swarm_engine *engine,
         .bytes = bytes, .lease = lease, .monotonic_timeout = use_monotonic,
         .speculative = speculative, .want = *want,
     };
+    engine->outq[engine->outq_count - 1].pending = req;
+    if (global_chunk != SWARM_MANIFEST_CHUNK)
+        peer->last_assignment = ++engine->assignments;
     peer->inflight++;
     dl->inflight++;
     engine->inflight++;
@@ -894,7 +877,7 @@ static void handle_data_chunk(struct vcs_swarm_engine *engine,
                               struct swarm_download *dl,
                               struct swarm_req *req,
                               const struct vcs_package_swarm_data *data,
-                              int64_t day, struct vcs_swarm_frame_result *res)
+                              int64_t day, uint64_t now, struct vcs_swarm_frame_result *res)
 {
     uint32_t g = req->global_chunk;
     if (!vcs_package_swarm_verify_data(&dl->manifest, &req->want, data)) {
@@ -912,6 +895,8 @@ static void handle_data_chunk(struct vcs_swarm_engine *engine,
             dl->chunk_attempts[g] >= VCS_SWARM_MAX_CHUNK_ATTEMPTS)
             vcs_swarm_dl_fail(engine, dl, "chunk-attempts-exhausted");
         res->penalty = VCS_SWARM_PENALTY_INVALID_DATA;
+        peer->error_us = SWARM_TIMEOUT_US;
+        vcs_swarm_note_timeout(engine, req);
         res->rule = "invalid-chunk";
         return;
     }
@@ -936,6 +921,7 @@ static void handle_data_chunk(struct vcs_swarm_engine *engine,
     dl->transferred_bytes += data->bytes_len;
     dl->transferred_objects++;
     dl->fetched_bytes += data->bytes_len;
+    vcs_swarm_tick_verified(peer, req, now);
     vcs_swarm_note_verified(engine, peer, req, data->bytes_len);
     vcs_swarm_req_finish(engine, dl, req, true, true);
     if (dl->have_count == dl->total_chunks)
@@ -990,6 +976,8 @@ static void handle_wrong_data_kind(struct vcs_swarm_engine *engine,
             vcs_swarm_dl_fail(engine, dl, "chunk-attempts-exhausted");
     } else if (active) dl->manifest_attempts++;
     res->penalty = VCS_SWARM_PENALTY_INVALID_DATA;
+    if (g != SWARM_MANIFEST_CHUNK) peer->error_us = SWARM_TIMEOUT_US;
+    vcs_swarm_note_timeout(engine, req);
     res->rule = "invalid-chunk";
 }
 
@@ -1008,7 +996,7 @@ static void handle_data(struct vcs_swarm_engine *engine, struct swarm_peer *peer
         handle_data_manifest(engine, peer, dl, req, data, day, res);
     } else if (dl->state == VCS_SWARM_DL_CHUNKS && dl->manifest_loaded &&
                data->object.object_kind == VCS_PACKAGE_SWARM_OBJECT_CHUNK) {
-        handle_data_chunk(engine, peer, dl, req, data, day, res);
+        handle_data_chunk(engine, peer, dl, req, data, day, now, res);
     } else {
         handle_wrong_data_kind(engine, peer, dl, req, data, day, res);
     }
@@ -1431,6 +1419,7 @@ struct vcs_swarm_frame_result vcs_swarm_engine_handle_frame_at(
         handle_want(engine, p, &msg.body.want, frame_len, day, now, &res);
         break;
     case VCS_PACKAGE_SWARM_DATA:
+        engine->dispatch_clock = now;
         observe_monotonic(engine, monotonic_us);
         vcs_swarm_expire_locked(engine);
         handle_data(engine, p, &msg.body.data, day, now, &res);
@@ -1790,6 +1779,7 @@ void vcs_swarm_engine_tick_at(struct vcs_swarm_engine *engine, int64_t day,
         return;
     vcs_swarm_refresh_moved_store(engine, now);
     pthread_mutex_lock(&engine->lock);
+    engine->dispatch_clock = now;
     observe_monotonic(engine, monotonic_us);
     if (engine->ticked && engine->last_tick == now &&
         engine->last_tick_us == engine->monotonic_us) {
@@ -1807,8 +1797,7 @@ void vcs_swarm_engine_tick_at(struct vcs_swarm_engine *engine, int64_t day,
         }
     vcs_swarm_expire_locked(engine);
     vcs_swarm_timeouts_locked(engine, now);
-    if (engine->store)
-        vcs_swarm_schedule_locked(engine, day, now);
+    vcs_swarm_schedule_ready_locked(engine, day, now);
     pthread_mutex_unlock(&engine->lock);
 }
 
@@ -1824,19 +1813,19 @@ void vcs_swarm_engine_schedule_ready_at(struct vcs_swarm_engine *engine,
     if (!engine)
         return;
     pthread_mutex_lock(&engine->lock);
+    engine->dispatch_clock = now;
     observe_monotonic(engine, monotonic_us);
     vcs_swarm_expire_locked(engine);
     for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++)
         if (engine->peers[i].used)
             peer_prune_expired_offers(&engine->peers[i], now);
-    if (engine->store)
-        vcs_swarm_schedule_locked(engine, day, now);
+    vcs_swarm_schedule_ready_locked(engine, day, now);
     pthread_mutex_unlock(&engine->lock);
 }
 
-bool vcs_swarm_engine_next_outbound(struct vcs_swarm_engine *engine,
-                                    uint64_t peer_filter, uint64_t *peer_out,
-                                    uint8_t *out, size_t *out_len)
+static bool next_outbound(struct vcs_swarm_engine *engine,
+    uint64_t peer_filter, uint64_t *peer_out, uint8_t *out, size_t *out_len,
+    const uint64_t *now)
 {
     if (!engine || !peer_out || !out || !out_len)
         return false;
@@ -1845,6 +1834,13 @@ bool vcs_swarm_engine_next_outbound(struct vcs_swarm_engine *engine,
         size_t slot = scanned;
         if (peer_filter != 0 && engine->outq[slot].peer != peer_filter)
             continue;
+        struct swarm_req *req = engine->outq[slot].pending;
+        if (req) {
+            req->dispatched = true;
+            req->dispatch_timed = now != NULL;
+            req->dispatch_tick = now ? *now : engine->dispatch_clock;
+            req->issued_us = engine->monotonic_us;
+        }
         *peer_out = engine->outq[slot].peer;
         *out_len = engine->outq[slot].len;
         memcpy(out, engine->outq[slot].bytes, *out_len);
@@ -1854,6 +1850,18 @@ bool vcs_swarm_engine_next_outbound(struct vcs_swarm_engine *engine,
     }
     pthread_mutex_unlock(&engine->lock);
     return false;
+}
+
+bool vcs_swarm_engine_next_outbound(struct vcs_swarm_engine *engine,
+    uint64_t peer_filter, uint64_t *peer_out, uint8_t *out, size_t *out_len)
+{
+    return next_outbound(engine, peer_filter, peer_out, out, out_len, NULL);
+}
+
+bool vcs_swarm_engine_next_outbound_at(struct vcs_swarm_engine *engine,
+    uint64_t peer_filter, uint64_t *peer_out, uint8_t *out, size_t *out_len, uint64_t now)
+{
+    return next_outbound(engine, peer_filter, peer_out, out, out_len, &now);
 }
 
 size_t vcs_swarm_engine_active_downloads(struct vcs_swarm_engine *engine)

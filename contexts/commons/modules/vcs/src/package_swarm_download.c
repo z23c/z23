@@ -5,6 +5,7 @@
  * (file_of, chunk_of, have, peer_failed, chunk_attempts). */
 
 #include "package_swarm_priv.h"
+#include "vcs/package_service.h"
 
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
@@ -217,6 +218,8 @@ static void timeout_request(struct vcs_swarm_engine *engine,
         dl->manifest_attempts++;
         return;
     }
+    int slot = vcs_swarm_peer_slot(engine, expired.peer);
+    if (slot >= 0 && expired.dispatched) engine->peers[slot].error_us = SWARM_TIMEOUT_US;
     struct swarm_tombstone *t = vcs_swarm_find_tombstone(dl, expired.want.request_id);
     expired.lease = NULL;
     if (t) t->expired = expired;
@@ -290,4 +293,119 @@ uint64_t vcs_swarm_chunk_len(const struct swarm_download *dl, uint32_t g)
     uint64_t rest = file->size - done;
     return rest < VCS_PACKAGE_CHUNK_BYTES ? rest
                                           : VCS_PACKAGE_CHUNK_BYTES;
+}
+
+uint32_t advertisers_of(const struct vcs_swarm_engine *engine,
+                        const struct swarm_download *dl)
+{
+    uint32_t n = 0;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++)
+        if (vcs_swarm_peer_offers_download(dl, &engine->peers[i]))
+            n++;
+    return n;
+}
+
+uint32_t vcs_swarm_dl_inflight(const struct swarm_download *dl)
+{
+    return dl->inflight;
+}
+
+uint32_t vcs_swarm_global_inflight(const struct vcs_swarm_engine *engine)
+{
+    return engine->inflight;
+}
+
+/* Tick-only callers have no playback clock. Refine the scheduler's admitted
+ * minimum-load choice before reservation. A replacement must independently
+ * pass the same pending-byte allowance and exact provider checks. */
+static bool alternate_open(const struct vcs_swarm_engine *engine,
+    const struct swarm_peer *peer, uint64_t bytes)
+{
+    if (peer->allowance_exhausted &&
+        peer->allowance_week == vcs_policy_week_start(engine->schedule_day))
+        return false;
+    struct vcs_service_key_totals totals;
+    uint64_t downloaded = 0;
+    if (engine->book && vcs_service_key_totals(engine->book, peer->key,
+                                               engine->schedule_day, &totals))
+        downloaded = totals.downloaded_this_week;
+    return vcs_policy_check_download(peer->tier, downloaded,
+                                      bytes + peer->queued_chunk_bytes).allow;
+}
+
+static uint64_t tick_cost(const struct swarm_peer *peer)
+{
+    uint64_t latency = peer->latency_us ? peer->latency_us : SWARM_US_PER_SECOND;
+    return (peer->inflight + 1u) * latency + peer->error_us;
+}
+
+static struct swarm_peer *pick_peer(struct vcs_swarm_engine *engine,
+    const struct swarm_download *dl, struct swarm_peer *best, uint32_t chunk, uint64_t bytes)
+{
+    uint64_t cost = tick_cost(best);
+    uint64_t oldest = 0;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
+        struct swarm_peer *p = &engine->peers[i];
+        if (!vcs_swarm_peer_offers_download(dl, p) ||
+            p->inflight >= VCS_SWARM_PEER_INFLIGHT_MAX || p->denied_bytes == bytes ||
+            (dl->peer_failed[chunk] & (UINT64_C(1) << i))) continue;
+        /* Probe with one real, first-attempt chunk, never a duplicate or
+         * a retry. A busy peer already has a sample on the way. */
+        uint64_t idle = engine->assignments - p->last_assignment;
+        bool probe = !p->inflight && !dl->chunk_attempts[chunk] && idle >= 16u;
+        uint64_t score = probe ? 0 : tick_cost(p);
+        if (probe ? idle <= oldest : score >= cost) continue;
+        if (!alternate_open(engine, p, bytes)) continue;
+        if (probe) oldest = idle;
+        best = p;
+        cost = score;
+    }
+    return best;
+}
+
+struct swarm_peer *vcs_swarm_reserve_chunk(struct vcs_swarm_engine *engine,
+    const struct swarm_download *dl, struct swarm_peer *original, uint32_t chunk,
+    uint64_t bytes, bool timed, void **lease)
+{
+    struct swarm_peer *peer = original;
+    if (!engine->monotonic_us && chunk != SWARM_MANIFEST_CHUNK)
+        peer = pick_peer(engine, dl, original, chunk, bytes);
+    if (!engine->monotonic_us && peer->denied_bytes == bytes) return NULL;
+    if (!engine->budget.reserve ||
+        engine->budget.reserve(engine->budget_ctx, peer->id, bytes, timed, lease))
+        return peer;
+    peer->denied_bytes = bytes;
+    if (peer == original) return NULL;
+    if (original->denied_bytes == bytes) return NULL;
+    *lease = NULL;
+    if (engine->budget.reserve(engine->budget_ctx, original->id, bytes, timed, lease))
+        return original;
+    original->denied_bytes = bytes;
+    return NULL;
+}
+
+void vcs_swarm_tick_verified(struct swarm_peer *peer, const struct swarm_req *req,
+                             uint64_t now)
+{
+    if (!req->dispatched || req->issued_us || now < req->dispatch_tick) return;
+    uint64_t ticks = now - req->dispatch_tick;
+    /* Without a drain timestamp this is only an upper bound. Both zero
+     * and one tick map to the same minimum sample. */
+    if (!req->dispatch_timed && ticks > 1u) {
+        peer->error_us /= 2u;
+        return;
+    }
+    if (ticks > VCS_SWARM_REQUEST_TIMEOUT_TICKS) ticks = VCS_SWARM_REQUEST_TIMEOUT_TICKS;
+    uint64_t sample = (ticks ? ticks : 1u) * SWARM_US_PER_SECOND;
+    peer->latency_us = peer->latency_us ? (peer->latency_us + sample) / 2u : sample;
+    peer->error_us /= 2u;
+}
+
+void vcs_swarm_schedule_ready_locked(struct vcs_swarm_engine *engine, int64_t day, uint64_t now)
+{
+    if (!engine->store) return;
+    engine->schedule_day = day;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++)
+        engine->peers[i].denied_bytes = 0;
+    vcs_swarm_schedule_locked(engine, day, now);
 }

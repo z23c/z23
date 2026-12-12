@@ -520,6 +520,11 @@ bool vcs_swarm_engine_next_outbound(struct vcs_swarm_engine *engine,
                                     uint64_t peer_filter, uint64_t *peer_out,
                                     uint8_t *out, size_t *out_len);
 
+/* Supply the actual drain tick for tick-based latency training. The
+ * untimed form skips samples whose queue delay could change the result. */
+bool vcs_swarm_engine_next_outbound_at(struct vcs_swarm_engine *engine,
+    uint64_t peer_filter, uint64_t *peer_out, uint8_t *out, size_t *out_len, uint64_t now);
+
 /* ── status (typed-command + diagnostics surfaces) ──────────────────── */
 
 enum vcs_swarm_download_state {

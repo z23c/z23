@@ -47,6 +47,8 @@
 
 /* ── 6: scheduler shape + end-to-end ──────────────────────────────── */
 static int playback_scheduler_case(void);
+static int latency_case(void);
+static int latency_failures(void);
 static int playback_wrong_kind_case(void);
 static int playback_reconnect_case(void);
 
@@ -179,6 +181,8 @@ int t_swarm_scheduler_order(void)
     failures += scheduler_case_rarest_first_order(&n, &common, &rare, d);
     scheduler_case_drive_to_complete(&n, a, b, c, d, &common, &rare);
     failures += playback_scheduler_case();
+    failures += latency_case();
+    failures += latency_failures();
     failures += playback_wrong_kind_case();
     failures += playback_reconnect_case();
     failures += scheduler_case_verify_complete(&n, &common, &rare, k1, k2,
@@ -1484,5 +1488,197 @@ static int playback_reconnect_case(void)
     sw_free_package(&training);
     sw_node_close(&node);
     test_rm_rf_recursive(node.datadir);
+    return failures;
+}
+
+/* One parallel burst per package. The cold burst reproduces the tick-only
+ * minimum-inflight policy. Later roots reuse LICENSE from CAS, so add one
+ * file to keep the wire workload at eleven chunks in every burst. */
+struct latency_run {
+    bool untimed, refresh;
+    unsigned share[3], prefix, complete;
+    struct vcs_package_swarm_object wants[3][VCS_SWARM_PEER_INFLIGHT_MAX];
+};
+
+static bool latency_issue(struct sw_node *node, struct sw_pkg *pkg,
+                          struct latency_run *run, uint64_t start)
+{
+    uint64_t queued = start - 5u;
+    for (unsigned p = 0; p < 3; p++)
+        sw_announce(node->engine, p + 1u, pkg);
+    if (vcs_package_store_put_manifest(node->store, pkg->wire, pkg->wire_len, NULL) !=
+        VCS_PACKAGE_STORE_OK ||
+        vcs_swarm_engine_fetch(node->engine, pkg->root, SW_DAY, queued) != VCS_SWARM_FETCH_OK)
+        return false;
+    vcs_swarm_engine_schedule_ready(node->engine, SW_DAY, queued);
+    if (run->refresh) vcs_swarm_engine_tick(node->engine, SW_DAY, start);
+    uint8_t frame[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t len = 0;
+    unsigned sent = 0;
+    struct vcs_package_swarm_message msg;
+    uint64_t peer;
+    while (run->untimed ? vcs_swarm_engine_next_outbound(node->engine, 0, &peer, frame, &len) :
+           vcs_swarm_engine_next_outbound_at(node->engine, 0, &peer, frame, &len, start)) {
+        if (!vcs_package_swarm_parse(frame, len, &msg)) return false;
+        if (msg.type != VCS_PACKAGE_SWARM_WANT) continue;
+        if (!peer || peer > 3 || run->share[peer - 1] >= VCS_SWARM_PEER_INFLIGHT_MAX ||
+            msg.body.want.file_index != pkg->count - 11u + sent)
+            return false;
+        unsigned p = (unsigned)peer - 1u;
+        run->wants[p][run->share[p]++] = msg.body.want;
+        sent++;
+    }
+    return sent == 11;
+}
+
+static bool latency_deliver(struct sw_node *node, struct sw_pkg *pkg,
+    struct latency_run *run, unsigned p, unsigned delay, uint64_t start)
+{
+    for (unsigned i = 0; i < run->share[p]; i++) {
+        struct vcs_package_swarm_object *want = &run->wants[p][i];
+        uint32_t g = want->file_index;
+        if (chunk_answer(node, p + 1u, want, pkg->contents[g], pkg->lens[g],
+                         start + delay, false).penalty != VCS_SWARM_PENALTY_NONE ||
+            !vcs_package_store_chunk_present(node->store, pkg->root, g, 0))
+            return false;
+        if (g < pkg->count - 9u) run->prefix = delay;
+        run->complete = delay;
+    }
+    return true;
+}
+
+static bool latency_burst(struct sw_node *node, unsigned round, struct latency_run *run)
+{
+    struct sw_pkg pkg = {0};
+    uint64_t start = 20u * (round + 1u);
+    unsigned slow = round < 2 ? 10u : 1u;
+    bool ok = sw_make_package(&pkg, round ? 12 : 11, (uint8_t)(140u + round)) &&
+              latency_issue(node, &pkg, run, start);
+    const unsigned delay[] = {1, slow, 3};
+    for (unsigned t = 1; ok && t <= 10; t++)
+        for (unsigned p = 0; ok && p < 3; p++)
+            if (delay[p] == t) ok = latency_deliver(node, &pkg, run, p, t, start);
+    struct vcs_swarm_download_status st;
+    ok = ok && vcs_swarm_engine_download_status(node->engine, pkg.root, &st) &&
+        st.state == VCS_SWARM_DL_COMPLETE && st.present_chunks == pkg.count &&
+        !st.chunk_timeouts && !st.chunk_invalid;
+    printf("  swarm burst %u: complete=%u prefix2=%u fast=%u slow=%u medium=%u\n",
+        round, run->complete, run->prefix, run->share[0], run->share[1], run->share[2]);
+    sw_free_package(&pkg);
+    return ok;
+}
+
+static int latency_case(void)
+{
+    int failures = 0;
+    struct sw_node node;
+    if (!sw_node_open(&node, "latency", sw_score_contributor)) return 1;
+    for (unsigned p = 1; p <= 3; p++)
+        SW_CHECK("latency peer", playback_add_peer(&node, p, (uint8_t)(90 + p)));
+    struct latency_run cold = {0}, warm = {.refresh = true}, probe = {0}, recovered = {0};
+    SW_CHECK("cold minimum-load baseline", latency_burst(&node, 0, &cold) &&
+        cold.complete == 10 && cold.prefix == 10 &&
+        cold.share[0] == 4 && cold.share[1] == 4 && cold.share[2] == 3);
+    SW_CHECK("trained replicas shorten completion and prefix",
+        latency_burst(&node, 1, &warm) && warm.complete < cold.complete &&
+        warm.prefix < cold.prefix && warm.share[0] > cold.share[0] && !warm.share[1]);
+    SW_CHECK("idle replica receives a bounded recovery probe",
+        latency_burst(&node, 2, &probe) && probe.share[1] == 1);
+    SW_CHECK("recovered replica wins ordinary work before next probe",
+        latency_burst(&node, 3, &recovered) && recovered.share[1] > 0);
+    sw_node_close(&node);
+    test_rm_rf_recursive(node.datadir);
+    return failures;
+}
+
+static int latency_delayed(void)
+{
+    int failures = 0;
+    struct sw_node node;
+    if (!sw_node_open(&node, "delayed", sw_score_contributor)) return 1;
+    for (unsigned p = 1; p <= 3; p++)
+        SW_CHECK("delayed peer", playback_add_peer(&node, p, (uint8_t)(90 + p)));
+    /* Drain five ticks after scheduling without a clock update. Even the
+     * one-tick responder would look six ticks slow if queue time leaked. */
+    struct latency_run delayed = {.untimed = true}, next = {0};
+    SW_CHECK("untimed backlog leaves ordinary shares unchanged",
+        latency_burst(&node, 0, &delayed) && latency_burst(&node, 1, &next) &&
+        next.share[0] == 4 && next.share[1] == 4 && next.share[2] == 3);
+    sw_node_close(&node);
+    test_rm_rf_recursive(node.datadir);
+    return failures;
+}
+
+enum latency_fault { LATENCY_DROP, LATENCY_TIMEOUT, LATENCY_TAMPER };
+
+static bool latency_retry(struct sw_node *node, struct sw_pkg *pkg,
+    struct vcs_package_swarm_object first, enum latency_fault fault)
+{
+    uint64_t now = 3;
+    if (fault == LATENCY_DROP) {
+        vcs_swarm_engine_peer_drop(node->engine, 1);
+    } else if (fault == LATENCY_TAMPER) {
+        uint8_t bad[SW_MAX_FILE];
+        memcpy(bad, pkg->contents[0], pkg->lens[0]);
+        bad[0] ^= 1;
+        if (chunk_answer(node, 1, &first, bad, pkg->lens[0], now, false).penalty !=
+            VCS_SWARM_PENALTY_INVALID_DATA) return false;
+    } else {
+        now = 2 + VCS_SWARM_REQUEST_TIMEOUT_TICKS;
+        vcs_swarm_engine_tick(node->engine, SW_DAY, now);
+    }
+    vcs_swarm_engine_schedule_ready(node->engine, SW_DAY, now);
+    struct vcs_package_swarm_object retry;
+    if (vcs_package_store_chunk_present(node->store, pkg->root, 0, 0) ||
+        sw_drain_wants(node, 2, &retry, 1) != 1 || retry.file_index != 0 ||
+        retry.request_id == first.request_id) return false;
+    struct vcs_swarm_download_status st;
+    return chunk_answer(node, 2, &retry, pkg->contents[0], pkg->lens[0], now, false).penalty ==
+        VCS_SWARM_PENALTY_NONE &&
+        vcs_swarm_engine_download_status(node->engine, pkg->root, &st) &&
+        st.state == VCS_SWARM_DL_COMPLETE && st.present_chunks == 2 &&
+        st.chunk_invalid == (fault == LATENCY_TAMPER) &&
+        st.chunk_timeouts == (fault == LATENCY_TIMEOUT) &&
+        vcs_package_store_chunk_present(node->store, pkg->root, 0, 0);
+}
+
+static bool latency_fault_case(enum latency_fault fault)
+{
+    struct sw_node node;
+    struct sw_pkg pkg = {0};
+    if (!sw_node_open(&node, "latency_fault", sw_score_contributor)) return false;
+    struct vcs_package_swarm_object pair[2];
+    bool ok = false;
+    uint8_t key[33];
+    sw_key(81, key);
+    if (!sw_make_package(&pkg, 2, 121) || !chunk_add_provider(&node, &pkg, 1, key) ||
+        vcs_swarm_engine_fetch(node.engine, pkg.root, SW_DAY, 1) != VCS_SWARM_FETCH_OK)
+        goto done;
+    vcs_swarm_engine_tick(node.engine, SW_DAY, 1);
+    struct sw_pump_stats pump = {0};
+    sw_pump(&node, 1, &pkg, SW_SERVE_HONEST, false, 1, &pump);
+    vcs_swarm_engine_tick(node.engine, SW_DAY, 2);
+    if (sw_drain_wants(&node, 1, pair, 2) != 2 || pair[0].file_index != 0 ||
+        pair[1].file_index != 1 || !playback_add_peer(&node, 2, 82)) goto done;
+    sw_announce(node.engine, 2, &pkg);
+    struct vcs_service_key_totals totals;
+    ok = chunk_answer(&node, 1, &pair[1], pkg.contents[1], pkg.lens[1], 3, false).penalty ==
+        VCS_SWARM_PENALTY_NONE && latency_retry(&node, &pkg, pair[0], fault) &&
+        vcs_service_key_totals(node.book, key, SW_DAY, &totals) &&
+        totals.verified_bytes_downloaded == pkg.wire_len + pkg.lens[1] &&
+        (totals.offence_total > 0) == (fault == LATENCY_TAMPER);
+done:
+    sw_free_package(&pkg);
+    sw_node_close(&node);
+    test_rm_rf_recursive(node.datadir);
+    return ok;
+}
+
+static int latency_failures(void)
+{
+    int failures = latency_delayed();
+    SW_CHECK("same-tick prefix failover after publisher drop", latency_fault_case(LATENCY_DROP));
+    SW_CHECK("prefix reassigned at first timeout", latency_fault_case(LATENCY_TIMEOUT));
+    SW_CHECK("fast corrupt publisher loses credit and prefix", latency_fault_case(LATENCY_TAMPER));
     return failures;
 }
