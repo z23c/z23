@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
+#include "util/file_tree_ops.h"
 #include <fcntl.h>
 #include <unistd.h>
 #else
@@ -555,6 +556,82 @@ static int test_bei_key_stream(const char *root)
     return failures;
 }
 
+#if !defined(_WIN32)
+static int test_bei_windows_scope(const char *root)
+{
+    int failures = 0;
+    TEST("only active Windows acceptance epochs bind the standalone rules") {
+        const char *tool = "tools/dev/build-epoch-key.sh";
+        char repo[PATH_MAX], path[PATH_MAX], key[PATH_MAX], rules[PATH_MAX];
+        char native[80], active[80], after[80];
+        ASSERT_EQ(bei_join(repo, sizeof repo, root, "scope"), 0);
+        ASSERT_EQ(mkdir(repo, 0700), 0);
+        ASSERT_EQ(bei_layout(repo), 0);
+        ASSERT_EQ(bei_files(repo), 0);
+        ASSERT_EQ(bei_join(key, sizeof key, repo, tool), 0);
+        struct zcl_result copy = zcl_tree_copy(tool, key, 0, NULL, NULL);
+        ASSERT_RESULT_OK(copy);
+        ASSERT_EQ(bei_join(path, sizeof path, repo, "tools/dev/zcc-bootstrap-inputs.list"), 0);
+        ASSERT_EQ(bei_put(path, "tools/dev/zcc-bootstrap-inputs.list\n", 0), 0);
+        ASSERT_EQ(bei_join(path, sizeof path, repo, "platform/modules/platform/tests"), 0);
+        struct zcl_result dirs = zcl_mkdir_p(path, 0700);
+        ASSERT_RESULT_OK(dirs);
+        ASSERT_EQ(bei_join(rules, sizeof rules, path, "windows_acceptance_rules.mk"), 0);
+        /* The selector adds one required input. Unset and zero bind only the shared inputs. */
+        const char *plain[] = {"env", "-u", "ZCL_EPOCH_WINDOWS_ACCEPTANCE",
+                               "bash", key, "build-system-id", NULL};
+        const char *args[] = {"env", "ZCL_EPOCH_WINDOWS_ACCEPTANCE=1",
+                              "bash", key, "build-system-id", NULL};
+        ASSERT_EQ(test_host_tool_capture(plain, native, sizeof native, 30000), 0);
+        ASSERT_EQ(strlen(native), 65u);
+        ASSERT_EQ(test_host_tool_capture(args, active, sizeof active, 30000), 2);
+        ASSERT_STR_EQ(active, "");
+        ASSERT_EQ(bei_put(rules, "# first\n", 0), 0);
+        ASSERT_EQ(test_host_tool_capture(args, active, sizeof active, 30000), 0);
+        ASSERT_EQ(strlen(active), 65u);
+        ASSERT(strcmp(native, active) != 0);
+        ASSERT_EQ(bei_put(rules, "# second\n", 0), 0);
+        ASSERT_EQ(test_host_tool_capture(args, after, sizeof after, 30000), 0);
+        ASSERT_EQ(strlen(after), 65u);
+        ASSERT(strcmp(active, after) != 0);
+        args[1] = "ZCL_EPOCH_WINDOWS_ACCEPTANCE=0";
+        ASSERT_EQ(test_host_tool_capture(args, after, sizeof after, 30000), 0);
+        ASSERT_STR_EQ(after, native);
+        args[1] = "ZCL_EPOCH_WINDOWS_ACCEPTANCE=bad";
+        ASSERT_EQ(test_host_tool_capture(args, after, sizeof after, 30000), 2);
+        ASSERT_STR_EQ(after, "");
+        /* A standalone child must inherit the parent's identity even when the
+         * original caller passed zero. The child needs no Windows graph. */
+        ASSERT_EQ(bei_join(path, sizeof path, repo, "selector.mk"), 0);
+        ASSERT_EQ(bei_put(path,
+            "include Makefile\n"
+            "ifeq ($(MAKECMDGOALS),dep-audit)\n"
+            "ifneq ($(ZCL_EPOCH_WINDOWS_ACCEPTANCE)$(ZCL_WINDOWS_RULE_GOALS),1)\n"
+            "$(error expected Windows identity without standalone rules)\n"
+            "endif\n"
+            "$(info checked inherited Windows identity)\n"
+            "else\n"
+            ".PHONY: scope-child\n"
+            "dep-audit: scope-child\n"
+            "scope-child:\n"
+            "\t@$(MAKE) --no-print-directory -f \"$(PROBE_FILE)\" dep-audit\n"
+            "endif\n", 0), 0);
+        char probe[PATH_MAX + 16], build[PATH_MAX + 16], plan[16384];
+        ASSERT(snprintf(probe, sizeof probe, "PROBE_FILE=%s", path) < (int)sizeof probe);
+        ASSERT(snprintf(build, sizeof build, "BUILD_DIR=%s/build", repo) < (int)sizeof build);
+        const char *query[] = {"env", "MAKEFLAGS=", "MAKELEVEL=0", "ZCL_VENDOR_OFFLINE=1",
+                               "ZCL_USE_CCACHE=0", probe, "make", "-nB", "--no-print-directory", "-f", path,
+                               build, "ZCL_DEV_LINKER=", "ZCL_EPOCH_WINDOWS_ACCEPTANCE=0",
+                               "dep-audit", "build/tests/windows/clock_win.exe", NULL};
+        ASSERT_EQ(test_host_tool_capture(query, plan, sizeof plan, 30000), 0);
+        ASSERT(strstr(plan, "checked inherited Windows identity\n") != NULL);
+        PASS();
+    }
+    _test_next:;
+    return failures;
+}
+#endif
+
 int test_build_epoch_integrity(void);
 int test_build_epoch_integrity(void)
 {
@@ -572,6 +649,9 @@ int test_build_epoch_integrity(void)
     failures += test_bei_input_hash_failure(root);
     failures += test_bei_no_sha256sum(root);
     failures += test_bei_key_stream(root);
+#if !defined(_WIN32)
+    failures += test_bei_windows_scope(root);
+#endif
     if (failures == 0)
         printf("test_build_epoch_integrity: all passed\n");
     else

@@ -151,6 +151,7 @@ SELECTION_GATE("check-raw-sqlite", SELECTION_UNITS_FILES,
 SELECTION_GATE("check-windows-acceptance", SELECTION_UNITS_CATALOG_ROWS,
     "platform/modules/platform/tests/windows_acceptance.mk",
     "tools/lint/lintc/gate_windows_acceptance.c tools/lint/lintc/gate_windows_acceptance_parse.c tools/lint/lintc/gate_windows_acceptance_reconcile.c tools/lint/lintc/gate_windows_acceptance_steps.c tools/lint/lintc/gate_windows_acceptance_selftest.c tools/lint/lintc/gate_windows_acceptance_priv.h Makefile "
+    "platform/modules/platform/tests/windows_acceptance_rules.mk "
     "engine/composition/lib_module_order.def "
     SELECTION_DRIVER,
     "check-windows-acceptance:",

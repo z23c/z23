@@ -886,16 +886,10 @@ key)
     ;;
 
 build-system-id)
-    # Canonical fingerprint of every build-system input that can change
-    # compile/link semantics WITHOUT changing a tracked TU's bytes: the root
-    # Makefile (all flag variables and every per-object/per-pattern flag
-    # override), zcc's bootstrap flags and complete compiled authority inputs,
-    # and the epoch driver scripts (this key tool's algorithm, the legacy
-    # per-object oracle, the session/lease/GC authority, and the candidate
-    # publisher). Editing any of them must re-key every compile epoch; a stale
-    # object must never survive a flags or driver edit. This is the single
-    # source of truth for the list; Make and build-epoch-session.sh both call
-    # this mode.
+    # Make and lease revalidation share this list. Flags, per-object rules,
+    # zcc inputs, epoch drivers and the publisher affect every compile.
+    # The standalone Windows rules are additional inputs only for builds
+    # that request them or inherit a parent identity that includes them.
     SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     ROOT="$(cd "$SELF_DIR/../.." && pwd)"
     ZCC_BOOTSTRAP_CATALOG="$SELF_DIR/zcc-bootstrap-inputs.list"
@@ -908,6 +902,11 @@ build-system-id)
         "$SELF_DIR/publish_build_alias.c"
         "$SELF_DIR/publish_build_alias.h"
     )
+    case "${ZCL_EPOCH_WINDOWS_ACCEPTANCE-0}" in
+        0) ;;
+        1) BUILD_SYSTEM_FILES+=("$ROOT/platform/modules/platform/tests/windows_acceptance_rules.mk") ;;
+        *) fail 'invalid Windows acceptance rule selection' ;;
+    esac
     while IFS= read -r input || [ -n "$input" ]; do
         case "$input" in
             license=*) ;;

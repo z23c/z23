@@ -345,6 +345,28 @@ ZCL_WINDOWS_STANDALONE_GOALS := print-node-c23-srcs windows-acceptance-fixtures 
 	windows-acceptance-compile $(addprefix \
 	$(ZCL_WINDOWS_ACCEPTANCE_DIR)/,$(addsuffix .exe,$(ZCL_WINDOWS_ACCEPTANCE_TESTS)))
 
+# Generate the standalone object graph only for callers that request it.
+# This selector controls rule inclusion only. The exact catalog above still
+# decides which requests may omit node authority.
+# GNU Make strips leading ./ components from goals. Keep native spellings
+# and also compare absolute paths for relative output overrides.
+override ZCL_WINDOWS_RULE_GOALS := $(or $(filter windows-acceptance windows-acceptance-compile \
+    windows-acceptance-fixtures windows-acceptance-wine $(ZCL_WINDOWS_ACCEPTANCE_DIR)/% \
+    $(ZCL_WINDOWS_ACCEPTANCE_SQLITE),$(MAKECMDGOALS)),\
+    $(filter $(abspath $(ZCL_WINDOWS_ACCEPTANCE_DIR)/% $(ZCL_WINDOWS_ACCEPTANCE_SQLITE)),\
+        $(abspath $(MAKECMDGOALS))))
+# A nested make can receive its parent's frozen identity. Keep every
+# additional input in that scope through fresh and frozen revalidation.
+# Command-line settings travel in MAKEFLAGS ahead of the environment.
+ifneq ($(ZCL_WINDOWS_RULE_GOALS)$(filter 1,$(ZCL_EPOCH_WINDOWS_ACCEPTANCE)),)
+ifeq ($(origin ZCL_EPOCH_WINDOWS_ACCEPTANCE),command line)
+override MAKEOVERRIDES += ZCL_EPOCH_WINDOWS_ACCEPTANCE=1
+endif
+override export ZCL_EPOCH_WINDOWS_ACCEPTANCE := 1
+else
+override ZCL_EPOCH_WINDOWS_ACCEPTANCE := 0
+unexport ZCL_EPOCH_WINDOWS_ACCEPTANCE
+endif
 ZCL_ANDROID_STANDALONE_ONLY := $(if $(strip $(MAKECMDGOALS)),$(if $(strip $(filter-out $(ZCL_ANDROID_ACCEPTANCE_GOALS),$(MAKECMDGOALS))),,1),)
 
 # These wrappers only validate and recurse; child makes establish their own inputs.
@@ -477,6 +499,12 @@ override ZCL_NODECTL_HELPER_ONLY := $(if $(filter 1,$(words $(MAKECMDGOALS))),$(
 # Only profile selection ignores generated-header companions; identity and
 # artifact gates still inspect the original MAKECMDGOALS.
 ZCL_PROFILE_GOALS := $(if $(strip $(filter-out $(ZCL_GENERATED_HEADER_GOALS),$(MAKECMDGOALS))),$(filter-out $(ZCL_GENERATED_HEADER_GOALS),$(MAKECMDGOALS)),$(MAKECMDGOALS))
+# Catalog-only companions add no profile objects to the source query.
+ifneq ($(filter print-node-c23-srcs,$(MAKECMDGOALS)),)
+ifeq ($(strip $(filter-out $(ZCL_WINDOWS_STANDALONE_GOALS),$(MAKECMDGOALS))),)
+ZCL_PROFILE_GOALS := print-node-c23-srcs
+endif
+endif
 
 # These exact goals build standalone C23 checkers or list game inputs. They consume no node
 # objects, vendor archives, generated view headers, or compile epoch. Mixed
@@ -2407,7 +2435,7 @@ endif
 # provenance, same shape assert below, and any real drift still re-keys (and
 # rebuilds) through the live epoch-lease verification at recipe time.
 ifneq ($(origin BUILD_SYSTEM_ID),command line)
-BUILD_SYSTEM_ID := $(strip $(shell $(BUILD_EPOCH_KEY_TOOL) build-system-id))
+BUILD_SYSTEM_ID := $(strip $(shell ZCL_EPOCH_WINDOWS_ACCEPTANCE=$(ZCL_EPOCH_WINDOWS_ACCEPTANCE) $(BUILD_EPOCH_KEY_TOOL) build-system-id))
 endif
 BUILD_SYSTEM_ID_VALID := $(shell printf '%s\n' '$(BUILD_SYSTEM_ID)' | awk '$$0 ~ /^[0-9a-f]{64}$$/ { print "yes" }')
 ifneq ($(BUILD_SYSTEM_ID_VALID),yes)
@@ -3325,8 +3353,6 @@ presentation-portability: presentation-demo
 
 # Standalone acceptance uses its own compiler and private archive tool.
 ZCL_WINDOWS_ACCEPTANCE_CC ?= x86_64-w64-mingw32-gcc
-ZCL_WINDOWS_ACCEPTANCE_WARN_FORMAT_TRUNCATION = $(if \
-	$(findstring clang,$(ZCL_WINDOWS_ACCEPTANCE_CC)),,-Wno-format-truncation)
 ZCL_WINDOWS_CROSS_AR := $(shell \
 	command -v x86_64-w64-mingw32-ar 2>/dev/null)
 ZCL_WINDOWS_ACCEPTANCE_AR ?= $(if \
@@ -3341,111 +3367,9 @@ $(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/lib/libz.a $(ZCL_WINDOWS_ACCEPTANCE_VENDOR)/inc
 	VENDOR_TARGET=$(ZCL_WINDOWS_ACCEPTANCE_TRIPLE) VENDOR_CC=$(ZCL_WINDOWS_ACCEPTANCE_CC) \
 		VENDOR_AR=$(ZCL_WINDOWS_ACCEPTANCE_AR) tools/scripts/build_vendor.sh libz.a
 
-# An acceptance program that reaches real sqlite3 needs a mingw archive, and
-# vendor/lib cannot supply one: that tree holds exactly one slot per archive
-# with no target segment, so a mingw libsqlite3.a there would overwrite the
-# host build the node itself links against. Build a private copy under the
-# acceptance dir from the same vendored amalgamation, so this gate depends on
-# nothing being installed on the host. Warnings are off for this translation
-# unit only -- it is vendored third-party source, and the strict flags below
-# still apply to every file we wrote. The compile goes through the compile
-# cache when one is wired (empty under ZCL_USE_CCACHE=0, so it is then direct);
-# the cache keys on the compiler identity and the exact flags.
-$(ZCL_WINDOWS_ACCEPTANCE_SQLITE): vendor/sqlite3.c
-	@mkdir -p $(@D)
-	$(ZCL_CCACHE_BIN) $(ZCL_WINDOWS_ACCEPTANCE_CC) -std=c2x -O2 -w $(ZCL_WINDOWS_API_FLOOR) \
-		-DWIN32_LEAN_AND_MEAN -DSQLITE_OMIT_LOAD_EXTENSION \
-		-DSQLITE_THREADSAFE=1 -c vendor/sqlite3.c -o $(@D)/sqlite3.o
-	$(ZCL_WINDOWS_ACCEPTANCE_AR) rcs $@ $(@D)/sqlite3.o
-ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS := -std=c2x -O2 -Wall -Wextra -Werror \
-	-pedantic -D_POSIX_C_SOURCE=200809L $(ZCL_WINDOWS_API_FLOOR) \
-	-DWIN32_LEAN_AND_MEAN -D__USE_MINGW_ANSI_STDIO=1 \
-	$(APP_INCLUDES) $(REDUCER_INCLUDES) $(CONFIG_INCLUDES) $(LIB_INCLUDES) $(CORE_INCLUDES) \
-	$(PORTS_INCLUDES) $(DOMAIN_INCLUDES) $(APPLICATION_INCLUDES) \
-	$(ADAPTERS_INCLUDES) -Ivendor/include
-ZCL_WINDOWS_ACCEPTANCE_FLAGS := $(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS) -static
-ZCL_WINDOWS_ACCEPTANCE_BINS := $(addprefix \
-	$(ZCL_WINDOWS_ACCEPTANCE_DIR)/,$(addsuffix .exe,$(ZCL_WINDOWS_ACCEPTANCE_TESTS)))
-ZCL_WINDOWS_ACCEPTANCE_COUNT := $(words $(ZCL_WINDOWS_ACCEPTANCE_TESTS))
-
-ZCL_WINDOWS_ACCEPTANCE_CATALOG := platform/modules/platform/tests/windows_acceptance.mk
-# Preserve whitespace in quoted or escaped arguments. A lone joined -I already
-# in the common search path is redundant. Other options retain their order.
-ZCL_WINDOWS_ACCEPTANCE_NORMALIZE_FLAGS = $(if $(or $(findstring ",$(1)),\
-	$(findstring ',$(1)),$(findstring \,$(1))),$(1),$(strip $(1)))
-ZCL_WINDOWS_ACCEPTANCE_BASE_INCLUDES := $(if $(filter -I-,$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS)),,\
-	$(filter -I%,$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS)))
-ZCL_WINDOWS_ACCEPTANCE_EXTRA_FLAGS = $(if $(filter 1,$(words $(1))),\
-	$(filter-out $(subst %,\%,$(ZCL_WINDOWS_ACCEPTANCE_BASE_INCLUDES)),$(1)),$(1))
-$(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(eval ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS := $$(call ZCL_WINDOWS_ACCEPTANCE_EXTRA_FLAGS,\
-		$$(call ZCL_WINDOWS_ACCEPTANCE_NORMALIZE_FLAGS,$$(ZCL_WINDOWS_ACCEPTANCE_$(test)_FLAGS)))))
-
-# Use the first matching catalog row as the profile name, even for a row-only build.
-ZCL_WINDOWS_ACCEPTANCE_FLAGS_EQUAL = $(and $(findstring $(1),$(2)),$(findstring $(2),$(1)))
-ZCL_WINDOWS_ACCEPTANCE_PROFILE = $(if $(strip $(1)),profile-$(firstword $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(if $(call ZCL_WINDOWS_ACCEPTANCE_FLAGS_EQUAL,$(1),$(ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS)),$(test)))),default)
-$(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(eval ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE := $(call ZCL_WINDOWS_ACCEPTANCE_PROFILE,$(ZCL_WINDOWS_ACCEPTANCE_$(test)_EXTRA_FLAGS))))
-ZCL_WINDOWS_ACCEPTANCE_PROFILES := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE)))
-ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR = $(ZCL_WINDOWS_ACCEPTANCE_DIR)/obj/$(1)
-ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS = $(addprefix $(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_PROFILE))/,\
-	$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES:.c=.o))
-ZCL_WINDOWS_ACCEPTANCE_PROFILE_OBJS = $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(if $(filter $(1),$(ZCL_WINDOWS_ACCEPTANCE_$(test)_PROFILE)),$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
-
-# Keep the depfile target in Make's path spelling for absolute MSYS2 paths.
-define ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE
-$(2): $(1)/%.o: %.c $(ZCL_WINDOWS_ACCEPTANCE_CATALOG) Makefile
-	@mkdir -p $$(@D)
-	$$(ZCL_CCACHE_BIN) $$(ZCL_WINDOWS_ACCEPTANCE_CC) $$(ZCL_WINDOWS_ACCEPTANCE_COMPILE_FLAGS) $(3) \
-		-MT$$@ -MMD -MP -MF $$(@:.o=.d) -c $$< -o $$@
-$(if $(filter $(1)/platform/modules/util/src/spawn_binary.o,$(2)),\
-	$(1)/platform/modules/util/src/spawn_binary.o: $$(SPAWN_BINARY_HEADERS))
-endef
-$(foreach profile,$(ZCL_WINDOWS_ACCEPTANCE_PROFILES),\
-	$(eval $(call ZCL_WINDOWS_ACCEPTANCE_COMPILE_RULE,$(call ZCL_WINDOWS_ACCEPTANCE_OBJ_DIR,$(profile)),\
-		$(call ZCL_WINDOWS_ACCEPTANCE_PROFILE_OBJS,$(profile)),\
-		$(ZCL_WINDOWS_ACCEPTANCE_$(patsubst profile-%,%,$(filter profile-%,$(profile)))_EXTRA_FLAGS))))
-
-# -municode also selects the MinGW startup code for the headless runner's wmain.
-# Shared objects accumulate normal prerequisites from every row that uses them.
-define ZCL_WINDOWS_ACCEPTANCE_RULE
-$(if $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)),\
-	$(sort $(2)): $(filter-out %.a,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)))
-$(ZCL_WINDOWS_ACCEPTANCE_DIR)/$(1).exe: $(2) \
-	$(ZCL_WINDOWS_ACCEPTANCE_CATALOG) $(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS)
-	@mkdir -p $$(@D)
-	$$(ZCL_WINDOWS_ACCEPTANCE_CC) -static \
-		$(if $(filter -flto%,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)),-O2 -Wall -Wextra -Werror) \
-		$(filter -flto% -municode,$(ZCL_WINDOWS_ACCEPTANCE_$(1)_FLAGS)) \
-		$(2) $(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBS) -o $$@
-endef
-$(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS), \
-	$(eval $(call ZCL_WINDOWS_ACCEPTANCE_RULE,$(test),$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
-ZCL_WINDOWS_ACCEPTANCE_DEPS := $(sort $(foreach test,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(patsubst %.o,%.d,$(call ZCL_WINDOWS_ACCEPTANCE_ROW_OBJS,$(test)))))
--include $(wildcard $(ZCL_WINDOWS_ACCEPTANCE_DEPS))
-
-.PHONY: windows-acceptance-compile windows-acceptance-fixtures windows-acceptance windows-acceptance-wine
-windows-acceptance-compile: $(ZCL_WINDOWS_ACCEPTANCE_BINS)
-	@if test '$(ZCL_WINDOWS_ACCEPTANCE_COUNT)' -lt 1; then \
-		printf '%s\n' 'windows-acceptance: FAIL: catalog selected zero programs' >&2; \
-		exit 2; \
-	fi
-	@if test '$(ZCL_WINDOWS_ACCEPTANCE_COUNT)' -ne \
-		'$(words $(sort $(ZCL_WINDOWS_ACCEPTANCE_TESTS)))'; then \
-		printf '%s\n' 'windows-acceptance: FAIL: duplicate catalog program id' >&2; \
-		exit 2; \
-	fi
-	@for executable in $(ZCL_WINDOWS_ACCEPTANCE_BINS); do \
-		test -s "$$executable" || { \
-			printf '%s\n' "windows-acceptance: FAIL: missing/empty $$executable" >&2; \
-			exit 2; \
-		}; \
-	done
-	@printf '%s\n' 'windows-acceptance: strict C23 cross-link PASS ($(ZCL_WINDOWS_ACCEPTANCE_COUNT) programs)'
+ifneq ($(ZCL_WINDOWS_RULE_GOALS),)
+include platform/modules/platform/tests/windows_acceptance_rules.mk
+endif
 
 windows-acceptance: windows-acceptance-fixtures
 windows-acceptance-fixtures: windows-acceptance-compile
@@ -16896,8 +16820,8 @@ check-windows-platform-seam: $(LINTC_TOOL)
 #
 # The platform-seam acceptance programs live in tests/harness/src/,
 # platform/modules/platform/tests/ and platform/modules/base/tests/, and are cross-compiled for Windows
-# by the catalog in platform/modules/platform/tests/windows_acceptance.mk (included near
-# the top of this file, where ZCL_WINDOWS_ACCEPTANCE_FLAGS is defined).
+# using the catalog in platform/modules/platform/tests/windows_acceptance.mk.
+# The standalone flags and rules are in windows_acceptance_rules.mk in the same directory.
 #
 # That catalog was invoked by NOTHING until this entry existed:
 # `windows-acceptance-compile` appeared in a .PHONY list and in no gate, no CI

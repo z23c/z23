@@ -924,6 +924,8 @@ Z23_FLAG("ZCL_ENGINE_NO_THINKING", "env_runtime", "-", "-",
           "undocumented; first use engine/modules/engine/src/engine_wire_request.c:auto")
 Z23_FLAG("ZCL_ENGINE_UNIT_BIN", "env_runtime", "-", "-",
           "undocumented; first use tools/command/native_devagent_queue.c:auto")
+Z23_FLAG("ZCL_EPOCH_WINDOWS_ACCEPTANCE", "env_build", "0", "-",
+          "Include standalone Windows rules in the build identity across recursive makes and lease checks.")
 Z23_FLAG("ZCL_EVENT_LOG_BENCH", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_event_log.c:auto")
 Z23_FLAG("ZCL_EVENT_LOG_BENCH_PROOF", "env_test", "-", "-",
