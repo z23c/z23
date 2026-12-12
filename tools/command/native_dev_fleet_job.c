@@ -650,6 +650,7 @@ struct fj_row {
     char target[65];
     char slot[1024];
     const char *dispatch_error;
+    const char *capacity_error;
     char arch[64];
     int64_t spare;
     int64_t queued;
@@ -770,20 +771,48 @@ static bool fj_place_no_route(const struct json_value *row, bool *out)
     return true;
 }
 
-/* spare_cores_centi is required from a reachable, routed row; an
- * unreachable or no-route fleet.vitals.table row omits it (or reports
- * null) and it defaults to 0. A wrong type or an out-of-range value is
- * still refused. */
-static bool fj_place_spare(const struct json_value *row, const struct fj_row *m,
-                           int64_t *spare)
+/* fleet.vitals.table emits both spare and rank as explicit nulls when it
+ * cannot rank a reachable machine. Keep malformed raw candidates distinct. */
+static bool fj_unranked_table_row(const struct json_value *row)
+{
+    const char *source = fj_str(row, "source");
+    const char *label = fj_str(row, "label");
+    const struct json_value *host = json_get(row, "host");
+    const struct json_value *spare = json_get(row, "spare_cores_centi");
+    const struct json_value *rank = json_get(row, "spare_rank");
+    return (!strcmp(source, "live") || !strcmp(source, "local")) &&
+           !json_get(row, "peer") && label[0] && strlen(label) <= 16 &&
+           !label[strspn(label, "abcdefghijklmnopqrstuvwxyz0123456789-")] &&
+           host && host->type == JSON_STR && spare && spare->type == JSON_NULL &&
+           rank && rank->type == JSON_NULL;
+}
+
+static const char *fj_unranked_reason(const struct json_value *row)
+{
+    int64_t age = -1, cpus = -1, load = -1;
+    const int64_t max = INT64_C(999999999999999); /* fleet.vitals.table vt_field */
+    if (!fj_unranked_table_row(row) || !json_get(row, "cpus") ||
+        !json_get(row, "load1_centi") ||
+        !fj_place_int(row, "age_s", 0, max, &age) || age < 0 ||
+        !fj_place_int(row, "cpus", 0, max, &cpus) ||
+        !fj_place_int(row, "load1_centi", 0, max, &load))
+        return NULL;
+    if (age > 0) return "stale";
+    if (cpus <= 0 || load < 0) return "capacity_unknown";
+    return NULL; /* live CPU and load readings would have supplied spare */
+}
+
+static bool fj_place_spare(const struct json_value *row, struct fj_row *m)
 {
     if (!fj_place_int(row, "spare_cores_centi", -FJ_PLACE_SPARE_ABS_MAX,
-                     FJ_PLACE_SPARE_ABS_MAX, spare))
+                     FJ_PLACE_SPARE_ABS_MAX, &m->spare))
         return false;
-    if (*spare == INT64_MIN) {
-        if (m->reachable && !m->no_route) return false;
-        *spare = 0;
+    if (m->spare != INT64_MIN) return true;
+    if (m->reachable && !m->no_route) {
+        m->capacity_error = fj_unranked_reason(row);
+        return m->capacity_error != NULL;
     }
+    m->spare = 0;
     return true;
 }
 
@@ -831,7 +860,7 @@ static bool fj_place_row(const struct json_value *row, struct fj_row *m,
     m->mem_mib = INT64_MIN;
     if (!fj_place_no_route(row, &m->no_route)) return false;
     m->reachable = json_get_bool(reach);
-    if (!fj_place_spare(row, m, &m->spare)) return false;
+    if (!fj_place_spare(row, m)) return false;
     if (!fj_place_name(row, m->peer, sizeof m->peer)) return false;
     if (!fj_place_route(row, m, fallback)) return false;
     if (!fj_place_arch(row, m->arch, sizeof m->arch) || !fj_place_gpu(row, m)) return false;
@@ -892,6 +921,7 @@ static void fj_place_filter(struct fj_row *m, const char *required_arch,
 {
     if (m->no_route) m->exclude = "no_route";
     else if (!m->reachable) m->exclude = "unreachable";
+    else if (m->capacity_error) m->exclude = m->capacity_error;
     else if (*required_arch && strcmp(m->arch, required_arch))
         m->exclude = "arch_mismatch";
     else if (m->mem_mib >= 0 && m->mem_mib < FJ_PLACE_MEM_FLOOR_MIB)
@@ -955,7 +985,8 @@ static bool fj_place_rank_row(struct json_value *arr, const struct fj_row *m,
     json_set_object(&row);
     bool ok = json_push_kv_str(&row, "peer", m->peer) &&
               json_push_kv_bool(&row, "eligible", m->eligible) &&
-              json_push_kv_int(&row, "spare_cores_centi", m->spare) &&
+              json_push_kv_int_or_null(&row, "spare_cores_centi",
+                                       m->spare != INT64_MIN, m->spare) &&
               json_push_kv_int(&row, "jobs_queued", m->queued) &&
               json_push_kv_int(&row, "rtt_ms", m->rtt_ms) &&
               fj_place_gpu_summary(&row, m, constrained);
@@ -1062,7 +1093,8 @@ static bool fj_evaluate(const struct json_value *input, const struct json_value 
         fj_fail(reply, roster ? "VITALS_UNAVAILABLE" : "INVALID_CANDIDATES",
                 roster ? "roster vitals did not return valid machine rows" :
                 "candidates must be a JSON array (or JSON text of one) of 1..16 machine rows "
-                "with peer and reachable, plus spare_cores_centi on a reachable, routed row");
+                "with peer or label and reachable. Provide spare_cores_centi on reachable, "
+                "routed rows or supply complete unranked fleet.vitals.table rows.");
         return false;
     }
     const char *arch = fj_str(input, "required_arch");

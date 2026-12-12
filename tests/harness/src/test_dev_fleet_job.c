@@ -96,6 +96,146 @@ static const char fjt_no_gpu_rows[] =
     "{\"peer\":\"gpu24\",\"reachable\":true,\"spare_cores_centi\":800,"
     "\"gpu_count\":0,\"gpu_available\":false,\"gpu_vendor\":\"none\",\"gpu_vram_mb\":null}]";
 
+#define FJT_STALE \
+    "{\"label\":\"dust\",\"source\":\"live\",\"reachable\":true,\"age_s\":120," \
+    "\"host\":\"dust\",\"cpus\":64,\"load1_centi\":0,\"jobs_queued\":0," \
+    "\"spare_cores_centi\":null,\"spare_rank\":null,\"gpu_count\":1," \
+    "\"gpu_available\":true,\"gpu_vram_mb\":65536}"
+#define FJT_UNKNOWN \
+    "{\"label\":\"old\",\"source\":\"live\",\"reachable\":true,\"age_s\":0," \
+    "\"host\":\"old\",\"cpus\":8,\"load1_centi\":null,\"jobs_queued\":null," \
+    "\"spare_cores_centi\":null,\"spare_rank\":null}"
+#define FJT_READY \
+    "{\"label\":\"gpu24\",\"source\":\"live\",\"reachable\":true,\"age_s\":0," \
+    "\"spare_cores_centi\":800,\"spare_rank\":1,\"jobs_queued\":2,\"rtt_ms\":10," \
+    "\"gpu_count\":1,\"gpu_available\":true,\"gpu_vram_mb\":24576}"
+
+static int fjt_unranked_rows(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job place: unranked vitals leave a measured peer available") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c, "{\"operation\":\"place\",\"candidates\":["
+                         FJT_STALE "," FJT_READY "," FJT_UNKNOWN "]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_int(&c.reply.data, "candidate_count"), 3);
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 1);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "peer"), "gpu24");
+        ASSERT_EQ(fjt_int(fjt_rank(&c, 0), "score"), 598);
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), "stale");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 2, "exclude_reason"), "capacity_unknown");
+        for (size_t i = 1; i <= 2; i++) {
+            const struct json_value *row = fjt_rank(&c, i);
+            const struct json_value *spare = json_get(row, "spare_cores_centi");
+            ASSERT(spare && spare->type == JSON_NULL);
+            ASSERT(!fjt_bool(row, "eligible") && !json_get(row, "score"));
+        }
+        fjt_end(&c);
+        PASS();
+    }
+    TEST("dev.fleet.job place: no measured row gives no selection") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c, "{\"operation\":\"place\",\"candidates\":["
+                         FJT_UNKNOWN "," FJT_STALE "]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(fjt_int(&c.reply.data, "eligible_count"), 0);
+        const struct json_value *selected = json_get(&c.reply.data, "selected");
+        ASSERT(selected && selected->type == JSON_NULL);
+        fjt_end(&c);
+        PASS();
+    }
+    TEST("dev.fleet.job place: a stale GPU cannot meet a VRAM requirement") {
+        struct fjt_call c;
+        ASSERT(fjt_begin(&c, "{\"operation\":\"place\",\"min_vram_mb\":32768,"
+                         "\"candidates\":[" FJT_STALE "," FJT_READY "]}"));
+        zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+        ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+        ASSERT_STR_EQ(fjt_rank_str(&c, 0, "exclude_reason"), "stale");
+        ASSERT_STR_EQ(fjt_rank_str(&c, 1, "exclude_reason"), "insufficient_vram");
+        fjt_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_unranked_auto(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job auto: only a measured peer reaches the fake transport") {
+        const char *rows[] = {FJT_STALE "," FJT_UNKNOWN, FJT_STALE "," FJT_READY};
+        for (size_t i = 0; i < 2; i++) {
+            struct fjt_call c;
+            char input[2048];
+            int n = snprintf(input, sizeof(input),
+                "{\"operation\":\"start\",\"peer\":\"auto\",\"peer_binary\":\"/opt/z23-dev\","
+                "\"cwd\":\"/work/tree\",\"expected_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                "\"task\":\"build\",\"require_gpu\":true,\"candidates\":[%s]}", rows[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(input));
+            ASSERT(fjt_begin(&c, input));
+            fjt_transport_calls = 0;
+            zcl_fleet_job_set_test_transport(fjt_transport);
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            zcl_fleet_job_set_test_transport(NULL);
+            ASSERT_EQ(fjt_transport_calls, i);
+            if (i == 0) {
+                ASSERT(fjt_error(&c, "NO_ELIGIBLE_PEER"));
+            } else {
+                ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+                const struct json_value *p = json_get(&c.reply.data, "placement");
+                ASSERT_STR_EQ(json_get_str(json_get(p, "selected_peer")), "gpu24");
+                ASSERT_EQ(fjt_int(p, "eligible_count"), 1);
+                ASSERT_EQ(fjt_int(p, "score"), 598);
+            }
+            fjt_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fjt_unranked_malformed(void)
+{
+    int failures = 0;
+    TEST("dev.fleet.job place: raw null capacity and contradictory rows still refuse") {
+        static const char *const fields[] = {
+            "\"peer\":\"raw\"",
+            "\"peer\":\"raw\",\"source\":\"live\",\"age_s\":5,\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":5,\"spare_rank\":1",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":0,\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"cache\",\"age_s\":5,\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":-1,\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":\"5\",\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":5",
+            "\"label\":\"x\",\"source\":\"live\",\"spare_rank\":null",
+            "\"label\":\"x\",\"source\":\"live\",\"age_s\":5,\"spare_rank\":null,\"jobs_queued\":-1"
+        };
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            struct fjt_call c;
+            char input[2048];
+            int n = snprintf(input, sizeof(input),
+                "{\"operation\":\"place\",\"candidates\":[" FJT_READY ","
+                "{\"reachable\":true,\"spare_cores_centi\":null,\"host\":\"x\","
+                "\"cpus\":8,\"load1_centi\":100,%s}]}", fields[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(input));
+            ASSERT(fjt_begin(&c, input));
+            zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+            ASSERT(fjt_error(&c, "INVALID_CANDIDATES"));
+            fjt_end(&c);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+#undef FJT_READY
+#undef FJT_UNKNOWN
+#undef FJT_STALE
+
 static int fjt_require_gpu(void)
 {
     int failures = 0;
@@ -1070,6 +1210,9 @@ int test_dev_fleet_job(void);
 int test_dev_fleet_job(void)
 {
     int failures = 0;
+    failures += fjt_unranked_rows();
+    failures += fjt_unranked_auto();
+    failures += fjt_unranked_malformed();
     failures += fjt_require_gpu();
     failures += fjt_vram_and_fail_closed();
     failures += fjt_malformed();
