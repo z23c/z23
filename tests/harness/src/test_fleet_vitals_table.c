@@ -562,7 +562,8 @@ static void vt_place_call_begin(struct vt_place_call *c, struct json_value *cand
     c->request.input = &c->input;
     (void)json_push_kv_str(&c->input, "operation", "place");
     (void)json_push_kv(&c->input, "candidates", candidates);
-    (void)json_push_kv_str(&c->input, "required_arch", required_arch);
+    if (required_arch)
+        (void)json_push_kv_str(&c->input, "required_arch", required_arch);
     zcl_command_reply_init(&c->reply, "zcl.dev_job.v1");
 }
 
@@ -1219,7 +1220,11 @@ static const char k_fake_ssh_gpu_sum[] =
     "while [ \"$1\" != \"--\" ]; do shift; done\n"
     "shift\n"
     "case \"$1\" in\n"
-    "  twin) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "  annex) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
+    "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"annex\",\"cpus\":4,"
+    "\"load1_centi\":125,\"gpu_count\":1,\"gpu_available\":true,"
+    "\"gpu_vendor\":\"amd\",\"gpu_vram_mb\":8192}}\\n'; exit 0;;\n"
+    "  twin|quick) printf '{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data\":"
     "{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"twin\",\"cpus\":8,"
     "\"gpu_count\":2,\"gpu_available\":true,\"gpu_vendor\":\"nvidia\","
     "\"gpu_vram_mb\":24576}}\\n'; exit 0;;\n"
@@ -1655,11 +1660,11 @@ static bool vt_pair_grant(const struct device_identity *identity, const uint8_t 
            db_device_pairing_inspect(&store, peer, &row, root);
 }
 
-static bool vt_pair_epoch(const char *state, unsigned epoch, const uint8_t peer[32],
-                          uint64_t now, uint64_t expires)
+static bool vt_pair_epoch(const char *state, const char *label, unsigned epoch,
+                          const uint8_t peer[32], uint64_t now, uint64_t expires)
 {
     char dir[PAIR_PATH_MAX + 16], profile[PAIR_PATH_MAX + 32], route[PAIR_PATH_MAX + 32];
-    snprintf(dir, sizeof dir, "%s/quick-e%u", state, epoch);
+    snprintf(dir, sizeof dir, "%s/%s-e%u", state, label, epoch);
     snprintf(profile, sizeof profile, "%s/profile", dir);
     snprintf(route, sizeof route, "%s/client.json", dir);
     if (mkdir(dir, 0700) != 0)
@@ -1677,10 +1682,10 @@ static bool vt_pair_epoch(const char *state, unsigned epoch, const uint8_t peer[
     zcl_hex_encode(root, 32, root_hex);
     int n = snprintf(text, sizeof text,
                      "{\"directory\":\"%s\",\"peer_key\":\"%s\",\"expected_root\":\"%s\","
-                     "\"target_port\":28022,\"route_id\":\"client-quick-e%u\","
+                     "\"target_port\":28022,\"route_id\":\"client-%s-e%u\","
                      "\"route_address\":\"127.0.0.1\",\"route_port\":29022,\"connect_ms\":500,"
                      "\"handshake_ms\":500,\"session_ms\":1000,\"idle_ms\":1000,\"confirm\":true}",
-                     profile, peer_hex, root_hex, epoch);
+                     profile, peer_hex, root_hex, label, epoch);
     return n > 0 && (size_t)n < sizeof text && vt_write(route, text, 0600);
 }
 
@@ -1752,6 +1757,49 @@ static int vt_roster_absent(void)
 }
 
 #if !defined(_WIN32)
+static void vt_gpu_place(struct vt_place_call *c, const char *source, int minimum)
+{
+    struct json_value candidates = {0};
+    json_set_str(&candidates, source);
+    vt_place_call_begin(c, &candidates, NULL);
+    json_free(&candidates);
+    (void)json_push_kv_int(&c->input, "min_vram_mb", minimum);
+    zcl_native_handle_dev_fleet_job(&c->request, &c->reply);
+}
+
+static int vt_roster_capacity(const struct vt_fixture *f)
+{
+    int failures = 0;
+    struct vt_place_call c = {0};
+    TEST_CASE("fleet_vitals_table: one unmeasured GPU peer cannot block roster placement") {
+        char ssh[700];
+        snprintf(ssh, sizeof ssh, "%s/ssh", f->bin);
+        ASSERT(vt_write(ssh, k_fake_ssh_gpu_sum, 0700));
+        vt_gpu_place(&c, "roster", 8192);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(vt_int(&c.reply.data, "eligible_count"), 1);
+        ASSERT_STR_EQ(vt_str(json_get(&c.reply.data, "selected"), "peer"), "annex");
+        const struct json_value *unknown = json_at(json_get(&c.reply.data, "ranking"), 1);
+        ASSERT_STR_EQ(vt_str(unknown, "peer"), "quick");
+        ASSERT_EQ(vt_int(unknown, "gpu_vram_mb"), 24576);
+        ASSERT(vt_is_null(unknown, "spare_cores_centi"));
+        ASSERT_STR_EQ(vt_str(unknown, "exclude_reason"), "capacity_unknown");
+        vt_place_call_end(&c);
+
+        vt_gpu_place(&c, "roster", 16384);
+        ASSERT_STR_EQ(c.reply.error.code, "NO_ELIGIBLE_PEER");
+        ASSERT(vt_is_null(&c.reply.data, "selected"));
+        vt_place_call_end(&c);
+
+        /* A caller-supplied source label cannot opt into roster parsing. */
+        vt_gpu_place(&c, "[{\"peer\":\"quick\",\"source\":\"live\","
+                         "\"reachable\":true,\"spare_cores_centi\":null}]", 0);
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_CANDIDATES");
+    } TEST_END
+    vt_place_call_end(&c);
+    return failures;
+}
+
 static int vt_roster_enrolled(void)
 {
     int failures = 0;
@@ -1795,8 +1843,8 @@ static int vt_roster_enrolled(void)
         ASSERT(SetDataDir(datadir));
         ASSERT(pair_default_state_dir(pair_dir) && mkdir(pair_dir, 0700) == 0);
         uint64_t now = pair_now();
-        ASSERT(vt_pair_epoch(pair_dir, 2, peer_pub, now, now + 3600));
-        ASSERT(vt_pair_epoch(pair_dir, 3, peer_pub, now, now - 1));
+        ASSERT(vt_pair_epoch(pair_dir, "quick", 2, peer_pub, now, now + 3600));
+        ASSERT(vt_pair_epoch(pair_dir, "quick", 3, peer_pub, now, now - 1));
         struct sha3_256_ctx before, after;
         uint8_t before_hash[32], after_hash[32];
         sha3_256_init(&before);
@@ -1856,7 +1904,11 @@ static int vt_roster_enrolled(void)
         memset(peer_seed, 0, sizeof peer_seed);
         memset(skip_seed, 0, sizeof skip_seed);
         memset(annex_seed, 0, sizeof annex_seed);
+        /* Give the second fixture peer a route only after the unpaired checks. */
+        ASSERT(vt_pair_epoch(pair_dir, "annex", 1, annex_pub, now, now + 3600));
     } TEST_END
+    if (!failures)
+        failures += vt_roster_capacity(&f);
     ClearDataDirCache();
     vt_state_close(&state);
     vt_fixture_close(&f);
