@@ -817,6 +817,58 @@ static int test_code_guide_route_parity(void)
     return failures;
 }
 
+static bool ci_batch_offsets(const char *dir, const char *const *paths,
+                             struct agent_impact_acc *many, size_t count)
+{
+    /* Move the same literals across all four word alignments. */
+    const char *source =
+        "   \"long_reference\" \"x_dash_alias_suffix\" \"a_bc\" \"tools/home.c\" "
+        "\"data\" \"/plain.txt\" \"only_basename.tsv\" \"data/abc.bin\" "
+        "\"tools/home.c_suffix\" ignored_reference";
+    for (size_t offset = 0; offset < 4; offset++) {
+        memset(many, 0, count * sizeof(*many));
+        if (!ci_impact_mk_write(dir, "tests/harness/src/test_code_impact.c",
+                                source + offset) ||
+            !agent_impact_name_routes_many_at(dir, paths, many, count))
+            return false;
+        for (size_t i = 0; i < count; i++) {
+            struct agent_impact_acc one = {0};
+            (void)agent_impact_name_routes_at(dir, paths[i], &one);
+            if (one.groups_len != (size_t)(i < 7) ||
+                many[i].groups_len != one.groups_len ||
+                many[i].shared_rule_hits != one.shared_rule_hits ||
+                (one.groups_len && strcmp(one.groups[0], many[i].groups[0])))
+                return false;
+        }
+    }
+    return true;
+}
+
+static int test_code_impact_batch_offsets(void)
+{
+    int failures = 0;
+    const char *paths[] = {
+        "tools/long_reference.c", "tools/dash-alias.c", "tools/a_bc.c",
+        "tools/home.c", "data/plain.txt", "other/only_basename.tsv", "data/abc.bin",
+        "tools/ignored_reference.c", "tools/other/home.c", "other/plain.txt",
+        "tools/absent_one.c", "tools/absent_two.c", "tools/absent_three.c",
+        "tools/absent_four.c", "tools/absent_five.c", "tools/absent_six.c",
+        "tools/absent_seven.c", "tools/absent_eight.c", "platform/ineligible.c"
+    };
+    enum { N = sizeof(paths) / sizeof(paths[0]) };
+    struct agent_impact_acc *many = calloc(N, sizeof(*many));
+    TEST("large referrer batches preserve literal, alias and data matches at every offset") {
+        test_rm_rf_recursive(CI_IMPACT_FIX);
+        ASSERT(many);
+        ASSERT(ci_impact_mk_write(CI_IMPACT_FIX, "tools/lint/lintc/dummy.c", ""));
+        ASSERT(ci_batch_offsets(CI_IMPACT_FIX, paths, many, N));
+        PASS();
+    } _test_next:;
+    free(many);
+    test_rm_rf_recursive(CI_IMPACT_FIX);
+    return failures;
+}
+
 static bool ci_batch_fallback(const char *dir, const char *label)
 {
     const char *paths = "tools/command/unique_probe.c,tools/command/other_probe.c,core/unknown.c";
@@ -3281,6 +3333,7 @@ int test_code_impact(void)
     failures += test_code_guide_lesson_cap();
     failures += cgl_run_cases();
     failures += test_code_guide_route_parity();
+    failures += test_code_impact_batch_offsets();
     failures += test_code_guide();
     failures += test_code_guide_paths();
     failures += test_code_impact_conditional_include_edge();

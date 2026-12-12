@@ -20,6 +20,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -730,7 +731,61 @@ static void aih_batch_init(struct aih_batch_query *q, const char *path,
     }
 }
 
-static bool aih_batch_directory(const char *root, const char *dir, struct aih_batch_query *q, size_t count)
+/* Mark one four-byte word at each aligned offset. For a literal to occur,
+ * one of its four alignments must have every full word in this set.
+ * Collisions only send more queries to the ordinary literal matcher. */
+enum { AIH_WORD_BITS = 16, AIH_WORD_MIN_QUERIES = 16 };
+struct aih_words { uint64_t seen[(1u << AIH_WORD_BITS) / 64]; };
+
+static size_t aih_word_slot(const char *p)
+{
+    uint32_t word;
+    memcpy(&word, p, sizeof(word));
+    return (uint32_t)(word * UINT32_C(2654435761)) >> (32 - AIH_WORD_BITS);
+}
+
+static void aih_collect_words(struct aih_words *set, const char *text, size_t len)
+{
+    memset(set, 0, sizeof(*set));
+    for (size_t i = 0; i + 4 <= len; i += 4) {
+        size_t s = aih_word_slot(text + i);
+        set->seen[s / 64] |= UINT64_C(1) << (s % 64);
+    }
+}
+
+static bool aih_may_contain(const struct aih_words *set, const char *needle)
+{
+    size_t len = strlen(needle);
+    for (size_t phase = 0; phase < 4; phase++) {
+        size_t i = phase;
+        while (i + 4 <= len) {
+            size_t s = aih_word_slot(needle + i);
+            if (!(set->seen[s / 64] & (UINT64_C(1) << (s % 64))))
+                break;
+            i += 4;
+        }
+        if (i + 4 > len)
+            return true;
+    }
+    return false;
+}
+
+static bool aih_may_refer(const struct aih_words *set, const struct aih_batch_query *q)
+{
+    if (!q->stem_arg) {
+        /* Every accepted data reference includes the basename. */
+        const char *slash = strrchr(q->path, '/');
+        return aih_may_contain(set, slash ? slash + 1 : q->path);
+    }
+    if (!q->compound)
+        return aih_may_contain(set, q->path);
+    return aih_may_contain(set, q->stem) ||
+           (q->has_alt && aih_may_contain(set, q->alt));
+}
+
+static bool aih_batch_directory(const char *root, const char *dir,
+                                struct aih_batch_query *q, size_t count,
+                                bool filter)
 {
     struct aih_names names = {0};
     char full_dir[4096];
@@ -750,10 +805,14 @@ static bool aih_batch_directory(const char *root, const char *dir, struct aih_ba
             aih_names_free(&names);
             return false;
         }
+        struct aih_words words;
+        if (filter)
+            aih_collect_words(&words, text, len);
         bool found_ready = false;
         struct agent_impact_acc found = {0};
         for (size_t j = 0; j < count; j++) {
             if (!q[j].eligible || strcmp(relp, q[j].path) == 0 ||
+                (filter && !aih_may_refer(&words, &q[j])) ||
                 !aih_referrer_hits(text, q[j].path, q[j].stem_arg, q[j].alt,
                                    q[j].has_alt, q[j].compound))
                 continue;
@@ -777,15 +836,16 @@ bool agent_impact_name_routes_many_at(const char *root, const char *const *paths
     struct aih_batch_query *q = zcl_calloc(count, sizeof(*q), "agent_impact_batch");
     if (!q)
         return false;
-    bool any = false;
+    size_t eligible = 0;
     for (size_t i = 0; i < count; i++) {
         aih_batch_init(&q[i], paths[i], &accs[i]);
-        any = any || q[i].eligible;
+        eligible += q[i].eligible;
     }
     bool ok = true;
-    if (any)
+    if (eligible)
         for (size_t d = 0; d < sizeof(AIH_REFERRER_DIRS) / sizeof(AIH_REFERRER_DIRS[0]); d++)
-            if (!aih_batch_directory(root, AIH_REFERRER_DIRS[d], q, count)) {
+            if (!aih_batch_directory(root, AIH_REFERRER_DIRS[d], q, count,
+                                     eligible >= AIH_WORD_MIN_QUERIES)) {
                 ok = false;
                 break;
             }
