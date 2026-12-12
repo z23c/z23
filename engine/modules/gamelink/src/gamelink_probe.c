@@ -22,6 +22,8 @@
 
 #include "gamelink/directlink_route.h"
 #include "gamelink_internal.h"
+#include "gamelink/gamelink_recovery.h"
+#include "net/netbase.h"
 
 #include "fleetledger/fleet_ledger.h"
 
@@ -199,3 +201,176 @@ size_t gamelink_probe_run(struct gamelink *link, struct gamelink *echo,
     return (size_t)(link->stats.pongs_recv - before);
 }
 
+
+/* Standalone v2 uses the same bounded candidate search as DirectLink. Its
+ * fixed one-second probe timer is the RFC 8899 minimum. Application loss
+ * feedback uses a separate RTT-based deadline for interactive recovery. */
+static uint64_t discovery_now(const struct gamelink *link)
+{
+    int64_t ns = gamelink_now_ns(link);
+    return ns > 0 ? (uint64_t)ns / 1000u : 0;
+}
+
+bool gamelink_dplpmtud_enable(struct gamelink *link, struct gamelink_pmtu *path,
+                              uint16_t ceiling)
+{
+    if (!link || !link->open || !path || link->discovery.path ||
+        link->config.profile != GAMELINK_PROFILE_SHAKE256_V2 ||
+        ceiling < 1200u || ceiling > GAMELINK_DPLPMTUD_MAX)
+        return false;
+    gamelink_pmtu_init(path, 1, ceiling);
+    link->discovery = (struct gamelink_discovery){.path = path};
+    link->config.udp_ceiling = ceiling;
+    return true;
+}
+
+void gamelink_discovery_fallback(struct gamelink *link, size_t rejected)
+{
+    struct gamelink_pmtu *path = link->discovery.path;
+    if (!path)
+        return;
+    uint64_t now = discovery_now(link);
+    /* Zero denotes migration or silent loss, without a rejected size. */
+    if (rejected) {
+        /* A failed BASE retry must renew ERROR even while data is capped at 548. */
+        if (rejected <= path->base && path->limit < rejected)
+            rejected = path->limit;
+        gamelink_pmtu_emsgsize(path, (uint16_t)rejected, now);
+    } else
+        gamelink_pmtu_blackhole(path, now);
+    link->discovery = (struct gamelink_discovery){.path = path};
+}
+
+void gamelink_dplpmtud_emsgsize(struct gamelink *link, uint16_t size)
+{
+    if (link && size)
+        gamelink_discovery_fallback(link, size);
+}
+
+static void discovery_track(struct gamelink_discovery *d, uint64_t seq)
+{
+    if (d->range_count) {
+        struct gamelink_ack_range *tail = &d->large_ranges[d->range_count - 1];
+        if (seq > tail->last && seq - tail->last == 1) {
+            tail->last = seq;
+            return;
+        }
+    }
+    if (d->range_count == GAMELINK_V2_REPLAY_WINDOW) {
+        /* Incomplete history cannot establish a blackhole. Confirm the limit explicitly. */
+        d->large_overflow = true;
+        return;
+    }
+    d->large_ranges[d->range_count++] = (struct gamelink_ack_range){seq, seq};
+}
+
+void gamelink_discovery_sent(struct gamelink *link, uint64_t seq, size_t len)
+{
+    struct gamelink_discovery *d = &link->discovery;
+    if (len <= d->path->base)
+        return;
+    discovery_track(d, seq);
+    ++d->large_count;
+    /* Continue tracking ACKs without postponing the third send’s deadline. */
+    if (d->large_count > GAMELINK_DPLPMTUD_LOSSES)
+        return;
+    uint64_t rtt = d->srtt_us ? d->srtt_us : link->rtt_us;
+    uint64_t wait = rtt ? 3 * rtt : 1000000u;
+    d->loss_due_us = discovery_now(link) + (wait < 100000u ? 100000u : wait);
+}
+
+static bool discovery_acked(const struct gamelink_v2_header *packet, uint64_t lo, uint64_t hi)
+{
+    for (unsigned i = 0; i < packet->ack_count; ++i) {
+        if (packet->ack_ranges[i].first <= hi && lo <= packet->ack_ranges[i].last)
+            return true;
+    }
+    return false;
+}
+
+static bool discovery_large_acked(const struct gamelink_discovery *d,
+                                  const struct gamelink_v2_header *packet)
+{
+    if (d->confirm_due_us && discovery_acked(packet, d->confirm_seq, d->confirm_seq))
+        return true;
+    for (unsigned i = 0; i < d->range_count; ++i) {
+        const struct gamelink_ack_range *range = &d->large_ranges[i];
+        if (discovery_acked(packet, range->first, range->last))
+            return true;
+    }
+    return false;
+}
+
+void gamelink_discovery_ack(struct gamelink *link, const struct gamelink_v2_header *packet)
+{
+    struct gamelink_discovery *d = &link->discovery;
+    struct gamelink_pmtu *p = d->path;
+    if (discovery_large_acked(d, packet)) {
+        d->large_count = 0;
+        d->range_count = 0;
+        d->large_overflow = false;
+        d->loss_due_us = 0;
+        d->confirm_seq = 0;
+        d->confirm_due_us = 0;
+    }
+    if (!p->pending || !discovery_acked(packet, d->probe_seq, d->probe_seq))
+        return;
+    uint64_t now = discovery_now(link);
+    if (!gamelink_pmtu_confirm(p, p->generation, p->probe_id, p->target, now))
+        return;
+    uint64_t sample = now - d->sent_us;
+    d->srtt_us = d->srtt_us ? (7 * d->srtt_us + sample) / 8 : sample;
+    if (p->state == GAMELINK_PMTU_SEARCH_COMPLETE)
+        p->due_us = now + UINT64_C(600000000);
+}
+
+static enum gamelink_status discovery_confirm_limit(struct gamelink *link, uint64_t now)
+{
+    struct gamelink_discovery *d = &link->discovery;
+    if (d->confirm_due_us)
+        return GAMELINK_OK;
+    enum gamelink_status status = gamelink_send_probe(link, d->path->limit, &d->confirm_seq);
+    if (status == GAMELINK_OK)
+        d->confirm_due_us = now + UINT64_C(1000000);
+    return status;
+}
+
+static enum gamelink_status discovery_search(struct gamelink *link, uint64_t now)
+{
+    struct gamelink_discovery *d = &link->discovery;
+    struct gamelink_pmtu *p = d->path;
+    enum gamelink_pmtu_state before = p->state;
+    /* Retry BASE after the ERROR holdoff while keeping data at 548. */
+    if (before == GAMELINK_PMTU_ERROR && !p->pending && now >= p->due_us)
+        p->target = p->base;
+    uint16_t size = gamelink_pmtu_next(p, now);
+    if (!size) {
+        if (before == GAMELINK_PMTU_SEARCHING && p->state == GAMELINK_PMTU_SEARCH_COMPLETE)
+            p->due_us = now + UINT64_C(600000000);
+        return GAMELINK_OK;
+    }
+    enum gamelink_status status = gamelink_send_probe(link, size, &d->probe_seq);
+    if (status == GAMELINK_OK) {
+        d->sent_us = now;
+        gamelink_pmtu_sent(p, now);
+    }
+    return status;
+}
+
+enum gamelink_status gamelink_dplpmtud_tick(struct gamelink *link)
+{
+    if (!link || !link->discovery.path)
+        return GAMELINK_ARGUMENT;
+    if (netbase_onlynet_onion()) {
+        gamelink_close(link);
+        return GAMELINK_POLICY_REFUSED;
+    }
+    struct gamelink_discovery *d = &link->discovery;
+    uint64_t now = discovery_now(link);
+    if (d->large_count >= GAMELINK_DPLPMTUD_LOSSES && now >= d->loss_due_us) {
+        if (d->large_overflow && (!d->confirm_due_us || now < d->confirm_due_us))
+            return discovery_confirm_limit(link, now);
+        gamelink_discovery_fallback(link, 0);
+    }
+    return discovery_search(link, now);
+}

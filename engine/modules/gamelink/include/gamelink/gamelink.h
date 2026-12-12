@@ -68,6 +68,25 @@
 #define GAMELINK_V2_REPLAY_WINDOW 256u
 #define GAMELINK_V2_MAX_ACK_RANGES 4u
 #define GAMELINK_V2_UDP_CEILING 1232u
+/* Standalone v2 sessions can explicitly negotiate a larger UDP payload. */
+#define GAMELINK_DPLPMTUD_MAX 1472u
+#define GAMELINK_DPLPMTUD_LOSSES 3u
+
+struct gamelink_ack_range {
+    uint64_t first;
+    uint64_t last;
+};
+
+struct gamelink_pmtu;
+struct gamelink_discovery {
+    struct gamelink_pmtu *path;
+    uint64_t probe_seq, sent_us, srtt_us;
+    struct gamelink_ack_range large_ranges[GAMELINK_V2_REPLAY_WINDOW];
+    uint64_t loss_due_us, large_count;
+    uint64_t confirm_seq, confirm_due_us;
+    unsigned range_count;
+    bool large_overflow;
+};
 
 enum gamelink_profile {
     GAMELINK_PROFILE_CHACHA20_POLY1305_V1 = 1,
@@ -75,11 +94,6 @@ enum gamelink_profile {
 };
 
 /* Inclusive packet intervals, newest first. A gap separates each pair. */
-struct gamelink_ack_range {
-    uint64_t first;
-    uint64_t last;
-};
-
 struct gamelink_packet_event {
     uint64_t packet_number;
     size_t wire_bytes;     /* UDP payload, including the header and tag */
@@ -165,7 +179,7 @@ struct gamelink_payload {
 };
 
 struct gamelink_rx_datagram {
-    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    uint8_t data[GAMELINK_DPLPMTUD_MAX];
     size_t len;
     uint8_t addr[4];
     uint16_t port;
@@ -238,6 +252,7 @@ struct gamelink {
     uint64_t recv_window_v2[GAMELINK_V2_REPLAY_WINDOW / 64u];
     uint64_t recovered_window_v2[GAMELINK_V2_REPLAY_WINDOW / 64u];
     struct gamelink_config config;
+    struct gamelink_discovery discovery;
 
     /* Pacing. */
     uint64_t rate_bytes_per_s;
@@ -332,6 +347,16 @@ enum gamelink_status gamelink_open_ops_config(
     bool initiator, const uint8_t peer_addr[4], uint16_t peer_port,
     const struct gamelink_ops *ops, const clock_iface_t *clock,
     const struct gamelink_config *config);
+
+/* Standalone v2 only. Both ends opt in with their agreed UDP ceiling
+ * (1200..1472), replacing the fixed config ceiling. The caller provides
+ * exclusive storage from gamelink_recovery.h until close. Drive tick after
+ * poll, even when idle. OK includes no probe due. Report external EMSGSIZE
+ * with the rejected UDP payload size. Use a nonfragmenting transport with bidirectional ACKs. */
+bool gamelink_dplpmtud_enable(struct gamelink *link, struct gamelink_pmtu *path,
+                              uint16_t ceiling);
+enum gamelink_status gamelink_dplpmtud_tick(struct gamelink *link);
+void gamelink_dplpmtud_emsgsize(struct gamelink *link, uint16_t size);
 
 /* Current plaintext ceiling. For v2 it accounts for the ACK ranges that
  * would be emitted now, so poll can change it. Returns zero when closed. */

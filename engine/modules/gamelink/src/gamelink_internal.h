@@ -104,7 +104,7 @@ bool gamelink_accept_reconstructed(struct gamelink *link,
 
 struct gamelink_prepared {
     struct gamelink_v2_header header;
-    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    uint8_t data[GAMELINK_DPLPMTUD_MAX];
     size_t len;
 };
 
@@ -119,6 +119,10 @@ struct gamelink_batch_result gamelink_flush_v2(struct gamelink *link,
     void (*before_commit)(void *ctx, size_t index), void *ctx);
 
 /* Monotonic nanoseconds from the session's injected clock. */
+enum gamelink_status gamelink_send_probe(struct gamelink *link, size_t size, uint64_t *out_seq);
+void gamelink_discovery_ack(struct gamelink *link, const struct gamelink_v2_header *packet);
+void gamelink_discovery_fallback(struct gamelink *link, size_t rejected);
+void gamelink_discovery_sent(struct gamelink *link, uint64_t seq, size_t len);
 int64_t gamelink_now_ns(const struct gamelink *link);
 
 #endif /* ZCL_GAMELINK_INTERNAL_H */

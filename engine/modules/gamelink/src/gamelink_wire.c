@@ -214,7 +214,7 @@ size_t gamelink_wire_v2_parse_header(const uint8_t *in, size_t len,
                                      struct gamelink_v2_header *out)
 {
     if (!in || !out || len < gamelink_wire_v2_overhead(0) ||
-        len > GAMELINK_V2_UDP_CEILING)
+        len > GAMELINK_DPLPMTUD_MAX)
         return 0;
     if (!gamelink_ct_equal(in, k_gamelink_magic, sizeof k_gamelink_magic) ||
         in[3] != GAMELINK_PROFILE_SHAKE256_V2)
@@ -285,7 +285,7 @@ bool gamelink_wire_v2_seal(const uint8_t key[32], bool from_initiator,
         header->seq == UINT64_MAX || !gamelink_v2_acks_valid(header))
         return false;
     size_t overhead = gamelink_wire_v2_overhead(header->ack_count);
-    if (len > GAMELINK_V2_UDP_CEILING - overhead || overhead + len > out_cap)
+    if (len > GAMELINK_DPLPMTUD_MAX - overhead || overhead + len > out_cap)
         return false;
 
     size_t header_len = overhead - SHAKE_WRAP_TAG_SIZE;
@@ -313,7 +313,7 @@ enum gamelink_open_result gamelink_wire_v2_open(
     if (!key || !in || !payload_len || header_len < GAMELINK_V2_HEADER_BYTES ||
         header_len > GAMELINK_V2_MAX_HEADER_BYTES ||
         in_len < header_len + SHAKE_WRAP_TAG_SIZE ||
-        in_len > GAMELINK_V2_UDP_CEILING)
+        in_len > GAMELINK_DPLPMTUD_MAX)
         return GAMELINK_WIRE_MALFORMED;
     size_t plain = in_len - header_len - SHAKE_WRAP_TAG_SIZE;
     if (plain > payload_cap || (plain && !payload_out))

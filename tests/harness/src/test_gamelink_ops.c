@@ -6,6 +6,8 @@
 #include "test/test_core.h"
 
 #include "test/directlink_simnet.h"
+#include "gamelink/gamelink_recovery.h"
+#include "net/netbase.h"
 #include "../../../engine/modules/gamelink/src/gamelink_internal.h"
 
 #include <string.h>
@@ -234,7 +236,7 @@ static int glo_case_pong_budget(void)
 }
 
 struct glo_frame {
-    uint8_t data[GAMELINK_MAX_DATAGRAM];
+    uint8_t data[GAMELINK_DPLPMTUD_MAX];
     size_t len;
 };
 
@@ -246,6 +248,7 @@ struct glo_v2_end {
     uint16_t source_port;
     uint16_t destination_port;
     bool fail_send;
+    bool too_large;
     size_t sends;
     size_t receives;
     struct gamelink_packet_event sent;
@@ -262,6 +265,8 @@ static int glo_v2_send(void *ctx, const uint8_t addr[4], uint16_t port,
     end->tx.len = len;
     memcpy(end->destination, addr, 4);
     end->destination_port = port;
+    if (end->too_large)
+        return GAMELINK_NET_EMSGSIZE;
     return end->fail_send ? -1 : (int)len;
 }
 
@@ -293,10 +298,10 @@ static void glo_v2_received(void *ctx, const struct gamelink_packet_event *event
     end->receives++;
 }
 
-static enum gamelink_status glo_v2_open(struct gamelink *link,
+static enum gamelink_status glo_v2_open_limit(struct gamelink *link,
                                          struct glo_v2_end *end, bool initiator,
                                          const uint8_t material[32], uint64_t epoch,
-                                         uint16_t window, const clock_iface_t *clock)
+                                         uint16_t window, const clock_iface_t *clock, uint16_t ceiling)
 {
     const uint8_t old_peer[4] = {127, 0, 0, 1};
     const struct gamelink_ops ops = {.send = glo_v2_send, .recv = glo_v2_recv, .ctx = end};
@@ -304,13 +309,20 @@ static enum gamelink_status glo_v2_open(struct gamelink *link,
         .profile = GAMELINK_PROFILE_SHAKE256_V2,
         .key_epoch = epoch,
         .replay_window = window,
-        .udp_ceiling = 300,
+        .udp_ceiling = ceiling,
         .on_sent = glo_v2_sent,
         .on_received = glo_v2_received,
         .user = end,
     };
     return gamelink_open_ops_config(link, material, sizeof k_material, initiator,
                                     old_peer, 5000, &ops, clock, &config);
+}
+
+static enum gamelink_status glo_v2_open(struct gamelink *link,
+    struct glo_v2_end *end, bool initiator, const uint8_t material[32],
+    uint64_t epoch, uint16_t window, const clock_iface_t *clock)
+{
+    return glo_v2_open_limit(link, end, initiator, material, epoch, window, clock, 300);
 }
 
 static int glo_case_v2_epoch_guard(void)
@@ -548,6 +560,387 @@ static int glo_case_v2_refusals(void)
     return failures;
 }
 
+struct glo_path {
+    struct gamelink a, b;
+    struct gamelink_pmtu pa, pb;
+    struct glo_v2_end ea, eb;
+    struct ns net;
+    clock_iface_t clock;
+};
+
+static bool glo_path_open(struct glo_path *f, uint64_t epoch)
+{
+    const uint8_t key[32] = {91, 9};
+    ns_init(&f->net, 7, 0);
+    f->clock = simnet_clock(&f->net);
+    f->ea.source[0] = f->eb.source[0] = 127;
+    f->ea.source[3] = f->eb.source[3] = 1;
+    f->ea.source_port = f->eb.source_port = 5000;
+    return glo_v2_open(&f->a, &f->ea, true, key, epoch, 0, &f->clock) == GAMELINK_OK &&
+           glo_v2_open(&f->b, &f->eb, false, key, epoch, 0, &f->clock) == GAMELINK_OK &&
+           gamelink_dplpmtud_enable(&f->a, &f->pa, 1472) &&
+           gamelink_dplpmtud_enable(&f->b, &f->pb, 1472);
+}
+
+static bool glo_path_data(struct glo_path *f, size_t limit)
+{
+    uint8_t data[GAMELINK_DPLPMTUD_MAX] = {1};
+    size_t len = gamelink_max_payload(&f->a);
+    if (gamelink_send(&f->a, data, len + 1, NULL) != GAMELINK_TOO_LARGE ||
+        gamelink_send(&f->a, data, len, NULL) != GAMELINK_OK || f->ea.tx.len != limit)
+        return false;
+    f->eb.rx = f->ea.tx;
+    if (gamelink_poll(&f->b, NULL, NULL) != 1 ||
+        gamelink_send(&f->b, NULL, 0, NULL) != GAMELINK_OK)
+        return false;
+    f->ea.rx = f->eb.tx;
+    return gamelink_poll(&f->a, NULL, NULL) == 1;
+}
+
+static unsigned glo_path_search(struct glo_path *f, size_t limit)
+{
+    unsigned probes = 0;
+    while (probes < 32) {
+        if (gamelink_dplpmtud_tick(&f->a) != GAMELINK_OK)
+            return 0;
+        if (f->pa.state == GAMELINK_PMTU_SEARCH_COMPLETE && !f->pa.pending)
+            return probes;
+        if (!f->pa.pending || f->ea.tx.len != f->pa.target)
+            return 0;
+        probes++;
+        if (f->ea.tx.len > limit) {
+            if (!glo_path_data(f, f->pa.limit))
+                return 0;
+            f->net.now_ms += 1000;
+            continue;
+        }
+        f->eb.rx = f->ea.tx;
+        if (gamelink_poll(&f->b, NULL, NULL) || f->eb.tx.len > 160)
+            return 0;
+        f->net.now_ms += 20;
+        f->ea.rx = f->eb.tx;
+        if (gamelink_poll(&f->a, NULL, NULL) || f->pa.pending)
+            return 0;
+        if (f->pa.state == GAMELINK_PMTU_SEARCH_COMPLETE)
+            return probes;
+    }
+    return 0;
+}
+
+static int glo_case_path_full(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: full path, efficiency and immediate EMSGSIZE fallback") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 1));
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_BASE);
+        ASSERT_EQ(glo_path_search(&f, 1472), 5u);
+        ASSERT_EQ(f.pa.limit, 1472u);
+        ASSERT(glo_path_data(&f, 1472));
+        size_t full = gamelink_max_payload(&f.a);
+        f.ea.too_large = true;
+        ASSERT_EQ(gamelink_send(&f.a, f.eb.rx.data, full, NULL), GAMELINK_SEND_FAILED);
+        ASSERT_EQ(f.pa.limit, 1200u);
+        f.ea.too_large = false;
+        ASSERT(glo_path_data(&f, 1200));
+        size_t base = gamelink_max_payload(&f.a);
+        ASSERT_EQ((1048576u + base - 1) / base, (size_t)964);
+        ASSERT_EQ((1048576u + full - 1) / full, (size_t)772);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_path_shrink(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: bottleneck, periodic raise and silent path shrink") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 2));
+        ASSERT_EQ(glo_path_search(&f, 1340), 22u);
+        ASSERT_EQ(f.pa.limit, 1340u);
+        ASSERT(glo_path_data(&f, 1340));
+        f.net.now_ms += 600000;
+        ASSERT_EQ(glo_path_search(&f, 1472), 3u);
+        ASSERT_EQ(f.pa.limit, 1472u);
+        uint8_t data[GAMELINK_DPLPMTUD_MAX] = {0};
+        for (unsigned i = 0; i < 3; ++i)
+            ASSERT_EQ(gamelink_send(&f.a, data, gamelink_max_payload(&f.a), NULL), GAMELINK_OK);
+        f.net.now_ms += 99;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.limit, 1472u);
+        f.net.now_ms++;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.limit, 1200u);
+        ASSERT(glo_path_data(&f, 1200));
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_path_auth(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: forged, stale and replayed probe ACKs cannot advance search") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 3));
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        f.eb.rx = f.ea.tx;
+        f.eb.rx.data[500] ^= 1;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        ASSERT_EQ(f.eb.sends, (size_t)0);
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        f.ea.rx = f.eb.tx;
+        f.ea.rx.data[f.ea.rx.len - 1] ^= 1;
+        ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        uint8_t wrong[32] = {23};
+        struct gamelink_v2_header h;
+        ASSERT(gamelink_wire_v2_parse_header(f.eb.tx.data, f.eb.tx.len, &h));
+        ASSERT(gamelink_wire_v2_seal(wrong, false, &h, NULL, 0, f.ea.rx.data,
+                                      sizeof f.ea.rx.data, &f.ea.rx.len));
+        ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        ASSERT_EQ(f.a.stats.dropped_auth, (uint64_t)2);
+        ASSERT(f.pa.pending);
+        f.net.now_ms += 1000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        for (unsigned i = 0; i < 2; ++i) {
+            f.ea.rx = f.eb.tx;
+            ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        }
+        ASSERT_EQ(f.a.stats.dropped_old, (uint64_t)1);
+        ASSERT(f.pa.pending);
+        ASSERT_EQ(f.pa.attempts, 2u);
+        f.net.now_ms += 1000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.attempts, 3u);
+        f.net.now_ms += 1000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_ERROR);
+        ASSERT(glo_path_data(&f, 548));
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_path_budget(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: discovery charges wire bytes, burns exposed nonces and obeys onion") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 4));
+        f.a.bucket_bytes = 1199;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_RATE);
+        ASSERT_EQ(f.a.send_seq, (uint64_t)0);
+        f.a.bucket_bytes = 1200;
+        f.ea.fail_send = true;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_SEND_FAILED);
+        ASSERT_EQ(f.a.bucket_bytes, (int64_t)0);
+        ASSERT_EQ(f.a.send_seq, (uint64_t)1);
+        ASSERT(!f.pa.pending);
+        f.a.send_seq = UINT64_MAX;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_NONCE_EXHAUSTED);
+        netbase_set_onlynet_onion(true);
+        enum gamelink_status status = gamelink_dplpmtud_tick(&f.b);
+        netbase_set_onlynet_onion(false);
+        ASSERT_EQ(status, GAMELINK_POLICY_REFUSED);
+        ASSERT_EQ(f.eb.tx.len, (size_t)0);
+        ASSERT(!f.b.open);
+        gamelink_close(&f.a);
+    } TEST_END;
+    return failures;
+}
+
+static size_t glo_batch_recv(void *ctx, struct gamelink_rx_datagram *d, size_t count)
+{
+    if (!count)
+        return 0;
+    *d = (struct gamelink_rx_datagram){0};
+    d->len = (size_t)glo_v2_recv(ctx, d->data, sizeof d->data, d->addr, &d->port);
+    return d->len ? 1 : 0;
+}
+
+static int glo_case_receive_limit(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: scalar and batch reject a valid frame above default ceiling") {
+        struct glo_path f = {0};
+        const uint8_t key[32] = {93};
+        static const struct gamelink_batch_ops batch = {.recv = glo_batch_recv};
+        ASSERT_EQ(glo_v2_open(&f.a, &f.ea, true, key, 1, 0, NULL), GAMELINK_OK);
+        ASSERT_EQ(glo_v2_open_limit(&f.b, &f.eb, false, key, 1, 0, NULL, 0), GAMELINK_OK);
+        ASSERT_EQ(f.b.config.udp_ceiling, 1232u);
+        ASSERT(gamelink_dplpmtud_enable(&f.a, &f.pa, 1472));
+        f.pa.limit = 1233;
+        f.eb.source[0] = 127;
+        f.eb.source[3] = 1;
+        f.eb.source_port = 5000;
+        ASSERT_EQ(gamelink_send(&f.a, f.eb.rx.data, gamelink_max_payload(&f.a), NULL),
+                  GAMELINK_OK);
+        ASSERT_EQ(f.ea.tx.len, (size_t)1233);
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        f.b.ops.batch = &batch;
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        ASSERT_EQ(f.b.stats.dropped_malformed, (uint64_t)2);
+        ASSERT(gamelink_dplpmtud_enable(&f.b, &f.pb, 1233));
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)1);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_base_error(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: base EMSGSIZE holds ERROR until base ACK") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 5));
+        f.ea.too_large = true;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_SEND_FAILED);
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_ERROR);
+        ASSERT_EQ(f.pa.limit, 548u);
+        f.ea.too_large = false;
+        f.net.now_ms += 10000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.ea.tx.len, (size_t)1200);
+        ASSERT_EQ(f.pa.limit, 548u);
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        f.ea.rx = f.eb.tx;
+        ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        ASSERT_EQ(f.pa.limit, 1200u);
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_SEARCHING);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_probe_error(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: rejected search probe preserves confirmed base") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 7));
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        f.eb.rx = f.ea.tx;
+        ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+        f.ea.rx = f.eb.tx;
+        ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        ASSERT_EQ(f.pa.limit, 1200u);
+        f.ea.too_large = true;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_SEND_FAILED);
+        ASSERT(f.ea.tx.len > 1200u);
+        ASSERT_EQ(f.pa.upper, f.ea.tx.len - 1u);
+        ASSERT_EQ(f.pa.limit, 1200u);
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_SEARCHING);
+        ASSERT_EQ(gamelink_send(&f.a, f.eb.rx.data, gamelink_max_payload(&f.a), NULL),
+                  GAMELINK_SEND_FAILED);
+        ASSERT_EQ(f.ea.tx.len, (size_t)1200);
+        ASSERT_EQ(f.pa.limit, 548u);
+        ASSERT_EQ(f.pa.state, GAMELINK_PMTU_ERROR);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+enum glo_burst { GLO_CONTIGUOUS, GLO_TRACKED, GLO_CONFIRM, GLO_TIMEOUT };
+
+static int glo_case_burst_ack(enum glo_burst mode)
+{
+    static const char *const names[] = {
+        "gamelink v2: first ACK clears 300 consecutive large sends",
+        "gamelink v2: tracked large ACK cancels overflow confirmation",
+        "gamelink v2: sparse overflow confirmation ACK preserves limit",
+        "gamelink v2: sparse overflow confirmation timeout restores base",
+    };
+    bool gaps = mode != GLO_CONTIGUOUS;
+    int failures = 0;
+    TEST_CASE(names[mode]) {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 8 + mode));
+        ASSERT_EQ(glo_path_search(&f, 1472), 5u);
+        uint8_t data[GAMELINK_DPLPMTUD_MAX] = {0};
+        for (unsigned i = 0; i < 300; ++i) {
+            ASSERT_EQ(gamelink_send(&f.a, data, gamelink_max_payload(&f.a), NULL), GAMELINK_OK);
+            if (!i)
+                f.eb.rx = f.ea.tx;
+            if (gaps)
+                ASSERT_EQ(gamelink_send(&f.a, NULL, 0, NULL), GAMELINK_OK);
+        }
+        ASSERT_EQ(f.a.discovery.large_count, 300u);
+        ASSERT_EQ(f.a.discovery.large_overflow, gaps);
+        ASSERT_EQ(f.a.discovery.range_count, gaps ? GAMELINK_V2_REPLAY_WINDOW : 1u);
+        if (gaps) {
+            size_t sends = f.ea.sends;
+            f.net.now_ms += 100;
+            ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+            ASSERT_EQ(f.ea.tx.len, (size_t)1472);
+            ASSERT_EQ(f.a.discovery.confirm_seq, f.a.send_seq - 1);
+            f.net.now_ms += 999;
+            ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+            ASSERT_EQ(f.ea.sends, sends + 1);
+            ASSERT_EQ(f.pa.limit, 1472u);
+        }
+        if (mode == GLO_TIMEOUT) {
+            f.net.now_ms++;
+            ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+            ASSERT_EQ(f.pa.limit, 1200u);
+        } else if (mode == GLO_CONFIRM) {
+            f.eb.rx = f.ea.tx;
+            ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)0);
+            f.ea.rx = f.eb.tx;
+            ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)0);
+        } else {
+            ASSERT_EQ(gamelink_poll(&f.b, NULL, NULL), (size_t)1);
+            ASSERT_EQ(gamelink_send(&f.b, NULL, 0, NULL), GAMELINK_OK);
+            f.ea.rx = f.eb.tx;
+            ASSERT_EQ(gamelink_poll(&f.a, NULL, NULL), (size_t)1);
+        }
+        ASSERT_EQ(f.a.discovery.confirm_seq, 0u);
+        ASSERT_EQ(f.a.discovery.confirm_due_us, 0u);
+        ASSERT_EQ(f.a.discovery.large_count, 0u);
+        ASSERT_EQ(f.a.discovery.range_count, 0u);
+        ASSERT(!f.a.discovery.large_overflow);
+        f.net.now_ms += 1000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.limit, mode == GLO_TIMEOUT ? 1200u : 1472u);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
+static int glo_case_fourth_ack(void)
+{
+    int failures = 0;
+    TEST_CASE("gamelink v2: fourth large ACK cancels three losses") {
+        struct glo_path f = {0};
+        ASSERT(glo_path_open(&f, 6));
+        ASSERT_EQ(glo_path_search(&f, 1472), 5u);
+        for (unsigned i = 0; i < 3; ++i)
+            ASSERT_EQ(gamelink_send(&f.a, f.eb.rx.data, gamelink_max_payload(&f.a), NULL),
+                      GAMELINK_OK);
+        ASSERT_EQ(f.a.discovery.large_count, 3u);
+        ASSERT(glo_path_data(&f, 1472));
+        ASSERT_EQ(f.a.discovery.large_count, 0u);
+        f.net.now_ms += 1000;
+        ASSERT_EQ(gamelink_dplpmtud_tick(&f.a), GAMELINK_OK);
+        ASSERT_EQ(f.pa.limit, 1472u);
+        gamelink_close(&f.a);
+        gamelink_close(&f.b);
+    } TEST_END;
+    return failures;
+}
+
 int test_gamelink_ops(void)
 {
     int failures = 0;
@@ -560,5 +953,17 @@ int test_gamelink_ops(void)
     failures += glo_case_v2_loss_replay_ack();
     failures += glo_case_v2_rebind();
     failures += glo_case_v2_refusals();
+    failures += glo_case_path_full();
+    failures += glo_case_path_shrink();
+    failures += glo_case_path_auth();
+    failures += glo_case_path_budget();
+    failures += glo_case_receive_limit();
+    failures += glo_case_base_error();
+    failures += glo_case_fourth_ack();
+    failures += glo_case_probe_error();
+    failures += glo_case_burst_ack(GLO_CONTIGUOUS);
+    failures += glo_case_burst_ack(GLO_TRACKED);
+    failures += glo_case_burst_ack(GLO_CONFIRM);
+    failures += glo_case_burst_ack(GLO_TIMEOUT);
     return failures;
 }
