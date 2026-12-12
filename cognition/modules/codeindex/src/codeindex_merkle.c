@@ -700,6 +700,20 @@ static void merkle_norm_dir(const char *in, char out[256])
     if (n > 2 && out[0] == '.' && out[1] == '/') memmove(out, out + 2, n - 1);
 }
 
+#if !defined(CI_WINDOWS_FRESHNESS_ONLY)
+bool ci_merkle_source_root_sha3(const struct ci_merkle *m, uint8_t out[32])
+{
+    if (!m || !out) return false;
+    struct sha3_256_ctx sha;
+    ci_source_root_init(&sha);
+    for (size_t i = 0; i < m->nleaves; i++)
+        ci_source_root_add(&sha, m->leaves[i].path,
+                           m->leaves[i].content_digest.bytes);
+    sha3_256_finalize(&sha, out);
+    return true;
+}
+#endif
+
 bool ci_merkle_root(const struct ci_merkle *m, struct ci_merkle_node *out)
 {
     if (!m || !out) LOG_FAIL("codeindex", "null arg to merkle_root");

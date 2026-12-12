@@ -260,7 +260,7 @@ static void sha_write_u64le(struct sha3_256_ctx *sha, uint64_t value)
     sha3_256_write(sha, encoded, sizeof(encoded));
 }
 
-static void source_stat_root_init(struct sha3_256_ctx *sha)
+void ci_source_stat_root_init(struct sha3_256_ctx *sha)
 {
     static const char domain[] = "zcl.codeindex.source_stat_root.v1";
     sha3_256_init(sha);
@@ -278,6 +278,20 @@ static void source_stat_root_add(struct sha3_256_ctx *sha,
     sha_write_u64le(sha, (uint64_t)st->st_mtim.tv_nsec);
     sha_write_u64le(sha, (uint64_t)st->st_ctim.tv_sec);
     sha_write_u64le(sha, (uint64_t)st->st_ctim.tv_nsec);
+}
+
+void ci_source_stat_root_add_snapshot(
+    struct sha3_256_ctx *sha, const char *relpath,
+    const struct platform_positioned_file_snapshot *snap)
+{
+    sha3_256_write(sha, (const unsigned char *)relpath, strlen(relpath) + 1);
+    sha_write_u64le(sha, snap->volume);
+    sha_write_u64le(sha, snap->file_low);
+    sha_write_u64le(sha, snap->size);
+    sha_write_u64le(sha, (uint64_t)snap->modified_seconds);
+    sha_write_u64le(sha, (uint64_t)snap->modified_nanoseconds);
+    sha_write_u64le(sha, (uint64_t)snap->changed_seconds);
+    sha_write_u64le(sha, (uint64_t)snap->changed_nanoseconds);
 }
 
 static bool source_digest_stat_same(const struct stat *before,
@@ -381,7 +395,7 @@ bool ci_source_roots_sha3(const char *root, uint8_t exact_out[32],
     c.root = root;
     c.include_stat = true;
     ci_source_root_init(&c.sha);
-    source_stat_root_init(&c.stat_sha);
+    ci_source_stat_root_init(&c.stat_sha);
     if (!ci_enumerate_sources(root, stamp_cb, &c))
         LOG_FAIL("codeindex", "enumerate for source roots failed");
     sha3_256_finalize(&c.sha, exact_out);
@@ -394,7 +408,7 @@ bool ci_source_stat_root_sha3(const char *root, uint8_t out[32])
     if (!root || !out)
         LOG_FAIL("codeindex", "null arg to source_stat_root_sha3");
     struct sha3_256_ctx sha;
-    source_stat_root_init(&sha);
+    ci_source_stat_root_init(&sha);
     if (!ci_enumerate_sources(root, source_stat_cb, &sha))
         LOG_FAIL("codeindex", "enumerate for source stat root failed");
     sha3_256_finalize(&sha, out);
@@ -968,9 +982,9 @@ static bool ci_rebuild_fill_stage(struct ci_rebuild_job *job)
          * freshness contract is relaxed for having arrived this way. */
         memcpy(job->built_dep_stat_root, job->current_dep_stat, 32);
     } else {
-        if (!ci_build_store_memory(job->ci->root, job->build_start_ms, &job->st,
-                                   job->built_source_stat_root,
-                                   job->built_dep_stat_root)) {
+        if (!ci_build_store_memory_with_merkle(
+                job->ci->root, job->build_start_ms, job->merkle, &job->st,
+                job->built_source_stat_root, job->built_dep_stat_root)) {
             job->failure = "source scan or staging write failed";
             return false;
         }

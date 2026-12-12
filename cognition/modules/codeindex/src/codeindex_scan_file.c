@@ -30,9 +30,14 @@ static bool ci_scan_open_stable_source(
     const char *root, const char *relpath)
 {
     platform_positioned_file_init(file);
-    return platform_positioned_file_open_beneath(file, root, relpath) &&
-        platform_positioned_file_snapshot(file, before) &&
-        before->size <= SIZE_MAX;
+    if (!platform_positioned_file_open_beneath(file, root, relpath))
+        return false;
+    if (!platform_positioned_file_snapshot(file, before) ||
+        before->size > SIZE_MAX) {
+        platform_positioned_file_close(file);
+        return false;
+    }
+    return true;
 }
 
 /* Status codes for ci_scan_read_source_contents; the caller logs the
@@ -111,10 +116,11 @@ static bool ci_scan_path_is_header(const char *relpath)
     return rl >= 2 && relpath[rl - 2] == '.' && relpath[rl - 1] == 'h';
 }
 
-bool ci_scan_file(const char *root, const char *relpath,
-                  ci_sym_cb on_sym, ci_ref_cb on_ref, void *user,
-                  uint8_t out_sha3[32], char purpose_out[CI_FILE_PURPOSE_MAX],
-                  int *lines_out)
+bool ci_scan_file_with_snapshot(
+    const char *root, const char *relpath, ci_sym_cb on_sym,
+    ci_ref_cb on_ref, void *user, uint8_t out_sha3[32],
+    char purpose_out[CI_FILE_PURPOSE_MAX], int *lines_out,
+    struct platform_positioned_file_snapshot *snapshot_out)
 {
     if (purpose_out) purpose_out[0] = '\0';
     if (lines_out) *lines_out = 0;
@@ -155,5 +161,15 @@ bool ci_scan_file(const char *root, const char *relpath,
                                 on_ref, user, purpose_out);
     free(buf);
     if (!scanned) LOG_FAIL("codeindex", "scanner failed or exceeded emission capacity for %s", relpath);
+    if (snapshot_out) *snapshot_out = after;
     return true;
+}
+
+bool ci_scan_file(const char *root, const char *relpath,
+                  ci_sym_cb on_sym, ci_ref_cb on_ref, void *user,
+                  uint8_t out_sha3[32], char purpose_out[CI_FILE_PURPOSE_MAX],
+                  int *lines_out)
+{
+    return ci_scan_file_with_snapshot(root, relpath, on_sym, on_ref, user,
+                                      out_sha3, purpose_out, lines_out, NULL);
 }

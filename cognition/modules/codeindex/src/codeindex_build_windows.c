@@ -260,7 +260,7 @@ static void write_u64le(struct sha3_256_ctx *sha, uint64_t value)
     sha3_256_write(sha, encoded, sizeof(encoded));
 }
 
-static void source_stat_root_init(struct sha3_256_ctx *sha)
+void ci_source_stat_root_init(struct sha3_256_ctx *sha)
 {
     static const char domain[] = "zcl.codeindex.source_stat_root.v1";
     sha3_256_init(sha);
@@ -281,6 +281,15 @@ static void source_stat_root_add(struct sha3_256_ctx *sha,
 }
 
 #if !defined(CI_WINDOWS_FRESHNESS_ONLY)
+void ci_source_stat_root_add_snapshot(
+    struct sha3_256_ctx *sha, const char *relpath,
+    const struct platform_positioned_file_snapshot *snap)
+{
+    struct stat st;
+    snapshot_to_stat(snap, &st);
+    source_stat_root_add(sha, relpath, &st);
+}
+
 static bool source_file_sha3(const char *root, const char *relpath,
                              uint8_t out[32], struct stat *out_st)
 {
@@ -356,7 +365,7 @@ bool ci_source_roots_sha3(const char *root, uint8_t exact_out[32],
         LOG_FAIL("codeindex", "null argument to Windows source roots");
     struct stamp_context context = { .root = root };
     ci_source_root_init(&context.exact);
-    source_stat_root_init(&context.stat);
+    ci_source_stat_root_init(&context.stat);
     if (!ci_enumerate_sources(root, exact_stamp_cb, &context))
         LOG_FAIL("codeindex", "enumerate Windows source roots failed");
     sha3_256_finalize(&context.exact, exact_out);
@@ -370,7 +379,7 @@ bool ci_source_stat_root_sha3(const char *root, uint8_t out[32])
     if (!root || !out)
         LOG_FAIL("codeindex", "null argument to Windows source stat root");
     struct sha3_256_ctx sha;
-    source_stat_root_init(&sha);
+    ci_source_stat_root_init(&sha);
     if (!ci_enumerate_sources(root, stat_stamp_cb, &sha))
         LOG_FAIL("codeindex", "enumerate Windows source metadata failed");
     sha3_256_finalize(&sha, out);
@@ -667,16 +676,23 @@ static const char *windows_build_stage(
     /* Source-view readers accept a store only when its sealed
      * source_merkle_root_sha3 matches the snapshot. The POSIX publisher
      * writes that key; without it every Windows `code have` rebuilds. */
-    uint8_t sealed_merkle[32];
-    if (!windows_source_merkle_now(ci->root, sealed_merkle)) {
+    struct ci_merkle_cost cost = {0};
+    struct ci_merkle *merkle = ci_merkle_refresh_reconciled(ci->root, &cost);
+    struct ci_merkle_node root_node;
+    if (!merkle || !ci_merkle_root(merkle, &root_node)) {
+        ci_merkle_free(merkle);
         return "Could not fingerprint the Windows source files. Check that the source folder is readable and try again.";
     }
+    const uint8_t *sealed_merkle = root_node.digest.bytes;
 
     uint8_t built_source_stat[32], built_dep_stat[32];
-    if (!ci_build_store_memory(ci->root, build_start_ms, store,
-                               built_source_stat, built_dep_stat) ||
+    bool built = ci_build_store_memory_with_merkle(
+        ci->root, build_start_ms, merkle, store, built_source_stat,
+        built_dep_stat);
+    ci_merkle_free(merkle);
+    if (!built ||
         !ci_store_meta_set(*store, "source_merkle_root_sha3",
-                           sealed_merkle, sizeof(sealed_merkle))) {
+                           sealed_merkle, sizeof(root_node.digest.bytes))) {
         return "Could not prepare the new Windows code index. Check available memory and try again.";
     }
 

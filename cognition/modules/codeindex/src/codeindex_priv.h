@@ -352,10 +352,19 @@ bool ci_source_roots_sha3(const char *root, uint8_t exact_out[32],
 void ci_source_root_init(struct sha3_256_ctx *sha);
 void ci_source_root_add(struct sha3_256_ctx *sha, const char *relpath,
                         const uint8_t content_sha3[32]);
+bool ci_merkle_source_root_sha3(const struct ci_merkle *m, uint8_t out[32]);
+void ci_source_stat_root_init(struct sha3_256_ctx *sha);
+void ci_source_stat_root_add_snapshot(
+    struct sha3_256_ctx *sha, const char *relpath,
+    const struct platform_positioned_file_snapshot *snap);
 bool ci_build_store_memory(const char *root, int64_t build_start_ms,
                            struct ci_store **out_store,
                            uint8_t source_stat_out[32],
                            uint8_t dep_stat_out[32]);
+bool ci_build_store_memory_with_merkle(
+    const char *root, int64_t build_start_ms,
+    const struct ci_merkle *expected_merkle, struct ci_store **out_store,
+    uint8_t source_stat_out[32], uint8_t dep_stat_out[32]);
 /* Reconcile staged rows from one depfile scan; its stat root must match
  * expected_stat before the resulting roots can be sealed. */
 struct ci_dep_stat_inventory;
@@ -460,6 +469,11 @@ bool ci_scan_file(const char *root, const char *relpath,
                   ci_sym_cb on_sym, ci_ref_cb on_ref, void *user,
                   uint8_t out_sha3[32], char purpose_out[CI_FILE_PURPOSE_MAX],
                   int *lines_out);
+bool ci_scan_file_with_snapshot(
+    const char *root, const char *relpath, ci_sym_cb on_sym,
+    ci_ref_cb on_ref, void *user, uint8_t out_sha3[32],
+    char purpose_out[CI_FILE_PURPOSE_MAX], int *lines_out,
+    struct platform_positioned_file_snapshot *snapshot_out);
 
 /* Pure text scanner (no file I/O) — the testable core. `src`/`len` is the raw
  * file text; the group is stamped into every emitted symbol. `purpose_out`

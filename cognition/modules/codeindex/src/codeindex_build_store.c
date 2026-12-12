@@ -36,6 +36,8 @@ struct build_ctx {
     struct idmap_ent  *ids;
     size_t             nids, cap_ids;
     struct sha3_256_ctx source_root;
+    bool track_merkle_fast_path;
+    struct sha3_256_ctx source_stat_root;
 };
 
 static void on_sym_cb(const struct ci_symbol *sym, void *user)
@@ -123,14 +125,21 @@ static bool build_file_cb(const char *relpath, const struct stat *file_st,
     char purpose[CI_FILE_PURPOSE_MAX] = "";
     int lines = 0;
     bool registry = ci_path_is_registry(relpath);
-    if (!ci_scan_file(env->root, relpath,
-                      registry ? ignore_sym_cb : on_sym_cb,
-                      registry ? ignore_ref_cb : on_ref_cb, b, sha,
-                      purpose, &lines)) {
+    struct platform_positioned_file_snapshot snap;
+    if (!ci_scan_file_with_snapshot(env->root, relpath,
+                                    registry ? ignore_sym_cb : on_sym_cb,
+                                    registry ? ignore_ref_cb : on_ref_cb, b,
+                                    sha, purpose, &lines, &snap)) {
         b->err = true;
         return false;
     }
     ci_source_root_add(&b->source_root, relpath, sha);
+    if (b->track_merkle_fast_path) {
+        ci_source_stat_root_add_snapshot(&b->source_stat_root, relpath, &snap);
+        /* Count each cold source once, as the standalone verification pass
+         * does. A fallback rebuild must still cost more than a local edit. */
+        ci_test_note_exact_bytes(snap.size);
+    }
 
     struct ci_file file;
     memset(&file, 0, sizeof(file));
@@ -138,11 +147,12 @@ static bool build_file_cb(const char *relpath, const struct stat *file_st,
     ci_group_for_path(relpath, file.group);
     (void)snprintf(file.purpose, sizeof(file.purpose), "%s", purpose);
     file.line_count = lines;
+    (void)file_st;
 #if defined(_WIN32)
-    int64_t mtime_ns = (int64_t)file_st->st_mtime * INT64_C(1000000000);
+    int64_t mtime_ns = snap.modified_seconds * INT64_C(1000000000);
 #else
-    int64_t mtime_ns = (int64_t)file_st->st_mtim.tv_sec * INT64_C(1000000000) +
-                       (int64_t)file_st->st_mtim.tv_nsec;
+    int64_t mtime_ns = snap.modified_seconds * INT64_C(1000000000) +
+                       (int64_t)snap.modified_nanoseconds;
 #endif
     int64_t id = -1;
     if (!ci_store_put_file(b->store, &file, sha, mtime_ns, &id) ||
@@ -163,18 +173,42 @@ static void on_dep_cb(const char *source, const char *dependency, void *user)
         b->err = true;
 }
 
-static bool build_roots_match(const char *root,
-                              const uint8_t built_source_root[32],
-                              const uint8_t built_dep_root[32],
-                              uint8_t source_stat_out[32],
-                              uint8_t dep_stat_out[32])
+static bool build_source_root_match(const char *root,
+                                    const struct ci_merkle *expected_merkle,
+                                    struct build_ctx *state,
+                                    const uint8_t built_source_root[32],
+                                    uint8_t source_stat_out[32])
 {
-    uint8_t current_source_root[32], current_dep_root[32];
+    uint8_t current_source_root[32];
+    if (expected_merkle) {
+        if (!ci_merkle_source_root_sha3(expected_merkle, current_source_root))
+            LOG_FAIL("codeindex", "Cannot check source files in %s. Check that the checkout is readable and retry.", root);
+        if (memcmp(built_source_root, current_source_root, 32) != 0)
+            LOG_FAIL("codeindex", "Source files in %s changed while building the index. Retry after edits finish.",
+                     root);
+        sha3_256_finalize(&state->source_stat_root, source_stat_out);
+        return true;
+    }
     if (!ci_source_roots_sha3(root, current_source_root, source_stat_out))
         LOG_FAIL("codeindex", "Cannot check source files in %s. Check that the checkout is readable and retry.", root);
     if (memcmp(built_source_root, current_source_root, 32) != 0)
         LOG_FAIL("codeindex", "Source files in %s changed while building the index. Retry after edits finish.",
                  root);
+    return true;
+}
+
+static bool build_roots_match(const char *root,
+                              const struct ci_merkle *expected_merkle,
+                              struct build_ctx *state,
+                              const uint8_t built_source_root[32],
+                              const uint8_t built_dep_root[32],
+                              uint8_t source_stat_out[32],
+                              uint8_t dep_stat_out[32])
+{
+    uint8_t current_dep_root[32];
+    if (!build_source_root_match(root, expected_merkle, state,
+                                 built_source_root, source_stat_out))
+        return false;
     if (!ci_deps_scan_roots(root, NULL, NULL, current_dep_root, dep_stat_out))
         LOG_FAIL("codeindex", "Cannot check build dependencies in %s. Check that the checkout and build files are readable and retry.", root);
     if (memcmp(built_dep_root, current_dep_root, 32) != 0)
@@ -225,6 +259,8 @@ static bool build_files_with_shards(struct build_ctx *build, const char *root)
 {
     if (!ci_scan_shard_writer_open(&build->shard, build->store, true))
         return false;
+    if (build->track_merkle_fast_path)
+        ci_source_stat_root_init(&build->source_stat_root);
     struct build_file_env env = { .build = build, .root = root };
     bool enumerated = ci_enumerate_sources(root, build_file_cb, &env);
     bool closed = ci_scan_shard_writer_close(&build->shard);
@@ -241,7 +277,8 @@ static bool build_files_and_docs(struct build_ctx *build, const char *root)
 #define build (*build_state)
 static bool ci_publish_guarded_build_roots_and_projection(
     bool ok, struct ci_store *store, struct build_ctx *build_state,
-    const char *root, uint8_t source_stat_out[32], uint8_t dep_stat_out[32])
+    const char *root, const struct ci_merkle *expected_merkle,
+    uint8_t source_stat_out[32], uint8_t dep_stat_out[32])
 {
     uint8_t built_source_root[32], built_dep_root[32];
     if (ok) {
@@ -256,7 +293,8 @@ static bool ci_publish_guarded_build_roots_and_projection(
                                sizeof(built_dep_root));
 
     if (ok)
-        ok = build_roots_match(root, built_source_root, built_dep_root,
+        ok = build_roots_match(root, expected_merkle, &build,
+                               built_source_root, built_dep_root,
                                source_stat_out, dep_stat_out);
     if (ok)
         ok = ci_store_meta_set(store, "source_stat_root_sha3",
@@ -291,10 +329,10 @@ static bool ci_defer_ref_indexes(struct ci_store *store)
 }
 
 #line 231
-bool ci_build_store_memory(const char *root, int64_t build_start_ms,
-                           struct ci_store **out_store,
-                           uint8_t source_stat_out[32],
-                           uint8_t dep_stat_out[32])
+bool ci_build_store_memory_with_merkle(
+    const char *root, int64_t build_start_ms,
+    const struct ci_merkle *expected_merkle, struct ci_store **out_store,
+    uint8_t source_stat_out[32], uint8_t dep_stat_out[32])
 {
     if (!root || !out_store || !source_stat_out || !dep_stat_out)
         LOG_FAIL("codeindex", "null argument to memory store build");
@@ -311,6 +349,7 @@ bool ci_build_store_memory(const char *root, int64_t build_start_ms,
     memset(&build, 0, sizeof(build));
     build.store = store;
     ci_source_root_init(&build.source_root);
+    build.track_merkle_fast_path = expected_merkle != NULL;
 
     bool tx_open = ci_store_begin(store);
     bool ok = tx_open && ci_defer_ref_indexes(store) &&
@@ -322,7 +361,7 @@ bool ci_build_store_memory(const char *root, int64_t build_start_ms,
     }
 
     ok = ci_publish_guarded_build_roots_and_projection(
-        ok, store, &build, root, source_stat_out, dep_stat_out);
+        ok, store, &build, root, expected_merkle, source_stat_out, dep_stat_out);
 
 #line 289
     /* The cold build's self-receipt: the whole-rebuild wall time (from the
@@ -348,4 +387,14 @@ bool ci_build_store_memory(const char *root, int64_t build_start_ms,
     free(build.ids);
     *out_store = store;
     return true;
+}
+
+bool ci_build_store_memory(const char *root, int64_t build_start_ms,
+                           struct ci_store **out_store,
+                           uint8_t source_stat_out[32],
+                           uint8_t dep_stat_out[32])
+{
+    return ci_build_store_memory_with_merkle(root, build_start_ms, NULL,
+                                             out_store, source_stat_out,
+                                             dep_stat_out);
 }

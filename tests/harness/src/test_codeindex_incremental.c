@@ -1333,6 +1333,71 @@ static int cin_saturation_cases(const char *workspace)
     return failures;
 }
 
+static bool cin_meta_digest_matches(struct ci_store *left,
+                                    struct ci_store *right, const char *key)
+{
+    uint8_t a[32], b[32];
+    size_t len;
+    bool found;
+    return ci_store_meta_get(left, key, a, sizeof(a), &len, &found) &&
+           found && len == sizeof(a) &&
+           ci_store_meta_get(right, key, b, sizeof(b), &len, &found) &&
+           found && len == sizeof(b) && memcmp(a, b, sizeof(a)) == 0;
+}
+
+static bool cin_merkle_root_matches(const char *root, const struct ci_merkle *merkle)
+{
+    uint8_t expected[32], exact[32], source_stat[32];
+    return ci_merkle_source_root_sha3(merkle, expected) &&
+           ci_source_roots_sha3(root, exact, source_stat) &&
+           memcmp(expected, exact, sizeof(exact)) == 0;
+}
+
+static int cin_merkle_cold_build(const char *workspace)
+{
+    int failures = 0;
+    char root[PATH_MAX];
+    int n = snprintf(root, sizeof(root), "%s/merkle-cold", workspace);
+    bool ready = n > 0 && (size_t)n < sizeof(root) && cin_seed(root) &&
+        cin_write_file(root, "build/fixture.d",
+                       "build/fixture.o: lib/net/src/alpha.c lib/net/src/beta.c\n");
+    struct ci_merkle_cost cost = {0};
+    struct ci_merkle *merkle = ready ? ci_merkle_refresh(root, &cost) : NULL;
+    uint8_t source_stat[32], dep_stat[32];
+    CIN_CHECK("Merkle leaves produce the exact standalone source root",
+              cin_merkle_root_matches(root, merkle));
+
+    struct ci_store *plain = NULL, *fast = NULL;
+    codeindex_test_reset_exact_bytes_read();
+    bool built = merkle &&
+        ci_build_store_memory(root, 0, &plain, source_stat, dep_stat);
+    uint64_t plain_bytes = codeindex_test_exact_bytes_read();
+    codeindex_test_reset_exact_bytes_read();
+    built = built && ci_build_store_memory_with_merkle(
+        root, 0, merkle, &fast, source_stat, dep_stat);
+    CIN_CHECK("cold paths account for the same source and dependency bytes",
+              built && plain_bytes > 0 &&
+              codeindex_test_exact_bytes_read() == plain_bytes);
+    static const char *const keys[] = {
+        "source_root_sha3", "source_stat_root_sha3", "dep_root_sha3",
+        "dep_stat_root_sha3", CI_RETRIEVAL_PROJECTION_META,
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        CIN_CHECK(keys[i], built && cin_meta_digest_matches(plain, fast, keys[i]));
+    ci_store_close(plain);
+    ci_store_close(fast);
+
+    fast = NULL;
+    CIN_CHECK("Merkle-backed cold build refuses a changed source",
+              built && cin_write_unit(root, 0, 2) &&
+              !ci_build_store_memory_with_merkle(root, 0, merkle, &fast,
+                                                  source_stat, dep_stat) &&
+              !fast);
+    ci_store_close(fast);
+    ci_merkle_free(merkle);
+    return failures;
+}
+
 int test_codeindex_incremental(void)
 {
     int failures = 0;
@@ -1349,6 +1414,7 @@ int test_codeindex_incremental(void)
               cin_agrees(live, reference, &baseline_files));
 
     failures += cin_scope_refusals();
+    failures += cin_merkle_cold_build(workspace);
     failures += cin_identity_reread();
     failures += cin_depfile_cases(live, reference);
     failures += cin_vanished_cases(workspace);
