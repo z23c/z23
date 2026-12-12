@@ -289,7 +289,9 @@ CC = cc
 endif
 CXX ?= c++
 ZCL_PLATFORM_CPPFLAGS =
-ZCL_LTO_FLAG = -flto=auto
+# Clang lowers -flto=auto to single-threaded full LTO; match Windows/Android/Darwin
+# Clang with -flto=thin while preserving GCC's parallel -flto=auto on Linux.
+ZCL_LTO_FLAG = $(if $(ZCL_CC_IS_CLANG),-flto=thin,-flto=auto)
 ZCL_PLATFORM_NODE_LIBS =
 ZCL_CXX_RUNTIME_LIB = -lstdc++
 ZCL_WARN_MAYBE_UNINITIALIZED = -Wno-maybe-uninitialized
