@@ -490,6 +490,7 @@ ZCL_MODULE_CAPABILITY("engine/services/src/overlay_transaction_intent_service.c"
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/guest_image_admission.c", CAP_FS_WRITE, "bounded CAS loading includes existing legacy-alias recovery; no execution authority")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_install.c", CAP_FS_READ|CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_outputs.c", CAP_FS_READ|CAP_FS_WRITE, "checks installed output permissions and metadata and logs readback failures")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_reproduce.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_store.c", CAP_FS_WRITE|CAP_FS_READ, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_local.c", CAP_FS_WRITE, "verifies signed source into a private nonhosting store")

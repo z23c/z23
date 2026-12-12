@@ -30,6 +30,7 @@
 #include "base/log_macros.h"
 #include "base/result.h"
 #include "base/safe_alloc.h"
+#include "platform/file_metadata.h"
 #include "platform/private_directory.h"
 #include "util/spawn.h"
 #include "vcs/package_reproduce.h"
@@ -398,41 +399,6 @@ static struct zcl_result pkgl_run_reproduce_worker(
                                       full_isolation_unavailable);
 }
 
-/* Read, parse, and re-hash the receipt that travels with the install. */
-static struct zcl_result pkgl_reproduce_reference(
-    const char *installed, const uint8_t root[32],
-    const struct vcs_package_release *release,
-    struct vcs_package_build_receipt *out, uint8_t receipt_id_out[32])
-{
-    char report_path[PKGL_PATH_MAX];
-    int n = snprintf(report_path, sizeof(report_path), "%s/build-report",
-                     installed);
-    if (n <= 0 || (size_t)n >= sizeof(report_path))
-        return ZCL_ERR(-1, "installed receipt path too long");
-    uint8_t *wire = NULL;
-    size_t wire_len = 0;
-    struct zcl_result r =
-        pkgl_read_file(report_path, VCS_PACKAGE_BUILD_MAX_WIRE_BYTES, &wire,
-                       &wire_len);
-    if (!r.ok)
-        return r;
-    enum vcs_package_build_error berr =
-        vcs_package_build_parse(wire, wire_len, out);
-    free(wire);
-    if (berr != VCS_PACKAGE_BUILD_OK)
-        return ZCL_ERR(-1, "installed receipt: %s",
-                       vcs_package_build_error_string(berr));
-    if (!vcs_package_build_installable(out))
-        return ZCL_ERR(-1, "the install receipt is not a passing build");
-    if (memcmp(out->package_root, root, 32) != 0 ||
-        memcmp(out->recipe_root, release->recipe_root, 32) != 0)
-        return ZCL_ERR(-1, "the installed receipt names different package or "
-                           "recipe roots than the release envelope");
-    if (vcs_package_build_id(out, receipt_id_out) != VCS_PACKAGE_BUILD_OK)
-        return ZCL_ERR(-1, "the install receipt id cannot be rederived");
-    return ZCL_OK;
-}
-
 /* Reproduction is a fact about an install: the reference receipt is the
  * one that travels with the installed tree. */
 static struct zcl_result pkgl_reproduce_locate_installed(
@@ -455,27 +421,68 @@ static struct zcl_result pkgl_reproduce_locate_installed(
     return ZCL_OK;
 }
 
-/* Load the reference receipt, then re-verify every committed input against
- * it before anything reaches the worker. */
+/* Read dependencies from the verified staging tree so the declaration
+ * comes from the same bytes as the worker's source. */
+static struct zcl_result pkgl_reproduce_dependencies(
+    const char *source, struct vcs_package_deps *deps)
+{
+    vcs_package_deps_init(deps);
+    char path[PKGL_PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", source,
+                     VCS_PACKAGE_DEPS_META_PATH);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return ZCL_ERR(-1, "staged dependency declaration path too long");
+    enum platform_file_shape shape = platform_file_shape_read(path);
+    if (shape == PLATFORM_FILE_SHAPE_MISSING)
+        return ZCL_OK;
+    if (shape != PLATFORM_FILE_SHAPE_REGULAR)
+        return ZCL_ERR(-1, "staged dependency declaration is not a regular file");
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    ZCL_CHECK(pkgl_read_file(path, VCS_PACKAGE_DEPS_META_MAX_BYTES, &wire, &len));
+    char detail[160] = "";
+    enum vcs_package_deps_error err =
+        vcs_package_deps_parse_meta(wire, len, deps, detail, sizeof(detail));
+    free(wire);
+    if (err != VCS_PACKAGE_DEPS_OK)
+        return ZCL_ERR(-1, "%s: %s %s", VCS_PACKAGE_DEPS_META_PATH,
+                       vcs_package_deps_error_string(err), detail);
+    return ZCL_OK;
+}
+
+static struct zcl_result pkgl_reproduce_installed(
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    const struct vcs_package_release *release, const char *installed,
+    const char *source, struct vcs_package_build_receipt *reference,
+    uint8_t receipt_id[32])
+{
+    struct vcs_package_deps declared;
+    ZCL_CHECK(pkgl_reproduce_dependencies(source, &declared));
+    if (declared.count > VCS_PACKAGE_BUILD_MAX_DEPS)
+        return ZCL_ERR(-1, "%zu direct dependencies exceeds the bound",
+                       declared.count);
+    uint8_t deps[VCS_PACKAGE_BUILD_MAX_DEPS][32];
+    for (size_t i = 0; i < declared.count; i++)
+        memcpy(deps[i], declared.items[i].root, 32);
+    ZCL_CHECK(pkgl_installed_evidence(ctx, root, release, deps, declared.count,
+                                     reference, receipt_id));
+    return pkgl_outputs_match(installed, reference, true);
+}
+
+/* Verify and stage the committed inputs before checking install evidence. */
 static struct zcl_result pkgl_reproduce_verify_inputs(
     const struct pkgl_ctx *ctx, const uint8_t root[32],
     const struct vcs_package_release *release, const char *installed,
     struct vcs_package_build_receipt *reference, struct pkgl_reproduce_paths *p,
     struct package_lifecycle_reproduce_report *out)
 {
-    struct zcl_result r =
-        pkgl_reproduce_reference(installed, root, release, reference,
-                                 out->reference_receipt_id);
-    if (!r.ok)
-        return pkgl_reproduce_refused(out, "installed-receipt-invalid", r);
-
     /* Path lookup is read-only. Preserve input refusal precedence even
      * when the worker is absent, in which case there is nothing to stage. */
     struct zcl_result paths =
         pkgl_reproduce_paths_init(ctx, release->recipe_root, p);
     char rule[64];
     rule[0] = '\0';
-    r = pkgl_verify_and_stage_package(ctx, root,
+    struct zcl_result r = pkgl_verify_and_stage_package(ctx, root,
         paths.ok ? pkgl_reproduce_stage_begin : NULL, p, rule, sizeof(rule));
     if (!r.ok) {
         if (p->work[0])
@@ -485,6 +492,12 @@ static struct zcl_result pkgl_reproduce_verify_inputs(
     }
     if (!paths.ok)
         return pkgl_reproduce_refused(out, "worker-missing", paths);
+    r = pkgl_reproduce_installed(ctx, root, release, installed, p->src,
+                                 reference, out->reference_receipt_id);
+    if (!r.ok) {
+        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->work), "unusable private staging removed");
+        return pkgl_reproduce_refused(out, "installed-receipt-invalid", r);
+    }
     return ZCL_OK;
 }
 
@@ -516,7 +529,7 @@ static struct zcl_result pkgl_reproduce_confined_rebuild(
  * before any second receipt is allowed to exist for filing. */
 static struct zcl_result pkgl_reproduce_compare_rebuild(
     struct vcs_package_build_receipt *reference, uint8_t *wire,
-    size_t wire_len, char *work, uint8_t rebuild_id[32],
+    size_t wire_len, struct pkgl_reproduce_paths *paths, uint8_t rebuild_id[32],
     struct package_lifecycle_reproduce_report *out)
 {
     struct vcs_package_build_receipt rebuild;
@@ -538,7 +551,7 @@ static struct zcl_result pkgl_reproduce_compare_rebuild(
     if (berr != VCS_PACKAGE_BUILD_OK || !verdict.reproduced ||
         memcmp(rebuild_id, out->reference_receipt_id, 32) == 0) {
         free(wire);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(work), "failed reproduce work removed");
+        ZCL_IGNORE_RESULT(pkgl_rm_rf(paths->work), "failed reproduce work removed");
         if (berr != VCS_PACKAGE_BUILD_OK)
             return pkgl_reproduce_refused(
                 out, "build-report-invalid",
@@ -556,6 +569,15 @@ static struct zcl_result pkgl_reproduce_compare_rebuild(
             out, "receipt-not-distinct",
             ZCL_ERR(-1, "the rebuild produced the install build's own "
                         "receipt id — no second build event exists"));
+    }
+    /* Matching reports alone do not establish that the worker finished
+     * writing each declared output. Modes are applied only at install. */
+    struct zcl_result checked = pkgl_outputs_match(paths->emit, &rebuild, false);
+    if (!checked.ok) {
+        out->matched = false;
+        free(wire);
+        ZCL_IGNORE_RESULT(pkgl_rm_rf(paths->work), "incomplete rebuild removed");
+        return pkgl_reproduce_refused(out, "rebuild-output-invalid", checked);
     }
     memcpy(out->receipt_id, rebuild_id, 32);
     return ZCL_OK;
@@ -642,7 +664,7 @@ static struct zcl_result pkgl_reproduce_run(
     }
 
     uint8_t rebuild_id[32];
-    r = pkgl_reproduce_compare_rebuild(&reference, wire, wire_len, p.work,
+    r = pkgl_reproduce_compare_rebuild(&reference, wire, wire_len, &p,
                                        rebuild_id, out);
     if (!r.ok)
         return r;

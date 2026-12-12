@@ -35,6 +35,7 @@
 #include "json/json.h"
 #include "keys/key.h"
 #include "keys/pubkey.h"
+#include "platform/clock.h"
 #include "services/package_lifecycle.h"
 #include "../../../contexts/commons/services/src/package_lifecycle_internal.h"
 #include "util/spawn.h"
@@ -302,8 +303,55 @@ struct zcl_result package_lifecycle_active(
     size_t *generation_count_out, bool *present_out);
 #define pkgl_ctx_open za_counted_ctx_open
 #define pkgl_ctx_open_paths za_counted_paths_open
+static bool za_fail_log_publish;
+static const struct pkgl_ctx *za_recovery_ctx;
+static const uint8_t *za_contending_root;
+static bool za_contender_refused;
+static int za_install_rename(const char *from, const char *to)
+{
+    if (za_fail_log_publish && strstr(from, ".zplprep.")) {
+        za_fail_log_publish = false;
+        errno = EIO;
+        return -1;
+    }
+    /* After recovery checks the pointer, just before it restores B,
+     * attempt to commit A through a separate activation. */
+    if (za_recovery_ctx && !za_fail_log_publish && strstr(from, ".zplnew.")) {
+        const struct pkgl_ctx *ctx = za_recovery_ctx;
+        za_recovery_ctx = NULL;
+        uint8_t previous[32];
+        bool had_previous = false;
+        struct zcl_result contender = pkgl_activate(
+            ctx, "alice/ringbuffer", za_contending_root, 1005, previous,
+            &had_previous);
+        za_contender_refused = !contender.ok &&
+            strstr(contender.message, "activation lock") != NULL;
+    }
+    return rename(from, to);
+}
+
+#include "platform/private_directory.h"
+static bool za_collide;
+static struct stat za_winner;
+static bool za_promote(const char *stage, const char *final)
+{
+    /* An empty directory is the case a plain rename would overwrite. */
+    if (za_collide && mkdir(final, 0700) == 0 && stat(final, &za_winner) == 0)
+        za_collide = false;
+    return platform_private_directory_publish_no_clobber(stage, final);
+}
+
+#define platform_private_directory_publish_no_clobber za_promote
+#define pkgl_outputs_match za_retained_twin_pkgl_outputs_match
+struct zcl_result pkgl_outputs_match(const char *directory,
+    const struct vcs_package_build_receipt *receipt, bool installed);
+#define rename za_install_rename
 #define pkgl_parent_shape za_retained_install_parent_shape
 #include "../../../contexts/commons/services/src/package_lifecycle_install.c"
+#include "../../../contexts/commons/services/src/package_lifecycle_outputs.c"
+#undef platform_private_directory_publish_no_clobber
+#undef rename
+#undef pkgl_outputs_match
 #undef pkgl_parent_shape
 #define opendir za_pkgl_opendir
 #include "../../../contexts/commons/services/src/package_lifecycle.c"
@@ -345,6 +393,49 @@ struct zcl_result package_lifecycle_active(
 #undef package_lifecycle_pq_release_sign
 #undef pkgl_verify_pq_release
 #undef pkgl_verify_pq_reproduction
+
+/* Run the complete reproduction entry point with one fault after the real
+ * worker exits and its intact report has been read. */
+static char za_rebuild_work[PKGL_PATH_MAX];
+static const char *za_rebuild_bytes;
+static bool za_rebuild_injected, za_rebuild_write;
+static struct zcl_result za_read_rebuild(const char *path, size_t cap,
+                                         uint8_t **out, size_t *len)
+{
+    struct zcl_result r = pkgl_read_file(path, cap, out, len);
+    const char suffix[] = "/emit/build-report";
+    size_t n = strlen(path);
+    if (!r.ok || n < sizeof(suffix) || n >= sizeof(za_rebuild_work))
+        return r;
+    n -= sizeof(suffix) - 1;
+    if (strcmp(path + n, suffix))
+        return r;
+    memcpy(za_rebuild_work, path, n);
+    za_rebuild_work[n] = '\0';
+    char header[PKGL_PATH_MAX + 32];
+    snprintf(header, sizeof(header), "%s/emit/include/ring.h", za_rebuild_work);
+    za_rebuild_injected = za_rebuild_bytes
+        ? za_write_file(header, za_rebuild_bytes, strlen(za_rebuild_bytes), 0600)
+        : unlink(header) == 0;
+    return r;
+}
+static struct zcl_result za_rebuild_file(const char *path, const uint8_t *data, size_t len)
+{
+    za_rebuild_write = true;
+    return pkgl_write_atomic(path, data, len);
+}
+#define pkgl_write_atomic za_rebuild_file
+#define pkgl_read_file za_read_rebuild
+#define package_lifecycle_fast_stats_for_test za_fault_fast_stats
+bool za_fault_fast_stats(const char *, uint64_t *);
+#define package_lifecycle_reproduce za_fault_reproduce
+struct zcl_result package_lifecycle_reproduce(const char *, const char *, const char *,
+    struct package_lifecycle_reproduce_report *);
+#include "../../../contexts/commons/services/src/package_lifecycle_reproduce.c"
+#undef package_lifecycle_reproduce
+#undef pkgl_read_file
+#undef pkgl_write_atomic
+#undef package_lifecycle_fast_stats_for_test
 
 static bool za_exists(const char *path)
 {
@@ -2854,6 +2945,60 @@ static int za_e2e_plan_refusals(struct za_e2e_fix *fx)
     return failures;
 }
 
+static int za_install_collision(const struct za_e2e_fix *fx)
+{
+    int failures = 0;
+    char installed[4400], work[4400], stage[4500], emit[4500];
+    snprintf(installed, sizeof(installed), "%s/installed", fx->zcode);
+    snprintf(work, sizeof(work), "%s/buildwork", fx->zcode);
+    snprintf(stage, sizeof(stage), "%s/.stage-%s", installed, fx->root_hex);
+    snprintf(emit, sizeof(emit), "%s/%s", work, fx->root_hex);
+    struct package_lifecycle_plan_report plan;
+    if (!package_lifecycle_plan(fx->base, fx->root_hex, fx->t0, &plan).ok ||
+        mkdir(stage, 0700) || mkdir(emit, 0700))
+        return 1;
+    struct package_lifecycle_commit_report commit = {0};
+    za_collide = true;
+    struct zcl_result r = za_retained_twin_package_lifecycle_commit(
+        fx->base, plan.plan_id, fx->t0 + 1, &commit);
+    bool injected = !za_collide;
+    za_collide = false;
+    struct stat after;
+    ZA_CHECK("promotion refuses a racing install and preserves its exact directory",
+             injected && !r.ok && !commit.installed && !strcmp(commit.rule, "install-conflict") &&
+             stat(fx->installed_dir, &after) == 0 && after.st_ino == za_winner.st_ino &&
+             za_dir_entries(fx->installed_dir) == 0);
+    ZA_CHECK("only this attempt's stage and build directories were removed",
+             za_exists(stage) && za_exists(emit) && za_dir_entries(installed) == 2 &&
+             za_dir_entries(work) == 1);
+    ZA_CHECK("remove collision fixtures", rmdir(stage) == 0 && rmdir(emit) == 0 &&
+             rmdir(fx->installed_dir) == 0);
+    return failures;
+}
+
+static int za_install_refuses_writable_parent(const struct za_e2e_fix *fx,
+                                               const char *name)
+{
+    int failures = 0;
+    char parent[PKGL_PATH_MAX];
+    int n = snprintf(parent, sizeof(parent), "%s/%s", fx->zcode, name);
+    if (n <= 0 || (size_t)n >= sizeof(parent) || !za_mkdir_p(parent))
+        return 1;
+    struct package_lifecycle_plan_report plan;
+    if (!package_lifecycle_plan(fx->base, fx->root_hex, fx->t0, &plan).ok ||
+        chmod(parent, 0770) != 0)
+        return 1;
+    size_t entries = za_dir_entries(parent);
+    struct package_lifecycle_commit_report commit = {0};
+    struct zcl_result attempted =
+        package_lifecycle_commit(fx->base, plan.plan_id, fx->t0 + 1, &commit);
+    ZA_CHECK("install refuses a group-writable staging parent before using it",
+             !attempted.ok && strstr(attempted.message, name) != NULL &&
+             za_dir_entries(parent) == entries && !za_exists(fx->installed_dir));
+    ZA_CHECK("staging parent fixture made private again", chmod(parent, 0700) == 0);
+    return failures;
+}
+
 static int za_e2e_install(struct za_e2e_fix *fx)
 {
     int failures = 0;
@@ -2871,6 +3016,14 @@ static int za_e2e_install(struct za_e2e_fix *fx)
     failures += t_buildwork_parent_symlink(base, zcode, installed_dir,
                                            root_hex, t0);
     failures += t_receipt_parent_symlink(base, zcode, installed_dir, t0);
+    char installed[4400], work[4400];
+    snprintf(installed, sizeof(installed), "%s/installed", zcode);
+    snprintf(work, sizeof(work), "%s/buildwork", zcode);
+    ZA_CHECK("failed receipt filing discards staged and emitted outputs",
+             za_dir_entries(installed) == 0 && za_dir_entries(work) == 0);
+    failures += za_install_refuses_writable_parent(fx, "buildwork");
+    failures += za_install_refuses_writable_parent(fx, "installed");
+    failures += za_install_collision(fx);
 
     /* Re-plan after the blocked attempt and commit for real. */
     struct package_lifecycle_plan_report plan;
@@ -4146,6 +4299,184 @@ static int za_e2e_rollback_bytes(struct za_e2e_fix *fx)
     return failures;
 }
 
+static bool za_generation_is(const struct za_e2e_fix *fx, const uint8_t root[32],
+                             size_t expected)
+{
+    uint8_t active[32];
+    size_t count = 0;
+    bool present = false;
+    return package_lifecycle_active(fx->base, "alice/ringbuffer", active,
+                                    &count, &present).ok &&
+        present && count == expected && !memcmp(active, root, 32);
+}
+
+static int za_interrupted_activation(const struct za_e2e_fix *fx)
+{
+    int failures = 0;
+    struct pkgl_ctx ctx;
+    if (!pkgl_ctx_open(&ctx, fx->base).ok)
+        return 1;
+    uint8_t previous[32];
+    bool had_previous = false;
+    za_fail_log_publish = true;
+    za_recovery_ctx = &ctx;
+    za_contending_root = fx->ring_root;
+    za_contender_refused = false;
+    struct zcl_result r = za_retained_twin_pkgl_activate(
+        &ctx, "alice/ringbuffer", fx->ring_root, fx->t0 + 4, previous, &had_previous);
+    bool injected = !za_fail_log_publish;
+    za_fail_log_publish = false;
+    za_recovery_ctx = NULL;
+    za_contending_root = NULL;
+    ZA_CHECK("recovery excludes another activation through the restore rename",
+             za_contender_refused);
+    char path[PKGL_PATH_MAX], staged[PKGL_PATH_MAX + 64];
+    bool located = pkgl_generations_path(&ctx, "alice/ringbuffer", path, sizeof(path)).ok;
+    if (located)
+        snprintf(staged, sizeof(staged), "%s.zplprep.%ld", path, (long)getpid());
+    pkgl_ctx_close(&ctx);
+    ZA_CHECK("failed generation publish restores B and removes the staged log",
+             injected && !r.ok && had_previous && located && !za_exists(staged) &&
+             za_generation_is(fx, fx->ring2_root, 2));
+    return failures;
+}
+
+#if !defined(_WIN32)
+static bool za_active_link_has_state(const char *link, const char *prior)
+{
+    if (!prior) {
+        struct stat st;
+        return lstat(link, &st) != 0 && errno == ENOENT;
+    }
+    char target[PKGL_PATH_MAX];
+    ssize_t n = readlink(link, target, sizeof(target));
+    return n >= 0 && (size_t)n == strlen(prior) && memcmp(target, prior, (size_t)n) == 0;
+}
+
+static int za_interrupted_activation_with_prior_state(
+    const struct za_e2e_fix *fx, const char *prior)
+{
+    int failures = 0;
+    struct pkgl_ctx ctx;
+    if (!pkgl_ctx_open(&ctx, fx->base).ok)
+        return 1;
+    char link[PKGL_PATH_MAX], saved[PKGL_PATH_MAX + sizeof(".saved")];
+    bool located = pkgl_active_path(&ctx, "alice/ringbuffer", link, sizeof(link)).ok;
+    if (located)
+        snprintf(saved, sizeof(saved), "%s.saved", link);
+    if (!located || rename(link, saved) != 0) {
+        pkgl_ctx_close(&ctx);
+        return 1;
+    }
+    if (prior && symlink(prior, link) != 0) {
+        (void)rename(saved, link);
+        pkgl_ctx_close(&ctx);
+        return 1;
+    }
+    uint8_t previous[32];
+    bool had_previous = false;
+    za_fail_log_publish = true;
+    struct zcl_result r = za_retained_twin_pkgl_activate(
+        &ctx, "alice/ringbuffer", fx->ring_root, fx->t0 + 4, previous, &had_previous);
+    bool injected = !za_fail_log_publish;
+    za_fail_log_publish = false;
+    ZA_CHECK(prior ? "failed generation publish restores the exact prior symlink target"
+                   : "failed generation publish leaves a missing active pointer absent",
+             injected && !r.ok && had_previous &&
+                 za_active_link_has_state(link, prior));
+    pkgl_ctx_close(&ctx);
+    ZA_CHECK("the failed activation preserves generation history",
+             rename(saved, link) == 0 && za_generation_is(fx, fx->ring2_root, 2));
+    return failures;
+}
+#endif
+
+static int za_invalid_rebuild(const struct za_e2e_fix *fx, bool tamper)
+{
+    int failures = 0;
+    char changed[] = ZA_RING_H;
+    changed[0] ^= 1;
+    char previous[PKGL_PATH_MAX];
+    memcpy(previous, za_rebuild_work, sizeof(previous));
+    struct package_lifecycle_reproduce_report report;
+    za_rebuild_bytes = tamper ? changed : NULL;
+    za_rebuild_injected = za_rebuild_write = false;
+    struct zcl_result r = za_fault_reproduce(fx->base, fx->root_hex, NULL, &report);
+    za_rebuild_bytes = NULL;
+    ZA_CHECK(tamper ? "matching rebuild report with tampered emitted header cannot be filed"
+                    : "matching rebuild report with missing emitted header cannot be filed",
+             za_rebuild_injected && !za_rebuild_write && !r.ok && !report.matched &&
+             !report.filed && !strcmp(report.rule, "rebuild-output-invalid") &&
+             strcmp(previous, za_rebuild_work) && !za_exists(za_rebuild_work) &&
+             za_generation_is(fx, fx->ring_root, 1));
+    return failures;
+}
+
+static int za_reproduce_damaged(const struct za_e2e_fix *fx)
+{
+    int failures = 0;
+    struct package_lifecycle_reproduce_report report;
+    char manifest[4400], saved[4500];
+    snprintf(manifest, sizeof(manifest), "%s/manifests/%s", fx->zcode, fx->root_hex);
+    snprintf(saved, sizeof(saved), "%s.saved", manifest);
+    if (rename(manifest, saved) != 0)
+        return 1;
+    struct zcl_result r = package_lifecycle_reproduce(fx->base, fx->root_hex, NULL, &report);
+    ZA_CHECK("missing local manifest cannot earn a reproduction receipt",
+             !r.ok && !report.filed && za_generation_is(fx, fx->ring_root, 1));
+    if (rename(saved, manifest) != 0)
+        return failures + 1;
+    char held[4700];
+    snprintf(held, sizeof(held), "%s.held", fx->header);
+    if (rename(fx->header, held) != 0)
+        return failures + 1;
+    ZA_CHECK("the rebuild output check rejects a declared file missing from disk",
+             !pkgl_outputs_match(fx->installed_dir, &fx->inspected_receipt, false).ok);
+    r = package_lifecycle_reproduce(fx->base, fx->root_hex, NULL, &report);
+    ZA_CHECK("reproduction refuses a missing installed header",
+             !r.ok && !report.matched && !report.filed &&
+             !strcmp(report.rule, "installed-receipt-invalid"));
+    if (rename(held, fx->header) != 0)
+        return failures + 1;
+    if (!za_write_file(fx->header, "broken", 6, 0600))
+        return failures + 1;
+    r = package_lifecycle_reproduce(fx->base, fx->root_hex, NULL, &report);
+    ZA_CHECK("a matching report cannot conceal changed installed bytes",
+             !r.ok && !report.filed && !report.matched &&
+             !strcmp(report.rule, "installed-receipt-invalid") &&
+             za_generation_is(fx, fx->ring_root, 1));
+    ZA_CHECK("restore the original installed header",
+             za_write_file(fx->header, ZA_RING_H, strlen(ZA_RING_H), 0600));
+    return failures;
+}
+
+static int za_offline_cycles(const struct za_e2e_fix *fx)
+{
+    int failures = 0;
+    enum { cycles = 3 };
+    int64_t reproduce = 0, reinstall = 0;
+    for (int i = 0; i < cycles; i++) {
+        struct package_lifecycle_reproduce_report report;
+        struct package_lifecycle_plan_report plan;
+        struct package_lifecycle_commit_report commit;
+        int64_t start = clock_now_monotonic_ns();
+        bool rebuilt = package_lifecycle_reproduce(fx->base, fx->root_hex, NULL, &report).ok;
+        int64_t middle = clock_now_monotonic_ns();
+        bool installed = package_lifecycle_plan(fx->base, fx->root_hex, fx->t0 + 2, &plan).ok &&
+            package_lifecycle_commit(fx->base, plan.plan_id, fx->t0 + 3, &commit).ok;
+        reinstall += clock_now_monotonic_ns() - middle;
+        reproduce += middle - start;
+        ZA_CHECK("local CAS rebuild and exact reinstall preserve the sole generation",
+                 rebuilt && report.matched && report.filed && installed &&
+                 commit.installed && commit.steps[0].receipt_reused &&
+                 !memcmp(commit.steps[0].receipt_id, fx->ring_receipt, 32) &&
+                 za_generation_is(fx, fx->ring_root, 1));
+    }
+    printf("  zcode_add: offline n=%d reproduce=%.3f ms/op reinstall=%.3f ms/op\n",
+           cycles, (double)reproduce / (cycles * 1e6), (double)reinstall / (cycles * 1e6));
+    return failures;
+}
+
 static int t_e2e(void)
 {
     int failures = 0;
@@ -4168,9 +4499,18 @@ static int t_e2e(void)
     failures += za_e2e_composition_not_behavior(&fx);
     failures += za_e2e_header_tamper(&fx);
     failures += za_e2e_receipt_and_reproduce(&fx);
+    failures += za_reproduce_damaged(&fx);
+    failures += za_invalid_rebuild(&fx, false);
+    failures += za_invalid_rebuild(&fx, true);
+    failures += za_offline_cycles(&fx);
     failures += za_e2e_fastcache_runs(&fx);
     failures += za_e2e_blank_fast_cache(&fx);
     failures += za_e2e_second_version(&fx);
+    failures += za_interrupted_activation(&fx);
+#if !defined(_WIN32)
+    failures += za_interrupted_activation_with_prior_state(&fx, NULL);
+    failures += za_interrupted_activation_with_prior_state(&fx, "../missing-target");
+#endif
     failures += za_e2e_break_b(&fx);
     failures += za_e2e_rollback(&fx);
     failures += za_e2e_rollback_bytes(&fx);

@@ -217,6 +217,9 @@ void pkgl_declared_copy_clear(void *buffer, size_t copied);
 struct zcl_result pkgl_declared_host_executable(
     const struct package_lifecycle_declared_output *handle);
 
+struct zcl_result pkgl_outputs_match(const char *directory,
+    const struct vcs_package_build_receipt *receipt, bool installed);
+
 struct zcl_result pkgl_installed_evidence(
     const struct pkgl_ctx *ctx, const uint8_t root[32],
     const struct vcs_package_release *release,

@@ -24,12 +24,13 @@
 #include "package_lifecycle_internal.h"
 
 #include "base/hex.h"
-#include "base/cleanse.h"
 #include "base/log_macros.h"
 #include "base/result.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha3.h"
 #include "platform/os_proc.h"
+#include "platform/private_directory.h"
+#include "platform/process_lock.h"
 #include "util/spawn.h"
 #include "vcs/package_store.h"
 
@@ -41,6 +42,9 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <io.h>
+#else
+#include <fcntl.h>
+#include <stdatomic.h>
 #endif
 
 #define PKGL_DEV_WORKER_NAME "z23-package-verify-dev"
@@ -56,15 +60,18 @@ static struct zcl_result pkgl_parent_shape(const char *path,
 #endif
 
 static struct zcl_result pkgl_receipt_path(const struct pkgl_ctx *ctx,
-                                           const char *rel, char *out,
-                                           size_t cap)
+    const uint8_t id[32], bool create, char *out, size_t cap)
 {
-#ifndef _WIN32
-    char parent[PKGL_PATH_MAX];
+    char parent[PKGL_PATH_MAX], hex[65];
     ZCL_CHECK(pkgl_join(ctx, "receipts", parent, sizeof(parent)));
+#ifndef _WIN32
     ZCL_CHECK(pkgl_parent_shape(parent, "receipt"));
 #endif
-    return pkgl_join(ctx, rel, out, cap);
+    zcl_hex_encode(id, 32, hex);
+    int n = snprintf(out, cap, "%s/%s", parent, hex);
+    if (n <= 0 || (size_t)n >= cap)
+        return ZCL_ERR(-1, "filed receipt path is too long");
+    return create ? pkgl_mkdir_p(parent) : ZCL_OK;
 }
 
 /* ── worker discovery ───────────────────────────────────────────────── */
@@ -263,25 +270,26 @@ static struct zcl_result pkgl_receipt_matches(
     return ZCL_OK;
 }
 
-static struct zcl_result pkgl_installed_outputs_match(
-    const char *installed, const struct vcs_package_build_receipt *receipt)
+struct zcl_result pkgl_outputs_match(const char *directory,
+    const struct vcs_package_build_receipt *receipt, bool installed)
 {
+    (void)installed;
     for (size_t i = 0; i < receipt->output_count; i++) {
         const struct vcs_package_build_output *output = &receipt->outputs[i];
         char path[PKGL_PATH_MAX];
-        int n = snprintf(path, sizeof(path), "%s/%s", installed,
+        int n = snprintf(path, sizeof(path), "%s/%s", directory,
                          output->path);
         if (n <= 0 || (size_t)n >= sizeof(path))
-            return ZCL_ERR(-1, "installed output path is too long");
+            return ZCL_ERR(-1, "package output path is too long");
         uint8_t digest[32];
         uint64_t bytes = 0;
-        ZCL_CHECK(pkgl_sha3_file_beneath(installed, output->path,
+        ZCL_CHECK(pkgl_sha3_file_beneath(directory, output->path,
                                          digest, &bytes));
         if (bytes != output->bytes || memcmp(digest, output->sha3, 32) != 0)
-            return ZCL_ERR(-1, "installed output %s does not match receipt",
+            return ZCL_ERR(-1, "package output %s does not match receipt",
                            output->path);
 #ifndef _WIN32
-        if (strncmp(output->path, "bin/", 4) == 0 &&
+        if (installed && strncmp(output->path, "bin/", 4) == 0 &&
             access(path, X_OK) != 0)
             return ZCL_ERR(-1, "program lacks executable permission; "
                                "restore mode 0755 or reinstall the exact "
@@ -295,24 +303,17 @@ static struct zcl_result pkgl_installed_filed_match(
     const struct pkgl_ctx *ctx, const uint8_t receipt_id[32],
     const uint8_t *wire, size_t wire_len)
 {
-    char id_hex[65], filed[PKGL_PATH_MAX];
-    zcl_hex_encode(receipt_id, 32, id_hex);
-    char relative[96];
-    int n = snprintf(relative, sizeof(relative), "receipts/%s", id_hex);
-    struct zcl_result joined = n > 0 && (size_t)n < sizeof(relative)
-        ? pkgl_receipt_path(ctx, relative, filed, sizeof(filed))
-        : ZCL_ERR(-1, "filed receipt path is too long");
+    char filed[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_receipt_path(ctx, receipt_id, false, filed, sizeof(filed)));
     uint8_t *filed_wire = NULL;
     size_t filed_len = 0;
-    if (joined.ok)
-        joined = pkgl_read_file(filed, VCS_PACKAGE_BUILD_MAX_WIRE_BYTES,
-                                &filed_wire, &filed_len);
-    bool filed_equal = joined.ok && filed_len == wire_len &&
+    ZCL_CHECK(pkgl_read_file(filed, VCS_PACKAGE_BUILD_MAX_WIRE_BYTES,
+                             &filed_wire, &filed_len));
+    bool filed_equal = filed_len == wire_len &&
         memcmp(filed_wire, wire, wire_len) == 0;
     free(filed_wire);
     if (!filed_equal)
-        return joined.ok ? ZCL_ERR(-1, "filed receipt bytes do not match install")
-                         : joined;
+        return ZCL_ERR(-1, "filed receipt bytes do not match install");
     return ZCL_OK;
 }
 
@@ -374,7 +375,7 @@ struct zcl_result pkgl_verify_installed_receipt(
                                       dep_count, &receipt, receipt_id));
     char installed[PKGL_PATH_MAX];
     ZCL_CHECK(pkgl_installed_dir(ctx, root, installed, sizeof(installed)));
-    ZCL_CHECK(pkgl_installed_outputs_match(installed, &receipt));
+    ZCL_CHECK(pkgl_outputs_match(installed, &receipt, true));
     step->has_receipt = true;
     step->receipt_reused = memcmp(receipt.lock_root, lock_root, 32) == 0;
     memcpy(step->receipt_id, receipt_id, 32);
@@ -397,27 +398,161 @@ struct pkgl_build_paths {
     char emit[PKGL_PATH_MAX];
     char stage[PKGL_PATH_MAX];
     char final[PKGL_PATH_MAX];
+#if !defined(_WIN32)
+    uintptr_t emit_dir;
+    uintptr_t stage_dir;
+#endif
 };
+
+#if !defined(_WIN32)
+static _Atomic uint64_t pkgl_install_sequence;
+
+/* Once a trusted owner-only prefix blocks traversal, permissions on
+ * directories below it cannot grant another user access to this path. */
+static bool pkgl_install_path_controlled(const char *path)
+{
+    char prefix[PKGL_PATH_MAX];
+    size_t len = strlen(path);
+    if (path[0] != '/' || len >= sizeof(prefix))
+        return false;
+    memcpy(prefix, path, len + 1);
+    bool private_prefix = false;
+    for (size_t i = 1; i <= len; i++) {
+        if (prefix[i] && prefix[i] != '/')
+            continue;
+        prefix[i] = '\0';
+        struct stat st;
+        if (lstat(prefix, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            (st.st_uid != 0 && st.st_uid != geteuid()))
+            return false;
+        prefix[i] = path[i];
+        if (!private_prefix && (st.st_mode & 0022) &&
+            !(st.st_uid == 0 && (st.st_mode & 01000)))
+            return false;
+        private_prefix |= (st.st_mode & 0011) == 0;
+    }
+    return true;
+}
+
+static bool pkgl_install_same_dir(uintptr_t handle, const struct stat *named)
+{
+    struct stat held;
+    return fstat((int)handle, &held) == 0 &&
+        held.st_dev == named->st_dev && held.st_ino == named->st_ino;
+}
+
+static bool pkgl_install_dir_matches(const char *path, uintptr_t handle)
+{
+    struct stat named;
+    return pkgl_install_path_controlled(path) &&
+        lstat(path, &named) == 0 && S_ISDIR(named.st_mode) &&
+        named.st_uid == geteuid() && (named.st_mode & 0777) == 0700 &&
+        pkgl_install_same_dir(handle, &named);
+}
+
+static void pkgl_install_dir_close(const char *path, uintptr_t handle,
+                                    bool remove_dir)
+{
+    /* The path check covers traversal authority as well as inode identity,
+     * so recursive cleanup cannot walk a name another user can redirect. */
+    if (remove_dir) {
+        if (pkgl_install_dir_matches(path, handle))
+            ZCL_IGNORE_RESULT(pkgl_rm_rf(path), "private install work removed");
+        else
+            LOG_ERROR(PKGL_LOG, "private install directory changed: %s", path);
+    }
+    platform_private_directory_close(handle);
+}
+
+static bool pkgl_install_create_child(int parent_fd, const char *leaf,
+                                       const char *path, uintptr_t *child)
+{
+    int fd = openat(parent_fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    uintptr_t handle = (uintptr_t)fd;
+    if (pkgl_install_dir_matches(path, handle)) {
+        *child = handle;
+        return true;
+    }
+    struct stat named;
+    if (fstatat(parent_fd, leaf, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        pkgl_install_same_dir(handle, &named))
+        (void)unlinkat(parent_fd, leaf, AT_REMOVEDIR);
+    platform_private_directory_close(handle);
+    errno = EACCES;
+    return false;
+}
+
+static bool pkgl_install_make_run_dir(int parent_fd, const char *parent,
+                                      const char *prefix, char *path,
+                                      uintptr_t *child)
+{
+    for (unsigned attempt = 0; attempt < 32u; attempt++) {
+        uint64_t seq = atomic_fetch_add(&pkgl_install_sequence, 1u);
+        char leaf[64];
+        (void)snprintf(leaf, sizeof(leaf), "%s-%ld-%llu", prefix,
+                       (long)getpid(), (unsigned long long)seq);
+        int n = snprintf(path, PKGL_PATH_MAX, "%s/%s", parent, leaf);
+        if (n <= 0 || (size_t)n >= PKGL_PATH_MAX) {
+            errno = ENAMETOOLONG;
+            return false;
+        }
+        if (mkdirat(parent_fd, leaf, 0700) == 0)
+            return pkgl_install_create_child(parent_fd, leaf, path, child);
+        if (errno != EEXIST)
+            return false;
+    }
+    return false;
+}
+
+static struct zcl_result pkgl_install_make_work(const char *parent,
+    const char *prefix, char *path, uintptr_t *child)
+{
+    if (mkdir(parent, 0700) != 0 && errno != EEXIST)
+        return ZCL_ERR(-1, "create install parent %s: %s", parent, strerror(errno));
+    uintptr_t handle;
+    if (!platform_private_directory_open_validated(parent, &handle))
+        return ZCL_ERR(-1, "install parent must be a private directory without links: %s",
+                       parent);
+    bool made = pkgl_install_make_run_dir((int)handle, parent, prefix, path, child);
+    int err = errno;
+    platform_private_directory_close(handle);
+    if (!made)
+        return ZCL_ERR(-1, "create private install work under %s: %s",
+                       parent, strerror(err));
+    return ZCL_OK;
+}
+
+#endif
 
 static struct zcl_result pkgl_build_paths_init(const struct pkgl_ctx *ctx,
                                                const uint8_t root[32],
                                                struct pkgl_build_paths *p)
 {
-    char hex[65];
-    zcl_hex_encode(root, 32, hex);
-    char rel[128];
     ZCL_CHECK(pkgl_worker_path(p->worker, sizeof(p->worker)));
-#ifndef _WIN32
-    char buildwork[PKGL_PATH_MAX];
-    ZCL_CHECK(pkgl_join(ctx, "buildwork", buildwork, sizeof(buildwork)));
-    ZCL_CHECK(pkgl_parent_shape(buildwork, "buildwork"));
-#endif
-    (void)snprintf(rel, sizeof(rel), "buildwork/%s", hex);
-    ZCL_CHECK(pkgl_join(ctx, rel, p->emit, sizeof(p->emit)));
-    (void)snprintf(rel, sizeof(rel), "installed/.stage-%s", hex);
-    ZCL_CHECK(pkgl_join(ctx, rel, p->stage, sizeof(p->stage)));
     ZCL_CHECK(pkgl_installed_dir(ctx, root, p->final, sizeof(p->final)));
-    return ZCL_OK;
+#if !defined(_WIN32)
+    struct pkgl_ctx local = *ctx;
+    if (!realpath(ctx->zcode_dir, local.zcode_dir))
+        return ZCL_ERR(-1, "resolve install store %s: %s", ctx->zcode_dir,
+                       strerror(errno));
+    if (!pkgl_install_path_controlled(local.zcode_dir))
+        return ZCL_ERR(-1, "install store path has an uncontrolled directory: %s",
+                       local.zcode_dir);
+    char buildwork[PKGL_PATH_MAX], installed[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_join(&local, "buildwork", buildwork, sizeof(buildwork)));
+    ZCL_CHECK(pkgl_join(&local, "installed", installed, sizeof(installed)));
+    ZCL_CHECK(pkgl_installed_dir(&local, root, p->final, sizeof(p->final)));
+    ZCL_CHECK(pkgl_install_make_work(buildwork, "build", p->emit, &p->emit_dir));
+    struct zcl_result staged =
+        pkgl_install_make_work(installed, ".stage", p->stage, &p->stage_dir);
+    if (!staged.ok)
+        pkgl_install_dir_close(p->emit, p->emit_dir, true);
+    return staged;
+#else
+    return ZCL_ERR(-1, "native Windows package install is disabled");
+#endif
 }
 
 /* Pin the same signed release that the lifecycle verified for this step. */
@@ -543,7 +678,6 @@ static struct zcl_result pkgl_build_parse_report(
         report, VCS_PACKAGE_BUILD_MAX_WIRE_BYTES, &wire, &wire_len);
     if (!rr.ok) {
         pkgl_step_fail(step, "build-report-missing", rr.message);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->emit), "unusable build work removed");
         return rr;
     }
     enum vcs_package_build_error berr =
@@ -552,7 +686,6 @@ static struct zcl_result pkgl_build_parse_report(
     if (berr != VCS_PACKAGE_BUILD_OK) {
         pkgl_step_fail(step, "build-report-invalid",
                        vcs_package_build_error_string(berr));
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->emit), "unusable build work removed");
         return ZCL_ERR(-1, "build report: %s",
                        vcs_package_build_error_string(berr));
     }
@@ -575,7 +708,6 @@ static struct zcl_result pkgl_build_install_outputs(
         if (sn <= 0 || (size_t)sn >= sizeof(src) || dn <= 0 ||
             (size_t)dn >= sizeof(dst)) {
             pkgl_step_fail(step, "output-path-too-long", o->path);
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
             return ZCL_ERR(-1, "output path too long: %s", o->path);
         }
         uint8_t got[32];
@@ -583,14 +715,10 @@ static struct zcl_result pkgl_build_install_outputs(
         struct zcl_result cr = pkgl_copy_hashed(src, dst, got, &bytes);
         if (!cr.ok) {
             pkgl_step_fail(step, "output-missing", cr.message);
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->emit), "aborted build removed");
             return cr;
         }
         if (bytes != o->bytes || memcmp(got, o->sha3, 32) != 0) {
             pkgl_step_fail(step, "output-hash-mismatch", o->path);
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->emit), "aborted build removed");
             return ZCL_ERR(-1,
                            "%s does not match the hash the build receipt "
                            "commits — refusing to install it", o->path);
@@ -598,8 +726,6 @@ static struct zcl_result pkgl_build_install_outputs(
         struct zcl_result moded = pkgl_apply_output_mode(dst, o->path);
         if (!moded.ok) {
             pkgl_step_fail(step, "output-mode", moded.message);
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
-            ZCL_IGNORE_RESULT(pkgl_rm_rf(p->emit), "aborted build removed");
             return moded;
         }
     }
@@ -611,7 +737,6 @@ static struct zcl_result pkgl_build_file_receipt(
     struct vcs_package_build_receipt *receipt, uint8_t receipt_id[32],
     struct package_lifecycle_step *step)
 {
-    char src[PKGL_PATH_MAX];
     char dst[PKGL_PATH_MAX];
     /* The receipt travels with the install and is also filed by its id, so
      * "what produced this tree" is answerable from either end. */
@@ -620,55 +745,95 @@ static struct zcl_result pkgl_build_file_receipt(
     if (vcs_package_build_serialize(receipt, &rwire, &rwire_len) !=
         VCS_PACKAGE_BUILD_OK) {
         pkgl_step_fail(step, "receipt-serialize", "cannot re-encode receipt");
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
         return ZCL_ERR(-1, "cannot re-encode the build receipt");
     }
     if (vcs_package_build_id(receipt, receipt_id) != VCS_PACKAGE_BUILD_OK) {
         free(rwire);
         pkgl_step_fail(step, "receipt-id", "cannot compute receipt id");
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
         return ZCL_ERR(-1, "cannot compute the build receipt id");
     }
     int dst_len = snprintf(dst, sizeof(dst), "%s/build-report", p->stage);
     if (dst_len <= 0 || (size_t)dst_len >= sizeof(dst)) {
         free(rwire);
         pkgl_step_fail(step, "receipt-store", "build report path is too long");
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
         return ZCL_ERR(-1, "build report path is too long");
     }
     struct zcl_result sw = pkgl_write_atomic(dst, rwire, rwire_len);
-    if (sw.ok) {
-        char id_hex[65];
-        zcl_hex_encode(receipt_id, 32, id_hex);
-        (void)snprintf(src, sizeof(src), "receipts/%s", id_hex);
-        struct zcl_result jr =
-            pkgl_receipt_path(ctx, src, dst, sizeof(dst));
-        if (jr.ok) {
-            char *slash = strrchr(dst, '/');
-            if (slash) {
-                *slash = '\0';
-                sw = pkgl_mkdir_p(dst);
-                *slash = '/';
-            }
-            if (sw.ok)
-                sw = pkgl_write_atomic(dst, rwire, rwire_len);
-        } else {
-            sw = jr;
-        }
-    }
+    if (sw.ok)
+        sw = pkgl_receipt_path(ctx, receipt_id, true, dst, sizeof(dst));
+    if (sw.ok)
+        sw = pkgl_write_atomic(dst, rwire, rwire_len);
     free(rwire);
-    if (!sw.ok) {
+    if (!sw.ok)
         pkgl_step_fail(step, "receipt-write", sw.message);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p->stage), "aborted install removed");
-        return sw;
+    return sw;
+}
+
+static struct zcl_result pkgl_install_transaction(
+    const struct pkgl_build_paths *p,
+    const struct pkgl_ctx *ctx, const uint8_t root[32],
+    const struct vcs_package_release *release, const uint8_t lock_root[32],
+    const uint8_t (*dep_roots)[32], size_t dep_count,
+    struct package_lifecycle_step *step)
+{
+    char worker_out[8192];
+    struct zcl_result wr =
+        pkgl_run_worker(ctx, p, root, release, lock_root, dep_roots, dep_count,
+                        worker_out, sizeof worker_out);
+    if (!wr.ok) {
+        pkgl_step_fail(step, "build-failed", wr.message);
+        return wr;
     }
+
+    struct vcs_package_build_receipt receipt;
+    ZCL_CHECK(pkgl_build_parse_report(p, step, &receipt));
+    struct zcl_result mr = pkgl_receipt_matches(&receipt, root, release,
+                                                lock_root, dep_roots,
+                                                dep_count);
+    if (!mr.ok) {
+        pkgl_step_fail(step, "build-report-mismatch", mr.message);
+        return mr;
+    }
+    step->state = VCS_PACKAGE_LIFECYCLE_BUILT;
+    if (!vcs_package_build_installable(&receipt)) {
+        char detail[PACKAGE_LIFECYCLE_DETAIL_MAX + 1u];
+        pkgl_not_installable_detail(&receipt, worker_out, detail,
+                                    sizeof(detail));
+        pkgl_step_fail(step, "build-not-installable", detail);
+        return ZCL_ERR(-1, "%s", detail);
+    }
+    step->state = VCS_PACKAGE_LIFECYCLE_TESTED;
+
+    ZCL_CHECK(pkgl_build_install_outputs(p, &receipt, step));
+
+    uint8_t receipt_id[32];
+    ZCL_CHECK(pkgl_build_file_receipt(ctx, p, &receipt, receipt_id, step));
+
+#ifndef _WIN32
+    if (!pkgl_install_dir_matches(p->stage, p->stage_dir)) {
+        pkgl_step_fail(step, "install-rename", "private install stage changed");
+        return ZCL_ERR(-1, "private install stage changed: %s", p->stage);
+    }
+    /* Even an empty destination belongs to the other writer. */
+    if (!platform_private_directory_publish_no_clobber(p->stage, p->final)) {
+        int err = errno;
+        if (err == EEXIST || err == ENOTEMPTY) {
+            pkgl_step_fail(step, "install-conflict", "installed tree appeared during build");
+            return ZCL_ERR(-1, "installed tree appeared during build; replan to verify it");
+        }
+        pkgl_step_fail(step, "install-rename", strerror(err));
+        return ZCL_ERR(-1, "rename %s -> %s: %s", p->stage, p->final, strerror(err));
+    }
+#else
+    return ZCL_ERR(-1, "native Windows package install is disabled");
+#endif
+
+    step->state = VCS_PACKAGE_LIFECYCLE_INSTALLED;
+    step->has_receipt = true;
+    memcpy(step->receipt_id, receipt_id, 32);
     return ZCL_OK;
 }
 
-// long-function-ok:one-install-transaction — the emit, the receipt
-// cross-check, the per-output re-hash and the atomic rename are ONE
-// transaction; a split would create a reachable state where some outputs
-// were copied without the receipt having been checked.
 struct zcl_result pkgl_build_and_install(
     const struct pkgl_ctx *ctx, const uint8_t root[32],
     const struct vcs_package_release *release, const uint8_t lock_root[32],
@@ -695,76 +860,14 @@ struct zcl_result pkgl_build_and_install(
         pkgl_step_fail(step, "worker-missing", pr.message);
         return pr;
     }
-    ZCL_IGNORE_RESULT(pkgl_rm_rf(p.emit), "stale build work is replaced");
-    ZCL_IGNORE_RESULT(pkgl_rm_rf(p.stage), "stale staging is replaced");
-    ZCL_CHECK(pkgl_mkdir_p(p.emit));
-
-    char worker_out[8192];
-    struct zcl_result wr =
-        pkgl_run_worker(ctx, &p, root, release, lock_root, dep_roots, dep_count,
-                        worker_out, sizeof worker_out);
-    if (!wr.ok) {
-        pkgl_step_fail(step, "build-failed", wr.message);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.emit), "failed build work removed");
-        return wr;
-    }
-
-    struct vcs_package_build_receipt receipt;
-    struct zcl_result rp = pkgl_build_parse_report(&p, step, &receipt);
-    if (!rp.ok) {
-        return rp;
-    }
-    struct zcl_result mr = pkgl_receipt_matches(&receipt, root, release,
-                                                lock_root, dep_roots,
-                                                dep_count);
-    if (!mr.ok) {
-        pkgl_step_fail(step, "build-report-mismatch", mr.message);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.emit), "unusable build work removed");
-        return mr;
-    }
-    step->state = VCS_PACKAGE_LIFECYCLE_BUILT;
-    if (!vcs_package_build_installable(&receipt)) {
-        char detail[PACKAGE_LIFECYCLE_DETAIL_MAX + 1u];
-        pkgl_not_installable_detail(&receipt, worker_out, detail,
-                                    sizeof(detail));
-        pkgl_step_fail(step, "build-not-installable", detail);
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.emit), "failed build work removed");
-        return ZCL_ERR(-1, "%s", detail);
-    }
-    step->state = VCS_PACKAGE_LIFECYCLE_TESTED;
-
-    ZCL_CHECK(pkgl_mkdir_p(p.stage));
-    struct zcl_result ob = pkgl_build_install_outputs(&p, &receipt, step);
-    if (!ob.ok) {
-        return ob;
-    }
-
-    uint8_t receipt_id[32];
-    struct zcl_result fr =
-        pkgl_build_file_receipt(ctx, &p, &receipt, receipt_id, step);
-    if (!fr.ok) {
-        return fr;
-    }
-
-    /* Atomic activation of THIS root's tree: rename, never in-place edit. */
-    bool present = false;
-    ZCL_CHECK(pkgl_exists(p.final, &present));
-    if (present) {
-        /* Same root, same content: the existing tree is already correct. */
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.stage), "already installed");
-    } else if (rename(p.stage, p.final) != 0) {
-        pkgl_step_fail(step, "install-rename", strerror(errno));
-        struct zcl_result e = ZCL_ERR(-1, "rename %s -> %s: %s", p.stage,
-                                      p.final, strerror(errno));
-        ZCL_IGNORE_RESULT(pkgl_rm_rf(p.stage), "aborted install removed");
-        return e;
-    }
-    ZCL_IGNORE_RESULT(pkgl_rm_rf(p.emit), "build work is not kept");
-
-    step->state = VCS_PACKAGE_LIFECYCLE_INSTALLED;
-    step->has_receipt = true;
-    memcpy(step->receipt_id, receipt_id, 32);
-    return ZCL_OK;
+    /* Both paths now belong exclusively to this attempt. */
+    struct zcl_result result = pkgl_install_transaction(
+        &p, ctx, root, release, lock_root, dep_roots, dep_count, step);
+#if !defined(_WIN32)
+    pkgl_install_dir_close(p.stage, p.stage_dir, !result.ok);
+    pkgl_install_dir_close(p.emit, p.emit_dir, true);
+#endif
+    return result;
 }
 
 /* ── generations + activation ───────────────────────────────────────── */
@@ -787,58 +890,46 @@ static struct zcl_result pkgl_parent_shape(const char *path,
 }
 #endif
 
+static struct zcl_result pkgl_named_path(
+    const struct pkgl_ctx *ctx, const char *name, const char *dir,
+    const char *role, char *out, size_t cap)
+{
+    char publisher[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
+    char package[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
+    if (!vcs_package_name_split(name, publisher, package))
+        return ZCL_ERR(-1, "'%s' is not a publisher/package name", name);
+    char rel[2u * (VCS_PACKAGE_RELEASE_NAME_MAX + 1u) + 32u];
+    int n = snprintf(rel, sizeof(rel), "%s/%s/%s", dir, publisher, package);
+    if (n <= 0 || (size_t)n >= sizeof(rel))
+        return ZCL_ERR(-1, "%s path too long for %s", role, name);
+#ifndef _WIN32
+    char parent[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_join(ctx, dir, parent, sizeof(parent)));
+    ZCL_CHECK(pkgl_parent_shape(parent, role));
+    n = snprintf(parent, sizeof(parent), "%s/%s/%s", ctx->zcode_dir, dir,
+                 publisher);
+    if (n <= 0 || (size_t)n >= sizeof(parent))
+        return ZCL_ERR(-1, "%s publisher path too long for %s", role, name);
+    ZCL_CHECK(pkgl_parent_shape(parent, role));
+#endif
+    return pkgl_join(ctx, rel, out, cap);
+}
+
 static struct zcl_result pkgl_generations_path(const struct pkgl_ctx *ctx,
                                                const char *name, char *out,
                                                size_t cap)
 {
-    char publisher[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    char package[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    if (!vcs_package_name_split(name, publisher, package))
-        return ZCL_ERR(-1, "'%s' is not a publisher/package name", name);
-    char rel[2u * (VCS_PACKAGE_RELEASE_NAME_MAX + 1u) + 32u];
-    int n = snprintf(rel, sizeof(rel), "generations/%s/%s", publisher,
-                     package);
-    if (n <= 0 || (size_t)n >= sizeof(rel))
-        return ZCL_ERR(-1, "generation path too long for %s", name);
-#ifndef _WIN32
-    char parent[PKGL_PATH_MAX];
-    ZCL_CHECK(pkgl_join(ctx, "generations", parent, sizeof(parent)));
-    ZCL_CHECK(pkgl_parent_shape(parent, "generation"));
-    n = snprintf(parent, sizeof(parent), "%s/generations/%s", ctx->zcode_dir,
-                 publisher);
-    if (n <= 0 || (size_t)n >= sizeof(parent))
-        return ZCL_ERR(-1, "generation publisher path too long for %s", name);
-    ZCL_CHECK(pkgl_parent_shape(parent, "generation"));
-#endif
-    return pkgl_join(ctx, rel, out, cap);
+    return pkgl_named_path(ctx, name, "generations", "generation", out, cap);
 }
 
+#ifndef _WIN32
 static struct zcl_result pkgl_active_path(const struct pkgl_ctx *ctx,
                                           const char *name, char *out,
                                           size_t cap)
 {
-    char publisher[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    char package[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    if (!vcs_package_name_split(name, publisher, package))
-        return ZCL_ERR(-1, "'%s' is not a publisher/package name", name);
-    char rel[2u * (VCS_PACKAGE_RELEASE_NAME_MAX + 1u) + 32u];
-    int n = snprintf(rel, sizeof(rel), "active/%s/%s", publisher, package);
-    if (n <= 0 || (size_t)n >= sizeof(rel))
-        return ZCL_ERR(-1, "active path too long for %s", name);
-#ifndef _WIN32
-    char parent[PKGL_PATH_MAX];
-    ZCL_CHECK(pkgl_join(ctx, "active", parent, sizeof(parent)));
-    ZCL_CHECK(pkgl_parent_shape(parent, "active"));
-    n = snprintf(parent, sizeof(parent), "%s/active/%s", ctx->zcode_dir,
-                 publisher);
-    if (n <= 0 || (size_t)n >= sizeof(parent))
-        return ZCL_ERR(-1, "active publisher path too long for %s", name);
-    ZCL_CHECK(pkgl_parent_shape(parent, "active"));
-#endif
-    return pkgl_join(ctx, rel, out, cap);
+    return pkgl_named_path(ctx, name, "active", "active", out, cap);
 }
 
-#ifndef _WIN32
 static struct zcl_result pkgl_active_target_matches(
     const struct pkgl_ctx *ctx, const char *name,
     const uint8_t expected_root[32], const char *actual)
@@ -925,25 +1016,7 @@ struct zcl_result pkgl_data_dir(const struct pkgl_ctx *ctx, const char *name,
 {
     if (!ctx || !name || !out)
         return ZCL_ERR(-1, "null argument resolving a package data directory");
-    char publisher[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    char package[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
-    if (!vcs_package_name_split(name, publisher, package))
-        return ZCL_ERR(-1, "'%s' is not a publisher/package name", name);
-    char rel[2u * (VCS_PACKAGE_RELEASE_NAME_MAX + 1u) + 32u];
-    int n = snprintf(rel, sizeof(rel), "data/%s/%s", publisher, package);
-    if (n <= 0 || (size_t)n >= sizeof(rel))
-        return ZCL_ERR(-1, "data path too long for %s", name);
-#ifndef _WIN32
-    char parent[PKGL_PATH_MAX];
-    ZCL_CHECK(pkgl_join(ctx, "data", parent, sizeof(parent)));
-    ZCL_CHECK(pkgl_parent_shape(parent, "data"));
-    n = snprintf(parent, sizeof(parent), "%s/data/%s", ctx->zcode_dir,
-                 publisher);
-    if (n <= 0 || (size_t)n >= sizeof(parent))
-        return ZCL_ERR(-1, "data publisher path too long for %s", name);
-    ZCL_CHECK(pkgl_parent_shape(parent, "data"));
-#endif
-    return pkgl_join(ctx, rel, out, cap);
+    return pkgl_named_path(ctx, name, "data", "data", out, cap);
 }
 
 struct zcl_result pkgl_generations_load(const struct pkgl_ctx *ctx,
@@ -992,11 +1065,49 @@ static struct zcl_result pkgl_clear_stale_active_link(const char *tmp)
                        strerror(errno));
     return ZCL_OK;
 }
-#endif
+struct pkgl_active_link_state {
+    bool had_prior_link;
+    char target[PKGL_PATH_MAX];
+};
 
-static struct zcl_result pkgl_swap_active(const struct pkgl_ctx *ctx,
-                                          const char *name,
-                                          const uint8_t root[32])
+static struct zcl_result pkgl_read_active_link(
+    const char *link, struct pkgl_active_link_state *state)
+{
+    state->had_prior_link = false;
+    ssize_t n = readlink(link, state->target, sizeof(state->target));
+    if (n < 0 && errno == ENOENT)
+        return ZCL_OK;
+    if (n < 0)
+        return ZCL_ERR(-1, "cannot read active symlink %s: %s", link, strerror(errno));
+    if ((size_t)n >= sizeof(state->target))
+        return ZCL_ERR(-1, "active symlink target too long: %s", link);
+    state->target[n] = '\0';
+    state->had_prior_link = true;
+    return ZCL_OK;
+}
+
+static struct zcl_result pkgl_replace_active_link(const char *link,
+                                                  const char *target)
+{
+    char tmp[PKGL_PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.zplnew.%ld", link, (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp))
+        return ZCL_ERR(-1, "active temp path too long");
+    ZCL_CHECK(pkgl_clear_stale_active_link(tmp));
+    if (symlink(target, tmp) != 0)
+        return ZCL_ERR(-1, "symlink %s: %s", tmp, strerror(errno));
+    if (rename(tmp, link) != 0) {
+        int e = errno;
+        ZCL_IGNORE_RESULT(pkgl_clear_stale_active_link(tmp),
+                          "failed active swap symlink cleaned up");
+        return ZCL_ERR(-1, "activate %s: %s", link, strerror(e));
+    }
+    return ZCL_OK;
+}
+
+static struct zcl_result pkgl_swap_active(
+    const struct pkgl_ctx *ctx, const char *name, const uint8_t root[32],
+    struct pkgl_active_link_state *prior)
 {
     char link[PKGL_PATH_MAX];
     ZCL_CHECK(pkgl_active_path(ctx, name, link, sizeof(link)));
@@ -1014,7 +1125,6 @@ static struct zcl_result pkgl_swap_active(const struct pkgl_ctx *ctx,
     ZCL_CHECK(pkgl_exists(target, &present));
     if (!present)
         return ZCL_ERR(-1, "cannot activate a root that is not installed");
-#ifndef _WIN32
     struct stat target_st;
     if (lstat(target, &target_st) != 0)
         return ZCL_ERR(-1, "inspect installed root %s: %s", target,
@@ -1028,29 +1138,8 @@ static struct zcl_result pkgl_swap_active(const struct pkgl_ctx *ctx,
     char hex[65], relative_target[sizeof("../../installed/") + 64u];
     zcl_hex_encode(root, 32, hex);
     (void)snprintf(relative_target, sizeof(relative_target), "../../installed/%s", hex);
-#endif
-
-    char tmp[PKGL_PATH_MAX];
-    int n = snprintf(tmp, sizeof(tmp), "%s.zplnew.%ld", link, (long)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp))
-        return ZCL_ERR(-1, "active temp path too long");
-#ifdef _WIN32
-    errno = ENOTSUP;
-    return ZCL_ERR(-1, "symlink %s: %s", tmp, strerror(errno));
-#else
-    ZCL_CHECK(pkgl_clear_stale_active_link(tmp));
-    if (symlink(relative_target, tmp) != 0)
-        return ZCL_ERR(-1, "symlink %s: %s", tmp, strerror(errno));
-#endif
-    if (rename(tmp, link) != 0) {
-        int e = errno;
-#ifndef _WIN32
-        ZCL_IGNORE_RESULT(pkgl_clear_stale_active_link(tmp),
-                          "failed active swap symlink cleaned up");
-#endif
-        return ZCL_ERR(-1, "activate %s: %s", link, strerror(e));
-    }
-    return ZCL_OK;
+    ZCL_CHECK(pkgl_read_active_link(link, prior));
+    return pkgl_replace_active_link(link, relative_target);
 }
 
 /* Finish all fallible directory and file writes before changing the active
@@ -1110,6 +1199,32 @@ static void pkgl_activate_note_previous(
     }
 }
 
+/* Compensate a failed log publish only while the link still identifies
+ * the root we just swapped in. */
+static struct zcl_result pkgl_restore_active(
+    const struct pkgl_ctx *ctx, const char *name, const uint8_t root[32],
+    const struct pkgl_active_link_state *prior)
+{
+    char link[PKGL_PATH_MAX];
+    ZCL_CHECK(pkgl_active_path(ctx, name, link, sizeof(link)));
+    struct pkgl_active_link_state current;
+    ZCL_CHECK(pkgl_read_active_link(link, &current));
+    char hex[65], expected[sizeof("../../installed/") + 64u];
+    zcl_hex_encode(root, 32, hex);
+    (void)snprintf(expected, sizeof(expected), "../../installed/%s", hex);
+    if (!current.had_prior_link || strcmp(current.target, expected) != 0)
+        return ZCL_ERR(-1, "active symlink changed during generation publication: %s",
+                       link);
+    if (prior->had_prior_link)
+        return pkgl_replace_active_link(link, prior->target);
+    return pkgl_clear_stale_active_link(link);
+}
+
+static struct zcl_result pkgl_activate_locked(
+    const struct pkgl_ctx *ctx, const char *name, const uint8_t root[32],
+    int64_t now_unix, uint8_t prev_root_out[32], bool *had_previous_out);
+#endif
+
 struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
                                 const uint8_t root[32], int64_t now_unix,
                                 uint8_t prev_root_out[32],
@@ -1120,12 +1235,42 @@ struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
     memset(prev_root_out, 0, 32);
     *had_previous_out = false;
 #ifdef _WIN32
+    (void)now_unix;
     return ZCL_ERR(-1,
                    "native Windows package activation is disabled until the "
                    "sandbox and secure immutable generation activation pass "
                    "qualification");
-#endif
+#else
 
+    /* Keep the lock inode separate from the paths replaced by rename.
+     * Neither validated name component can contain a dot. */
+    char publisher[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
+    char package[VCS_PACKAGE_RELEASE_NAME_MAX + 1u];
+    if (!vcs_package_name_split(name, publisher, package))
+        return ZCL_ERR(-1, "'%s' is not a publisher/package name", name);
+    char lock_path[PKGL_PATH_MAX];
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/.activate.%s.%s.lock",
+                     ctx->zcode_dir, publisher, package);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path))
+        return ZCL_ERR(-1, "activation lock path too long for %s", name);
+    struct platform_process_lock lock;
+    platform_process_lock_init(&lock);
+    if (!platform_process_lock_try_acquire(&lock, lock_path, true))
+        return ZCL_ERR(-1, "cannot acquire activation lock for %s; retry "
+                           "or inspect %s", name, lock_path);
+    /* Serialize the generation snapshot, pointer swap and any recovery. */
+    struct zcl_result result = pkgl_activate_locked(
+        ctx, name, root, now_unix, prev_root_out, had_previous_out);
+    platform_process_lock_release(&lock);
+    return result;
+#endif
+}
+
+#if !defined(_WIN32)
+static struct zcl_result pkgl_activate_locked(
+    const struct pkgl_ctx *ctx, const char *name, const uint8_t root[32],
+    int64_t now_unix, uint8_t prev_root_out[32], bool *had_previous_out)
+{
     struct vcs_package_generations gens;
     ZCL_CHECK(pkgl_generations_load(ctx, name, &gens));
     bool already_active =
@@ -1145,8 +1290,9 @@ struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
     ZCL_CHECK(pkgl_data_dir(ctx, name, data_dir, sizeof(data_dir)));
     ZCL_CHECK(pkgl_mkdir_p(data_dir));
 
+    struct pkgl_active_link_state prior;
     if (already_active)
-        return pkgl_swap_active(ctx, name, root);
+        return pkgl_swap_active(ctx, name, root, &prior);
 
     enum vcs_package_install_error err =
         vcs_package_generations_append(&gens, root, now_unix);
@@ -1162,7 +1308,7 @@ struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
                               "failed generation staging cleaned up");
         return prepared;
     }
-    struct zcl_result swapped = pkgl_swap_active(ctx, name, root);
+    struct zcl_result swapped = pkgl_swap_active(ctx, name, root, &prior);
     if (!swapped.ok) {
         ZCL_IGNORE_RESULT(pkgl_rm_rf(staged), "unused generation staged file");
         return swapped;
@@ -1170,6 +1316,11 @@ struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
     if (rename(staged, path) != 0) {
         int e = errno;
         ZCL_IGNORE_RESULT(pkgl_rm_rf(staged), "failed generation staged file");
+        struct zcl_result restored = pkgl_restore_active(
+            ctx, name, root, &prior);
+        if (restored.ok)
+            return ZCL_ERR(-1, "publish generation log for %s: %s; restored prior activation",
+                           name, strerror(e));
         return ZCL_ERR(-1, "publish generation log for %s: %s; the active "
                            "pointer may have changed, so inspect both and "
                            "retry activation of the exact verified root",
@@ -1177,6 +1328,7 @@ struct zcl_result pkgl_activate(const struct pkgl_ctx *ctx, const char *name,
     }
     return ZCL_OK;
 }
+#endif
 
 /* ── pinning ────────────────────────────────────────────────────────── */
 
@@ -1309,192 +1461,4 @@ struct zcl_result package_lifecycle_installed_programs(
         return ZCL_ERR(-1, "installed receipt: %s",
                        vcs_package_build_error_string(parsed));
     return pkgl_programs_collect_bins(&receipt, out);
-}
-struct zcl_result pkgl_declared_host_executable(
-    const struct package_lifecycle_declared_output *handle)
-{
-#if defined(__linux__)
-    struct stat status;
-    int fd = (int)platform_positioned_file_native_fd(&handle->file);
-    if (fd < 0 || fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) ||
-        !(status.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) ||
-        (status.st_mode & (S_ISUID | S_ISGID)))
-        return ZCL_ERR(-1, "host image requires a regular unprivileged executable descriptor");
-    return ZCL_OK;
-#else
-    (void)handle;
-    return ZCL_ERR(-1, "host executable metadata admission is Linux-only");
-#endif
-}
-
-void package_lifecycle_declared_output_close(
-    struct package_lifecycle_declared_output **handle)
-{
-    if (!handle || !*handle) return;
-    platform_positioned_file_close(&(*handle)->file);
-    free(*handle);
-    *handle = NULL;
-}
-
-static struct zcl_result pkgl_declared_hash(
-    const struct platform_positioned_file *file, uint64_t bytes,
-    const uint8_t digest[32])
-{
-    struct platform_positioned_file_snapshot before, after;
-    if (!platform_positioned_file_snapshot(file, &before) || before.size != bytes)
-        return ZCL_ERR(-1, "declared output size cannot be verified");
-    struct sha3_256_ctx hash;
-    sha3_256_init(&hash);
-    uint8_t chunk[4096];
-    uint64_t offset = 0;
-    while (offset < bytes) {
-        size_t want = bytes - offset < sizeof(chunk)
-            ? (size_t)(bytes - offset) : sizeof(chunk);
-        int64_t got = platform_positioned_file_read(file, chunk, want, offset);
-        if (got <= 0 || (uint64_t)got > want)
-            return ZCL_ERR(-1, "declared output bounded read failed");
-        sha3_256_write(&hash, chunk, (size_t)got);
-        offset += (uint64_t)got;
-    }
-    uint8_t actual[32];
-    sha3_256_finalize(&hash, actual);
-    if (platform_positioned_file_read(file, chunk, 1, bytes) != 0 ||
-        !platform_positioned_file_snapshot(file, &after) ||
-        !platform_positioned_file_snapshot_equal(&before, &after) ||
-        memcmp(actual, digest, 32) != 0)
-        return ZCL_ERR(-1, "declared output changed or its digest differs");
-    return ZCL_OK;
-}
-
-static struct zcl_result pkgl_declared_outputs_verify(
-    const char *installed, const struct vcs_package_build_receipt *receipt)
-{
-    for (size_t i = 0; i < receipt->output_count; i++) {
-        const struct vcs_package_build_output *o = &receipt->outputs[i];
-        struct platform_positioned_file file;
-        platform_positioned_file_init(&file);
-        if (!platform_positioned_file_open_beneath(&file, installed, o->path))
-            return ZCL_ERR(-1, "declared output %s is not a confined regular file", o->path);
-        struct zcl_result result = pkgl_declared_hash(&file, o->bytes, o->sha3);
-        platform_positioned_file_close(&file);
-        if (!result.ok) return result;
-#ifndef _WIN32
-        char path[PKGL_PATH_MAX];
-        int n = snprintf(path, sizeof(path), "%s/%s", installed, o->path);
-        if (n <= 0 || (size_t)n >= sizeof(path))
-            return ZCL_ERR(-1, "declared output permission path is too long");
-        if (strncmp(o->path, "bin/", 4) == 0 && access(path, X_OK) != 0)
-            return ZCL_ERR(-1, "declared program %s lacks executable permission", o->path);
-#endif
-    }
-    return ZCL_OK;
-}
-
-static struct zcl_result pkgl_declared_budget(
-    const struct vcs_package_build_receipt *receipt, const char *path,
-    uint64_t artifact_max, uint64_t verification_max, size_t *selected)
-{
-    uint64_t demand = 0;
-    bool found = false;
-    for (size_t i = 0; i < receipt->output_count; i++) {
-        uint64_t bytes = receipt->outputs[i].bytes;
-        if (bytes == UINT64_MAX || demand > UINT64_MAX - bytes - 1u)
-            return ZCL_ERR(-1, "declared output verification demand overflows");
-        demand += bytes + 1u;
-        if (strcmp(receipt->outputs[i].path, path) == 0) {
-            *selected = i;
-            found = true;
-        }
-    }
-    if (!found) return ZCL_ERR(-1, "requested output is not declared by the installed receipt");
-    uint64_t bytes = receipt->outputs[*selected].bytes;
-    if (bytes > artifact_max || bytes > SIZE_MAX)
-        return ZCL_ERR(-1, "declared output exceeds the caller artifact limit");
-    if (bytes == UINT64_MAX || demand > UINT64_MAX - bytes - 1u)
-        return ZCL_ERR(-1, "retained output verification demand overflows");
-    if (demand + bytes + 1u > verification_max)
-        return ZCL_ERR(-1, "declared outputs exceed the caller verification limit");
-    return ZCL_OK;
-}
-
-struct zcl_result pkgl_declared_open_bytes(
-    struct package_lifecycle_declared_output *handle,
-    struct vcs_package_build_receipt *receipt, const char *path,
-    uint64_t artifact_max, uint64_t verification_max, const char *installed)
-{
-    size_t selected = 0;
-    ZCL_CHECK(pkgl_declared_budget(receipt, path, artifact_max, verification_max, &selected));
-    const struct vcs_package_build_output *o = &receipt->outputs[selected];
-    handle->bytes = o->bytes;
-    memcpy(handle->digest, o->sha3, 32);
-    memcpy(handle->path, o->path, sizeof(handle->path));
-    if (!platform_positioned_file_open_beneath(&handle->file, installed, path))
-        return ZCL_ERR(-1, "retained output is not a confined regular file");
-    ZCL_CHECK(pkgl_declared_outputs_verify(installed, receipt));
-    ZCL_CHECK(pkgl_declared_hash(&handle->file, handle->bytes, handle->digest));
-    if (!platform_positioned_file_snapshot(&handle->file, &handle->opened) ||
-        handle->opened.size != handle->bytes)
-        return ZCL_ERR(-1, "retained output final snapshot failed");
-    return ZCL_OK;
-}
-
-static bool pkgl_declared_same_identity(
-    const struct platform_positioned_file_snapshot *a,
-    const struct platform_positioned_file_snapshot *b)
-{
-    return a->size == b->size && a->volume == b->volume &&
-        a->file_low == b->file_low && a->file_high == b->file_high;
-}
-
-static struct zcl_result pkgl_declared_copied_verify(
-    const struct package_lifecycle_declared_output *handle, const void *buffer,
-    size_t copied, const struct platform_positioned_file_snapshot *before)
-{
-    struct platform_positioned_file_snapshot after;
-    uint8_t digest[32], extra;
-    struct sha3_256_ctx hash;
-    sha3_256_init(&hash);
-    if (copied) sha3_256_write(&hash, buffer, copied);
-    sha3_256_finalize(&hash, digest);
-    if (copied != handle->bytes ||
-        platform_positioned_file_read(&handle->file, &extra, 1, handle->bytes) != 0 ||
-        !platform_positioned_file_snapshot(&handle->file, &after) ||
-        !platform_positioned_file_snapshot_equal(before, &after) ||
-        memcmp(digest, handle->digest, 32) != 0)
-        return ZCL_ERR(-1, "retained output read changed or differs from the receipt");
-    return ZCL_OK;
-}
-
-struct zcl_result pkgl_declared_copy(
-    struct package_lifecycle_declared_output *handle, void *buffer,
-    size_t capacity, size_t *produced)
-{
-    if (produced) *produced = 0;
-    if (!handle || !produced || (!buffer && handle->bytes) || capacity < handle->bytes)
-        return ZCL_ERR(-1, "retained output read requires sufficient capacity");
-    struct platform_positioned_file_snapshot before;
-    if (!platform_positioned_file_snapshot(&handle->file, &before) ||
-        !pkgl_declared_same_identity(&handle->opened, &before))
-        return ZCL_ERR(-1, "retained output identity or size changed");
-    size_t copied = 0;
-    while (copied < (size_t)handle->bytes) {
-        size_t remaining = (size_t)handle->bytes - copied;
-        size_t want = remaining < 4096u ? remaining : 4096u;
-        int64_t got = platform_positioned_file_read(&handle->file,
-            (uint8_t *)buffer + copied, want, copied);
-        if (got <= 0 || (uint64_t)got > want) break;
-        copied += (size_t)got;
-    }
-    struct zcl_result result = pkgl_declared_copied_verify(handle, buffer, copied, &before);
-    if (!result.ok) {
-        if (copied) memory_cleanse(buffer, copied);
-        return result;
-    }
-    *produced = copied;
-    return ZCL_OK;
-}
-
-void pkgl_declared_copy_clear(void *buffer, size_t copied)
-{
-    if (copied) memory_cleanse(buffer, copied);
 }

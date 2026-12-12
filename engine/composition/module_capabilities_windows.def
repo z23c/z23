@@ -29,6 +29,7 @@ ZCL_MODULE_CAPABILITY("engine/services/src/catchup_lifecycle_service.c", CAP_NON
 ZCL_MODULE_CAPABILITY("engine/services/src/consensus_state_publication_cas.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/node_db_catchup_mmap.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_install.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_outputs.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/services/src/package_lifecycle_store.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_ldb_copy.c", CAP_NONE, "")
 ZCL_MODULE_CAPABILITY("contexts/wallet/services/src/wallet_backup_rotation.c", CAP_FS_READ|CAP_FS_WRITE, "")
