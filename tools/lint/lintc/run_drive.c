@@ -19,23 +19,24 @@
 
 static struct lr_run g_run;     /* ~1 MB of gate commands: not for the stack */
 
-/* The production long poles, longest measured first: the `lint timing`
- * table of land proof 60267035 ranked them. The pool starts its workers
+/* The production parallel long poles, longest measured first: the `lint timing`
+ * tables of r1 land proofs 2dc78e1a93 and 8365dbd0d5 ranked them (excluding
+ * serial prologue/epilogue gates in run_main.c). The pool starts its workers
  * in dispatch order, so a gate named here runs from t=0 for as long as
  * --jobs reaches its rank, and the wall is bounded by the longest gate
  * instead of by the latest long gate to be given a slot. Durations are per
  * host and per commit and are not written down: re-rank from a fresh table
- * (ZCL_LINT_VERBOSE=1) and move the pin in
- * tests/harness/src/test_lint_run.c with it. The serial lists stay with
- * the entry file (run_main.c). */
+ * (ZCL_LINT_VERBOSE=1) and move the pin in tests/harness/src/test_lint_run.c
+ * with it. The serial lists stay with the entry file (run_main.c). */
 const char lr_poles[] =
-    " check-vcs-no-sha1 check-vendor-provenance check-windows-cross-syntax"
-    " check-z23-release-install check-clang-portability check-windows-acceptance"
-    " check-shell-host-assumptions check-host-gc-selftest check-standalone-tools-link"
-    " check-tor-provenance check-object-reproducible check-ship-remote-transaction"
-    " check-retrieval-historical-evidence check-riscv64-universal check-doc-claims"
-    " check-dev-linker-threads check-outparam-init-before-return check-zcc-cache"
-    " check-windows-platform-seam ";
+    " check-windows-cross-syntax check-clang-portability check-windows-acceptance"
+    " check-object-reproducible check-z23-release-install check-vcs-no-sha1"
+    " check-standalone-tools-link check-host-gc-selftest check-riscv64-universal"
+    " check-doc-claims check-shell-host-assumptions check-no-adx-overclaim"
+    " check-retrieval-historical-evidence check-dev-linker-threads"
+    " check-vendor-provenance check-ship-remote-transaction"
+    " check-zcode-package-standalone check-capability-closure"
+    " check-tor-provenance check-zcc-cache check-windows-platform-seam ";
 
 /* ── name lists ──────────────────────────────────────────────────────────
  * A list is space-separated gate names, read where it lies. No copy is

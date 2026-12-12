@@ -764,15 +764,16 @@ static int lrun_pole_resolve(void *ctx, const char *gate, char *cmd, size_t cap)
 #define LRUN_UP "sh -c 'd=%s/up; touch $d/%s; " LRUN_WAIT "'"
 #define LRUN_HOLD "sh -c 'd=%s/up; " LRUN_WAIT " && echo %s >> %s/order'"
 
-/* The sixteen gates land proof 60267035 measured slowest, longest first:
- * written out so the t=0 case does not lean on the list it is judging. */
+/* The sixteen parallel gates r1 land proofs 2dc78e1a93 and 8365dbd0d5 measured
+ * slowest, longest first: written out so the t=0 case does not lean on the
+ * list it is judging. */
 static const char *const lrun_measured[] = {
-    "check-vcs-no-sha1", "check-vendor-provenance", "check-windows-cross-syntax",
-    "check-z23-release-install", "check-clang-portability", "check-windows-acceptance",
-    "check-shell-host-assumptions", "check-host-gc-selftest", "check-standalone-tools-link",
-    "check-tor-provenance", "check-object-reproducible", "check-ship-remote-transaction",
-    "check-retrieval-historical-evidence", "check-riscv64-universal", "check-doc-claims",
-    "check-dev-linker-threads",
+    "check-windows-cross-syntax", "check-clang-portability", "check-windows-acceptance",
+    "check-object-reproducible", "check-z23-release-install", "check-vcs-no-sha1",
+    "check-standalone-tools-link", "check-host-gc-selftest", "check-riscv64-universal",
+    "check-doc-claims", "check-shell-host-assumptions", "check-no-adx-overclaim",
+    "check-retrieval-historical-evidence", "check-dev-linker-threads",
+    "check-vendor-provenance", "check-ship-remote-transaction",
 };
 enum { LRUN_MEASURED_N = sizeof lrun_measured / sizeof lrun_measured[0] };
 
@@ -830,16 +831,17 @@ static int lrun_late_argv(char **gates)
     return n;
 }
 
-/* The measured order of land proof 60267035: the pin the production list is
- * kept to. Re-rank the list and this pin together. */
+/* The measured parallel order of r1 land proofs 2dc78e1a93 and 8365dbd0d5: the
+ * pin the production list is kept to. Re-rank the list and this pin together. */
 #define LRUN_POLE_ORDER \
-    "check-vcs-no-sha1\ncheck-vendor-provenance\ncheck-windows-cross-syntax\n" \
-    "check-z23-release-install\ncheck-clang-portability\ncheck-windows-acceptance\n" \
-    "check-shell-host-assumptions\ncheck-host-gc-selftest\ncheck-standalone-tools-link\n" \
-    "check-tor-provenance\ncheck-object-reproducible\ncheck-ship-remote-transaction\n" \
-    "check-retrieval-historical-evidence\ncheck-riscv64-universal\ncheck-doc-claims\n" \
-    "check-dev-linker-threads\ncheck-outparam-init-before-return\ncheck-zcc-cache\n" \
-    "check-windows-platform-seam\n"
+    "check-windows-cross-syntax\ncheck-clang-portability\ncheck-windows-acceptance\n" \
+    "check-object-reproducible\ncheck-z23-release-install\ncheck-vcs-no-sha1\n" \
+    "check-standalone-tools-link\ncheck-host-gc-selftest\ncheck-riscv64-universal\n" \
+    "check-doc-claims\ncheck-shell-host-assumptions\ncheck-no-adx-overclaim\n" \
+    "check-retrieval-historical-evidence\ncheck-dev-linker-threads\n" \
+    "check-vendor-provenance\ncheck-ship-remote-transaction\n" \
+    "check-zcode-package-standalone\ncheck-capability-closure\n" \
+    "check-tor-provenance\ncheck-zcc-cache\ncheck-windows-platform-seam\n"
 
 static int test_lrun_production_order(void)
 {
@@ -854,7 +856,7 @@ static int test_lrun_production_order(void)
         lrun_trace_run(&fx, lrun_pole_resolve, 1, gates, n, &t);
         (void)test_rm_rf_recursive(fx.root);
         ASSERT_STR_EQ(t.order, LRUN_POLE_ORDER "zfirst\nzlast\n");
-        ASSERT_EQ(t.n, 21);
+        ASSERT_EQ(t.n, 23);
         ASSERT_EQ(t.rc, 0);
         ASSERT_EQ(t.passed, t.n);
     } TEST_END
