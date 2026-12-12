@@ -1341,21 +1341,23 @@ static void ag_order_direct_first(struct ag_request *r)
     }
 }
 
-static void ag_attempts(struct ag_request *r, const struct zcl_app_offer *identity)
+static void ag_attempts(struct ag_request *r, const struct zcl_app_offer *selected)
 {
+    /* ag_identity borrows a catalog row. Route ordering moves rows in place. */
+    const struct zcl_app_offer identity = *selected;
     ag_order_direct_first(r);
     size_t attempted = 0;
     int64_t deadline = platform_time_monotonic_ms() + AG_BUDGET_MS;
     struct zcl_command_error last = {0};
     for (size_t i = 0; i < r->count; i++) {
-        if (!ag_same_identity(identity, &r->rows[i].offer)) continue;
+        if (!ag_same_identity(&identity, &r->rows[i].offer)) continue;
         if (r->offer && strcmp(r->offer, r->rows[i].post_id)) continue;
         int64_t remaining = deadline - platform_time_monotonic_ms();
         if (remaining <= 0) {
             zcl_package_copy_fail(r->reply, "FETCH_TIMEOUT", false, "total endpoint fetch budget expired", AG_COMMAND);
             return;
         }
-        if (attempted == AG_ATTEMPTS) { ag_limit(r, identity, &r->rows[i]); return; }
+        if (attempted == AG_ATTEMPTS) { ag_limit(r, &identity, &r->rows[i]); return; }
         attempted++;
         if (ag_attempt(r, &r->rows[i], (remaining + 999) / 1000, &last)) return;
         if (zcl_package_copy_confirmed(r->input) || r->offer ||

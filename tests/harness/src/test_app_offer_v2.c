@@ -426,6 +426,7 @@ extern void zcl_test_app_get_plan_hook(bool (*)(const struct zcl_app_offer_row *
 extern void zcl_test_app_get_rows_hook(bool (*)(struct zcl_app_offer_row *, size_t *));
 
 static unsigned aoff2_transport_calls;
+static unsigned aoff2_plan_calls;
 static char aoff2_plan_token[33];
 static char aoff2_datadir[PLATFORM_TEMP_PATH_MAX];
 
@@ -449,12 +450,44 @@ static bool aoff2_rows_hook(struct zcl_app_offer_row *row, size_t *count)
     return true;
 }
 
+/* The newer Tor row is selected before TCP preference moves it to slot 1. */
+#define AOFF2_OTHER_HASH AOFF2_B16 AOFF2_B16 AOFF2_B16 AOFF2_B16
+#define AOFF2_OTHER_TCP(name) "{" AOFF2_SCHEMA ",\"name\":\"" name \
+    "\",\"root\":\"" AOFF2_OTHER_HASH "\",\"publisher\":\"" AOFF2_PUB \
+    "\",\"carrier\":\"" AOFF2_OTHER_HASH "\",\"sha256\":\"" AOFF2_OTHER_HASH \
+    "\",\"size\":1," AOFF2_TCP "}"
+
+static bool aoff2_mixed_rows(struct zcl_app_offer_row *rows, size_t *count,
+                             const char *tcp)
+{
+    if (!aoff2_rows_hook(rows, count) ||
+        !zcl_app_offer_parse_row(&rows[1], tcp, strlen(tcp)))
+        return false;
+    rows[0].created_at = 2;
+    rows[1].created_at = 1;
+    memcpy(rows[1].post_id, AOFF2_OTHER_HASH, sizeof(AOFF2_OTHER_HASH));
+    memcpy(rows[1].host, AOFF2_OTHER_HASH, sizeof(AOFF2_OTHER_HASH));
+    *count = 2;
+    return true;
+}
+
+static bool aoff2_other_app(struct zcl_app_offer_row *rows, size_t *count)
+{
+    return aoff2_mixed_rows(rows, count, AOFF2_OTHER_TCP("org/other"));
+}
+
+static bool aoff2_other_root(struct zcl_app_offer_row *rows, size_t *count)
+{
+    return aoff2_mixed_rows(rows, count, AOFF2_OTHER_TCP("org/pkg"));
+}
+
 static bool aoff2_plan_hook(const struct zcl_app_offer_row *row, const char *datadir,
     const struct json_value *input, const char *token, int64_t timeout,
     struct zcl_command_reply *out)
 {
     (void)input;
     (void)timeout;
+    ++aoff2_plan_calls;
     if (strcmp(datadir, aoff2_datadir) || strcmp(row->offer.name, "org/pkg") ||
         strcmp(row->offer.root, AOFF2_HASH) || strcmp(row->offer.publisher, AOFF2_PUB))
         return false;
@@ -527,7 +560,9 @@ cleanup:
     return result;
 }
 
-static int aoff2_get_uri_plan_tests(void)
+enum aoff2_selection { AOFF2_SINGLE_URI, AOFF2_MIXED_URI, AOFF2_BY_NAME, AOFF2_BY_ROOT };
+
+static int aoff2_get_plan_tests(enum aoff2_selection selection)
 {
     int result = 1;
     char uri[ZCL_APP_OFFER_URI_MAX];
@@ -541,13 +576,23 @@ static int aoff2_get_uri_plan_tests(void)
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, "zcl.test.app_offer_uri.v1");
     aoff2_transport_calls = 0;
+    aoff2_plan_calls = 0;
     zcl_app_offer_set_call(aoff2_intake_call);
-    zcl_test_app_get_rows_hook(aoff2_rows_hook);
+    zcl_test_app_get_rows_hook(selection == AOFF2_SINGLE_URI ? aoff2_rows_hook :
+        selection == AOFF2_BY_NAME ? aoff2_other_app : aoff2_other_root);
     zcl_test_app_get_plan_hook(aoff2_plan_hook);
-    AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "uri", uri) &&
-                        json_push_kv_str(&input, "datadir", aoff2_datadir));
+    AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "datadir", aoff2_datadir));
+    if (selection == AOFF2_SINGLE_URI || selection == AOFF2_MIXED_URI)
+        AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "uri", uri));
+    else
+        AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "name", "org/pkg"));
+    if (selection == AOFF2_BY_ROOT)
+        AOFF2_CLEANUP_CHECK(json_push_kv_str(&input, "root", AOFF2_HASH) &&
+                            json_push_kv_str(&input, "publisher", AOFF2_PUB));
     zcl_native_handle_app_get(&request, &reply);
     AOFF2_CLEANUP_CHECK(reply.status == ZCL_COMMAND_STATUS_PASSED && !reply.error.mutated);
+    AOFF2_CLEANUP_CHECK(aoff2_plan_calls == 1);
+    AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "offer_id")), AOFF2_HASH));
     AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "name")), "org/pkg"));
     AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "package_root")), AOFF2_HASH));
     AOFF2_CLEANUP_CHECK(!strcmp(json_get_str(json_get(&reply.data, "publisher_fingerprint")), AOFF2_PUB));
@@ -574,6 +619,7 @@ int test_app_offer_v2(void)
          + aoff2_bad_wire_tests() + aoff2_endpoint_tests()
          + aoff2_uri_tests() + aoff2_uri_canon_and_overlap_tests()
          + aoff2_mutation_tests() + aoff2_get_uri_refusal_tests()
-         + aoff2_get_uri_plan_tests()
+         + aoff2_get_plan_tests(AOFF2_SINGLE_URI) + aoff2_get_plan_tests(AOFF2_MIXED_URI)
+         + aoff2_get_plan_tests(AOFF2_BY_NAME) + aoff2_get_plan_tests(AOFF2_BY_ROOT)
          + aoff2_bounds_tests() + aoff2_legacy_bounds_tests();
 }
