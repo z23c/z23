@@ -5720,6 +5720,18 @@ ifneq ($(EXACT_ONLY_ACTIVE_GOALS),)
     $(error make t-fast-exact: ONLY='$(ONLY)' is not a valid exact registered group set; use comma-separated names, e.g. ONLY=dev_land,impact_composition)
   endif
   EXACT_ONLY_GROUPS := $(subst $(ONLY_COMMA), ,$(EXACT_ONLY_MATCHED))
+  # The selector's historical Make entry runs its declared proof family.
+  # Callers accounting for literal IDs and single-group diagnostics opt out.
+  ifeq ($(strip $(T_FAST_EXACT_LITERAL)$(filter --diagnostic-once --state-isolation-probe,$(T_FAST_EXACT_ARGS))),)
+    ifneq ($(filter test_test_group_selector,$(EXACT_ONLY_GROUPS)),)
+      EXACT_SELECTOR_SHARDS := $(shell $(T_LIST_TOOL) --resolve-proof test_group_selector)
+      ifeq ($(strip $(EXACT_SELECTOR_SHARDS)),)
+        $(error make t-fast-exact: cannot resolve the test_group_selector proof family)
+      endif
+      EXACT_ONLY_GROUPS := $(sort $(filter-out test_test_group_selector,$(EXACT_ONLY_GROUPS)) $(EXACT_SELECTOR_SHARDS))
+      override EXACT_ONLY_MATCHED := $(shell printf '%s\n' $(EXACT_ONLY_GROUPS) | paste -sd, -)
+    endif
+  endif
   ifneq ($(word 9,$(EXACT_ONLY_GROUPS)),)
     $(info t-fast-exact: running $(words $(EXACT_ONLY_GROUPS)) exact registered groups)
   else

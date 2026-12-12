@@ -4,7 +4,6 @@
 #define _DEFAULT_SOURCE
 #endif
 #include "test/test_core.h"
-#include "test/test_scratch_reap.h"
 #include "test/runner_timing.h"
 #include "test/test_group_selector.h"
 #include "test/test_home_isolation.h"
@@ -32,6 +31,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #if defined(__linux__)
+#include "test/test_scratch_reap.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -154,9 +154,7 @@ bool test_nested_runner_inventory(const char *root)
            capture_command(command, out, sizeof(out)) == 0;
 }
 
-/* Every nested runner this test starts writes its timing report here, not
- * to the shared .cache/test-timing/last-run.json that concurrent runners
- * overwrite between the write and our read. */
+/* Nested runners write to this process's private timing directory. */
 static char g_tgs_timing_dir[PATH_MAX];
 
 static bool selector_timing_dir_init(void)
@@ -171,8 +169,7 @@ static bool selector_timing_dir_init(void)
 #endif
 }
 
-/* These nested runs select at most two groups. Refuse a larger or partial
- * artifact instead of accidentally validating a prefix of another run. */
+/* Refuse partial reports and reports for more than two nested groups. */
 static bool selector_timing_read(struct json_value *out)
 {
     char bytes[8192];
@@ -940,14 +937,6 @@ static int test_registry_exact_resolution(void)
         ASSERT(rc == 0);
         ASSERT(strcmp(out, "test_api\n") == 0);
 
-        /* A legacy prefixless ID may itself begin with "test_". It is exact
-         * only when that literal full ID exists in the registry. */
-        rc = capture_command(
-            "" TGS_LIST " --resolve-proof "
-            "test_group_selector 2>&1", out, sizeof(out));
-        ASSERT(rc == 0);
-        ASSERT(strcmp(out, "test_test_group_selector\n") == 0);
-
         /* Coverage migration is lossless: a legacy family selector becomes
          * exact full IDs, but only after its exact primary is admitted. */
         rc = capture_command(
@@ -1167,8 +1156,7 @@ static int umbrella_contract(const char *umbrella, const char *token,
         ASSERT(shards >= 2);
         ASSERT(zcl_test_group_umbrella_subsumed(
             umbrella, umbrella_every_shard, NULL));
-        /* One shard missing from the set and the umbrella must run whole,
-         * or that shard's sub-suites go unrun. */
+        /* Keep the umbrella when a shard is missing. */
         ASSERT(!zcl_test_group_umbrella_subsumed(
             umbrella, umbrella_all_but_first_shard, (void *)umbrella));
 
@@ -1211,8 +1199,7 @@ static int umbrella_contract(const char *umbrella, const char *token,
                 ASSERT(strcmp(out[i], out[j]) != 0);
         }
         ASSERT(extras == plan_extra_count(plan_extras));
-        /* Exact count, unique members and the named extras require every
-         * registered shard once, without absorbing an independent group. */
+        /* Require each shard and each named extra exactly once. */
         const char *exact[] = {umbrella};
         n = zcl_test_group_expand_plan(exact, 1, out, FAMILY_EXPAND_MAX,
                                        &truncated);
@@ -1238,33 +1225,27 @@ static int test_umbrella_groups(void)
         ASSERT(zcl_test_group_umbrella_shard_count("test_api") == 0);
         PASS();
     } _test_next:;
-    failures += umbrella_contract("test_zcode_swarm_net", "zcode_swarm_net",
-                                  NULL);
-    static const char *const package_dev_extras[] = {
-        "test_zcode_package_dev_prepare_budget", NULL};
-    failures += umbrella_contract("test_zcode_package_dev",
-                                  "zcode_package_dev", package_dev_extras);
-    static const char *const bf_extras[] = {"test_build_fabric_attach", NULL};
-    failures += umbrella_contract("test_build_fabric", "build_fabric",
-                                  bf_extras);
-    static const char *const fleet_board_extras[] = {
-        "test_fleet_board_bridge", "test_fleet_board_carriage",
-        "test_fleet_board_inbox", "test_fleet_board_thread",
-        "test_fleet_board_prefix", "test_fleet_board_replication", NULL};
-    failures += umbrella_contract("test_fleet_board", "fleet_board",
-                                  fleet_board_extras);
-    static const char *const devagent_worker_extras[] = {
-        "test_devagent_worker_guards", NULL};
-    failures += umbrella_contract("test_devagent_worker", "devagent_worker",
-                                  devagent_worker_extras);
-    /* Legacy plan tokens also retain their historical substring matches:
-     * every registered group whose id contains "dev_land". */
-    static const char *const dev_land_extras[] = {
-        "test_dev_land_selfupgrade", "test_dev_land_window",
-        "test_dev_land_remote", NULL};
-    failures += umbrella_contract("test_dev_land", "dev_land",
-                                  dev_land_extras);
-    failures += umbrella_contract("test_impact_composition", "impact_composition", NULL);
+    /* Legacy plan tokens also retain independent substring matches. */
+    static const struct {
+        const char *umbrella, *token, *extras[7];
+    } contracts[] = {
+        {"test_zcode_swarm_net", "zcode_swarm_net", {NULL}},
+        {"test_zcode_package_dev", "zcode_package_dev",
+         {"test_zcode_package_dev_prepare_budget"}},
+        {"test_build_fabric", "build_fabric", {"test_build_fabric_attach"}},
+        {"test_fleet_board", "fleet_board",
+         {"test_fleet_board_bridge", "test_fleet_board_carriage",
+          "test_fleet_board_inbox", "test_fleet_board_thread",
+          "test_fleet_board_prefix", "test_fleet_board_replication"}},
+        {"test_devagent_worker", "devagent_worker", {"test_devagent_worker_guards"}},
+        {"test_dev_land", "dev_land",
+         {"test_dev_land_selfupgrade", "test_dev_land_window", "test_dev_land_remote"}},
+        {"test_impact_composition", "impact_composition", {NULL}},
+        {"test_test_group_selector", "test_group_selector", {NULL}},
+    };
+    for (size_t i = 0; i < sizeof(contracts) / sizeof(contracts[0]); i++)
+        failures += umbrella_contract(contracts[i].umbrella, contracts[i].token,
+                                      contracts[i].extras);
     return failures;
 }
 
@@ -1435,6 +1416,7 @@ static int test_mixed_plan_union(void)
         size_t seen = 0;
         for (size_t i = 0; i < zcl_test_group_catalog_count(); i++) {
             const char *full = zcl_test_group_catalog_at(i);
+            if (strcmp(full, "test_test_group_selector") == 0) continue;
             bool member = false;
             for (size_t j = 0; j < count; j++)
                 member |= zcl_test_group_plan_selects(ids[j], full);
@@ -4831,6 +4813,10 @@ static int test_proof_resolver_umbrellas(void)
         ASSERT(tgs_proof_resolver_selection("dev_land", legacy, 1));
         ASSERT(tgs_proof_resolver_selection("zcode_package_dev", package, 1));
         ASSERT(tgs_proof_resolver_selection("zcode_swarm_net", swarm, 1));
+        const char *selector[] = {
+            "test_test_group_selector_shard_01", "test_test_group_selector_shard_02",
+            "test_test_group_selector_shard_03", "test_test_group_selector_shard_04"};
+        ASSERT(tgs_proof_resolver_selection("test_group_selector", selector, 4));
         ASSERT(tgs_proof_resolver_selection("test_dev_land", singleton, 1));
         ASSERT(tgs_proof_resolver_selection(
             "test_dev_land test_dev_land_shard_01 test_dev_land_shard_02 "
@@ -5033,7 +5019,13 @@ static int tgs_tmpfs_cases(void)
 }
 #endif
 
-int test_test_group_selector(void)
+static int tgs_run_case(unsigned shard, unsigned owner, int (*run)(void))
+{
+    return shard == 0 || shard == owner ? run() : 0;
+}
+
+/* Shard zero preserves the original order, including the shared snapshot. */
+static int tgs_run_shard(unsigned shard)
 {
     if (g_tgs_state_probe) return tgs_state_probe();
     int failures = 0;
@@ -5042,88 +5034,96 @@ int test_test_group_selector(void)
         return 1;
     }
 #if !defined(_WIN32)
-    failures += test_runner_marker_lines();
+    failures += tgs_run_case(shard, 2, test_runner_marker_lines);
 #endif
 #if defined(__linux__)
-    failures += tgs_durable_verdict();
-    failures += tgs_tmpfs_cases();
+    failures += tgs_run_case(shard, 4, tgs_durable_verdict);
+    failures += tgs_run_case(shard, 4, tgs_tmpfs_cases);
 #endif
-    failures += test_runner_private_state();
-    failures += test_runner_retry_evidence();
-    failures += test_runner_diagnostic_once();
-    failures += test_runner_case_filter();
-    failures += test_runner_case_refusals();
-    failures += test_runner_case_name_order();
-    failures += test_runner_case_exit();
-    failures += test_runner_case_inspection();
-    failures += test_runner_case_env_inspection();
-    failures += test_runner_case_source_refusal();
+    failures += tgs_run_case(shard, 3, test_runner_private_state);
+    failures += tgs_run_case(shard, 2, test_runner_retry_evidence);
+    failures += tgs_run_case(shard, 3, test_runner_diagnostic_once);
+    failures += tgs_run_case(shard, 4, test_runner_case_filter);
+    failures += tgs_run_case(shard, 2, test_runner_case_refusals);
+    failures += tgs_run_case(shard, 4, test_runner_case_name_order);
+    failures += tgs_run_case(shard, 3, test_runner_case_exit);
+    failures += tgs_run_case(shard, 3, test_runner_case_inspection);
+    failures += tgs_run_case(shard, 2, test_runner_case_env_inspection);
+    failures += tgs_run_case(shard, 2, test_runner_case_source_refusal);
 #if defined(ZCL_TESTING) && !defined(_WIN32)
-    failures += test_runner_case_seam();
+    failures += tgs_run_case(shard, 2, test_runner_case_seam);
 #endif
 #if !defined(_WIN32)
-    failures += test_runner_signal_diagnostic();
+    failures += tgs_run_case(shard, 2, test_runner_signal_diagnostic);
 #endif
-    failures += test_runner_retry_probe_bounds();
-    failures += test_runner_state_setup_refuses();
-    failures += test_runner_group_home_is_private();
-    failures += test_exact_default_parallel_jobs();
-    failures += test_exact_verifier_prerequisites();
-    failures += test_inventory_standalone_admission();
-    failures += test_epoch_query_fallback();
-    failures += test_compile_scope_proof();
-    failures += test_runner_build_needs_selection();
-    failures += test_tmpdir_recursive_cleanup();
-    failures += test_cleanup_path_namespaces();
+    failures += tgs_run_case(shard, 2, test_runner_retry_probe_bounds);
+    failures += tgs_run_case(shard, 2, test_runner_state_setup_refuses);
+    failures += tgs_run_case(shard, 4, test_runner_group_home_is_private);
+    failures += tgs_run_case(shard, 2, test_exact_default_parallel_jobs);
+    failures += tgs_run_case(shard, 3, test_exact_verifier_prerequisites);
+    failures += tgs_run_case(shard, 3, test_inventory_standalone_admission);
+    failures += tgs_run_case(shard, 4, test_epoch_query_fallback);
+    failures += tgs_run_case(shard, 3, test_compile_scope_proof);
+    failures += tgs_run_case(shard, 4, test_runner_build_needs_selection);
+    failures += tgs_run_case(shard, 3, test_tmpdir_recursive_cleanup);
+    failures += tgs_run_case(shard, 3, test_cleanup_path_namespaces);
 #if !defined(_WIN32)
-    for (int mode = 0; mode < 5; ++mode)
-        failures += test_cleanup_symlink_boundary(mode);
+    if (shard == 0 || shard == 2)
+        for (int mode = 0; mode < 5; ++mode)
+            failures += test_cleanup_symlink_boundary(mode);
 #endif
-    failures += test_selector_predicate();
-    failures += test_runner_timing_arithmetic();
+    failures += tgs_run_case(shard, 3, test_selector_predicate);
+    failures += tgs_run_case(shard, 4, test_runner_timing_arithmetic);
 #if defined(__linux__)
-    failures += test_runner_waited_child_cpu();
+    failures += tgs_run_case(shard, 3, test_runner_waited_child_cpu);
 #endif
-    failures += test_registry_exact_resolution();
-    failures += test_exact_set_diagnostics();
-    failures += test_exact_set_mixed();
-    failures += test_exact_set_empty();
-    failures += test_exact_set_valid();
-    failures += test_exact_set_space_separator();
-    failures += test_declared_family_expansion();
-    failures += test_umbrella_groups();
-    failures += test_umbrella_runner_fold();
-    failures += test_dev_land_runner_fold();
-    failures += test_proof_resolver_umbrellas();
-    failures += test_proof_resolver_umbrella_sources();
-    failures += test_selection_only_invalid();
-    failures += test_selection_only_no_acquisition();
-    failures += test_selection_only_conflicts();
-    failures += test_native_catalog_resolution();
-    failures += test_mixed_plan_union();
-    failures += test_process_sensitive_groups_are_catalog_exclusive();
+    failures += tgs_run_case(shard, 4, test_registry_exact_resolution);
+    failures += tgs_run_case(shard, 4, test_exact_set_diagnostics);
+    failures += tgs_run_case(shard, 3, test_exact_set_mixed);
+    failures += tgs_run_case(shard, 4, test_exact_set_empty);
+    failures += tgs_run_case(shard, 4, test_exact_set_valid);
+    failures += tgs_run_case(shard, 4, test_exact_set_space_separator);
+    failures += tgs_run_case(shard, 4, test_declared_family_expansion);
+    failures += tgs_run_case(shard, 4, test_umbrella_groups);
+    failures += tgs_run_case(shard, 4, test_umbrella_runner_fold);
+    failures += tgs_run_case(shard, 3, test_dev_land_runner_fold);
+    failures += tgs_run_case(shard, 3, test_proof_resolver_umbrellas);
+    failures += tgs_run_case(shard, 3, test_proof_resolver_umbrella_sources);
+    failures += tgs_run_case(shard, 4, test_selection_only_invalid);
+    failures += tgs_run_case(shard, 4, test_selection_only_no_acquisition);
+    failures += tgs_run_case(shard, 2, test_selection_only_conflicts);
+    failures += tgs_run_case(shard, 2, test_native_catalog_resolution);
+    failures += tgs_run_case(shard, 2, test_mixed_plan_union);
+    failures += tgs_run_case(shard, 3, test_process_sensitive_groups_are_catalog_exclusive);
+    const bool run_source = shard == 0 || shard == 1;
     char source[PATH_MAX] = {0};
-    failures += test_runner_exact_selection(source);
-    failures += test_runner_no_cache_outranks_env(source);
-    failures += test_dispatch_order_pure();
-    failures += test_failure_priority_history();
+    if (run_source) failures += test_runner_exact_selection(source);
+    if (run_source) failures += test_runner_no_cache_outranks_env(source);
+    failures += tgs_run_case(shard, 2, test_dispatch_order_pure);
+    failures += tgs_run_case(shard, 2, test_failure_priority_history);
 #if !defined(_WIN32)
-    failures += test_priority_recent_history();
-    failures += test_priority_bound_history_dispatch();
+    failures += tgs_run_case(shard, 4, test_priority_recent_history);
+    failures += tgs_run_case(shard, 2, test_priority_bound_history_dispatch);
 #endif
-    failures += test_dispatch_weights_read();
-    failures += test_dispatch_weights_framing();
-    failures += test_dispatch_weights_regenerate();
-    failures += test_runner_dispatches_longest_first();
-    failures += test_failure_priority_phase_barrier();
-    failures += test_failure_priority_cached_groups(source);
-    failures += tgs_remove_snapshot(source);
-    failures += test_assert_macros_report_where_and_what();
-    failures += test_assert_messages_name_file_line_and_values();
-    failures += test_verdict_json_zero_failures();
-    failures += test_verdict_json_two_failures();
-    failures += test_verdict_json_over_cap();
-    failures += test_verdict_json_quoted_name();
+    failures += tgs_run_case(shard, 4, test_dispatch_weights_read);
+    failures += tgs_run_case(shard, 3, test_dispatch_weights_framing);
+    failures += tgs_run_case(shard, 3, test_dispatch_weights_regenerate);
+    failures += tgs_run_case(shard, 3, test_runner_dispatches_longest_first);
+    failures += tgs_run_case(shard, 2, test_failure_priority_phase_barrier);
+    if (run_source) failures += test_failure_priority_cached_groups(source);
+    if (run_source) failures += tgs_remove_snapshot(source);
+    failures += tgs_run_case(shard, 3, test_assert_macros_report_where_and_what);
+    failures += tgs_run_case(shard, 3, test_assert_messages_name_file_line_and_values);
+    failures += tgs_run_case(shard, 2, test_verdict_json_zero_failures);
+    failures += tgs_run_case(shard, 3, test_verdict_json_two_failures);
+    failures += tgs_run_case(shard, 4, test_verdict_json_over_cap);
+    failures += tgs_run_case(shard, 4, test_verdict_json_quoted_name);
     test_cleanup_tmpdir(g_tgs_timing_dir);
     return failures;
 }
+
+int test_test_group_selector(void) { return tgs_run_shard(0); }
+int test_test_group_selector_shard_01(void) { return tgs_run_shard(1); }
+int test_test_group_selector_shard_02(void) { return tgs_run_shard(2); }
+int test_test_group_selector_shard_03(void) { return tgs_run_shard(3); }
+int test_test_group_selector_shard_04(void) { return tgs_run_shard(4); }

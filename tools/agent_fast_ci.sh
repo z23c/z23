@@ -1813,7 +1813,7 @@ run_mapped_focused_tests() {
     resolve_fast_test_jobs
     log "focused test exact_groups=$exact_csv count=$count workers=$FAST_TEST_JOBS"
     set +e
-    output="$(make_fast t-fast-exact "ONLY=$exact_csv" \
+    output="$(make_fast t-fast-exact "ONLY=$exact_csv" T_FAST_EXACT_LITERAL=1 \
         "T_FAST_EXACT_ARGS=--cache --activate-proof-contracts --jobs=$FAST_TEST_JOBS" 2>&1)"
     rc=$?
     set -e

@@ -926,7 +926,7 @@ static bool dlq_run_groups(struct dlq *q, const struct dlq_groups *g)
     struct dlq_section *sections = (struct dlq_section *)zcl_malloc(
         section_bytes, "dev.land.qualify.sections");
     char *only = (char *)zcl_malloc(only_cap, "dev.land.qualify.only");
-    const char *goals[] = { "t-fast-exact", only,
+    const char *goals[] = { "t-fast-exact", only, "T_FAST_EXACT_LITERAL=1",
                              capped ? test_args : NULL, NULL };
     char *text = NULL;
     int rc = -1;

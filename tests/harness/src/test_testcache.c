@@ -2560,6 +2560,10 @@ static int tc_rail_pin_refused(struct testcache *tc)
         "test_sem_replay",       /* denylist: zcl_spawn of make; fixture execvp( is source text */
         "test_mutation_harness", /* denylist: zcl_mut_spawn of the compiler; fixture execvp( */
         "test_test_group_selector", /* popen() re-execs the test image */
+        "test_test_group_selector_shard_01",
+        "test_test_group_selector_shard_02",
+        "test_test_group_selector_shard_03",
+        "test_test_group_selector_shard_04",
         "test_verify_receiver",  /* execve()s argv[0]: the test image */
         "test_zcode_swarm_net",  /* shard workers self re-exec the test image */
         "test_zcode_swarm_net_shard_01",
