@@ -208,6 +208,30 @@ static void classify(const struct lr_run *r, struct lr_lanes *ln, int prerequisi
     }
 }
 
+/* With Make's source list the two syntax sweeps read prepared inputs and
+ * write private diagnostics. Run hooks first, then start the epoch probes
+ * alongside those two sweeps only. Keep any other schedule serial as given. */
+static int epoch_prefix(const struct lr_run *r, struct lr_lanes *ln)
+{
+    if (!r->o->overlap_epoch || r->o->jobs < 2 || ln->npar < 2 ||
+        strcmp(r->g[ln->ord[0]].name, "check-windows-cross-syntax") ||
+        strcmp(r->g[ln->ord[1]].name, "check-clang-portability"))
+        return 0;
+    int epoch = -1;
+    for (int i = 0; i < ln->npro; i++) {
+        const char *name = r->g[ln->pro[i]].name;
+        if (!strcmp(name, "check-build-epoch-integrity") && epoch < 0)
+            epoch = i;
+        else if (strcmp(name, "check-git-hooks-installed"))
+            return 0;
+    }
+    if (epoch < 0) return 0;
+    memmove(ln->ord + 1, ln->ord, (size_t)ln->npar * sizeof ln->ord[0]);
+    ln->ord[0] = ln->pro[epoch];
+    ln->pro[epoch] = ln->pro[--ln->npro];
+    return 3;
+}
+
 static int run_lanes(struct lr_run *r, struct lr_lanes *ln)
 {
     int nord = order_parallel(r, ln->par, ln->npar, ln->ord);
@@ -216,9 +240,11 @@ static int run_lanes(struct lr_run *r, struct lr_lanes *ln)
                       "%d gates from %d\n", nord, ln->npar);
         return 2;
     }
-    if (lr_pool(r, ln->pro, ln->npro, 1) != 0
-        || lr_pool(r, ln->ord, nord, r->o->jobs) != 0
-        || lr_pool(r, ln->epi, ln->nepi, 1) != 0)
+    int early = epoch_prefix(r, ln);
+    if (early) nord++;
+    if (lr_pool(r, ln->pro, ln->npro, 1, 0) != 0
+        || lr_pool(r, ln->ord, nord, r->o->jobs, early) != 0
+        || lr_pool(r, ln->epi, ln->nepi, 1, 0) != 0)
         return 1;
     return 0;
 }
@@ -230,7 +256,7 @@ static int run_prerequisite(struct lr_run *r, const char *name, int *index)
     for (int i = 0; i < r->n; ++i)
         if (!strcmp(r->g[i].name, name)) { *index = i; break; }
     if (*index < 0) return 2;
-    int rc = lr_pool(r, index, 1, 1);
+    int rc = lr_pool(r, index, 1, 1, 0);
     if (rc == 0 && r->g[*index].have_rc && r->g[*index].rc == 0) return 0;
     for (int i = 0; i < r->n; ++i) if (i != *index) r->g[i].blocked = true;
     return 1;

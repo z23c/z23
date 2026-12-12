@@ -35,6 +35,7 @@
 
 struct lrun_fx {
     char root[PATH_MAX];
+    bool overlap_epoch;
 };
 
 static bool lrun_write(const char *path, const char *text)
@@ -259,7 +260,7 @@ static int lrun_go_resolving(struct lrun_fx *fx, lr_resolve_fn resolve, const st
     size_t k;
     (void)snprintf(state, sizeof state, "%s/state", fx->root);
     struct lr_opts o = { c->jobs, state, NULL, NULL, 75, false, fo, fe, resolve, fx,
-                         c->pro, c->epi, c->poles };
+                         c->pro, c->epi, c->poles, fx->overlap_epoch };
     rc = lr_execute_with_prerequisite(&o, gates, n, prereq);
     rewind(fo);
     rewind(fe);
@@ -737,6 +738,55 @@ static int lrun_lines_with(const char *out, const char *prefix)
 static int lrun_verdicts(const char *out)
 {
     return lrun_lines_with(out, "PASS ") + lrun_lines_with(out, "FAIL ");
+}
+
+/* With two slots the epoch worker must stay live while both sweeps use the
+ * other slot in turn. Only the parent writes .rc, after it reaps a worker. */
+static int lrun_epoch_resolve(void *ctx, const char *gate, char *cmd, size_t cap)
+{
+    (void)ctx;
+    const char *body = "exit 0";
+    if (!strcmp(gate, "check-git-hooks-installed"))
+        body = "test -f check-capability-inventory-generated.rc";
+    else if (!strcmp(gate, "check-build-epoch-integrity"))
+        body = "test -f check-git-hooks-installed.rc || exit 4; i=0; "
+               "while [ $i -lt 100 ]; do "
+               "if [ -f check-windows-cross-syntax.rc ] && [ -f check-clang-portability.rc ]; "
+               "then exit 7; fi; sleep 0.05; i=$((i+1)); done; exit 5";
+    else if (!strcmp(gate, "check-windows-cross-syntax"))
+        body = "test -f check-git-hooks-installed.rc";
+    else if (!strcmp(gate, "check-clang-portability"))
+        body = "test -f check-windows-cross-syntax.rc";
+    else if (!strcmp(gate, "check-fx-after"))
+        body = "test -f check-build-epoch-integrity.rc";
+    else if (!strcmp(gate, "check-fx-epi"))
+        body = "test -f check-fx-after.rc";
+    return snprintf(cmd, cap, "sh -c 'cd \"$ZCL_LINT_GATES_DIR_X\" || exit 2; %s'", body) < 0;
+}
+
+static int test_lrun_epoch_overlap(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_run: epoch overlaps only syntax sweeps and retains its failure") {
+        struct lrun_fx fx;
+        char out[4096], err[4096];
+        char *gates[] = { (char *)"check-fx-after", (char *)"check-build-epoch-integrity",
+                          (char *)"check-fx-epi", (char *)"check-clang-portability",
+                          (char *)"check-git-hooks-installed", (char *)"check-windows-cross-syntax",
+                          (char *)"check-capability-inventory-generated" };
+        struct lrun_cfg c = { 2, "check-build-epoch-integrity check-git-hooks-installed",
+                              "check-fx-epi", lr_poles };
+        ASSERT(lrun_plant(&fx));
+        fx.overlap_epoch = true;
+        int rc = lrun_go_resolving(&fx, lrun_epoch_resolve, &c, gates, 7, out, err,
+                                   sizeof out, gates[6]);
+        (void)test_rm_rf_recursive(fx.root);
+        ASSERT_EQ(rc, 1);
+        ASSERT_EQ(lrun_verdicts(out), 7);
+        ASSERT_EQ(lrun_lines_with(out, "PASS "), 6);
+        ASSERT(strstr(out, "FAIL check-build-epoch-integrity") && strstr(out, "(rc=7)"));
+    } TEST_END
+    return failures;
 }
 
 /* A production pole appends its own name to <root>/order, so one --jobs 1
@@ -1560,6 +1610,7 @@ int test_lint_run(void)
     failures += test_lrun_wait_error_drain();
     failures += test_lrun_refill();
     failures += test_lrun_order();
+    failures += test_lrun_epoch_overlap();
     failures += test_lrun_production_order();
     failures += test_lrun_production_t0();
     failures += test_lrun_pole_list_limits();

@@ -451,6 +451,16 @@ static int timing_dir(const char *cwd, char *state, size_t cap)
     return copy_under(state, cap, cwd, "%s/.cache/lint-timing", "the checkout path");
 }
 
+/* Without Make's prepared source list the Windows sweep runs a nested
+ * Make query. Keep it, and any table overrides, behind the epoch probes. */
+static bool can_overlap_epoch(void)
+{
+    const char *sources = getenv("ZCL_WCS_NODE_C23_SRCS_FILE");
+    return sources && *sources && !g_run_changed &&
+           !lr_table_find(&g_table, "check-windows-cross-syntax") &&
+           !lr_table_find(&g_table, "check-clang-portability");
+}
+
 static int start_run(const struct run_args *a)
 {
     char state[STATE_MAX + 1], lint_bin[LR_PATH], cwd[PATH_MAX];
@@ -481,7 +491,7 @@ static int start_run(const struct run_args *a)
                           env_int(getenv("ZCL_LINT_BUDGET_SEC"), DEFAULT_BUDGET),
                           getenv("ZCL_LINT_VERBOSE") && !strcmp(getenv("ZCL_LINT_VERBOSE"), "1"),
                           stdout, stderr, resolve_with_changed, &g_table,
-                          k_serial_pro, k_serial_epi, lr_poles };
+                          k_serial_pro, k_serial_epi, lr_poles, can_overlap_epoch() };
     setup_env(a->gates, a->n, a->bin_dir);
     note_unrequested(a->gates, a->n);
     if (lr_inventory_prerequisite(inv_copy, a->bin_dir, a->gates, a->n))

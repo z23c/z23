@@ -188,11 +188,15 @@ static void drain_workers(struct lr_run *r, const int *order, int cnt)
     }
 }
 
-int lr_pool(struct lr_run *r, const int *order, int cnt, int jobs)
+/* A nonzero EARLY permits only that prefix until the first worker exits.
+ * Reaping another member of the prefix cannot release the barrier. */
+int lr_pool(struct lr_run *r, const int *order, int cnt, int jobs, int early)
 {
     int next = 0, running = 0;
     while (next < cnt || running > 0) {
         while (running < jobs && next < cnt) {
+            if (early && next >= early && r->g[order[0]].pid > 0)
+                break;
             if (spawn_worker(r, order[next++]) > 0)
                 running++;
         }

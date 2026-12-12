@@ -83,6 +83,7 @@ struct lr_opts {
     const char *serial_pro;   /* " name name " lists */
     const char *serial_epi;
     const char *poles;
+    bool overlap_epoch;       /* production syntax sweeps have private outputs */
 };
 
 struct lr_gate {
@@ -124,7 +125,7 @@ bool lr_inventory_prerequisite(const char *tool, const char *bin_dir, char *cons
 
 long long lr_now_ms(void);
 /* Pool and worker (run_pool.c). */
-int lr_pool(struct lr_run *r, const int *order, int cnt, int jobs);
+int lr_pool(struct lr_run *r, const int *order, int cnt, int jobs, int early);
 /* Reporting (run_report.c). */
 int lr_report(struct lr_run *r, long long wall_ms);
 /* Artifact dirs (run_report.c). */
