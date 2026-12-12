@@ -1024,9 +1024,49 @@ static bool fc_carrier_check_pair(const struct vcs_package_manifest *manifest,
     return ok;
 }
 
+/* fc_carrier_apply already parsed this private manifest in canonical order
+ * and matched its root. Bind each one-chunk read to that snapshot without
+ * hashing the whole file list again for every object and sidecar. */
+static enum vcs_package_store_result fc_carrier_read_member(
+    struct vcs_package_store *store, const uint8_t root[32],
+    const struct vcs_package_manifest *manifest, uint32_t index,
+    uint8_t **out, size_t *len)
+{
+    const struct vcs_package_file *file = &manifest->files[index];
+    if (file->chunk_count != 1u)
+        return vcs_package_content_get_file_at(store, root, manifest, index,
+                                               out, len);
+
+    *out = NULL;
+    *len = 0;
+    if (file->size == 0 || file->size > VCS_PACKAGE_CHUNK_BYTES)
+        return VCS_PACKAGE_STORE_ERR_CHUNK_HASH;
+
+    size_t size = (size_t)file->size;
+    uint8_t *buf = zcl_malloc(size, "fastobj-carrier-member");
+    if (!buf)
+        return VCS_PACKAGE_STORE_ERR_ALLOC;
+
+    size_t got = 0;
+    enum vcs_package_store_result result = vcs_package_store_get_chunk_at_into(
+        store, root, index, 0, buf, size, &got);
+    if (result == VCS_PACKAGE_STORE_OK &&
+        !vcs_package_verify_chunk(file, 0, buf, got))
+        result = VCS_PACKAGE_STORE_ERR_CHUNK_HASH;
+    if (result != VCS_PACKAGE_STORE_OK) {
+        free(buf);
+        return result == VCS_PACKAGE_STORE_ERR_LIMIT
+            ? VCS_PACKAGE_STORE_ERR_CHUNK_HASH : result;
+    }
+
+    *out = buf;
+    *len = got;
+    return VCS_PACKAGE_STORE_OK;
+}
+
 static bool fc_carrier_admit_pair(struct vcs_package_store *store,
                                   const uint8_t root[32],
-                                  struct vcs_package_manifest *manifest,
+                                  const struct vcs_package_manifest *manifest,
                                   size_t i, const char *key,
                                   const char *cache_dir,
                                   uint64_t *object_bytes,
@@ -1034,9 +1074,9 @@ static bool fc_carrier_admit_pair(struct vcs_package_store *store,
 {
     uint8_t *obj = NULL, *side = NULL;
     size_t obj_len = 0, side_len = 0;
-    enum vcs_package_store_result r1 = vcs_package_content_get_file_at(
+    enum vcs_package_store_result r1 = fc_carrier_read_member(
         store, root, manifest, (uint32_t)(2u * i + 1u), &obj, &obj_len);
-    enum vcs_package_store_result r2 = vcs_package_content_get_file_at(
+    enum vcs_package_store_result r2 = fc_carrier_read_member(
         store, root, manifest, (uint32_t)(2u * i), &side, &side_len);
     if (r1 != VCS_PACKAGE_STORE_OK || r2 != VCS_PACKAGE_STORE_OK) {
         free(obj);

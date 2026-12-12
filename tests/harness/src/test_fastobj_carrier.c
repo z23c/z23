@@ -2339,7 +2339,7 @@ static int fcw_arm_refuse_linked(struct fcw_arm *a)
     return failures;
 }
 
-/* Hand-built carrier: stores the lying object and sidecar under key2 into
+/* Hand-built carrier: stores the object and sidecar under key2 into
  * store R and returns whether every put landed. The manifest and wire are
  * freed here, once the store holds them. */
 static bool fcw_arm_handbuilt_store(struct fcw_arm *a, const char *key2,
@@ -2367,8 +2367,9 @@ static bool fcw_arm_handbuilt_store(struct fcw_arm *a, const char *key2,
         vcs_package_manifest_serialize(&manifest, &wire,
                                        &wire_len) &&
         vcs_package_manifest_root(&manifest, a->rootL);
-    a->storeR = vcs_package_store_open(
-        a->dirR, VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
+    if (!a->storeR)
+        a->storeR = vcs_package_store_open(
+            a->dirR, VCS_PACKAGE_STORE_DEFAULT_QUOTA_BYTES);
     uint8_t stored[32] = {0};
     bool stored_ok =
         built && a->storeR != NULL &&
@@ -2420,6 +2421,43 @@ static int fcw_arm_handbuilt_admit(struct fcw_arm *a)
     return failures;
 }
 
+/* Valid key and chunk commitments, but the real sidecar describes another
+ * object. Every read shape must reach the independent whole-object check. */
+static int fcw_arm_wrong_object(struct fcw_arm *a, uint8_t *side,
+                                size_t side_len)
+{
+    int failures = 0;
+    static const struct {
+        size_t size;
+        unsigned into_reads;
+    } cases[] = {
+        {0, 1},
+        {VCS_PACKAGE_CHUNK_BYTES, 2},
+        {VCS_PACKAGE_CHUNK_BYTES + 1u, 3},
+    };
+    uint8_t *obj = calloc(1, VCS_PACKAGE_CHUNK_BYTES + 1u);
+    if (!obj)
+        return 1;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool stored = fcw_arm_handbuilt_store(a, a->key, obj, cases[i].size,
+                                              side, side_len);
+        (void)vcs_package_store_read_stats_for_test(true);
+        a->err[0] = '\0';
+        bool refused = stored && !vcs_fastobj_carrier_verify(
+            a->storeR, a->rootL, a->err, sizeof(a->err));
+        struct vcs_package_store_read_stats reads =
+            vcs_package_store_read_stats_for_test(true);
+        FC_CHECK("verified chunks cannot substitute for the sidecar digest",
+                 refused && strstr(a->err, "does not hash to its sidecar"));
+        FC_CHECK("read every carrier chunk into a destination buffer",
+                 reads.verified_bytes == cases[i].size + side_len &&
+                 reads.allocated_reads == 0 &&
+                 reads.into_reads == cases[i].into_reads);
+    }
+    free(obj);
+    return failures;
+}
+
 static int fcw_arm_refuse_handbuilt(struct fcw_arm *a)
 {
     int failures = 0;
@@ -2444,6 +2482,7 @@ static int fcw_arm_refuse_handbuilt(struct fcw_arm *a)
         FC_CHECK("lying carrier hand-built and stored", stored_ok);
         if (stored_ok)
             failures += fcw_arm_handbuilt_admit(a);
+        failures += fcw_arm_wrong_object(a, side, side_len);
     } else {
         FC_CHECK("lying carrier hand-built and stored", false);
     }
