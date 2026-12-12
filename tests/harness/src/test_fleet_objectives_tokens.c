@@ -93,7 +93,7 @@ static struct zcl_objective_value fox_tok_measure(const char *ledger,
 /* Agents: alpha has a writer (1000 + 200) and a reviewer (300 + 500) = 2000;
  * beta has one fixer (5000 + 1000) = 6000; delta (a failed land) has a
  * writer of 1000000; r1 is research, an unlabeled agent that must not join.
- * The ledger also holds a predict row, a malformed row, and cache reads of
+ * The ledger also holds a predict row and cache reads of
  * 5000 + 100 (alpha) and 300 (beta). */
 static bool fox_tok_write_ledger(const char *path)
 {
@@ -107,9 +107,7 @@ static bool fox_tok_write_ledger(const char *path)
          fox_tok_row(f, "result", "b1", "5000", "1000", "300") &&
          fox_tok_row(f, "result", "d1", "900000", "100000", "0") &&
          fox_tok_row(f, "result", "r1", "7777777", "1", "0") &&
-         fox_tok_row(f, "predict", "a1", "9999", "9999", "0") &&
-         fox_tok_row(f, "result", "a1", "12x", "5", "0") &&
-         fputs("2026-10-22T10:00:00Z\tresult\tnode1\tshort\n", f) >= 0;
+         fox_tok_row(f, "predict", "a1", "9999", "9999", "0");
     return fclose(f) == 0 && ok;
 }
 
@@ -160,7 +158,7 @@ static int fox_case_tokens_measure(const char *root)
         ASSERT(strstr(v.note, "p90 6000") != NULL);
         /* cache reads: alpha 5100, beta 300, median 2700. */
         ASSERT(strstr(v.note, "cache-read median 2700") != NULL);
-        ASSERT(strstr(v.note, "2 malformed") != NULL);
+        ASSERT(strstr(v.note, "0 malformed") != NULL);
         PASS();
     }
 _test_next:;
@@ -404,6 +402,275 @@ static int fox_case_tokens_worktree_paths(const char *root)
     return failures;
 }
 
+static bool fox_rollout(const char *root, const char *name, const char *thread,
+                        const char *parent, const char *cwd, const char *cache)
+{
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/2026", root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof(path), "%s/2026/10", root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof(path), "%s/2026/10/22", root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof(path), "%s/2026/10/22/rollout-%s.jsonl", root, name);
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+    bool ok = fprintf(fp, "{\"timestamp\":\"2026-10-22T09:00:00.000Z\",\"ordinal\":0,"
+                      "\"type\":\"session_meta\",\"payload\":{\"creator_account_id\":\"acct\","
+                      "\"id\":\"%s\",\"session_id\":\"root\",\"parent_thread_id\":%s,"
+                      "\"cwd\":\"%s\"}}\n", thread, parent, cwd) > 0;
+    for (int i = 1; i <= 2; i++)
+        ok = ok && fprintf(fp, "{\"timestamp\":\"" FOX_TOK_IN_A "\",\"ordinal\":%d,"
+                           "\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"%s\","
+                           "\"session_id\":\"root\",\"response_id\":\"resp-%s\","
+                           "\"usage\":{\"input_tokens\":100,\"output_tokens\":20%s}}}\n",
+                           i, thread, thread, cache) > 0;
+    return fclose(fp) == 0 && ok;
+}
+
+static bool fox_train(const char *ledger, const char *outcomes)
+{
+    FILE *fp = fopen(outcomes, "wb");
+    if (!fp)
+        return false;
+    bool ok = fox_tok_outcome(fp, FOX_TOK_IN_B, "failed", "train-a") &&
+              fputs("{\"ts\":\"" FOX_TOK_IN_A "\",\"seq\":7776,\"state\":\"landed\","
+                    "\"worktree\":\"/lanes/worker-a\",\"note\":\"train-a\",\"attempt\":2,"
+                    "\"tip\":\"e6ce8ee9e9e345be80766edc778f76a2508e6065\","
+                    "\"tip_pushed\":\"5a2e00411abf1143f31d292359836bbaf11d20bf\"}\n", fp) >= 0 &&
+              fox_tok_wt_outcome(fp, "other", "/lanes/worker-b");
+    if (fclose(fp) || !ok)
+        return false;
+    fp = fopen(ledger, "wb");
+    if (!fp)
+        return false;
+    ok = fputs(FOX_TOK_HEAD, fp) >= 0 &&
+         fox_tok_row(fp, "result", "retry", "9", "1", "5") &&
+         fox_tok_row(fp, "result", "retry", "9", "1", "5") &&
+         fox_tok_row(fp, "result", "reviewer", "3", "2", "6");
+    return fclose(fp) == 0 && ok;
+}
+
+static bool fox_ambiguous(const struct zcl_objectives_options *o, const char *wt)
+{
+    FILE *fp = fopen(o->outcomes, "wb");
+    if (!fp)
+        return false;
+    bool ok = fox_tok_wt_outcome(fp, "train-a", "/lanes/worker-a") &&
+              fox_tok_wt_outcome(fp, "train-a", "/lanes/worker-a") &&
+              fox_tok_wt_outcome(fp, "second", wt);
+    if (fclose(fp) || !ok)
+        return false;
+    struct json_value data;
+    char reason[512] = "";
+    json_init(&data);
+    json_set_object(&data);
+    ok = zcl_objectives_value_data(o, &data, reason, sizeof(reason));
+    const struct json_value *totals = json_get(&data, "totals");
+    ok = ok && json_get_int(json_get(totals, "lanes_landed")) == 2 &&
+         json_get_int(json_get(totals, "lanes_unknown")) == 2 &&
+         json_get_int(json_get(totals, "agents")) == 0;
+    json_free(&data);
+    return ok;
+}
+
+static int fox_case_corrupt(const char *root, struct zcl_objectives_options o)
+{
+    int failures = 0;
+    const char *ledger = o.experiments;
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/2026/10/22/rollout-empty.jsonl", root);
+    TEST("objectives: only absent ledger permits rollout fallback") {
+        ASSERT(unlink(ledger) == 0);
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp && !fclose(fp));
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "malformed session header"));
+        ASSERT(unlink(path) == 0);
+        v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(v.measured);
+        ASSERT_EQ(v.value, (int64_t)80);
+        o.experiments = root;
+        v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "unreadable experiment ledger"));
+        o.experiments = ledger;
+        ASSERT(fox_tok_one_ledger(ledger, "unbound", "12x", "1"));
+        v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "malformed experiment ledger row 2"));
+        ASSERT(fox_tok_one_ledger(ledger, "unbound", "1", "1"));
+        fp = fopen(ledger, "ab");
+        ASSERT(fp && fputs("short\n", fp) >= 0 && !fclose(fp));
+        v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "malformed experiment ledger row 3"));
+        ASSERT(fox_tok_one_ledger(ledger, "unbound", "1", "1"));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fox_case_bad_header(const char *root, struct zcl_objectives_options o)
+{
+    int failures = 0;
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/2026/10/22/rollout-empty.jsonl", root);
+    TEST("objectives: invalid rollout header or failed open blocks valid worker totals") {
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp && fputs("{\"type\":\"session_meta\"}\n", fp) >= 0 && !fclose(fp));
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "malformed session header"));
+        ASSERT(unlink(path) == 0);
+        ASSERT(mkdir(path, 0700) == 0);
+        v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "unreadable rollout"));
+        ASSERT(rmdir(path) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fox_case_rollout_files(const char *root, struct zcl_objectives_options *o)
+{
+    int failures = 0;
+    const char *win = "C:\\\\lanes\\\\windows";
+    const char *cache = ",\"cached_input_tokens\":80";
+    char path[1024];
+    TEST("objectives: exact Windows rollout binding and conflicting thread copies") {
+        ASSERT(fox_tok_one_outcome(o->outcomes, "win", win));
+        ASSERT(fox_rollout(root, "win", "w", "\"root\"", win, cache));
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(o);
+        ASSERT(v.measured);
+        ASSERT_EQ(v.value, (int64_t)40);
+        ASSERT(fox_rollout(root, "conflict", "w", "\"root\"", win,
+                           ",\"cached_input_tokens\":70"));
+        ASSERT(!zcl_objectives_tokens_per_landed_commit(o).measured);
+        PASS();
+    }
+    TEST("objectives: malformed tail invalidates all responses in a lane") {
+        ASSERT(fox_tok_one_outcome(o->outcomes, "bad", "/lanes/bad"));
+        ASSERT(fox_rollout(root, "bad", "bad", "\"root\"", "/lanes/bad", cache));
+        (void)snprintf(path, sizeof(path), "%s/2026/10/22/rollout-bad.jsonl", root);
+        FILE *fp = fopen(path, "ab");
+        ASSERT(fp != NULL);
+        ASSERT(fputs("{broken\n", fp) >= 0);
+        ASSERT(fclose(fp) == 0);
+        ASSERT(!zcl_objectives_tokens_per_landed_commit(o).measured);
+        PASS();
+    }
+#ifndef _WIN32
+    TEST("objectives: rollout symlink and FIFO cannot supply usage") {
+        char target[1024];
+        ASSERT(fox_tok_one_outcome(o->outcomes, "link", "/lanes/link"));
+        ASSERT(fox_rollout(root, "link", "link", "\"root\"", "/lanes/link", cache));
+        (void)snprintf(path, sizeof(path), "%s/2026/10/22/rollout-link.jsonl", root);
+        (void)snprintf(target, sizeof(target), "%s/2026/10/22/target", root);
+        ASSERT(rename(path, target) == 0);
+        ASSERT(symlink("target", path) == 0);
+        ASSERT(!zcl_objectives_tokens_per_landed_commit(o).measured);
+        ASSERT(unlink(path) == 0);
+        ASSERT(mkfifo(path, 0600) == 0);
+        ASSERT(!zcl_objectives_tokens_per_landed_commit(o).measured);
+        PASS();
+    }
+#endif
+_test_next:;
+    return failures;
+}
+
+#ifndef _WIN32
+static int fox_case_linked_dates(const char *root, struct zcl_objectives_options o)
+{
+    int failures = 0;
+    TEST("objectives: a linked sessions root cannot supply valid usage") {
+        char alias[1024];
+        (void)snprintf(alias, sizeof(alias), "%s/linked-sessions", root);
+        ASSERT(symlink(".", alias) == 0);
+        struct zcl_objectives_options linked = o;
+        linked.codex_sessions = alias;
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&linked);
+        ASSERT(unlink(alias) == 0);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "unreadable rollout"));
+        PASS();
+    }
+    TEST("objectives: linked year, month or day invalidates valid rollout coverage") {
+        const char *parts[] = {"2026", "2026/10", "2026/10/22"};
+        for (size_t i = 0; i < 3; i++) {
+            char dir[1024], saved[1024];
+            (void)snprintf(dir, sizeof(dir), "%s/%s", root, parts[i]);
+            (void)snprintf(saved, sizeof(saved), "%s/%s.saved", root, parts[i]);
+            ASSERT(rename(dir, saved) == 0);
+            const char *leaf = strrchr(saved, '/');
+            ASSERT(leaf && symlink(leaf + 1, dir) == 0);
+            struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&o);
+            ASSERT(unlink(dir) == 0);
+            ASSERT(rename(saved, dir) == 0);
+            ASSERT(!v.measured);
+            ASSERT(strstr(v.reason, "unreadable rollout"));
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif
+
+static int fox_case_rollouts(const char *root)
+{
+    int failures = 0;
+    char ledger[1024], outcomes[1024];
+    (void)snprintf(ledger, sizeof(ledger), "%s/train.tsv", root);
+    (void)snprintf(outcomes, sizeof(outcomes), "%s/train.jsonl", root);
+    struct zcl_objectives_options o = {.now = FOX_TOK_NOW, .experiments = ledger,
+        .outcomes = outcomes, .codex_sessions = root};
+    const char *cache = ",\"cached_input_tokens\":80";
+    TEST("objectives: real worktree and train join retries and shared reviewer threads once") {
+        ASSERT(fox_train(ledger, outcomes));
+        ASSERT(fox_tok_meta(root, "retry", "fix:train-a"));
+        ASSERT(fox_tok_meta(root, "reviewer", "review1:worker-a"));
+        ASSERT(fox_tok_measure(ledger, outcomes).value == 15);
+        ASSERT(fox_ambiguous(&o, "/other/worker-a"));
+        ASSERT(fox_ambiguous(&o, "/lanes/worker-a"));
+        ASSERT(fox_train(ledger, outcomes));
+        ASSERT(fox_rollout(root, "writer", "root", "null", "/lanes/worker-a", cache));
+        ASSERT(fox_rollout(root, "copy", "root", "null", "/lanes/worker-a", cache));
+        ASSERT(fox_rollout(root, "helper", "child", "\"root\"", "/lanes/worker-a", cache));
+        ASSERT(fox_rollout(root, "unknown", "missing", "\"root\"", "/lanes/worker-b", ""));
+        ASSERT(fox_rollout(root, "foreign", "foreign", "\"root\"", "/else/worker-b", cache));
+        ASSERT(!zcl_objectives_tokens_per_landed_commit(&o).measured);
+        ASSERT(fox_tok_one_ledger(ledger, "unbound", "1", "1"));
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(v.measured);
+        ASSERT_EQ(v.value, (int64_t)80);
+        ASSERT(strstr(v.note, "cache-read median 160"));
+        ASSERT(strstr(v.note, "1 landed without an agent"));
+        PASS();
+    }
+#ifndef _WIN32
+    failures += fox_case_linked_dates(root, o);
+#endif
+    failures += fox_case_corrupt(root, o);
+    failures += fox_case_bad_header(root, o);
+    TEST("objectives: missing Codex cache coverage cannot produce a zero-cost lane") {
+        ASSERT(fox_tok_one_outcome(outcomes, "other", "/lanes/worker-b"));
+        ASSERT(fox_rollout(root, "good", "good", "\"root\"", "/lanes/worker-b", cache));
+        struct zcl_objective_value v = zcl_objectives_tokens_per_landed_commit(&o);
+        ASSERT(!v.measured);
+        ASSERT(strstr(v.reason, "no landed lane joins"));
+        PASS();
+    }
+_test_next:;
+    return failures + fox_case_rollout_files(root, &o);
+}
+
 static int fox_case_tokens_wired(void)
 {
     int failures = 0;
@@ -414,6 +681,7 @@ static int fox_case_tokens_wired(void)
     failures += fox_case_agent_id_join(root);
     failures += fox_case_tokens_join(root);
     failures += fox_case_tokens_worktree_paths(root);
+    failures += fox_case_rollouts(root);
     (void)unsetenv("Z23_AGENT_META_ROOT");
     (void)test_rm_rf_recursive(root);
     return failures;
@@ -435,7 +703,7 @@ static bool fox_val_row(FILE *f, const char *id, const char *model,
 /* Agents: a1 (write:alpha, haiku, 1200 fresh, 5000 cache), a3 (write:alpha,
  * haiku, 100, 0), a2 (review:alpha, sonnet, 800, 100), b1 (fix:beta, haiku,
  * 6000, 300), b2 (write:beta, sonnet, 500, 50). d1 is a failed lane's agent
- * and r1 a research agent: neither counts. One malformed line is skipped. */
+ * and r1 a research agent: neither counts. */
 static bool fox_val_write_ledger(const char *path)
 {
     FILE *f = fopen(path, "wb");
@@ -449,8 +717,7 @@ static bool fox_val_write_ledger(const char *path)
          fox_val_row(f, "b1", "claude-haiku-5-5", "5000", "1000", "300") &&
          fox_val_row(f, "b2", "claude-sonnet-4-6", "400", "100", "50") &&
          fox_val_row(f, "d1", "claude-opus-4-7", "900000", "100000", "0") &&
-         fox_val_row(f, "r1", "claude-opus-4-7", "7777777", "1", "0") &&
-         fputs("2026-10-22T10:00:00Z\tresult\tnode1\tshort\n", f) >= 0;
+         fox_val_row(f, "r1", "claude-opus-4-7", "7777777", "1", "0");
     return fclose(f) == 0 && ok;
 }
 
@@ -594,7 +861,7 @@ static bool fox_val_check(const struct json_value *data)
            json_get_int(json_get(t, "lanes_joined")) == 2 &&
            json_get_int(json_get(t, "agents")) == 5 &&
            json_get_int(json_get(t, "fresh_total")) == 8600 &&
-           json_get_int(json_get(data, "skipped")) == 1 &&
+           json_get_int(json_get(data, "skipped")) == 0 &&
            strstr(json_get_str(json_get(data, "screen")), "fix") != NULL;
 }
 
@@ -766,12 +1033,74 @@ _test_next:;
     return failures;
 }
 
+static int fox_case_index_cap(const char *root)
+{
+    int failures = 0;
+    char ledger[1024], outcomes[1024], reason[256];
+    (void)snprintf(ledger, sizeof(ledger), "%s/index.tsv", root);
+    (void)snprintf(outcomes, sizeof(outcomes), "%s/index.jsonl", root);
+    TEST("objectives: capped agent index blocks both value and KPI totals") {
+        ASSERT(fox_val_write_ledger(ledger));
+        ASSERT(fox_tok_write_outcomes(outcomes));
+        ASSERT(fox_val_write_meta(root));
+        ASSERT(setenv("Z23_AGENT_META_ROOT", root, 1) == 0);
+        for (unsigned i = 0; i <= ZCL_AGENT_INDEX_FILE_CAP; i++) {
+            char id[32];
+            (void)snprintf(id, sizeof(id), "extra-%u", i);
+            ASSERT(fox_tok_meta(root, id, "research"));
+        }
+        struct json_value data;
+        bool ok = fox_val_run(ledger, outcomes, ledger, &data, reason, sizeof(reason));
+        json_free(&data);
+        ASSERT(!ok);
+        ASSERT(strstr(reason, "scan cap hit"));
+        struct zcl_objective_value kpi = fox_tok_measure(ledger, outcomes);
+        ASSERT(!kpi.measured);
+        ASSERT(strstr(kpi.reason, "scan cap hit"));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int fox_case_value_cap(const char *root)
+{
+    int failures = 0;
+    char ledger[1024], outcomes[1024], reason[256];
+    (void)snprintf(ledger, sizeof(ledger), "%s/cap.tsv", root);
+    (void)snprintf(outcomes, sizeof(outcomes), "%s/cap.jsonl", root);
+    TEST("objectives: value and KPI refuse more than 4096 landed lanes") {
+        ASSERT(fox_val_write_ledger(ledger));
+        FILE *fp = fopen(outcomes, "wb");
+        ASSERT(fp);
+        for (unsigned i = 0; i <= 4096; i++) {
+            char lane[32];
+            (void)snprintf(lane, sizeof(lane), "cap-%u", i);
+            ASSERT(fox_tok_outcome(fp, FOX_TOK_IN_A, "landed", lane));
+        }
+        ASSERT(fclose(fp) == 0);
+        struct json_value data;
+        bool ok = fox_val_run(ledger, outcomes, ledger, &data, reason, sizeof(reason));
+        json_free(&data);
+        ASSERT(!ok);
+        ASSERT(strstr(reason, "scan cap hit"));
+        struct zcl_objective_value kpi = fox_tok_measure(ledger, outcomes);
+        ASSERT(!kpi.measured);
+        ASSERT(strstr(kpi.reason, "scan cap hit"));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int fox_case_value_wired(void)
 {
     int failures = 0;
     char root[512];
     test_make_tmpdir(root, sizeof(root), "fleet_objectives", "value");
     failures += fox_case_value(root);
+    failures += fox_case_value_cap(root);
+    failures += fox_case_index_cap(root);
     (void)unsetenv("Z23_AGENT_META_ROOT");
     (void)test_rm_rf_recursive(root);
     return failures;

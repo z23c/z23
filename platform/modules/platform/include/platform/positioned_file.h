@@ -62,6 +62,18 @@ bool platform_positioned_file_open_resolved(
 bool platform_positioned_file_open_beneath(
     struct platform_positioned_file *file, const char *root_utf8,
     const char *leaf_utf8);
+/* Visit selected regular files beneath a named root (no trailing separator).
+ * Trust its parent. Open root and the NULL-terminated list of child names
+ * one component at a time without following links. Missing
+ * directories are empty. A selected nonregular entry or failed visit fails
+ * the scan. The visitor borrows each file only for the duration of the call. */
+struct platform_positioned_scan {
+    bool (*select_name)(const char *name);
+    bool (*visit)(const struct platform_positioned_file *file, void *context);
+    void *context;
+};
+bool platform_positioned_file_scan(const char *root, const char *const *parts,
+                                   const struct platform_positioned_scan *scan);
 void platform_positioned_file_close(struct platform_positioned_file *file);
 bool platform_positioned_file_size(const struct platform_positioned_file *file,
                                    uint64_t *size);

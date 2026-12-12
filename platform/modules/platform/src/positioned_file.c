@@ -14,6 +14,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool positioned_scan_valid(const char *root, const char *const *parts,
+                                  const struct platform_positioned_scan *scan)
+{
+    if (!root || !*root || !parts || !scan || !scan->select_name || !scan->visit)
+        return false;
+    for (; *parts; parts++)
+        if (!**parts || strpbrk(*parts, "/\\:") ||
+            !strcmp(*parts, ".") || !strcmp(*parts, ".."))
+            return false;
+    return true;
+}
+
 /* Arm-independent: the snapshot struct's layout (and therefore its padding
  * hazard) is identical on every platform, so the equality predicate has one
  * definition ahead of the per-arm implementations below. */
@@ -150,7 +162,7 @@ static bool positioned_component_invalid(const wchar_t *part, size_t length)
 
 static bool positioned_open_component(
     nt_create_file_fn create_file, HANDLE current, wchar_t *part,
-    size_t length, bool leaf, HANDLE *handle, NTSTATUS *result)
+    size_t length, bool leaf, DWORD extra_access, HANDLE *handle, NTSTATUS *result)
 {
         UNICODE_STRING name = {.Length = (USHORT)(length * sizeof(*part)),
             .MaximumLength = (USHORT)(length * sizeof(*part)), .Buffer = part};
@@ -160,7 +172,7 @@ static bool positioned_open_component(
         IO_STATUS_BLOCK status = {0};
         *result = create_file(handle,
             FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE |
-                (leaf ? FILE_READ_DATA : FILE_TRAVERSE),
+                (leaf ? FILE_READ_DATA : FILE_TRAVERSE) | extra_access,
             &attributes, &status, NULL, FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
             FILE_OPEN_REPARSE_POINT |
@@ -187,6 +199,78 @@ static nt_create_file_fn positioned_resolve_nt_create_file(void)
     return create_file;
 }
 
+static bool positioned_visit_windows(HANDLE dir, nt_create_file_fn create,
+    FILE_ID_BOTH_DIR_INFO *entry, const struct platform_positioned_scan *scan)
+{
+    char name[1024];
+    int length = (int)(entry->FileNameLength / sizeof(wchar_t));
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry->FileName,
+                               length, name, sizeof(name) - 1, NULL, NULL);
+    if (n <= 0) return false;
+    name[n] = 0;
+    if (!strcmp(name, ".") || !strcmp(name, "..") || !scan->select_name(name))
+        return true;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    NTSTATUS result;
+    if (!positioned_open_component(create, dir, entry->FileName, (size_t)length,
+                                   true, 0, &file, &result))
+        return false;
+    struct platform_positioned_file borrowed = {.native = (uintptr_t)file};
+    bool ok = GetFileType(file) == FILE_TYPE_DISK && scan->visit(&borrowed, scan->context);
+    return CloseHandle(file) && ok;
+}
+
+static bool positioned_list_windows(HANDLE dir, nt_create_file_fn create,
+                                    const struct platform_positioned_scan *scan)
+{
+    alignas(FILE_ID_BOTH_DIR_INFO) BYTE buffer[16384];
+    FILE_INFO_BY_HANDLE_CLASS mode = FileIdBothDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(dir, mode, buffer, sizeof(buffer))) {
+        mode = FileIdBothDirectoryInfo;
+        FILE_ID_BOTH_DIR_INFO *entry = (FILE_ID_BOTH_DIR_INFO *)buffer;
+        for (;;) {
+            if (!positioned_visit_windows(dir, create, entry, scan)) return false;
+            if (!entry->NextEntryOffset) break;
+            entry = (FILE_ID_BOTH_DIR_INFO *)((BYTE *)entry + entry->NextEntryOffset);
+        }
+    }
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+
+static bool pf_scan_arm(const char *root, const char *const *parts,
+                        const struct platform_positioned_scan *scan)
+{
+    wchar_t wide[32768];
+    nt_create_file_fn create = positioned_resolve_nt_create_file();
+    if (!create || !platform_windows_wide_path(root, wide))
+        return false;
+    HANDLE dir = CreateFileW(wide, FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (dir == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(dir, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            == FILE_ATTRIBUTE_DIRECTORY;
+    for (; ok && *parts; parts++) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, *parts, -1, wide, 32768);
+        HANDLE child = INVALID_HANDLE_VALUE;
+        NTSTATUS result = (NTSTATUS)-1;
+        if (!n || !positioned_open_component(create, dir, wide, (size_t)(n - 1),
+                                              false, FILE_LIST_DIRECTORY, &child, &result)) {
+            CloseHandle(dir);
+            return result == (NTSTATUS)0xC0000034L; /* STATUS_OBJECT_NAME_NOT_FOUND */
+        }
+        CloseHandle(dir);
+        dir = child;
+    }
+    ok = ok && positioned_list_windows(dir, create, scan);
+    return CloseHandle(dir) && ok;
+}
+
 static bool positioned_walk_windows_beneath(
     struct platform_positioned_file *file, HANDLE directory, wchar_t *relative_wide)
 {
@@ -202,7 +286,7 @@ static bool positioned_walk_windows_beneath(
             break;
         bool leaf = slash == NULL;
         if (!positioned_open_component(create_file, current, part, length,
-                                       leaf, &handle, &result)) break;
+                                       leaf, 0, &handle, &result)) break;
         if (current != directory) CloseHandle(current);
         current = handle;
         if (leaf) break;
@@ -595,6 +679,7 @@ static bool pf_read_batch_arm(
 
 #else
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -648,6 +733,47 @@ bool platform_positioned_file_open_resolved(
     struct platform_positioned_file *file, const char *path)
 {
     return positioned_open_path(file, path, true);
+}
+
+static bool positioned_list_posix(DIR *dir, const struct platform_positioned_scan *scan)
+{
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) return errno == 0;
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..") || !scan->select_name(name))
+            continue;
+        int fd = openat(dirfd(dir), name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return false;
+        struct stat st;
+        struct platform_positioned_file borrowed = {.native = (uintptr_t)fd};
+        bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  scan->visit(&borrowed, scan->context);
+        if (close(fd) || !ok) return false;
+    }
+}
+
+static bool pf_scan_arm(const char *root, const char *const *parts,
+                        const struct platform_positioned_scan *scan)
+{
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open(root, flags);
+    if (fd < 0) return errno == ENOENT;
+    for (; *parts; parts++) {
+        int child = openat(fd, *parts, flags);
+        int error = errno;
+        close(fd);
+        if (child < 0) return error == ENOENT;
+        fd = child;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return false;
+    }
+    bool ok = positioned_list_posix(dir, scan);
+    return closedir(dir) == 0 && ok;
 }
 
 static int positioned_walk_posix_beneath(int fd, const char *relative)
@@ -851,6 +977,16 @@ static bool pf_read_batch_arm(
 }
 
 #endif
+
+bool platform_positioned_file_scan(const char *root, const char *const *parts,
+                                   const struct platform_positioned_scan *scan)
+{
+    if (!positioned_scan_valid(root, parts, scan)) return false;
+    /* A trailing slash can turn the root into an intermediate component,
+     * defeating O_NOFOLLOW. Require a named directory as the anchor. */
+    if (strchr("/\\", root[strlen(root) - 1])) return false;
+    return pf_scan_arm(root, parts, scan);
+}
 
 bool platform_positioned_file_open_readonly_async(
     struct platform_positioned_file *file, const char *path)

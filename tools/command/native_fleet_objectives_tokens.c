@@ -1,20 +1,12 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: The tokens_per_landed_commit producer. A landed lane is a landed
  *          row of the land outcomes file in the trailing 7 days. The row
- *          names its lane by the basename of its `worktree` (the absolute
- *          lane path) when that is present and fits; otherwise by the text
- *          before the first `:` of its note, as before. Its worker agents
- *          come from the agent meta index (native_fleet_objectives_lanes.c:
- *          agent id -> lane for the write/cx/review/review1/review2/fix/
- *          design/check job labels). Its cost is the
- *          sum, over those agents' `result` rows of the experiment ledger
- *          (rows.tsv, 22 tab-separated columns), of tokens_in (uncached
- *          input including cache creation) plus tokens_out. Cache reads
- *          (tokens_cache) are kept apart for the detail line. The value is
- *          the median of that cost over the landed lanes that join at least
- *          one agent.
+ *          joins worker labels by lane or unique train name. Codex rollouts
+ *          join by exact worktree path. Count each response-bearing thread
+ *          once from the checked stream, including children. The
+ *          median covers observed lanes only. Cache reads stay separate.
  *
- * A malformed ledger line is skipped and counted, never guessed at. The
+ * A malformed ledger line invalidates the measurement. The
  * ledger is read with a bounded line reader, one line at a time.
  */
 
@@ -22,6 +14,9 @@
 #include "command/native_devagent_usage_internal.h"
 
 #include "base/safe_alloc.h"
+#include "platform/positioned_file.h"
+#include <errno.h>
+#include "sha3/sha3.h"
 #include "json/json.h"
 #include "platform/time_compat.h"
 
@@ -36,16 +31,19 @@
 
 #define TPC_WINDOW_S ((int64_t)7 * 86400)
 #define TPC_LINE_CAP 8192u
+#define TPC_ROLLOUT_LINE ((16u << 20) + 1u)
 #define TPC_FIELDS 22u
 #define TPC_TOKEN_DIGITS 18u
 #define TPC_LANES_MAX 4096u
 
 /* One landed lane and what its worker agents spent. */
 struct tpc_lane {
-    char name[104];
+    bool unknown, ledger;
+    uint8_t identity[32];
+    char name[104], train[104], worktree[512];
     int64_t tokens; /* uncached input + output */
     int64_t cache;  /* cache reads, detail only */
-    int64_t agents; /* ledger result rows joined to this lane */
+    int64_t agents; /* distinct result or rollout observations */
 };
 
 struct tpc_landed {
@@ -60,6 +58,7 @@ struct tpc_landed {
 
 /* One result row of the ledger: the agent that spent it and what it cost. */
 struct tpc_result {
+    const char *ts;
     const char *agent; /* task_id: the agent id */
     const char *model; /* the model column, raw */
     int64_t tokens;    /* uncached input + output */
@@ -86,9 +85,24 @@ struct tpc_samples {
     bool oom;
 };
 
-/* The fold a result row feeds: the landed lanes, and the samples when the
- * per-role report asks for them (NULL for the KPI, which keeps none). */
+/* Bounded identity sort shared by the KPI and role report. */
+#define TPC_OBS_MAX 16384u
+struct tpc_observation {
+    uint8_t key[32];
+    struct tpc_lane *lane;
+    struct tpc_sample cost;
+};
+
+struct tpc_alias {
+    const char *name;
+    struct tpc_lane *lane;
+};
+
 struct tpc_fold {
+    struct tpc_observation *obs;
+    size_t count;
+    struct tpc_alias *aliases;
+    size_t names;
     const struct zcl_agent_index *ix;
     struct tpc_landed *l;
     struct tpc_samples *s;
@@ -147,22 +161,48 @@ bool zcl_objectives_experiments_path(
     return tpc_resolve_ledger(options, buf, cap, out);
 }
 
+struct tpc_reader { // hardening-ok: buffer positioned file I/O for JSONL, not binary field decoding
+    FILE *ledger;
+    const struct platform_positioned_file *file;
+    uint64_t offset;
+    unsigned char buf[8192];
+    size_t pos, used;
+    bool failed;
+};
+
+static int tpc_next(struct tpc_reader *r)
+{
+    if (r->ledger)
+        return fgetc(r->ledger);
+    if (r->pos == r->used) {
+        int64_t n = platform_positioned_file_read(r->file, r->buf, sizeof(r->buf), r->offset);
+        if (n <= 0) {
+            r->failed = n < 0;
+            return EOF;
+        }
+        r->offset += (uint64_t)n;
+        r->used = (size_t)n;
+        r->pos = 0;
+    }
+    return r->buf[r->pos++];
+}
+
 /* Reads one physical line into `buf` (NUL-terminated, at most cap - 1 bytes
  * kept). 1 = a line, 2 = a line that overflowed the cap (drained to its end),
  * 0 = end of file, -1 = a read error. */
-static int tpc_read_line(FILE *f, char *buf, size_t cap, size_t *len)
+static int tpc_read_line(struct tpc_reader *f, char *buf, size_t cap, size_t *len)
 {
     size_t n = 0;
     bool over = false;
     int ch = 0;
-    while ((ch = fgetc(f)) != EOF && ch != '\n') {
+    while ((ch = tpc_next(f)) != EOF && ch != '\n') {
         if (ch == 0 || n + 1u >= cap)
             over = true;
         else
             buf[n++] = (char)ch;
     }
     buf[n] = '\0';
-    if (ferror(f))
+    if (f->failed || (f->ledger && ferror(f->ledger)))
         return -1;
     if (ch == EOF && n == 0 && !over)
         return 0;
@@ -204,12 +244,54 @@ static size_t tpc_split(char *line, char *fields[TPC_FIELDS])
     }
 }
 
-static struct tpc_lane *tpc_find_lane(struct tpc_landed *l, const char *name)
+static int tpc_cmp_lane(const void *a, const void *b)
 {
-    for (size_t i = 0; i < l->n; i++)
-        if (strcmp(l->lanes[i].name, name) == 0)
-            return &l->lanes[i];
-    return NULL;
+    const struct tpc_lane *x = a, *y = b;
+    int order = strcmp(x->name, y->name);
+    return order ? order : memcmp(x->identity, y->identity, 32);
+}
+
+static int tpc_cmp_alias(const void *a, const void *b)
+{
+    return strcmp(((const struct tpc_alias *)a)->name,
+                  ((const struct tpc_alias *)b)->name);
+}
+
+/* Only exact worktree/note retries share a denominator entry. Ambiguous names
+ * cannot select a lane. Never substitute a basename for an absolute cwd. */
+static void tpc_index(struct tpc_fold *f)
+{
+    struct tpc_landed *l = f->l;
+    size_t n = 0;
+    if (l->n)
+        qsort(l->lanes, l->n, sizeof(*l->lanes), tpc_cmp_lane);
+    for (size_t i = 0; i < l->n; i++) {
+        struct tpc_lane *src = &l->lanes[i];
+        if (n && !tpc_cmp_lane(&l->lanes[n - 1], src))
+            continue;
+        if (n && !strcmp(l->lanes[n - 1].name, src->name))
+            l->lanes[n - 1].unknown = src->unknown = true;
+        l->lanes[n++] = *src;
+    }
+    l->n = n;
+    for (size_t i = 0; i < n; i++) {
+        struct tpc_lane *lane = &l->lanes[i];
+        f->aliases[f->names++] = (struct tpc_alias){lane->name, lane};
+        if (*lane->train && strcmp(lane->train, lane->name))
+            f->aliases[f->names++] = (struct tpc_alias){lane->train, lane};
+    }
+    qsort(f->aliases, f->names, sizeof(*f->aliases), tpc_cmp_alias);
+}
+
+static struct tpc_lane *tpc_lookup(struct tpc_fold *f, const char *name)
+{
+    struct tpc_alias key = {name, NULL};
+    struct tpc_alias *a = bsearch(&key, f->aliases, f->names,
+                                  sizeof(key), tpc_cmp_alias);
+    if (!a || (a > f->aliases && !tpc_cmp_alias(a, a - 1)) ||
+        (a + 1 < f->aliases + f->names && !tpc_cmp_alias(a, a + 1)))
+        return NULL;
+    return a->lane;
 }
 
 static struct tpc_lane *tpc_add_lane(struct tpc_landed *l, const char *name)
@@ -295,37 +377,87 @@ static bool tpc_samples_push(struct tpc_samples *s, struct tpc_sample sample)
     return true;
 }
 
-/* Folds one result row into the landed lane its agent joined. The KPI and
- * the per-role report both read through here, so they cannot disagree on
- * which rows count. */
+static int tpc_cmp_obs(const void *a, const void *b)
+{
+    return memcmp(((const struct tpc_observation *)a)->key,
+                  ((const struct tpc_observation *)b)->key, 32);
+}
+
+static void tpc_observe(struct tpc_fold *f, struct tpc_lane *lane,
+                        struct tpc_sample cost, const char *identity)
+{
+    if (f->count == TPC_OBS_MAX) {
+        f->l->truncated = true;
+        return;
+    }
+    struct tpc_observation *o = &f->obs[f->count++];
+    o->lane = lane;
+    o->cost = cost;
+    zcl_sha3_256((const unsigned char *)identity, strlen(identity), o->key);
+}
+
+/* Resolve all conflicts before publishing any sample for a lane. */
+static size_t tpc_unique(struct tpc_observation *obs, size_t count)
+{
+    size_t n = 0;
+    qsort(obs, count, sizeof(*obs), tpc_cmp_obs);
+    for (size_t i = 0; i < count; i++) {
+        struct tpc_observation *o = &obs[i];
+        if (!n || tpc_cmp_obs(&obs[n - 1], o)) {
+            obs[n++] = *o;
+            continue;
+        }
+        struct tpc_observation *prev = &obs[n - 1];
+        if (prev->lane != o->lane || prev->cost.tokens != o->cost.tokens ||
+            prev->cost.cache != o->cost.cache || prev->cost.out != o->cost.out)
+            prev->lane->unknown = o->lane->unknown = true;
+    }
+    return n;
+}
+
+static void tpc_reduce(struct tpc_fold *f)
+{
+    f->count = tpc_unique(f->obs, f->count);
+    for (size_t i = 0; i < f->count; i++) {
+        const struct tpc_observation *o = &f->obs[i];
+        struct tpc_lane *lane = o->lane;
+        if (lane->unknown)
+            continue;
+        lane->tokens = tpc_add(lane->tokens, o->cost.tokens);
+        lane->cache = tpc_add(lane->cache, o->cost.cache);
+        lane->agents++;
+        if (f->s)
+            (void)tpc_samples_push(f->s, o->cost);
+    }
+}
+
 static void tpc_fold_row(const struct tpc_result *r, void *user)
 {
     struct tpc_fold *f = user;
     const char *lane = zcl_objectives_agent_lane(f->ix, r->agent);
-    struct tpc_lane *hit = lane ? tpc_find_lane(f->l, lane) : NULL;
-    struct tpc_sample sample;
-    if (!hit)
+    struct tpc_lane *hit = lane ? tpc_lookup(f, lane) : NULL;
+    int64_t when;
+    if (!hit || !zcl_objectives_parse_iso8601(r->ts, &when) ||
+        when < f->l->start || when > f->l->end)
         return;
-    hit->tokens = tpc_add(hit->tokens, r->tokens);
-    hit->cache = tpc_add(hit->cache, r->cache);
-    hit->agents++;
-    if (!f->s)
+    char key[TPC_LINE_CAP];
+    int n = snprintf(key, sizeof(key), "result\t%s\t%s\t%s",
+                     r->agent, r->model, r->ts);
+    if (n < 0 || (size_t)n >= sizeof(key))
         return;
-    sample.bucket = (uint8_t)(tpc_role_index(
-                                  zcl_objectives_agent_kind(f->ix, r->agent)) *
-                                  TPC_MODELS +
-                              tpc_model_index(r->model));
-    sample.tokens = r->tokens;
-    sample.cache = r->cache;
-    sample.out = r->out;
-    (void)tpc_samples_push(f->s, sample);
+    size_t role = tpc_role_index(zcl_objectives_agent_kind(f->ix, r->agent));
+    struct tpc_sample cost = {
+        (uint8_t)(role * TPC_MODELS + tpc_model_index(r->model)),
+        r->tokens, r->cache, r->out};
+    hit->ledger = true;
+    tpc_observe(f, hit, cost, key);
 }
 
 /* The lane a land note names: the text before its first ':'. */
 static bool tpc_note_lane(const char *note, char *out, size_t cap)
 {
     const char *colon = note ? strchr(note, ':') : NULL;
-    size_t n = colon ? (size_t)(colon - note) : 0;
+    size_t n = colon ? (size_t)(colon - note) : strlen(note ? note : "");
     if (n == 0 || n >= cap)
         return false;
     memcpy(out, note, n);
@@ -350,9 +482,8 @@ static bool tpc_worktree_separator(char c, bool windows)
 /* The lane a land row names: the basename of its "worktree" when that is
  * present and fits, else the note's lane prefix. json_get_str gives "" for a
  * missing key, which is absent here too. */
-static bool tpc_row_lane(const struct json_value *row, char *out, size_t cap)
+static bool tpc_basename(const char *wt, char *out, size_t cap)
 {
-    const char *wt = json_get_str(json_get(row, "worktree"));
     size_t n = strlen(wt), start;
     bool windows = tpc_windows_worktree(wt, n);
     while (n > 0 && tpc_worktree_separator(wt[n - 1], windows))
@@ -365,7 +496,7 @@ static bool tpc_row_lane(const struct json_value *row, char *out, size_t cap)
         out[n - start] = '\0';
         return true;
     }
-    return tpc_note_lane(json_get_str(json_get(row, "note")), out, cap);
+    return false;
 }
 
 static void tpc_landed_row(const struct json_value *row, void *user)
@@ -380,12 +511,25 @@ static void tpc_landed_row(const struct json_value *row, void *user)
                                       &when) ||
         when < l->start || when > l->end)
         return;
-    if (!tpc_row_lane(row, lane, sizeof(lane)) || tpc_find_lane(l, lane))
+    if (!tpc_basename(json_get_str(json_get(row, "worktree")), lane, sizeof(lane)) &&
+        !tpc_note_lane(json_get_str(json_get(row, "note")), lane, sizeof(lane)))
         return;
     if (l->n >= TPC_LANES_MAX)
         l->truncated = true;
-    else
-        (void)tpc_add_lane(l, lane);
+    else {
+        struct tpc_lane *slot = tpc_add_lane(l, lane);
+        if (!slot)
+            return;
+        const char *wt = json_get_str(json_get(row, "worktree"));
+        if (strlen(wt) < sizeof(slot->worktree))
+            memcpy(slot->worktree, wt, strlen(wt) + 1);
+        const char *note = json_get_str(json_get(row, "note"));
+        (void)tpc_note_lane(note, slot->train, sizeof(slot->train));
+        uint8_t pair[64];
+        zcl_sha3_256((const unsigned char *)wt, strlen(wt), pair);
+        zcl_sha3_256((const unsigned char *)note, strlen(note), pair + 32);
+        zcl_sha3_256(pair, sizeof(pair), slot->identity);
+    }
 }
 
 /* Parses one ledger line and offers each valid result row to fn. False when
@@ -397,7 +541,9 @@ static bool tpc_row(char *line, tpc_result_fn fn, void *user)
     char *fields[TPC_FIELDS];
     struct tpc_result r;
     int64_t tin, tout;
-    if (tpc_split(line, fields) != TPC_FIELDS)
+    int64_t when;
+    if (tpc_split(line, fields) != TPC_FIELDS || !*fields[3] ||
+        !zcl_objectives_parse_iso8601(fields[0], &when))
         return false;
     if (strcmp(fields[1], "predict") != 0 && strcmp(fields[1], "result") != 0)
         return false;
@@ -406,6 +552,9 @@ static bool tpc_row(char *line, tpc_result_fn fn, void *user)
         return false;
     if (strcmp(fields[1], "result") != 0)
         return true;
+    if (!tin && !tout && !r.cache && !strcmp(fields[21], "auto:hook"))
+        return true; /* Unpopulated hook counters carry no usage evidence. */
+    r.ts = fields[0];
     r.agent = fields[3];
     r.model = fields[8];
     r.tokens = tin + tout;
@@ -414,31 +563,272 @@ static bool tpc_row(char *line, tpc_result_fn fn, void *user)
     return true;
 }
 
-/* Walks the experiment ledger, offering every valid result row to fn.
- * False with `reason` set when the file is missing or unreadable. The
- * header line is not a row. */
-static bool tpc_scan_ledger(const char *path, tpc_result_fn fn, void *user,
-                            int64_t *skipped, char *reason, size_t cap)
+static bool tpc_scan_ledger(const char *path, struct tpc_fold *fold, bool *missing,
+                            char *reason, size_t cap)
 {
+    static const char header[] =
+        "ts\tkind\tbox\ttask_id\ttask_class\tstory\texecutor\tharness\tmodel\t"
+        "effort\ttokens_in\ttokens_out\ttokens_cache\ttokens_reasoning\t"
+        "tool_uses\tturns\twall_s\toutcome\tlines_added\tlines_removed\tdefects\tnote";
+    struct tpc_reader r = {.ledger = fopen(path, "rb")};
+    if (!r.ledger) {
+        *missing = errno == ENOENT;
+        (void)snprintf(reason, cap, "%s experiment ledger %s",
+                       *missing ? "missing" : "unreadable", path);
+        return *missing;
+    }
     char line[TPC_LINE_CAP];
-    size_t len = 0;
-    size_t line_no = 0;
-    int status;
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        (void)snprintf(reason, cap, "missing experiment ledger %s", path);
-        return false;
+    size_t len, row = 1;
+    int status = tpc_read_line(&r, line, sizeof(line), &len);
+    /* Older ledgers use a two-column header with full-width data rows. */
+    bool valid = status == 1 && (!strcmp(line, header) || !strcmp(line, "ts\tkind"));
+    while (valid && (status = tpc_read_line(&r, line, sizeof(line), &len)) > 0) {
+        row++;
+        valid = status == 1 && tpc_row(line, tpc_fold_row, fold);
     }
-    while ((status = tpc_read_line(f, line, sizeof(line), &len)) > 0) {
-        line_no++;
-        if (line_no > 1 && (status == 2 || !tpc_row(line, fn, user)))
-            (*skipped)++;
-    }
-    if (fclose(f) != 0 || status < 0) {
+    if (fclose(r.ledger) || status < 0) {
         (void)snprintf(reason, cap, "unreadable experiment ledger %s", path);
         return false;
     }
+    if (!valid)
+        (void)snprintf(reason, cap, "malformed experiment ledger row %zu in %s", row, path);
+    return valid;
+}
+
+/* Read only the session header to bind a rollout. Never infer a lane from
+ * prompt text, commit prefixes, a rebased tip or the transcript filename. */
+static bool tpc_timestamp(const char *ts, int64_t *when)
+{
+    char iso[21];
+    if (strlen(ts) == 24 && ts[19] == '.' && ts[23] == 'Z') {
+        if (strspn(ts + 20, "0123456789") != 3)
+            return false;
+        memcpy(iso, ts, 19);
+        memcpy(iso + 19, "Z", 2);
+        ts = iso;
+    }
+    return zcl_objectives_parse_iso8601(ts, when);
+}
+
+static bool tpc_bind(struct tpc_fold *f, const struct json_value *doc, struct tpc_lane **out)
+{
+    int64_t when;
+    const char *cwd = json_get_str(json_get(json_get(doc, "payload"), "cwd"));
+    if (strcmp(json_get_str(json_get(doc, "type")), "session_meta") ||
+        !tpc_timestamp(json_get_str(json_get(doc, "timestamp")), &when) ||
+        (*cwd != '/' && !tpc_windows_worktree(cwd, strlen(cwd))))
+        return false;
+    char base[104];
+    if (when >= f->l->start && when <= f->l->end && tpc_basename(cwd, base, sizeof(base))) {
+        struct tpc_lane *lane = tpc_lookup(f, base);
+        if (lane && !strcmp(cwd, lane->worktree))
+            *out = lane;
+    }
     return true;
+}
+
+struct tpc_thread {
+    struct tpc_lane *lane;
+    const char *thread, *session;
+    char key[300];
+};
+
+static bool tpc_lineage(struct tpc_thread *t, const struct json_value *p)
+{
+    const char *account = json_get_str(json_get(p, "creator_account_id"));
+    const struct json_value *parent = json_get(p, "parent_thread_id");
+    t->thread = json_get_str(json_get(p, "id"));
+    t->session = json_get_str(json_get(p, "session_id"));
+    if (!*account || !*t->thread || !*t->session || strlen(t->session) > 128 ||
+        strlen(t->thread) > 128 || strlen(account) > 128)
+        return false;
+    (void)snprintf(t->key, sizeof(t->key), "codex:%zu:%s%s",
+                   strlen(account), account, t->thread);
+    if (!strcmp(t->thread, t->session))
+        return !parent || parent->type == JSON_NULL;
+    return !strcmp(json_get_str(parent), t->session);
+}
+
+static int64_t tpc_counter(const struct json_value *u, const char *name)
+{
+    const struct json_value *v = json_get(u, name);
+    return v && v->type == JSON_INT ? json_get_int(v) : -1;
+}
+
+/* The devagent usage_log API reopens a pathname. Read only bound response
+ * records here, never cumulative checkpoints that may include children. */
+static bool tpc_response(struct tpc_fold *f, const struct tpc_thread *t,
+                         const struct json_value *row)
+{
+    const char *type = json_get_str(json_get(row, "type"));
+    if (strcmp(type, "token_usage_record"))
+        return *type && strcmp(type, "session_meta");
+    const struct json_value *p = json_get(row, "payload");
+    const char *id = json_get_str(json_get(p, "response_id"));
+    if (!*id || strlen(id) > 128 ||
+        strcmp(t->thread, json_get_str(json_get(p, "thread_id"))) ||
+        strcmp(t->session, json_get_str(json_get(p, "session_id"))))
+        return false;
+    const struct json_value *u = json_get(p, "usage");
+    int64_t input = tpc_counter(u, "input_tokens");
+    int64_t out = tpc_counter(u, "output_tokens");
+    int64_t cache = tpc_counter(u, "cached_input_tokens");
+    if (cache < 0 || input < cache || out < 0 || input - cache > INT64_MAX - out)
+        return false;
+    struct tpc_sample cost = {TPC_BUCKETS - 1u, input - cache + out, cache, out};
+    tpc_observe(f, t->lane, cost, id);
+    return !f->l->truncated;
+}
+
+static bool tpc_stream(struct tpc_fold *f, struct tpc_thread *t, struct tpc_reader *fp, char *line)
+{
+    size_t len, start = f->count;
+    int status;
+    while ((status = tpc_read_line(fp, line, TPC_ROLLOUT_LINE, &len)) == 1) {
+        struct json_value row;
+        json_init(&row);
+        bool ok = json_read(&row, line, len) && tpc_response(f, t, &row);
+        json_free(&row);
+        if (!ok)
+            break;
+    }
+    /* Reuse the uncommitted tail as response scratch for this thread. */
+    size_t count = f->count - start;
+    f->count = start;
+    if (status != 0 || !count)
+        return false;
+    size_t n = tpc_unique(f->obs + start, count);
+    struct tpc_sample sum = {.bucket = TPC_BUCKETS - 1u};
+    for (size_t i = 0; i < n; i++) {
+        struct tpc_sample c = f->obs[start + i].cost;
+        sum.tokens = tpc_add(sum.tokens, c.tokens);
+        sum.cache = tpc_add(sum.cache, c.cache);
+        sum.out = tpc_add(sum.out, c.out);
+    }
+    tpc_observe(f, t->lane, sum, t->key);
+    return true;
+}
+
+struct tpc_scan {
+    struct tpc_fold *fold;
+    char *line;
+    size_t remaining;
+};
+
+static bool tpc_rollout(const struct platform_positioned_file *file, void *context)
+{
+    struct tpc_scan *scan = context;
+    struct tpc_fold *f = scan->fold;
+    if (!scan->remaining) {
+        f->l->truncated = true;
+        return false;
+    }
+    scan->remaining--;
+    char *line = scan->line;
+    struct tpc_reader r = {.file = file};
+    size_t len = 0;
+    struct json_value doc;
+    json_init(&doc);
+    struct tpc_thread t = {0};
+    int status = tpc_read_line(&r, line, TPC_ROLLOUT_LINE, &len);
+    bool valid = status == 1 && json_read(&doc, line, len) && tpc_bind(f, &doc, &t.lane);
+    /* Ledger result keys carry no shared session identifier. */
+    if (t.lane && (t.lane->ledger || !tpc_lineage(&t, json_get(&doc, "payload")) ||
+                   !tpc_stream(f, &t, &r, line)))
+        t.lane->unknown = true;
+    json_free(&doc);
+    return valid && !r.failed && !f->l->truncated;
+}
+
+static bool tpl_jsonl_name(const char *name);
+
+static bool tpc_rollout_name(const char *name)
+{
+    return !strncmp(name, "rollout-", 8) && tpl_jsonl_name(name);
+}
+
+static bool tpc_day(const char *root, time_t day, const struct platform_positioned_scan *scan)
+{
+    struct tm utc;
+#ifdef _WIN32
+    if (gmtime_s(&utc, &day) != 0)
+#else
+    if (!gmtime_r(&day, &utc))
+#endif
+        return false;
+    char year[5], month[3], date[3];
+    const char *parts[] = {year, month, date, NULL};
+    return strftime(year, sizeof(year), "%Y", &utc) == 4 &&
+           strftime(month, sizeof(month), "%m", &utc) == 2 &&
+           strftime(date, sizeof(date), "%d", &utc) == 2 &&
+           platform_positioned_file_scan(root, parts, scan);
+}
+
+static bool tpc_sessions(struct tpc_fold *f, const struct zcl_objectives_options *o,
+                         char *header)
+{
+    char buf[1024];
+    const char *root = o ? o->codex_sessions : NULL;
+    if (!root) {
+        if ((o && (o->experiments || o->outcomes)) || !tpc_home())
+            return true;
+        int n = snprintf(buf, sizeof(buf), "%s/.codex/sessions", tpc_home());
+        if (n < 0 || (size_t)n >= sizeof(buf))
+            return false;
+        root = buf;
+    }
+    struct tpc_scan state = {f, header, 4096};
+    const struct platform_positioned_scan scan = {tpc_rollout_name, tpc_rollout, &state};
+    for (int i = 0; i <= 7; i++)
+        if (!tpc_day(root, (time_t)(f->l->end - i * 86400), &scan))
+            return false;
+    return true;
+}
+
+static size_t tpc_joined(const struct tpc_landed *l);
+
+static bool tpc_coverage(struct tpc_fold *f, const struct zcl_objectives_options *o,
+                         char *header, char *reason, size_t cap)
+{
+    bool ok = !f->l->n || f->l->truncated || tpc_sessions(f, o, header);
+    if (f->ix->capped || f->l->truncated) {
+        (void)snprintf(reason, cap, "scan cap hit: incomplete token coverage");
+        return false;
+    }
+    if (!ok)
+        (void)snprintf(reason, cap, "unreadable rollout or malformed session header");
+    return ok;
+}
+
+static bool tpc_join(const struct zcl_objectives_options *o, struct tpc_fold *f,
+                     const char *ledger, int64_t *skipped, char *reason, size_t cap)
+{
+    struct zcl_command_reply scratch;
+    zcl_command_reply_init(&scratch, NULL);
+    f->obs = zcl_reply_alloc(&scratch, TPC_OBS_MAX * sizeof(*f->obs), "token observations");
+    f->aliases = zcl_reply_alloc(&scratch, (2 * f->l->n + 1) * sizeof(*f->aliases),
+                                 "landed train names");
+    char *header = zcl_reply_alloc(&scratch, TPC_ROLLOUT_LINE, "rollout metadata");
+    bool ok = f->obs && f->aliases && header;
+    if (!ok)
+        (void)snprintf(reason, cap, "out of memory indexing token observations");
+    else {
+        tpc_index(f);
+        bool missing = false;
+        *skipped = 0;
+        ok = tpc_scan_ledger(ledger, f, &missing, reason, cap);
+        if (ok)
+            ok = tpc_coverage(f, o, header, reason, cap);
+        if (ok)
+            tpc_reduce(f);
+        if (missing && ok) {
+            ok = tpc_joined(f->l) > 0;
+            if (ok)
+                reason[0] = 0;
+        }
+    }
+    zcl_command_reply_free(&scratch);
+    return ok;
 }
 
 static int tpc_cmp_i64(const void *a, const void *b)
@@ -487,11 +877,10 @@ static bool tpc_fill(const struct tpc_landed *l, size_t joined,
     v->value = tpc_median(tok, joined);
     (void)snprintf(v->note, sizeof(v->note),
                    "%zu landed lanes joined, %zu landed without an agent, p90 "
-                   "%lld, cache-read median %lld%s%s, %lld malformed lines "
+                   "%lld, cache-read median %lld%s, %lld malformed lines "
                    "skipped",
                    joined, l->n - joined, (long long)tpc_p90(tok, joined),
                    (long long)tpc_median(cac, joined),
-                   l->truncated ? ", lane cap hit" : "",
                    ix->capped ? ", meta file cap hit" : "",
                    (long long)skipped);
     free(tok);
@@ -518,28 +907,18 @@ static size_t tpc_joined(const struct tpc_landed *l)
     return joined;
 }
 
-/* The scan proper, with the index and landed list built. */
-static bool tpc_ledger_present(const char *path, char *reason, size_t cap)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        (void)snprintf(reason, cap, "missing experiment ledger %s", path);
-        return false;
-    }
-    (void)fclose(f);
-    return true;
-}
-
 static struct zcl_objective_value tpc_measure_in(
+    const struct zcl_objectives_options *options,
     struct zcl_objective_value v, const char *ledger,
     const struct zcl_agent_index *ix, struct tpc_landed *landed)
 {
     int64_t skipped = 0;
     size_t joined;
-    struct tpc_fold fold = {ix, landed, NULL};
-    if (!tpc_scan_ledger(ledger, tpc_fold_row, &fold, &skipped, v.reason,
-                         sizeof(v.reason)))
+    struct tpc_fold fold = {.ix = ix, .l = landed};
+    if (!tpc_join(options, &fold, ledger, &skipped, v.reason, sizeof(v.reason)))
         return v;
+    if (landed->n == 0)
+        return tpc_unmeasured(v, "no landed row in 7 days");
     joined = tpc_joined(landed);
     if (joined == 0) {
         (void)snprintf(v.reason, sizeof(v.reason),
@@ -582,18 +961,12 @@ struct zcl_objective_value zcl_objectives_tokens_per_landed_commit(
         free(landed.lanes);
         return tpc_unmeasured(v, "out of memory reading landed lanes");
     }
-    if (!tpc_ledger_present(ledger, v.reason, sizeof(v.reason))) {
-        free(landed.lanes);
-        return v;
-    }
-    if (landed.n == 0)
-        return tpc_unmeasured(v, "no landed row in 7 days");
     if (!zcl_objectives_agent_index_build(&ix)) {
         zcl_objectives_agent_index_free(&ix);
         free(landed.lanes);
         return tpc_unmeasured(v, "out of memory indexing agent meta files");
     }
-    v = tpc_measure_in(v, ledger, &ix, &landed);
+    v = tpc_measure_in(options, v, ledger, &ix, &landed);
     zcl_objectives_agent_index_free(&ix);
     free(landed.lanes);
     return v;
@@ -837,7 +1210,7 @@ static bool tpv_read(const struct zcl_objectives_options *options,
 {
     char ledger_buf[1024], outcomes_buf[1024];
     const char *ledger = NULL, *outcomes = NULL;
-    struct tpc_fold fold = {&rd->ix, &rd->landed, &rd->samples};
+    struct tpc_fold fold = {.ix = &rd->ix, .l = &rd->landed, .s = &rd->samples};
     int64_t now = tpc_now(options);
     rd->landed.start = now - TPC_WINDOW_S;
     rd->landed.end = now;
@@ -857,15 +1230,12 @@ static bool tpv_read(const struct zcl_objectives_options *options,
         (void)snprintf(reason, cap, "out of memory reading landed lanes");
         return false;
     }
-    if (!tpc_ledger_present(ledger, reason, cap))
-        return false;
     if (!zcl_objectives_agent_index_build(&rd->ix)) {
         (void)snprintf(reason, cap, "out of memory indexing agent meta files");
         return false;
     }
     fold.ix = &rd->ix;
-    if (!tpc_scan_ledger(ledger, tpc_fold_row, &fold, &rd->skipped, reason,
-                         cap))
+    if (!tpc_join(options, &fold, ledger, &rd->skipped, reason, cap))
         return false;
     if (rd->samples.oom) {
         (void)snprintf(reason, cap, "out of memory joining agent token rows");
@@ -1043,6 +1413,7 @@ static bool tpv_push_totals(struct json_value *data, const struct tpv_read *rd,
     json_set_object(&t);
     ok = json_push_kv_int(&t, "lanes_landed", (int64_t)rd->landed.n) &&
          json_push_kv_int(&t, "lanes_joined", (int64_t)joined) &&
+         json_push_kv_int(&t, "lanes_unknown", (int64_t)(rd->landed.n - joined)) &&
          json_push_kv_int(&t, "agents", (int64_t)agents) &&
          json_push_kv_int(&t, "fresh_total", rd->total) &&
          json_push_kv(data, "totals", &t);

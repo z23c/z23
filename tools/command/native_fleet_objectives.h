@@ -121,6 +121,7 @@ struct zcl_objectives_options {
     const char *session;      /* the lead's Claude Code transcript (.jsonl);
                                * NULL takes the newest one under this
                                * checkout's Claude project directory */
+    const char *codex_sessions; /* YYYY/MM/DD rollout root for isolated fixtures */
     const char *checkout_revision; /* internal: NULL auto; empty worktree */
     const char *pair_state_dir; /* the pairing store read for
                                  * device_pair_ttl_h; NULL selects
