@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_mesh_vpn.c", CAP_FS_READ|CAP_FS_WRITE|CAP_NETWORK, "Loopback contract tests for Mesh VPN overlay packet validation, loopback SOCKS5 proxy, authenticated ping stream, ip L3 stream, and unprivileged TUN fallback")

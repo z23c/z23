@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zmipgen/zmipgen",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmipgen/zmipgen.h",
+    "src/zmip_alpha.c",
+    "src/zmip_box.c",
+    "src/zmip_color.c",
+    "src/zmip_internal.h",
+    "src/zmip_kernel.c",
+    "src/zmip_normal.c",
+    "src/zmip_sep.c",
+    "src/zmipgen.c",
+    "tests/test_zmipgen.c",
+    "zcode-package.json"
+  ]
+}

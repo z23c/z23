@@ -1,0 +1,10 @@
+# check_live_datadir_isolation — prong C baseline.
+# Tracked docs/scripts that show an invocation of a leaf which
+# ACCEPTS a datadir input, without naming one — so a reader who
+# copies the line points it at the live node.
+#
+# Format: <path> <count>.  COUNTS MAY ONLY SHRINK.
+# Fix a row by adding --datadir=/tmp/<fixture> to the example.
+# Trailing per-row comments are hand analysis; regeneration keeps them.
+# Regenerate: ZCL_LINT_MODE=UPDATE build/bin/z23-lint check-live-datadir-isolation
+docs/RUNBOOK.md 2   # `core wallet restore` — operator doc, plausibly aimed at a real node ON PURPOSE. Decide before "fixing".

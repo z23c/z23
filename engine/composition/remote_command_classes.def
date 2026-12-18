@@ -1,0 +1,333 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * THE REMOTE PERMIT TABLE — the leaves a peer on our own mesh MAY ask this node
+ * to run. Every other command leaf is REMOTE_CLASS_NEVER.
+ *
+ * Consumer must define:
+ *   REMOTE_COMMAND_CLASS(leaf, class, reason)
+ *
+ * `leaf`    the canonical invocation name, exactly as registered:
+ *           a dotted path from engine/composition/commands/<branch>.def (the typed
+ *           registry expanded by engine/composition/src/command_catalog.c), or a flat
+ *           method name from
+ *           cognition/controllers/include/controllers/agent_contracts.def (the
+ *           first-call agent API table).
+ * `class`   exactly one of:
+ *             REMOTE_CLASS_OWNER_CAPABILITY require a live owner-minted
+ *                                           capability that NAMES this leaf
+ *             REMOTE_CLASS_READ_ONLY        bounded, side-effect-free read,
+ *                                           reachable by any live owner-minted
+ *                                           capability for this node
+ *             REMOTE_CLASS_NEVER            refuse regardless of capability;
+ *                                           the class of every leaf with no
+ *                                           row, so a row is never needed
+ * `reason`  one line saying why the leaf is remotable. REQUIRED for
+ *           REMOTE_CLASS_READ_ONLY and REMOTE_CLASS_OWNER_CAPABILITY. Refusing
+ *           needs no defence and no row; permitting needs both.
+ *
+ * ── THE DEFAULT: A LEAF WITH NO ROW IS REMOTE_CLASS_NEVER ───────────────────
+ * This table lists permits only. A registered command leaf (typed registry or
+ * agent-contract method) that has no row here is REMOTE_CLASS_NEVER: it is
+ * refused regardless of capability. Adding a command therefore touches no
+ * line of this file unless its author argues that a peer may run it, and then
+ * the row and its reason are the argument. Every consumer resolves an absent
+ * leaf to NEVER (the lint gate, tools/toolgen, the code-packet builder); none
+ * may read a missing row as READ_ONLY or OWNER_CAPABILITY. Anything this file
+ * cannot classify (unreadable table, unknown class token, malformed row) fails
+ * closed, never open.
+ *
+ * The gate (tools/lint/lintc/gate_remote_command_classes.c) still fails on
+ *   - a row naming a leaf the registry does not have (a stale permit: a
+ *     renamed leaf cannot leave its permission behind under the old name),
+ *   - a leaf with two rows (two decisions),
+ *   - a READ_ONLY or OWNER_CAPABILITY row with an empty reason,
+ *   - an unknown class token, or a row that is not two C string literals.
+ * An explicit REMOTE_CLASS_NEVER row is still legal and means exactly what an
+ * absent row means; it is not required and the table carries none.
+ *
+ * ── WHAT THIS FILE IS AND IS NOT ────────────────────────────────────────────
+ * It is a CLASSIFICATION, not a switch. No transport reads it today, no
+ * dispatcher consults it, and nothing here enables remote execution of
+ * anything. The design it belongs to is docs/work/REMOTE_COMMAND_CHANNEL.md,
+ * whose first increment is deliberately this table plus its gate. Landing the
+ * decision before the mechanism is the point: when the transport is written it
+ * inherits a table somebody already argued over, instead of an allowlist grown
+ * one hurried leaf at a time next to the code that needed it.
+ *
+ * ── THE CLASS ONLY EVER SUBTRACTS ───────────────────────────────────────────
+ * A class is a filter in front of the existing leaf, never a substitute for it.
+ * Every local check a leaf already performs — ZCL_COMMAND_AUTH_OWNER,
+ * hotswap_activation_authorized(), the wallet grant default-deny, the datadir
+ * refusals — still runs afterwards, unchanged, on the target node. Nothing in
+ * this file can grant an authority the leaf would refuse locally. That is why
+ * REMOTE_CLASS_OWNER_CAPABILITY on a leaf that is already owner-gated locally
+ * is not a widening: it adds a second, independent, revocable, expiring gate in
+ * front of the first.
+ *
+ * ── HOW A CLASS WAS CHOSEN ──────────────────────────────────────────────────
+ * READ_ONLY answers one question only: "what is this machine doing right now?"
+ * Node, chain, sync, network, storage and runtime posture; registry discovery;
+ * deterministic local projections. A leaf is NOT read_only merely because its
+ * macro is a *_READ shape. Custody reads (balances, addresses, notes),
+ * authority reads (which grants exist, which peers are paired, this node's
+ * identity), general introspection primitives (arbitrary SQL, arbitrary state
+ * dumps, arbitrary file reads), work-starting reads (benchmarks, self-tests,
+ * waits) and economic reads are all NEVER, which here means: no row.
+ *
+ * OWNER_CAPABILITY is deliberately tiny. Each is a thing the owner concretely
+ * needs to do to a machine they own and cannot do any other way, and each
+ * carries its own argument below.
+ *
+ * NEVER is everything else, including every leaf that spends, signs, exports
+ * key material, mutates a datadir, changes who this node trusts, evaluates or
+ * mutates a consensus predicate, publishes on the operator's behalf, or
+ * executes fetched code. A new leaf starts there.
+ *
+ * ── ORDER AND GROUPING ──────────────────────────────────────────────────────
+ * READ_ONLY rows first, then OWNER_CAPABILITY rows, each individually argued.
+ * Rows are data; the reasoning lives in the reason string. A list of names
+ * nobody can defend is a list the next lane deletes.
+ */
+
+/* ── read_only ────────────────────────────────────────────────────── */
+REMOTE_COMMAND_CLASS("discover.help", REMOTE_CLASS_READ_ONLY,
+    "one registry branch or leaf from the in-binary catalog; deterministic, node-free, no datadir touch")
+REMOTE_COMMAND_CLASS("discover.search", REMOTE_CLASS_READ_ONLY,
+    "deterministic intent ranking over the static catalog; no node contact")
+REMOTE_COMMAND_CLASS("discover.describe", REMOTE_CLASS_READ_ONLY,
+    "one leaf contract from the static catalog; deterministic")
+REMOTE_COMMAND_CLASS("discover.schema", REMOTE_CLASS_READ_ONLY,
+    "one leaf input schema from the static catalog; deterministic")
+REMOTE_COMMAND_CLASS("discover.onboard", REMOTE_CLASS_READ_ONLY,
+    "static onboarding guidance; no node contact, datadir access, or authority changes")
+REMOTE_COMMAND_CLASS("discover.doctor", REMOTE_CLASS_READ_ONLY,
+    "local host readiness probes; no node contact, compiler execution, or writes")
+REMOTE_COMMAND_CLASS("core.status", REMOTE_CLASS_READ_ONLY,
+    "chain-only readiness projection; PUBLIC auth, CHAIN_READ only, emits no address or key")
+REMOTE_COMMAND_CLASS("core.status.brief", REMOTE_CLASS_READ_ONLY,
+    "lean chain-only status projection; PUBLIC auth, CHAIN_READ only")
+REMOTE_COMMAND_CLASS("core.chain.tip", REMOTE_CLASS_READ_ONLY,
+    "current tip height and hash; public chain data already served over P2P")
+REMOTE_COMMAND_CLASS("core.chain.supply", REMOTE_CLASS_READ_ONLY,
+    "exact zatoshi supply balance sheet across scheduled subsidy, transparent UTXOs, and shielded pools")
+REMOTE_COMMAND_CLASS("core.chain.mempool.status", REMOTE_CLASS_READ_ONLY,
+    "mempool size and fee posture; a counter, not the transactions")
+REMOTE_COMMAND_CLASS("core.sync.status", REMOTE_CLASS_READ_ONLY,
+    "sync phase and stage projection; the primary fleet health question")
+REMOTE_COMMAND_CLASS("core.sync.validation", REMOTE_CLASS_READ_ONLY,
+    "validation progress projection; read of an existing counter")
+REMOTE_COMMAND_CLASS("core.sync.blockers", REMOTE_CLASS_READ_ONLY,
+    "the node's own stated blocker; the point of asking a machine remotely")
+REMOTE_COMMAND_CLASS("core.sync.diagnose", REMOTE_CLASS_READ_ONLY,
+    "bounded sync diagnosis over state the node already publishes")
+REMOTE_COMMAND_CLASS("core.consensus.report", REMOTE_CLASS_READ_ONLY,
+    "consensus posture projection; reads a predicate result, evaluates none")
+REMOTE_COMMAND_CLASS("core.consensus.integrity", REMOTE_CLASS_READ_ONLY,
+    "integrity posture projection; reads a predicate result, evaluates none")
+REMOTE_COMMAND_CLASS("core.network.status", REMOTE_CLASS_READ_ONLY,
+    "peer-count and reachability projection")
+REMOTE_COMMAND_CLASS("core.network.chain_view", REMOTE_CLASS_READ_ONLY,
+    "what this node believes the network's chain looks like")
+REMOTE_COMMAND_CLASS("core.network.peers.list", REMOTE_CLASS_READ_ONLY,
+    "peer table projection; public P2P addresses this node already gossips")
+REMOTE_COMMAND_CLASS("core.network.peers.latency", REMOTE_CLASS_READ_ONLY,
+    "per-peer latency projection")
+REMOTE_COMMAND_CLASS("core.network.peers.incidents", REMOTE_CLASS_READ_ONLY,
+    "peer incident counters; the reachability half of a fleet check")
+REMOTE_COMMAND_CLASS("core.network.census", REMOTE_CLASS_READ_ONLY,
+    "aggregate network census projection")
+REMOTE_COMMAND_CLASS("core.network.node", REMOTE_CLASS_READ_ONLY,
+    "this node's own advertised P2P posture")
+REMOTE_COMMAND_CLASS("core.network.versions", REMOTE_CLASS_READ_ONLY,
+    "observed peer build strings; the fleet-version question")
+REMOTE_COMMAND_CLASS("core.network.graph", REMOTE_CLASS_READ_ONLY,
+    "peer graph projection")
+REMOTE_COMMAND_CLASS("core.network.onion.status", REMOTE_CLASS_READ_ONLY,
+    "onion service up/down; reachability, not identity material")
+REMOTE_COMMAND_CLASS("core.network.onion.health", REMOTE_CLASS_READ_ONLY,
+    "onion circuit health counters")
+REMOTE_COMMAND_CLASS("core.storage.stats", REMOTE_CLASS_READ_ONLY,
+    "database size and row counters; no row contents")
+REMOTE_COMMAND_CLASS("ops.storage.assets.health", REMOTE_CLASS_READ_ONLY,
+    "asset vault posture: disk headroom, integrity, replica, peer drift and swarm counter projection over the node's own vault files; reads fixed vault receipts and, only when probe_peers=true, sends one bounded Z23A ping to each receipt endpoint; writes nothing, repairs nothing")
+REMOTE_COMMAND_CLASS("ops.storage.assets.catalog", REMOTE_CLASS_READ_ONLY,
+    "live asset catalog and peer observations from bounded PING and CATALOG requests")
+REMOTE_COMMAND_CLASS("core.mining.status", REMOTE_CLASS_READ_ONLY,
+    "mining posture projection; starts no work")
+REMOTE_COMMAND_CLASS("core.node.bootstatus", REMOTE_CLASS_READ_ONLY,
+    "boot phase and stage; returns immediately, unlike core.node.bootwait")
+REMOTE_COMMAND_CLASS("ops.health", REMOTE_CLASS_READ_ONLY,
+    "bounded node health document; PUBLIC auth, CHAIN_READ only")
+REMOTE_COMMAND_CLASS("ops.diagnose", REMOTE_CLASS_READ_ONLY,
+    "bounded diagnosis with a named blocker and one next action")
+REMOTE_COMMAND_CLASS("ops.lanes", REMOTE_CLASS_READ_ONLY,
+    "which lane this node runs; the first question when driving a fleet")
+REMOTE_COMMAND_CLASS("ops.metrics", REMOTE_CLASS_READ_ONLY,
+    "counter projection")
+REMOTE_COMMAND_CLASS("ops.timeline", REMOTE_CLASS_READ_ONLY,
+    "bounded event timeline projection")
+REMOTE_COMMAND_CLASS("ops.statecatalog", REMOTE_CLASS_READ_ONLY,
+    "the names of dumpable subsystems; a catalog, not the state")
+REMOTE_COMMAND_CLASS("ops.debug.explain", REMOTE_CLASS_READ_ONLY,
+    "explains a typed error code; deterministic, node-free")
+REMOTE_COMMAND_CLASS("ops.debug.meaning", REMOTE_CLASS_READ_ONLY,
+    "explains a typed field; deterministic, node-free")
+REMOTE_COMMAND_CLASS("ops.debug.version", REMOTE_CLASS_READ_ONLY,
+    "reports this build's identity; deterministic, node-free")
+REMOTE_COMMAND_CLASS("ops.debug.dash.slo", REMOTE_CLASS_READ_ONLY,
+    "SLO dashboard projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.kpi", REMOTE_CLASS_READ_ONLY,
+    "KPI dashboard projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.snapshot", REMOTE_CLASS_READ_ONLY,
+    "dashboard snapshot projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.summary", REMOTE_CLASS_READ_ONLY,
+    "dashboard summary projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.milestone", REMOTE_CLASS_READ_ONLY,
+    "milestone dashboard projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.mirror", REMOTE_CLASS_READ_ONLY,
+    "mirror-lag dashboard projection")
+REMOTE_COMMAND_CLASS("ops.debug.dash.selfheal", REMOTE_CLASS_READ_ONLY,
+    "self-heal dashboard projection")
+REMOTE_COMMAND_CLASS("ops.debug.rom_seed.status", REMOTE_CLASS_READ_ONLY,
+    "whether this node seeds ROM artifacts; a posture flag")
+REMOTE_COMMAND_CLASS("ops.debug.rom_seed.artifacts", REMOTE_CLASS_READ_ONLY,
+    "the artifact list this node already advertises over the RLS wire tag")
+REMOTE_COMMAND_CLASS("ops.debug.rom_fetch.status", REMOTE_CLASS_READ_ONLY,
+    "ROM fetch progress counters")
+REMOTE_COMMAND_CLASS("ops.mesh.status", REMOTE_CLASS_READ_ONLY,
+    "mesh reachability projection; the fleet's own liveness question")
+REMOTE_COMMAND_CLASS("ops.mesh.join_status", REMOTE_CLASS_READ_ONLY,
+    "mesh join progress projection")
+REMOTE_COMMAND_CLASS("ops.recovery.status", REMOTE_CLASS_READ_ONLY,
+    "recovery posture projection; starts no recovery")
+REMOTE_COMMAND_CLASS("ops.postmortem.list", REMOTE_CLASS_READ_ONLY,
+    "the list of recorded postmortems; identifiers, not bodies")
+REMOTE_COMMAND_CLASS("ops.telemetry.summary", REMOTE_CLASS_READ_ONLY,
+    "telemetry roll-up projection")
+REMOTE_COMMAND_CLASS("ops.telemetry.health", REMOTE_CLASS_READ_ONLY,
+    "telemetry health projection")
+REMOTE_COMMAND_CLASS("ops.telemetry.alerts.active", REMOTE_CLASS_READ_ONLY,
+    "currently firing alerts")
+REMOTE_COMMAND_CLASS("ops.telemetry.network.summary", REMOTE_CLASS_READ_ONLY,
+    "network telemetry roll-up")
+REMOTE_COMMAND_CLASS("ops.telemetry.network.peers", REMOTE_CLASS_READ_ONLY,
+    "peer telemetry projection")
+REMOTE_COMMAND_CLASS("ops.telemetry.network.tor", REMOTE_CLASS_READ_ONLY,
+    "Tor transport telemetry counters")
+REMOTE_COMMAND_CLASS("ops.telemetry.network.transport", REMOTE_CLASS_READ_ONLY,
+    "transport telemetry counters")
+REMOTE_COMMAND_CLASS("ops.telemetry.runtime.services", REMOTE_CLASS_READ_ONLY,
+    "which services are running")
+REMOTE_COMMAND_CLASS("ops.telemetry.runtime.threads", REMOTE_CLASS_READ_ONLY,
+    "thread counters")
+REMOTE_COMMAND_CLASS("ops.telemetry.runtime.resources", REMOTE_CLASS_READ_ONLY,
+    "CPU and memory counters; the is-this-box-wedged question")
+REMOTE_COMMAND_CLASS("ops.telemetry.storage.summary", REMOTE_CLASS_READ_ONLY,
+    "storage telemetry roll-up")
+REMOTE_COMMAND_CLASS("ops.telemetry.storage.database", REMOTE_CLASS_READ_ONLY,
+    "database size counters")
+REMOTE_COMMAND_CLASS("ops.telemetry.storage.disk", REMOTE_CLASS_READ_ONLY,
+    "free-space counters; the single most useful fleet-wide read")
+REMOTE_COMMAND_CLASS("ops.telemetry.sync.summary", REMOTE_CLASS_READ_ONLY,
+    "sync telemetry roll-up")
+REMOTE_COMMAND_CLASS("ops.telemetry.sync.stages", REMOTE_CLASS_READ_ONLY,
+    "per-stage sync counters")
+REMOTE_COMMAND_CLASS("ops.telemetry.sync.stage", REMOTE_CLASS_READ_ONLY,
+    "one stage's sync counters")
+REMOTE_COMMAND_CLASS("agent", REMOTE_CLASS_READ_ONLY,
+    "the first-call compatibility status document; bounded, side-effect-free")
+REMOTE_COMMAND_CLASS("agentops", REMOTE_CLASS_READ_ONLY,
+    "compact command-center projection over routes and next work")
+REMOTE_COMMAND_CLASS("agentdiagnose", REMOTE_CLASS_READ_ONLY,
+    "bounded first-call diagnosis with pointers, not payloads")
+REMOTE_COMMAND_CLASS("agentdevstatus", REMOTE_CLASS_READ_ONLY,
+    "read-only dev-lane status; reports staged state, changes none")
+REMOTE_COMMAND_CLASS("agentliveness", REMOTE_CLASS_READ_ONLY,
+    "liveness projection")
+REMOTE_COMMAND_CLASS("agentlanes", REMOTE_CLASS_READ_ONLY,
+    "lane inventory projection")
+REMOTE_COMMAND_CLASS("agentinterface", REMOTE_CLASS_READ_ONLY,
+    "static description of transports and payload rules")
+REMOTE_COMMAND_CLASS("agentcontracts", REMOTE_CLASS_READ_ONLY,
+    "the contract registry itself; static data")
+REMOTE_COMMAND_CLASS("agentmap", REMOTE_CLASS_READ_ONLY,
+    "static command map")
+REMOTE_COMMAND_CLASS("agentdeployguard", REMOTE_CLASS_READ_ONLY,
+    "a pure allow/refuse DECISION about a restart or deploy; it changes nothing and refusing to let a fleet driver ask it remotely would defeat its purpose")
+REMOTE_COMMAND_CLASS("anchorstatus", REMOTE_CLASS_READ_ONLY,
+    "anchor posture projection")
+REMOTE_COMMAND_CLASS("api", REMOTE_CLASS_READ_ONLY,
+    "static route inventory")
+REMOTE_COMMAND_CLASS("appprotocols", REMOTE_CLASS_READ_ONLY,
+    "static protocol inventory")
+REMOTE_COMMAND_CLASS("healthcheck", REMOTE_CLASS_READ_ONLY,
+    "bounded health probe")
+REMOTE_COMMAND_CLASS("getmirrorstatus", REMOTE_CLASS_READ_ONLY,
+    "mirror lag projection")
+REMOTE_COMMAND_CLASS("milestone", REMOTE_CLASS_READ_ONLY,
+    "milestone projection")
+REMOTE_COMMAND_CLASS("timeline", REMOTE_CLASS_READ_ONLY,
+    "bounded event timeline projection")
+REMOTE_COMMAND_CLASS("peerincidents", REMOTE_CLASS_READ_ONLY,
+    "peer incident counters")
+REMOTE_COMMAND_CLASS("statecatalog", REMOTE_CLASS_READ_ONLY,
+    "the names of dumpable subsystems; a catalog, not the state")
+REMOTE_COMMAND_CLASS("servicecatalog", REMOTE_CLASS_READ_ONLY,
+    "static service inventory")
+REMOTE_COMMAND_CLASS("serviceoperations", REMOTE_CLASS_READ_ONLY,
+    "static operation inventory")
+REMOTE_COMMAND_CLASS("operatorsnapshot", REMOTE_CLASS_READ_ONLY,
+    "observationally pure target snapshot; the contract states it mutates nothing")
+
+/* Carried by later branches; same READ_ONLY standard as above. */
+REMOTE_COMMAND_CLASS("app.oprindex.status", REMOTE_CLASS_READ_ONLY,
+    "Bounded OP_RETURN projection diagnostics; reads cursor and counts without resetting state.")
+REMOTE_COMMAND_CLASS("fleet.board.list", REMOTE_CLASS_READ_ONLY,
+    "the gossiped board this node already carries, newest first")
+REMOTE_COMMAND_CLASS("fleet.board.show", REMOTE_CLASS_READ_ONLY,
+    "one signed post by id, verifiable by the asker itself")
+REMOTE_COMMAND_CLASS("fleet.board.status", REMOTE_CLASS_READ_ONLY,
+    "board capacity, open-question count, and local chain integrity")
+REMOTE_COMMAND_CLASS("fleet.wiki.read", REMOTE_CLASS_READ_ONLY,
+    "the latest revision of one page this node holds")
+REMOTE_COMMAND_CLASS("fleet.wiki.list", REMOTE_CLASS_READ_ONLY,
+    "one row per page this node holds")
+REMOTE_COMMAND_CLASS("fleet.wiki.find", REMOTE_CLASS_READ_ONLY,
+    "structured wiki entries this node holds that match a query")
+REMOTE_COMMAND_CLASS("fleet.wiki.history", REMOTE_CLASS_READ_ONLY,
+    "every revision of one page, each independently signed")
+
+/* ── owner_capability ─────────────────────────────────────────────── */
+REMOTE_COMMAND_CLASS("dev.hotswap.probe", REMOTE_CLASS_OWNER_CAPABILITY,
+    "verify-only half of the fleet dev loop: dlopen, ABI-validate, self-test, never commit. Blast radius is one dev-lane process that keeps serving its previous generation on any failure.")
+REMOTE_COMMAND_CLASS("dev.hotswap.apply", REMOTE_CLASS_OWNER_CAPABILITY,
+    "the fleet dev loop's activation step, and the reason this channel exists. The capability must name this leaf explicitly and expire. Remote class only SUBTRACTS authority: hotswap_activation_authorized() still requires -hotswap-activate, ZCL_HOTSWAP_ACTIVATE=1 and the dev datadir, and still refuses the canonical datadir, after the remote check has passed.")
+REMOTE_COMMAND_CLASS("zcode.workspace.source.bundle.fetch", REMOTE_CLASS_OWNER_CAPABILITY,
+    "lets a remote node converge to a named source root by pulling and verifying it ITSELF. source_bundle_fetch() accepts nothing that vcs_source_bundle_verify() does not match against the caller-supplied root, so the capability grants go-find-these-bytes, never trust-these-bytes.")
+REMOTE_COMMAND_CLASS("ops.logs", REMOTE_CLASS_OWNER_CAPABILITY,
+    "a bounded log read is the second thing a fleet driver needs and the first thing that leaks: log bodies carry operator paths, peer addresses and datadir names. Bounded and useful, so not never_remote; leaky, so never read_only.")
+REMOTE_COMMAND_CLASS("ops.debug.bundle", REMOTE_CLASS_OWNER_CAPABILITY,
+    "a bounded diagnostic capture over several subsystems at once. Same reasoning as ops.logs: genuinely needed across a fleet, too broad to hand out without the capability naming it.")
+REMOTE_COMMAND_CLASS("getnodelog", REMOTE_CLASS_OWNER_CAPABILITY,
+    "the agent-contract log read. Same leak surface as ops.logs and classified identically.")
+REMOTE_COMMAND_CLASS("eventlog", REMOTE_CLASS_OWNER_CAPABILITY,
+    "the agent-contract event-log read. Bodies can quote operator paths and peer identity; bounded, but named-capability only.")
+
+
+/* fleet.steer.*: behind a live owner-minted steering grant naming the exact verb. */
+REMOTE_COMMAND_CLASS("fleet.steer.brief", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one bounded brief behind a live owner-minted grant naming brief")
+REMOTE_COMMAND_CLASS("fleet.steer.evidence", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one bounded evidence object behind a live owner-minted grant naming evidence")
+REMOTE_COMMAND_CLASS("fleet.steer.mailbox", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one recipient's bounded mail page behind a live owner-minted grant naming brief and bound to that label")
+REMOTE_COMMAND_CLASS("fleet.steer.send", REMOTE_CLASS_OWNER_CAPABILITY,
+    "bounded directives behind a live owner-minted grant naming send, idempotent by key")
+REMOTE_COMMAND_CLASS("fleet.steer.deliver", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one source chunk into the inert quarantine inbox behind a live owner-minted grant naming deliver")
+REMOTE_COMMAND_CLASS("fleet.steer.wiki-find", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one bounded evidence object behind a live owner-minted grant naming evidence")
+REMOTE_COMMAND_CLASS("fleet.steer.wiki-read", REMOTE_CLASS_OWNER_CAPABILITY,
+    "one bounded retained wiki revision chunk behind a live owner-minted grant naming evidence")
+REMOTE_COMMAND_CLASS("fleet.steer.wiki-write", REMOTE_CLASS_OWNER_CAPABILITY,
+    "bounded public signed wiki mutation behind an attributable live wiki-write grant, idempotent by grant-bound request key")

@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "zdoor/zdoor",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zacoustics/zacoustics",
+      "root": "a8f8e5569d2bacd732fdcb53eef4908c4ccb1f801a1e98cc881f2ff72988bc4c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "znavmesh/znavmesh",
+      "root": "84b99692351ac54f38caf630d71db815b3e6b43bd4b68b08778947fe43a74c94",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpersistence/zpersistence",
+      "root": "c0bec89a6a5e01a11d43400285ddfddb7d0fac24c198f4a630d36c3a2183edc6",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zportal/zportal",
+      "root": "51b4c1216a91883395e64de76109f10cdcd7a027bcd3c7bd0e0a69289e3e04da",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdoor/zdoor.h",
+    "src/zdoor.c",
+    "src/zdoor_couple.c",
+    "src/zdoor_internal.h",
+    "src/zdoor_persist.c",
+    "src/zdoor_step.c",
+    "tests/test_zdoor.c",
+    "zcode-package.json"
+  ]
+}

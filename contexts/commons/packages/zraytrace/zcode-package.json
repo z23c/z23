@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zraytrace/zraytrace",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zraytrace/zraytrace.h",
+    "src/bvh_sah.c",
+    "src/path_mis.c",
+    "src/radiance_cache.c",
+    "src/vector.h",
+    "src/zraytrace.c",
+    "tests/test_zraytrace.c",
+    "zcode-package.json"
+  ]
+}

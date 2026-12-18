@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zcircuit/zcircuit",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcircuit/zcircuit.h",
+    "src/zcircuit.c",
+    "tests/test_zcircuit.c",
+    "zcode-package.json"
+  ]
+}

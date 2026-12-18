@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zgjk/zgjk",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgjk/zgjk.h",
+    "src/cast.c",
+    "src/epa.c",
+    "src/internal.h",
+    "src/section.c",
+    "src/support.c",
+    "src/zgjk.c",
+    "tests/test_zgjk.c",
+    "zcode-package.json"
+  ]
+}

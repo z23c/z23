@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_runner_git.c", CAP_NONE, "Builds argv for worktree, status, diff, and bundle. Spawn and path lookup live in their own modules")

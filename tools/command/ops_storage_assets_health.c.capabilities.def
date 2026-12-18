@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/ops_storage_assets_health.c", CAP_NONE, "All filesystem, environment, and clock operations route through existing platform/ adapters with zero direct OS calls; the opt-in probe_peers ping rides the in-tree av_swarm_ping_peer, whose own row for tools/command/ops_storage_assets_swarm_proto.c carries the network reach")

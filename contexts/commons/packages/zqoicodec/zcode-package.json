@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zqoicodec/zqoicodec",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zqoicodec/zqoicodec.h",
+    "src/zqoicodec.c",
+    "src/zqoicodec_decode.c",
+    "src/zqoicodec_encode.c",
+    "src/zqoicodec_internal.h",
+    "tests/test_zqoicodec.c",
+    "zcode-package.json"
+  ]
+}

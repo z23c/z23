@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zgpugraph/zgpugraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgpugraph/zgpugraph.h",
+    "src/zgpugraph.c",
+    "src/zgpugraph_alias.c",
+    "src/zgpugraph_barrier.c",
+    "src/zgpugraph_compile.c",
+    "src/zgpugraph_internal.h",
+    "src/zgpugraph_schedule.c",
+    "tests/test_zgpugraph.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "name": "zrenderqual/zrenderqual",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcamera/zcamera",
+      "root": "2ca63b68d08d7f7570332f1cd1ddf1e19acef635d860643a35420f0a24b1d4b4",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmesh/zmesh",
+      "root": "546c8f9a865a14524f4a9c4577967bf263f13da84aeba8211b80081b5a9553b7",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zprofile/zprofile",
+      "root": "0ed7be7f0cd444ad4311b8e3294f7ce4c995a6b03f6715d9380ad56dc4d311bc",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrender/zrender",
+      "root": "87d1d7beb946893e4756d12c7860cf7d7edde133a0f923d7bf73f6a1649e6409",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrenderqual/zrenderqual.h",
+    "src/zrenderqual.c",
+    "src/zrq_hwqual.c",
+    "tests/test_zrenderqual.c",
+    "zcode-package.json"
+  ]
+}

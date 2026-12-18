@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zcity/zcity",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcity/zcity.h",
+    "src/city_lots.c",
+    "src/city_massing.c",
+    "src/city_roads.c",
+    "src/zcity.c",
+    "src/zcity_internal.h",
+    "tests/test_layout.c",
+    "tests/test_zcity.c",
+    "zcode-package.json"
+  ]
+}

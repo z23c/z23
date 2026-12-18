@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zpathtrace/zpathtrace",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpathtrace/zpathtrace.h",
+    "src/camera_lens.c",
+    "src/env_cdf.c",
+    "src/golden_diff.c",
+    "src/internal.h",
+    "src/vol_media.c",
+    "src/zpathtrace.c",
+    "tests/test_zpathtrace.c",
+    "zcode-package.json"
+  ]
+}

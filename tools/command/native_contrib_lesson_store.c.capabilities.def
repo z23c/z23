@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_lesson_store.c", CAP_NONE, "Persists verified failure lessons as owner-private 0600 JSONL and bridges them into the landed Top-3 guardrail block through platform private-file adapters, which own the filesystem reach")

@@ -1,0 +1,943 @@
+/* Dynamic application mounts. App-specific children come from app.def. */
+
+ZCL_COMMAND_BRANCH("app.host", "app",
+    "Host", ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_READ(
+    "app.host.list", "app.host", "", "List local hosting intents",
+    "Read a bounded page of this node's local hosting intents, including older local identities. Pages reflect live state, not a snapshot.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,hosting,list", "zcl.app_host_list.input.v1", "zcl.app_host_list.v1",
+    "after_host,after_carrier", "", "z23 app host list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_host_list)
+
+ZCL_COMMAND_READY_READ(
+    "app.host.status", "app.host", "", "Hosting status",
+    "Read the selected node's exact host-key and carrier hosting intent, including its consent generation.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,hosting,status", "zcl.app_host_status.input.v1", "zcl.app_host_status.v1",
+    "host,carrier", "host,carrier", "z23 app host status --host=KEY --carrier=ROOT",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_host_status)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.host.stop", "app.host", "", "Stop hosting",
+    "Plan and confirm stopping future renewals for an exact host, carrier and consent generation. "
+    "Does not change the carrier pin; existing public offers can remain until expiry.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,hosting,stop", "zcl.app_host_stop.input.v1", "zcl.app_host_stop.v1",
+    "host,carrier,generation,plan_id,confirm", "host,carrier,generation",
+    "z23 app host stop --host=KEY --carrier=ROOT --generation=1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_host_stop)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.host.resume", "app.host", "", "Resume hosting",
+    "Plan and confirm resuming an already accepted hosting intent after verifying its pinned carrier and local signing identity.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,hosting,resume", "zcl.app_host_resume.input.v1", "zcl.app_host_resume.v1",
+    "host,carrier,generation,plan_id,confirm", "host,carrier,generation",
+    "z23 app host resume --host=KEY --carrier=ROOT --generation=1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_host_resume)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.host.local", "app.host", "", "Host a verified local carrier",
+    "Plan and confirm recurring hosting of an exact pinned carrier containing a verified publisher-signed release.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,hosting,local", "zcl.app_host_local.input.v1", "zcl.app_host_local.v1",
+    "offer,release_id,datadir,identity,generation,already_enabled,plan_id,confirm", "offer,release_id,datadir",
+    "z23 app host local --offer=TEXT --release_id=ID --datadir=PATH",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_host_local)
+
+ZCL_COMMAND_READY_READ(
+    "app.list", "app", "", "See apps you can open, copy, and share",
+    "Every installed App manifest from the local App registry (apps, count), "
+    "plus `launchable`: each desktop app or game `app open` can start, "
+    "built-in or from the operator's apps.tsv, with aliases, installed "
+    "yes/no, raise support, resolved path and the verified running pid, "
+    "plus saved kept: routes and copies under <datadir>/copies. A bounded "
+    "snapshot at call time; saved choices are revalidated on open, and "
+    "running status changes over time.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "apps,manifest,installed,launch,desktop,game", "zcl.command.empty_input.v1",
+    "zcl.app_index.v1", "", "", "z23 app list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_list_launchable)
+
+ZCL_COMMAND_READY_READ(
+    "app.onboard", "app", "", "Get started with Z23 apps",
+    "Probe this host and show the local app journey and MCP setup. "
+    "Uses the user app-data directory by default. Creates no files.",
+    ZCL_COMMAND_LIST_BUDGET, "app,onboard,setup,capabilities,mcp",
+    "zcl.app.onboard.input.v1", "zcl.app.onboard.v1", "datadir", "",
+    "z23 app onboard",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_onboard)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.library", "app", "", "Apps",
+    "Browse saved apps and node advertisements. app_profile=desktop selects the saved desktop profile instead of datadir.",
+    32768, "apps,library,desktop,kept,discover",
+    "zcl.app_library.input.v1", "zcl.app_open.v1", "datadir,app_profile,qr", "", "z23 app library",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_library)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.open", "app", "", "Launch an installed app locally",
+    "Opens a desktop app or game by name or alias (see app list). Requires a "
+    "desktop session, then either reports the verified running copy "
+    "(already_open; raise is delivered by SIGUSR1 only to an app that "
+    "declares raise support, else unsupported_by_app) or spawns the "
+    "program with no shell, detached, logging to ~/.local/state/z23/apps, "
+    "and waits up to 15 s for its ready marker (opened: pid, ready_ms, "
+    "executable, sha256, log). A refusal names its stage: unknown_app, "
+    "not_installed, no_desktop, config_refused, spawn_failed, exited_early "
+    "or not_ready. Launch arguments come only from this binary and the "
+    "operator's apps.tsv. With copy, opens an explicitly saved version "
+    "using its app.build env_root, dependency_root, image_sha3 and "
+    "record_id; requires accept_execution:true and an adopted or trusted "
+    "received copy. Name-only open uses the kept selection when one exists "
+    "and revalidates it.",
+    0, "apps,launch,open,play,desktop,window,game,games,skycombat,"
+    "sky-combat,airplane",
+    "zcl.app_open.input.v1", "zcl.app_open.v1",
+    "name,copy,version,datadir,env_root,dependency_root,image_sha3,record_id,accept_execution", "name",
+    "z23 app open skycombat",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_open)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.keep", "app", "", "Keep",
+    "Keep the exact saved version and app.build identity after preview. "
+    "Pass selection_revision returned by preview as expected_revision. "
+    "Requires accept_execution:true and an existing adopted or trusted copy. "
+    "Rechecks source ancestry and image; never restores or changes the worktree.",
+    0, "apps,keep,preview,version,desktop,game",
+    "zcl.app_keep.input.v1", "zcl.app_keep.v1",
+    "name,copy,version,datadir,env_root,dependency_root,image_sha3,record_id,accept_execution,expected_revision",
+    "name,copy,version,env_root,dependency_root,image_sha3,record_id,accept_execution,expected_revision",
+    "z23 app keep skycombat",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_keep)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.adopt", "app", "", "Adopt",
+    "Resolve the exact persisted release, display its verified publisher, "
+    "identity, parent, changes and destination in a native confirmation "
+    "window, and make a copy only after its local owner chooses Make my copy. "
+    "The owner also authorizes a local publisher identity and a personal "
+    "metadata successor; the original fork remains. "
+    "An optional complete kept Tasks generation, root and receipt pin requires "
+    "the exact current identity and matching signed release recipe at planning "
+    "and immediately before copying. "
+    "With name:skycombat instead "
+    "of release_root, verify installed source and ask before creating a local "
+    "key, release or copy. Both paths then offer Build and preview; Keep "
+    "remains a separate choice. "
+    "Cancel before copying creates neither "
+    "a copy nor a key. Installed-source confirmation signs and saves locally; "
+    "building and running require the next native choice. A later failure "
+    "retains the copy receipt with continuation:failed.",
+    16384, "apps,adopt,make,my,copy,customize,release",
+    "zcl.app_adopt.input.v1", "zcl.app_adopt.v1", "release_root,datadir,name,kept_generation,kept_root,kept_receipt", "release_root",
+    "z23 app adopt --input=-",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_adopt)
+
+ZCL_COMMAND_READY_READ(
+    "app.inspect", "app", "", "Inspect",
+    "One App's manifest, declared capabilities, and route bindings from the "
+    "local registry; complete for that App as currently installed.", 0,
+    "app,manifest,capabilities,bindings", "zcl.app_ref_input.v1",
+    "zcl.app_manifest_summary.v1", "app_id", "app_id",
+    "z23 app inspect social",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_inspect)
+
+ZCL_COMMAND_READY_READ(
+    "app.protocols", "app", "appprotocols", "Protocols",
+    "The wire and event protocol contracts each installed App declares, read "
+    "from the node; enumerates every registered App protocol at call time.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
+    "protocols,events,p2p,wire", "zcl.command.empty_input.v1",
+    "zcl.application_protocols.index.v2", "", "", "z23 app protocols",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_CHAIN_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE | ZCL_COMMAND_TRANSPORT_RPC,
+    zcl_native_handle_app_protocols)
+
+/* Semantic chain-transaction discovery.  This is deliberately separate from
+ * core.wallet.transaction.list, which lists one wallet's transaction history. */
+ZCL_COMMAND_BRANCH("app.transaction-types", "app",
+                   "Tx types",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.list", "app.transaction-types", "",
+    "List base, overlay, composite, process-only, contained, and planned transaction types",
+    "The compile-time semantic transaction catalog: exact builder/commit/inspect "
+    "commands, chain encoding, privacy, network policy, current proof level, "
+    "and transaction-lab case for every known Z23 transaction shape. "
+    "Discovery only; this leaf grants no wallet or broadcast authority.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
+    "transactions,catalog,zcl,znam,zslp,zcode,sapling,htlc",
+    "zcl.command.empty_input.v1", "zcl.transaction_types.index.v2", "", "",
+    "z23 app transaction-types list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_types_list)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.show", "app.transaction-types", "",
+    "Inspect one semantic ZCL transaction type and its safe workflow",
+    "One exact catalog entry selected by type: its availability, chain encoding, "
+    "builder/commit/inspect commands, component commands, network containment, "
+    "proof level, and focused test group. Discovery only; it cannot spend.", 0,
+    "transactions,catalog,type,workflow", "zcl.transaction_type_ref.input.v1",
+    "zcl.transaction_type.v2", "type", "type",
+    "z23 app transaction-types show --type=znam_register",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_type_show)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.guide", "app.transaction-types", "",
+    "Get one AI-ready transaction workflow with exact command contracts",
+    "Joins one semantic transaction type to the live native command registry. "
+    "Returns role-labeled builder, commit, component, and inspection contracts "
+    "with exact schemas, allowed keys, examples, risk, authority, confirmation "
+    "mode, and a fail-closed execution decision. Discovery only; it cannot "
+    "create a plan, authorize a wallet, sign, or broadcast.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
+    "transactions,catalog,type,workflow,ai,schema,plan,commit",
+    "zcl.transaction_type_ref.input.v1", "zcl.transaction_type_guide.v1",
+    "type", "type",
+    "z23 app transaction-types guide --type=znam_register",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_type_guide)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.command", "app.transaction-types", "",
+    "Reverse-map one native command to every transaction workflow it can serve",
+    "Joins one exact native command leaf to every semantic transaction type "
+    "that names it as builder, plan, commit, alternate route, component, or "
+    "inspection. An unmapped leaf is explicitly unclassified and is never "
+    "claimed to be off-chain merely because the catalog lacks a row. Returns "
+    "only registry and compile-time catalog facts; it grants no wallet or "
+    "broadcast authority.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "transactions,catalog,command,reverse,workflow,ai,audit",
+    "zcl.transaction_command_ref.input.v1", "zcl.transaction_command.v1",
+    "path", "path",
+    "z23 app transaction-types command core.wallet.transaction.send",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_command)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.wire", "app.transaction-types", "",
+    "List every consensus transaction wire era and script-processing bucket",
+    "The finite source-derived wire catalog: legacy v1/v2, Overwinter v3, "
+    "Sapling v4, their shielded proof/component gates, all standard output "
+    "script classes plus the nonstandard consensus bucket, and the generic "
+    "opaque-memo/unknown-OP_RETURN paths. This complements semantic workflows "
+    "without pretending arbitrary scripts or future application tags are a "
+    "finite list. Discovery only; it cannot construct or broadcast.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "transactions,wire,version,overwinter,sapling,sprout,script,op_return",
+    "zcl.command.empty_input.v1", "zcl.transaction_wire_catalog.v1", "", "",
+    "z23 app transaction-types wire",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_wire_catalog)
+
+ZCL_COMMAND_READY_READ(
+    "app.transaction-types.micro-lab", "app.transaction-types", "",
+    "Inspect the checked 100-transaction micro-lab campaign or one numbered slot",
+    "The compile-time mainnet-micro-100-v1 plan: 100 exact 1,000-zatoshi "
+    "recipient transactions across 14 amount-bearing semantic types, current "
+    "typed-wallet fee, setup and lifetime envelopes, prerequisites, and the "
+    "next typed guide input. This is discovery only: it reads no wallet or "
+    "notebook and cannot plan, reserve, sign, rebalance, or broadcast.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
+    "transactions,micro-lab,campaign,ai,fee,budget,slot",
+    "zcl.transaction_micro_lab.input.v1", "zcl.transaction_micro_lab.v1",
+    "slot", "slot",
+    "z23 app transaction-types micro-lab --slot=1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_transaction_micro_lab)
+
+ZCL_COMMAND_BRANCH("app.invoke", "app", "Route",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.tasks", "app", "", "Tasks",
+    "Lists, adds, edits, completes, reopens, deletes or undoes task contents "
+    "in an isolated private app database. Omit datadir for private per-user "
+    "storage; an explicit datadir opens your existing task data. Headless "
+    "changes require expected_revision from the last read; stale writes "
+    "refuse. Actions open and new show a native task editor with background "
+    "saving; open shows the task list or selects task_id; a failed save "
+    "keeps the draft; undo survives closing and reopening. Optional "
+    "preview_root, preview_receipt and preview_program select an installed "
+    "program; the native Updates panel asks permission before confined "
+    "execution. Action offer-status reads proposal and kept program metadata "
+    "without task contents. Action offer takes expected_offer_revision and "
+    "the exact preview tuple, verifies installed bytes and saves an inert "
+    "proposal for the open app's Updates page. Both responses distinguish "
+    "kept_root from preview_root. It neither runs nor accepts the program; "
+    "a changed offer revision refuses, and a new proposal never replaces a "
+    "preview already awaiting consent or Keep.", ZCL_COMMAND_LARGE_LIST_BUDGET,
+    "tasks,edit,save,undo", "zcl.task_document.input.v1", "zcl.task_document.v1",
+    "datadir,app,action,expected_revision,task_id,title,preview_root,preview_receipt,preview_program,expected_offer_revision", "action,datadir",
+    "z23 app tasks open",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_task_document)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.invoke.package", "app.invoke", "", "Run an explicitly accepted installed resident app",
+    "Binds an exact installed package receipt and artifact digest to a private "
+    "launch snapshot, calls resident_launch, requires nonce-bound READY and one "
+    "bounded text result over fd3, then cancels and reaps the child. Building "
+    "or installing never grants execution: accept_execution must be JSON "
+    "boolean true for these exact bytes; strings, numbers, false and omission "
+    "grant no execution. For a named app, action=accept proves and saves a "
+    "pending candidate without changing the serving version; action=activate "
+    "reproves and atomically selects it. action=invoke uses the exact current "
+    "selection and action=rollback reproves its exact prior receipt, artifact "
+    "and configuration. Nonce, start_token and generation jointly bind stale "
+    "result preconditions. The legacy unnamed operation interface remains "
+    "isolated. expected_generation refuses stale "
+    "requests. This does not grant wallet, node or deployment authority. "
+    "Hostile same-UID file writers are outside "
+    "the MVP snapshot authority boundary. No native-window claim is made.", 0,
+    "package,resident,execute,accepted,application", "zcl.package_resident.input.v1",
+    "zcl.package_resident.v1",
+    "datadir,app,action,package_root,receipt_id,artifact_sha3,program,input_text,accept_execution,operation,configuration_generation,expected_generation,nonce,start_token,generation", "",
+    "z23 app invoke package --input=-",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_package_resident)
+/* Building a copy only produces bytes; open and playtest still need
+ * accept_execution for the exact image_sha3. So an agent may plan and
+ * confirm it (AUTH_OPERATOR, plan first), on an adopted copy or a received
+ * copy the owner confirmed once at bundle receive. */
+ZCL_COMMAND_READY_COMMAND(
+    "app.build", "app", "", "Build your app copy from source",
+    "copy names <datadir>/copies/<name> or an absolute copy directory. Requires "
+    "adoption or owner-confirmed publisher/root at bundle receive; else NOT_ADOPTED. "
+    "Optional version is an exact lowercase root in verified copy history. Its "
+    "recipe, package and closure use temporary saved source, ignoring live edits. "
+    "Without version, dirty files refuse UNSAVED_CHANGES. Makefile provides "
+    "print-app-closure and app, writing $(APP_OUT)/app with -MD. Plan returns "
+    "package_root, closure_root, env_root (toolchain), dependency_root (declared "
+    "in zcode-package.json), cache_hit and version-bound plan_id; retains no "
+    "scratch or persistent build state. Supplied dependency_root must match "
+    "or DEPENDENCY_MISMATCH. Confirm:true plus plan_id rederives inputs, returns "
+    "a cache hit without building, or runs make out of tree under lab_exec "
+    "confinement (unconfined is explicit where unavailable). Stores "
+    "<datadir>/app_build/images/<image_sha3> and zcl.app_build.v1 record. "
+    "BUILD_FAILED includes a log tail; undeclared inputs refuse CLOSURE_DRIFT. "
+    "Only the build executes; running the image needs separate acceptance.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,build,copy,image,compile,make,remix,game,cache",
+    "zcl.app_build.input.v1", "zcl.app_build.v1",
+    "copy,datadir,dependency_root,plan_id,confirm,version,now_unix", "copy",
+    "z23 app build --input='{\"copy\":\"skycombat-1\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_app_build)
+
+ZCL_COMMAND_BRANCH("app.run", "app", "Run",
+                   ZCL_COMMAND_LAYER_APP)
+
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.run.confined", "app.run", "", "Run an accepted installed native binary to exit inside the OS sandbox",
+    "Binds an exact installed package receipt and artifact digest to a private "
+    "snapshot and executes that pinned inode with fexecve inside Landlock, "
+    "seccomp (no network, ptrace, mount or namespace calls), no_new_privs and "
+    "rlimits built from the supplied read_paths, write_paths and limits. Static "
+    "PIE images only: no loader directory is granted and a PT_INTERP image is "
+    "refused. Limits default to finite values (1 GiB address space, 60 CPU "
+    "seconds, a 256-thread budget above the uid task count, 64 files, 64 MiB files); "
+    "child processes and session detachment are denied; bounded threads are allowed. "
+    "Unlike app.invoke.package the binary speaks no "
+    "READY protocol: the leaf waits for exit (or kills the process group at "
+    "timeout_ms) and reports the exit code or terminating signal. Where "
+    "Landlock or seccomp is unavailable it refuses by name and never runs "
+    "unconfined. accept_execution must be JSON boolean true. The environment "
+    "is empty; paths must be absolute, existing and free of '..'. "
+    "Explicit --json or --format=json routes child stdout to stderr, preserving "
+    "one JSON document on stdout; ordinary runs inherit their original streams.", 0,
+    "package,resident,execute,confined,sandbox", "zcl.package_confined_run.input.v1",
+    "zcl.package_confined_run.v1",
+    "datadir,package_root,receipt_id,artifact_sha3,program,accept_execution,read_paths,write_paths,args,timeout_ms,as_bytes,cpu_seconds,nproc,fsize_bytes,nofile", "",
+    "z23 app run confined --input=-",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_confined_run)
+
+/* Declared services (zcl.service_binding.v1). This branch is also the
+ * namespace root every service's own leaves live under: a service named `x`
+ * owns exactly `app.service.x` and `app.service.x.*`, which is why `list`,
+ * `inspect`, `access`, and `status` are reserved service names. Adding a
+ * service means appending to engine/composition/services/bindings.def and declaring its
+ * leaves in a engine/composition/commands .def — `discover` and the generated API
+ * reference then carry them with no further work. */
+ZCL_COMMAND_BRANCH("app.service", "app",
+                   "Services",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_READ(
+    "app.service.list", "app.service", "",
+    "List declared services and their catalog identity",
+    "Every service declared by engine/composition/services/bindings.def with its command "
+    "namespace, owned state prefix, host role, and the catalog's SHA3 root; a "
+    "complete compile-time snapshot, static until the binary changes.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "services,bindings,catalog,token", "zcl.command.empty_input.v1",
+    "zcl.service_binding_index.v1", "", "", "z23 app service list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_service_list)
+
+ZCL_COMMAND_READY_READ(
+    "app.service.inspect", "app.service", "",
+    "Inspect one service binding: namespaces, token gate, isolation",
+    "One declared service's full binding — command prefix, owned state table "
+    "prefix, state schema, ZSLP token gate (genesis txid, threshold, snapshot "
+    "rule), the enforced isolation flag set, and its SHA3 identity; complete "
+    "for that service as compiled, with no node contact.", 0,
+    "service,binding,gate,isolation,digest", "zcl.service_ref_input.v1",
+    "zcl.service_binding.v1", "service", "service",
+    "z23 app service inspect reference",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_service_inspect)
+
+ZCL_COMMAND_READY_READ(
+    "app.service.access", "app.service", "",
+    "Evaluate one service's token gate and explain the verdict",
+    "A granted/denied verdict for one service's ZSLP token gate, read from "
+    "the debit-correct zslp_ledger at the binding's declared snapshot height "
+    "(never from the credit-only zslp_balances): the verdict, the named "
+    "reason, the snapshot height, the ledger's fold cursor, the balance, and "
+    "the threshold. Reproducible — the same ledger and height always answer "
+    "the same. Fails closed: an unreadable or under-folded ledger denies.", 0,
+    "service,token,access,zslp,gate,snapshot", "zcl.service_access_input.v1",
+    "zcl.service_access_verdict.v1", "service,address,datadir,tip_height",
+    "service", "z23 app service access reference",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_CHAIN_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_service_access)
+
+ZCL_COMMAND_READY_READ(
+    "app.service.status", "app.service", "",
+    "Show each declared service's runtime lifecycle state",
+    "Per-service lifecycle state (declared/starting/ready/degraded/blocked/"
+    "stopping/exited), the blocker reason when blocked, and transition and "
+    "fault counters, read from the in-process registry at call time; the "
+    "registry is rebuilt from the compiled catalog each boot, so every "
+    "service reads `declared` until something registers it.", 0,
+    "service,lifecycle,state,blocker", "zcl.service_ref_input.v1",
+    "zcl.service_lifecycle.v1", "service", "service",
+    "z23 app service status",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_service_status)
+
+ZCL_COMMAND_READY_READ(
+    "app.customize", "app", "", "Source",
+    "Verified immutable files anchored to the locally kept version. Optional "
+    "source_version selects an authorized successor in that same copy. "
+    "Pages and file reads pin selection revision; changed selection refuses. "
+    "No source edits, build, execution or model invocation. File slices are "
+    "UTF-8 or lossless base64, 1..2048 bytes, never truncated. When no "
+    "personal copy is selected, Tasks context uses the verified kept package; "
+    "file reads pin its current resident generation and exact package root. "
+    "query searches "
+    "literal non-overlapping bytes in the pinned tree: UTF-8 1..64 bytes, "
+    "expected_revision required. An optional path restricts search to that "
+    "exact file; use its offset continuation without page or limit. "
+    "At most four files/4 MiB and two matches "
+    "per call; complete is cursor end, not exhaustive coverage: files over "
+    "1 MiB are explicitly unsearched.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,customize,source,change,kept,context,search", "zcl.app_customize.input.v1",
+    "zcl.app_customize.v1", "name,change,expected_revision,source_version,path,offset,limit,page,query", "name",
+    "z23 app customize skycombat",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_customize)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.edit", "app", "", "Edit",
+    "Plan and confirm UTF-8 content, or offset, delete_length and replacement "
+    "as a byte splice, against the kept source at request start. "
+    "expected_revision anchors Keep; optional source_version selects "
+    "an authorized successor source. Keep is untouched. "
+    "expected_head protects the current copy history. The snapshot advances "
+    "HEAD while preserving working files. Build and preview are separate.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,edit,draft,source,preview", "zcl.app_edit.input.v1", "zcl.app_edit.v1",
+    "name,expected_revision,source_version,expected_head,path,expected_blob,content,offset,delete_length,replacement,plan_id,confirm",
+    "name,expected_revision,expected_head,path,expected_blob",
+    "z23 app edit --input='{\"name\":\"skycombat\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ, 0, zcl_native_handle_app_edit)
+
+/* app.tools holds agent leaves so the seven person-facing verbs can
+ * keep plain-English summaries inside the app branch menu budget. */
+ZCL_COMMAND_BRANCH("app.tools", "app",
+                   "More tools",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.personalize", "app.tools", "", "Tailor",
+    "Use name and expected_revision alone for native owner confirmation of a "
+    "kept version. Alternatively use copy, datadir, version and expected_head "
+    "for the owner plan/confirm protocol. Saves a personal metadata successor; "
+    "working files and Keep stay unchanged. Key creation requires consent; "
+    "changed head or key requires a new plan. No build, run or sharing.",
+    ZCL_COMMAND_LIST_BUDGET, "app,personalize,publisher,namespace,copy",
+    "zcl.app_personalize.input.v1", "zcl.app_personalize.v1",
+    "copy,datadir,version,expected_head,plan_id,confirm,name,expected_revision,qr", "",
+    "z23 app personalize --input='{\"name\":\"kept:my-app\",\"expected_revision\":1}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ, 0, zcl_native_handle_app_personalize)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.receive", "app", "", "Verify and install a friend's .z23share file",
+    "Receive a verified share after owner confirmation; default to the bound "
+    "datadir and a free name. preview defaults false; true offers Build and "
+    "Preview, then separate Keep. A committed receipt stays successful; inspect "
+    "continuation for later failure. Pre-receive Cancel keeps nothing. "
+    "executed describes Receive only. Unavailable changes are labeled. "
+    "app_profile=desktop selects the saved desktop profile instead of datadir. No personalization or catalog registration.",
+    16384, "apps,receive,share,copy", "zcl.app_receive.input.v1", "zcl.app_receive.v1",
+    "file,datadir,destination,day,preview,app_profile", "file",
+    "z23 app receive --input=-",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_receive)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.share", "app", "", "Sign and export your copy as a .z23share file",
+    "Locally display the exact kept source version, package, publisher and "
+    "output path. Only the native owner decision signs and publishes the "
+    "saved source and creates one .z23share file. No build or execution. "
+    "Requires an existing local signing key and a new absolute output path. "
+    "The selected version is captured at dialog start and rechecked before "
+    "confirmation; the output path spelling is fixed, not parent identity.",
+    ZCL_COMMAND_LIST_BUDGET, "app,share,kept,file,publisher",
+    "zcl.app_share.input.v1", "zcl.app_share.v1", "name,output", "name,output",
+    "z23 app share --input='{\"name\":\"kept:my-app\",\"output\":\"/tmp/my-app.z23share\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_app_share)
+
+/* Terminal copy workflows keep their plan/confirm contracts separate from
+ * native kept-app owner windows. The CLI front door retains its short verbs. */
+ZCL_COMMAND_READY_COMMAND(
+    "app.copy", "app", "", "Make your own editable copy of an app",
+    "Owner only. app is a name such as skycombat. Uses the release of that "
+    "app already in the datadir (the parentless one, newest sequence), or "
+    "seeds one first through the app.seed leaf; without app.seed it refuses "
+    "SEED_UNAVAILABLE. Then adopts it as <datadir>/copies/<app>-<n>. Without "
+    "confirm, runs only the plan halves and returns the copy name and a "
+    "plan_id; it writes nothing. With that plan_id and confirm:true, seeds "
+    "if needed and adopts. Nothing is built or executed.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,copy,remix,adopt,seed,game,skycombat,keep",
+    "zcl.app_copy.input.v1", "zcl.app_copy.v1",
+    "app,datadir,plan_id,confirm", "app",
+    "z23 app copy skycombat",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_copy)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.save", "app", "", "Save edits to your app copy",
+    "copy is a name under <datadir>/copies (or its absolute directory). "
+    "Runs zcode.package.version.save on it: without confirm, lists the "
+    "changed paths and returns a plan_id; with that plan_id and "
+    "confirm:true, takes one append-only snapshot. Nothing is built.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,save,copy,version,snapshot,edit",
+    "zcl.app_save.input.v1", "zcl.zcode_package_version_save.v1",
+    "copy,datadir,plan_id,confirm", "copy",
+    "z23 app save skycombat-1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_save)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.share-copy", "app.tools", "", "Share",
+    "Owner only. Saves the copy if it has unsaved edits, then signs it with "
+    "the owner's key (zcode.package.bundle.sign) and writes NAME.z23share "
+    "(output, default in the current directory) with one share line and a "
+    "short publisher fingerprint; the full one is in publisher_fingerprint. "
+    "Without confirm, runs only the plan halves and writes nothing, not "
+    "even a first key. With that plan_id and confirm:true, saves and signs.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,share,copy,friend,file,z23share,sign,fingerprint",
+    "zcl.app_share_copy.input.v1", "zcl.app_share_copy.v1",
+    "copy,datadir,output,day,plan_id,confirm,pq_release", "copy",
+    "z23 app share skycombat-1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_share_copy)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.publish", "app", "", "Publish",
+    "Plan and confirm publication of a signed copy to the public apps board. "
+    "endpoint adds a v2 Noise/TCP offer (auto-filling peer_identity from local "
+    "Noise identity when omitted) and permits an unavailable onion route. "
+    "--qr=true adds a scannable code of the published v1 offer after confirm; "
+    "the plan id ignores qr.",
+    ZCL_COMMAND_LARGE_LIST_BUDGET,
+    "app,publish,share,catalog,board", "zcl.app_publish.input.v1",
+    "zcl.app_publish.v1", "copy,datadir,token,plan_id,confirm,qr,endpoint,peer_identity", "copy",
+    "z23 app publish skycombat-1", ZCL_COMMAND_LAYER_APP,
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_publish)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.get", "app", "", "Get",
+    "List public offers or verify and receive an exact app identity; uri accepts a canonical scanned offer and keeps the same verification and consent plan. "
+    "min_rebuilders requires that many independent matching receipts before execution. "
+    "For a sealed share, confirm the reviewed pq_signer_fingerprint as trust_pq_signer.",
+    16384,
+    "app,get,catalog,receive,board", "zcl.app_get.input.v1",
+    "zcl.app_get.v1", "name,root,publisher,offer_id,uri,token,datadir,plan_id,confirm,min_rebuilders,trust_pq_signer", "",
+    "z23 app get alice/game", ZCL_COMMAND_LAYER_APP,
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_get)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.discover", "app.tools", "", "Discover",
+    "Fetch one stranger's public app offers by onion or link; with "
+    "offer_id, ingest that signed offer. Nothing runs.",
+    16384,
+    "app,discover,onion,link,board,offer,stranger,first,contact",
+    "zcl.app_discover.input.v1",
+    "zcl.app_discover.v1", "link,offer,yes,datadir", "link",
+    "z23 app discover <onion|link> --offer=<64hex> --yes",
+    ZCL_COMMAND_LAYER_APP,
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, 0, zcl_native_handle_app_discover)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.receive-copy", "app.tools", "", "Import",
+    "Owner only; `z23 app open FILE.z23share` runs it. Verifies the file "
+    "(zcode.package.bundle.verify) and, without confirm, returns its name, "
+    "version, parent and short publisher fingerprint and a plan_id; it "
+    "writes nothing. With that plan_id and confirm:true, receives it as "
+    "<datadir>/copies/<name>-<n> trusting exactly the verified file's "
+    "publisher and root. A sealed share also requires the reviewed "
+    "pq_signer_fingerprint as trust_pq_signer. Builds it with app.build and opens that image "
+    "with app.run.copy. min_rebuilders checks independent receipts before "
+    "execution. A file that does not verify keeps nothing.",
+    16384,
+    "app,receive,open,friend,file,z23share,trust,fingerprint",
+    "zcl.app_receive_copy.input.v1", "zcl.app_receive_copy.v1",
+    "file,datadir,day,plan_id,confirm,min_rebuilders,trust_pq_signer", "file",
+    "z23 app open skycombat-1.z23share",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_app_receive_copy)
+
+ZCL_COMMAND_BRANCH("app.source", "app", "Source",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_READ(
+    "app.source.verify", "app.source", "", "Check app source artifacts",
+    "Read a bounded source artifact set under artifact_dir, pinned by the caller's "
+    "independently supplied projection_sha3. Verify exact app name, source bundle, "
+    "manifest, recipe, build record and image_file bytes. No import, key creation "
+    "or execution. Reports byte and record consistency, not installer admission, "
+    "upstream authorship or independent reproduction. Source-to-package derivation "
+    "still requires consented materialization and content validation.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,source,verify,artifact,package,image",
+    "zcl.app_source_verify.input.v1", "zcl.app_source_verify.v1",
+    "app,artifact_dir,projection_sha3,image_file", "app,artifact_dir,projection_sha3,image_file",
+    "z23 app source verify --help",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_source_verify)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.source.export", "app.source", "", "Export installed app source",
+    "Export an already-built, adopted or owner-received copy into a new artifact_dir. "
+    "version selects exact saved history, ignoring live edits. env_root, dependency_root "
+    "and record_id select the existing build evidence; source, package, recipe and "
+    "image identities must agree. Writes the verified source bundle, package manifest, "
+    "recipe, build record, image and bounded catalog for release packaging. "
+    "Existing output is refused. Does not build, execute, sign, create keys or publish. "
+    "The exported evidence records the local build, not upstream authorship; the "
+    "installer must independently admit the complete release artifact set.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,source,export,package,installed,build,artifact",
+    "zcl.app_source_export.input.v1", "zcl.app_source_export.v1",
+    "app,copy,version,env_root,dependency_root,record_id,artifact_dir,datadir",
+    "app,copy,version,env_root,dependency_root,record_id,artifact_dir",
+    "z23 app source export --help",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_source_export)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.seed", "app", "", "Seed",
+    "app names a directory under apps/ of the z23 checkout (source, default "
+    "the checkout this runs in). The package tree is apps/<app> plus every "
+    "checkout file apps/<app>/zcode-seed.def maps (one '<repo path> <tree "
+    "path>' per line; '..', absolute and symlinked paths refused). The "
+    "app's Makefile is its entrypoint; its print-app-closure must name only "
+    "files the tree holds, so a copy builds with app build alone. Without "
+    "confirm, returns package_root, release_id, file_count and a plan_id; "
+    "with it and confirm:true, signs with ~/.z23/zcode_publisher.key and "
+    "publishes through zcode.package.publish.commit. An already-held release "
+    "of the same package root returns existing:true; nothing is built.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "app,seed,package,release,publish,copy,remix,game,source",
+    "zcl.app_seed.input.v1", "zcl.app_seed.v1",
+    "app,source,datadir,day,plan_id,confirm", "app",
+    "z23 app seed --input='{\"app\":\"skycombat\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_seed)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.run.copy", "app.run", "", "Run built copy",
+    "copy is an adopted copy, or a received one the owner trusted, under "
+    "<datadir>/copies. Without confirm, finds the build record of its saved "
+    "tree and returns image_sha3 and a plan_id. Refusals: NOT_ADOPTED; "
+    "NOT_BUILT (never built); STALE_BUILD (unsaved edits, or a saved "
+    "version or toolchain not built yet). With that plan_id, confirm:true, "
+    "accept_execution:true and that exact image_sha3 (else "
+    "IMAGE_HASH_MISMATCH, also for changed image bytes), spawns exactly "
+    "that image through resident_launch (fexecve of the pinned inode, new "
+    "session, output to ~/.local/state/z23/apps/<copy>.log) and reports "
+    "pid and proof once it is still running after the settle time.",
+    0, "app,open,copy,run,play,game,image,preview",
+    "zcl.app_run_copy.input.v1", "zcl.app_run_copy.v1",
+    "copy,datadir,accept_execution,image_sha3,plan_id,confirm", "copy",
+    "z23 app open skycombat-1",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_PLAN_COMMIT, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, 0, zcl_native_handle_app_run_copy)
+
+ZCL_COMMAND_BRANCH("app.toolchain", "app", "Compiler kit",
+    ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_READ(
+    "app.toolchain.verify", "app.toolchain", "", "Check compiler kit artifacts",
+    "Verify an independently pinned compiler descriptor and authenticated rootfs bundle. "
+    "Read-only: does not materialize, execute or select a toolchain, and grants no trust.",
+    0, "app,toolchain,verify,compiler,kit",
+    "zcl.app_toolchain_verify.input.v1", "zcl.app_toolchain_verify.v1",
+    "artifact_dir,descriptor_sha3", "artifact_dir,descriptor_sha3", "z23 app toolchain verify --help",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_MAINTENANCE,
+    ZCL_COMMAND_COST_MODERATE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_APP_MANIFEST_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_toolchain_verify)
+
+ZCL_COMMAND_BRANCH("ops.host.app-profile", "ops.host", "Desktop app profile", ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "ops.host.app-profile.get", "ops.host.app-profile", "", "Read the desktop app profile",
+    "Read and revalidate the selected owner profile without creating it. When unset, return the default.",
+    ZCL_COMMAND_RESULT_BUDGET, "app,profile,desktop", "zcl.command.empty_input.v1",
+    "zcl.app_profile.v1", "", "", "z23 ops host app-profile get",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_profile_get)
+
+ZCL_COMMAND_READY_COMMAND(
+    "ops.host.app-profile.set", "ops.host.app-profile", "", "Select the desktop app profile",
+    "Store an owner-controlled profile for the installer to apply on installation or reinstall. Existing launchers are not changed; no app data is moved or modified.",
+    ZCL_COMMAND_RESULT_BUDGET, "app,profile,desktop", "zcl.app_profile.input.v1",
+    "zcl.app_profile.v1", "path,plan_id", "path,plan_id", "z23 ops host app-profile set --path=/absolute/profile",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_profile_set)
+
+ZCL_COMMAND_READY_READ(
+    "ops.host.app-profile.check", "ops.host.app-profile", "", "Check a desktop app profile",
+    "Validate a proposed owner profile and current selection without modifying either.",
+    ZCL_COMMAND_RESULT_BUDGET, "app,profile,desktop", "zcl.app_profile.input.v1",
+    "zcl.app_profile.v1", "path", "path", "z23 ops host app-profile check --path=/absolute/profile",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_app_profile_check)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.run.preview", "app.run", "app.preview", "Preview",
+    "Render demo to a new PNG in a private directory. Returns RGB8 SHA3-256, "
+    "size, path and painted widget count. Default 640x400.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "app,preview,png", "zcl.app_preview.input.v1", "zcl.app_preview.v1",
+    "target,width,height,out", "target,out",
+    "z23 app preview --target=demo --out=private/frame.png",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_app_preview)

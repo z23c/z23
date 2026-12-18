@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zassetgraph/zassetgraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zassetgraph/zassetgraph.h",
+    "src/ag_dag.c",
+    "src/ag_dirty.c",
+    "src/ag_lightdep.c",
+    "src/zag_internal.h",
+    "src/zassetgraph.c",
+    "tests/test_zassetgraph.c",
+    "zcode-package.json"
+  ]
+}

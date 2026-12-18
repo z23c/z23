@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "zbowlphys/zbowlphys",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbowlphys/zbowlphys.h",
+    "src/zbowlphys.c",
+    "src/zbp_ball.c",
+    "src/zbp_digest.c",
+    "src/zbp_internal.h",
+    "src/zbp_oil.c",
+    "src/zbp_pins.c",
+    "src/zbp_profile.c",
+    "src/zbp_rigid.c",
+    "src/zbp_step.c",
+    "src/zbp_validate.c",
+    "tests/test_zbowlphys.c",
+    "tests/zbp_validation.h",
+    "zcode-package.json"
+  ]
+}

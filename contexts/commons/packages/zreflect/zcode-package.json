@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zreflect/zreflect",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zreflect/zreflect.h",
+    "src/ref_fresnel.c",
+    "src/ref_parallax.c",
+    "src/ref_planar.c",
+    "src/ref_prefilter.c",
+    "src/zref_internal.h",
+    "src/zreflect.c",
+    "tests/test_zreflect.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zcoinphys/zcoinphys",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcoinphys/zcoinphys.h",
+    "src/contact.c",
+    "src/convex.c",
+    "src/internal.h",
+    "src/solver.c",
+    "src/zcoinphys.c",
+    "tests/test_zcoinphys.c",
+    "zcode-package.json"
+  ]
+}

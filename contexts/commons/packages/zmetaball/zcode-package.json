@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zmetaball/zmetaball",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmetaball/zmetaball.h",
+    "src/internal.h",
+    "src/mesh.c",
+    "src/qef.c",
+    "src/zmetaball.c",
+    "tests/test_zmetaball.c",
+    "zcode-package.json"
+  ]
+}

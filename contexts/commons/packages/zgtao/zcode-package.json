@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zgtao/zgtao",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/cedar.h",
+    "app/main.c",
+    "include/zgtao/zgtao.h",
+    "src/shaders.c",
+    "src/zgtao.c",
+    "tests/test_zgtao.c",
+    "zcode-package.json"
+  ]
+}

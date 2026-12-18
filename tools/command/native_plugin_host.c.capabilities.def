@@ -1,0 +1,2 @@
+/* Only a dedicated read-only node.db connection is opened here. */
+ZCL_MODULE_CAPABILITY("tools/command/native_plugin_host.c", CAP_NONE, "composes the read-only open and RPC source; those callees own and declare their actual file and network reach")

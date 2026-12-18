@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_sync_row.c", CAP_NONE, "Parses git trailer text and renders one verdict JSONL line in memory. No file, network, or process reach.")

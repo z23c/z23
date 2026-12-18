@@ -1,0 +1,13 @@
+# stale_pinned_facts_baseline.txt — grandfathered LIVE-STATE HEIGHT PINS.
+#
+# SHRINK-ONLY (RATCHET). Each line is `path|normalized-line-text` for a
+# pre-existing height pin tolerated by z23-lint check-no-stale-pinned-facts. New
+# pins that are not listed here FAIL. The concurrent doc-hygiene lane drains
+# this file toward empty by de-pinning docs to point at docs/agent/HANDOFF.md.
+#
+# NEVER add binary-size claims here — those are hard-enforced (owner directive).
+# Regenerate deterministically:
+#   ZCL_STALE_FACTS_EMIT_BASELINE=1 ./build/bin/z23-lint check-no-stale-pinned-facts . \
+#     > tools/lint/stale_pinned_facts_baseline.txt   # then re-add this header
+docs/node/sovereign-cutover-runbook.md|3,176,325 and at the new live tip hash-agrees with `zclassicd` (RPC 8232)
+docs/node/sovereign-cutover-runbook.md|`H*=3,176,325` on `utxo_apply.anchor_backfill_gap`, or wherever it was)

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "zdrivequal/zdrivequal",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcamera/zcamera",
+      "root": "2ca63b68d08d7f7570332f1cd1ddf1e19acef635d860643a35420f0a24b1d4b4",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvehicle/zvehicle",
+      "root": "2807dff2f013de688fe69c957673c9ccd09a17e59519a9b4795d01c352ca5a1b",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdrivequal/zdrivequal.h",
+    "src/zdq_terrain.c",
+    "src/zdrivequal.c",
+    "tests/test_zdrivequal.c",
+    "zcode-package.json"
+  ]
+}

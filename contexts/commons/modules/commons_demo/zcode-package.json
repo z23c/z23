@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "zclassic23/commons-demo",
+  "semver": "0.1.0-alpha.1",
+  "language": "c23",
+  "license": "MIT",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "3ba502f0c75223925fdd53c4cc016ed7b8348b826473defe1adb94c180c42bf5",
+      "name": "zclassic23/base",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "c2a389c56b3554af9e1b5e43c0bc9c9a76b5566b3cb3741d52ac266d237a4a2c",
+      "name": "zclassic23/codec",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "8ea990cdbeaa46a1aae631a01172a56d9ef5193a712100b491ee82423b21dcd7",
+      "name": "zclassic23/json",
+      "semver": "0.1.0-alpha.1"
+    }
+  ],
+  "capabilities": [],
+  "files": [
+    "LICENSE",
+    "app/main.c",
+    "include/commons/demo.h",
+    "src/demo.c",
+    "tests/test_demo.c",
+    "zcode-package.json"
+  ]
+}

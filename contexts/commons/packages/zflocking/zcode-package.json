@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zflocking/zflocking",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zflocking/zflocking.h",
+    "src/internal.h",
+    "src/lp.c",
+    "src/orca.c",
+    "src/zflocking.c",
+    "tests/test_zflocking.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "name": "zclusterpage/zclusterpage",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zgeomstream/zgeomstream",
+      "root": "83489434ab4da1ae8b50b2f1eaa8dda9dc80b479453ada48a90e7c87e7f020c2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmeshlet/zmeshlet",
+      "root": "74594c0ccf7c2f1aee1289b76383785951d85ce30472cbf7e48ddf1da681c717",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvirtualmesh/zvirtualmesh",
+      "root": "facf36b34fa29ce8daa9300027f423abbc00d2d7cabccecb9582cf506dd3b82c",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zclusterpage/zclusterpage.h",
+    "src/cache.c",
+    "src/cache_internal.h",
+    "src/page_internal.h",
+    "src/quantize.c",
+    "src/residency.c",
+    "src/wire.c",
+    "src/zclusterpage.c",
+    "tests/scenario.h",
+    "tests/test_zclusterpage.c",
+    "zcode-package.json"
+  ]
+}

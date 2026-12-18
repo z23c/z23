@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zinstancing/zinstancing",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/world.h",
+    "include/zinstancing/zinstancing.h",
+    "src/ins_cull.c",
+    "src/ins_indirect.c",
+    "src/ins_pages.c",
+    "src/ins_simlod.c",
+    "src/zins_internal.h",
+    "src/zinstancing.c",
+    "tests/test_zinstancing.c",
+    "zcode-package.json"
+  ]
+}

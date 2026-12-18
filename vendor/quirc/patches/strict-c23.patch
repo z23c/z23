@@ -1,0 +1,123 @@
+--- a/quirc.c
++++ b/quirc.c
+@@ -81,7 +81,7 @@
+ 	 * old buffer when the new size is greater and (b) to write beyond the
+ 	 * new buffer when the new size is smaller, hence the min computation.
+ 	 */
+-	(void)memcpy(image, q->image, min);
++	if (min) (void)memcpy(image, q->image, min);
+ 
+ 	/* alloc a new buffer for q->pixels if needed */
+ 	if (!QUIRC_PIXEL_ALIAS_IMAGE) {
+@@ -101,7 +101,7 @@
+ 	 * - the maximum height of rings would be about 1/3 of the image height.
+ 	 */
+ 
+-	if ((size_t)h * 2 / 2 != h) {
++	if ((size_t)h * 2 / 2 != (size_t)h) {
+ 		goto fail; /* size_t overflow */
+ 	}
+ 	num_vars = (size_t)h * 2 / 3;
+--- a/identify.c
++++ b/identify.c
+@@ -97,6 +97,22 @@
+ 		hden;
+ }
+ 
++/* Largest coordinate magnitude kept as is. 2^13 keeps every product of two differences of clamped
++ * coordinates inside int, so the unchecked int arithmetic on capstone centers and corners cannot overflow.
++ * Frames up to 8192 px a side are unaffected. */
++#define COORD_LIMIT (1 << 13)
++
++/* Rounds v to the nearest int. A NaN or a value beyond COORD_LIMIT becomes -COORD_LIMIT or COORD_LIMIT,
++ * since converting an out-of-range float to int is undefined. Callers that index pixels check the point
++ * against the frame (read_cell, fitness_cell, find_alignment_pattern). The capstone centers and the
++ * extracted corners are not checked; they are stored or used in int arithmetic that the limit bounds. */
++static int coord_round(quirc_float_t v)
++{
++	if (!(v >= -(quirc_float_t)COORD_LIMIT)) return -COORD_LIMIT;
++	if (v > (quirc_float_t)COORD_LIMIT) return COORD_LIMIT;
++	return (int)rint(v);
++}
++
+ static void perspective_map(const quirc_float_t *c,
+ 			    quirc_float_t u, quirc_float_t v, struct quirc_point *ret)
+ {
+@@ -104,8 +120,8 @@
+ 	quirc_float_t x = (c[0]*u + c[1]*v + c[2]) * den;
+ 	quirc_float_t y = (c[3]*u + c[4]*v + c[5]) * den;
+ 
+-	ret->x = (int) rint(x);
+-	ret->y = (int) rint(y);
++	ret->x = coord_round(x);
++	ret->y = coord_round(y);
+ }
+ 
+ static void perspective_unmap(const quirc_float_t *c,
+@@ -341,6 +357,7 @@
+ 
+ static void area_count(void *user_data, int y, int left, int right)
+ {
++	(void)y;
+ 	((struct quirc_region *)user_data)->count += right - left + 1;
+ }
+ 
+@@ -541,7 +558,7 @@
+ 	unsigned int pb[5];
+ 
+ 	memset(pb, 0, sizeof(pb));
+-	for (x = 0; x < q->w; x++) {
++	for (x = 0; x < (unsigned int)q->w; x++) {
+ 		int color = row[x] ? 1 : 0;
+ 
+ 		if (x && color != last_color) {
+@@ -575,6 +592,12 @@
+ 	}
+ }
+ 
++/* Whether p lies inside the frame, so it can index a pixel. */
++static bool on_frame(const struct quirc *q, const struct quirc_point *p)
++{
++	return p->x >= 0 && p->y >= 0 && p->x < q->w && p->y < q->h;
++}
++
+ static void find_alignment_pattern(struct quirc *q, int index)
+ {
+ 	struct quirc_grid *qr = &q->grids[index];
+@@ -599,6 +622,10 @@
+ 	perspective_unmap(c2->c, &b, &u, &v);
+ 	perspective_map(c2->c, u + (quirc_float_t)1.0, v, &c);
+ 
++	/* A point off the frame, clamped by coord_round, would make the size estimate huge: give up instead. */
++	if (!on_frame(q, &a) || !on_frame(q, &b) || !on_frame(q, &c))
++		return;
++
+ 	size_estimate = abs((a.x - b.x) * -(c.y - b.y) +
+ 			    (a.y - b.y) * (c.x - b.x));
+ 
+@@ -766,7 +793,7 @@
+ {
+ 	const struct quirc_grid *qr = &q->grids[index];
+ 	int version = (qr->grid_size - 17) / 4;
+-	const struct quirc_version_info *info = &quirc_version_db[version];
++	const struct quirc_version_info *info;
+ 	int score = 0;
+ 	int i, j;
+ 	int ap_count;
+@@ -786,6 +813,7 @@
+ 
+ 	if (version < 0 || version > QUIRC_MAX_VERSION)
+ 		return score;
++	info = &quirc_version_db[version];
+ 
+ 	/* Check alignment patterns */
+ 	ap_count = 0;
+@@ -1043,7 +1071,7 @@
+ 		struct quirc_capstone *c2 = &q->capstones[j];
+ 		quirc_float_t u, v;
+ 
+-		if (i == j)
++		if (i == (unsigned int)j)
+ 			continue;
+ 
+ 		perspective_unmap(c1->c, &c2->center, &u, &v);

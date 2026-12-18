@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_world_epoch.c", CAP_FS_WRITE, "Checked allocation reports failures on stderr")

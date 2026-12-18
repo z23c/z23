@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare zero-I/O capability for HASH_PQ_ONLY platform-index crypto bridge. */
+ZCL_MODULE_CAPABILITY("tools/command/release_pindex_crypto.c",
+    CAP_NONE,
+    "Pure in-memory FIPS 205 SLH-DSA-SHAKE-128s + SHA3-512 signing, formatting, and verification bridge over z23-pindex-v1; reaches no file, clock, process, or network symbol.")

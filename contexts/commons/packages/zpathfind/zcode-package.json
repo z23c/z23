@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zpathfind/zpathfind",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpathfind/zpathfind.h",
+    "src/flow.c",
+    "src/funnel.c",
+    "src/internal.h",
+    "src/zpathfind.c",
+    "tests/test_zpathfind.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,117 @@
+# Sky Combat seed: the checkout files the game build reads that live outside
+# apps/skycombat, copied byte for byte into the seeded package (app seed).
+# One "<repo path> <tree path>" per line; the tree keeps the repo layout so
+# the package entrypoint (Makefile, including skycombat.mk) uses the same -I
+# paths as the repo's game section. Keep this list equal to the
+# non-apps/skycombat lines of `make print-game-closure`, plus the license
+# and provenance of raylib, vendor/x11 and vendor/xdl: app seed refuses a
+# tree whose print-app-closure names a file the tree does not hold.
+
+# Trimmed raylib (vendor/raylib/SOURCE): sources, headers, license.
+vendor/raylib/LICENSE vendor/raylib/LICENSE
+vendor/raylib/SOURCE vendor/raylib/SOURCE
+vendor/raylib/SHA256SUMS vendor/raylib/SHA256SUMS
+vendor/raylib/src/config.h vendor/raylib/src/config.h
+vendor/raylib/src/external/RGFW/RGFW.h vendor/raylib/src/external/RGFW/RGFW.h
+vendor/raylib/src/external/RGFW/deps/minigamepad.h vendor/raylib/src/external/RGFW/deps/minigamepad.h
+vendor/raylib/src/external/fix_win32_compatibility.h vendor/raylib/src/external/fix_win32_compatibility.h
+vendor/raylib/src/external/glad.h vendor/raylib/src/external/glad.h
+vendor/raylib/src/external/rprand.h vendor/raylib/src/external/rprand.h
+vendor/raylib/src/external/stb_image_resize2.h vendor/raylib/src/external/stb_image_resize2.h
+vendor/raylib/src/external/stb_perlin.h vendor/raylib/src/external/stb_perlin.h
+vendor/raylib/src/external/win32_clipboard.h vendor/raylib/src/external/win32_clipboard.h
+vendor/raylib/src/platforms/rcore_desktop_rgfw.c vendor/raylib/src/platforms/rcore_desktop_rgfw.c
+vendor/raylib/src/raylib.h vendor/raylib/src/raylib.h
+vendor/raylib/src/raymath.h vendor/raylib/src/raymath.h
+vendor/raylib/src/rcamera.h vendor/raylib/src/rcamera.h
+vendor/raylib/src/rcore.c vendor/raylib/src/rcore.c
+vendor/raylib/src/rgestures.h vendor/raylib/src/rgestures.h
+vendor/raylib/src/rlgl.h vendor/raylib/src/rlgl.h
+vendor/raylib/src/rmodels.c vendor/raylib/src/rmodels.c
+vendor/raylib/src/rshapes.c vendor/raylib/src/rshapes.c
+vendor/raylib/src/rtext.c vendor/raylib/src/rtext.c
+vendor/raylib/src/rtextures.c vendor/raylib/src/rtextures.c
+
+# Linux window system (vendor/x11/SOURCE, vendor/xdl/SOURCE): the X11/GL
+# header closure and the XDL run-time loader, so no -dev package is needed.
+vendor/x11/LICENSE vendor/x11/LICENSE
+vendor/x11/SOURCE vendor/x11/SOURCE
+vendor/x11/SHA256SUMS vendor/x11/SHA256SUMS
+vendor/x11/include/GL/gl.h vendor/x11/include/GL/gl.h
+vendor/x11/include/GL/glx.h vendor/x11/include/GL/glx.h
+vendor/x11/include/GL/glxext.h vendor/x11/include/GL/glxext.h
+vendor/x11/include/X11/X.h vendor/x11/include/X11/X.h
+vendor/x11/include/X11/XKBlib.h vendor/x11/include/X11/XKBlib.h
+vendor/x11/include/X11/Xatom.h vendor/x11/include/X11/Xatom.h
+vendor/x11/include/X11/Xcursor/Xcursor.h vendor/x11/include/X11/Xcursor/Xcursor.h
+vendor/x11/include/X11/Xdefs.h vendor/x11/include/X11/Xdefs.h
+vendor/x11/include/X11/Xfuncproto.h vendor/x11/include/X11/Xfuncproto.h
+vendor/x11/include/X11/Xlib.h vendor/x11/include/X11/Xlib.h
+vendor/x11/include/X11/Xosdefs.h vendor/x11/include/X11/Xosdefs.h
+vendor/x11/include/X11/Xresource.h vendor/x11/include/X11/Xresource.h
+vendor/x11/include/X11/Xutil.h vendor/x11/include/X11/Xutil.h
+vendor/x11/include/X11/cursorfont.h vendor/x11/include/X11/cursorfont.h
+vendor/x11/include/X11/extensions/XI2.h vendor/x11/include/X11/extensions/XI2.h
+vendor/x11/include/X11/extensions/XInput2.h vendor/x11/include/X11/extensions/XInput2.h
+vendor/x11/include/X11/extensions/XKB.h vendor/x11/include/X11/extensions/XKB.h
+vendor/x11/include/X11/extensions/XKBstr.h vendor/x11/include/X11/extensions/XKBstr.h
+vendor/x11/include/X11/extensions/Xfixes.h vendor/x11/include/X11/extensions/Xfixes.h
+vendor/x11/include/X11/extensions/Xge.h vendor/x11/include/X11/extensions/Xge.h
+vendor/x11/include/X11/extensions/Xrandr.h vendor/x11/include/X11/extensions/Xrandr.h
+vendor/x11/include/X11/extensions/Xrender.h vendor/x11/include/X11/extensions/Xrender.h
+vendor/x11/include/X11/extensions/randr.h vendor/x11/include/X11/extensions/randr.h
+vendor/x11/include/X11/extensions/render.h vendor/x11/include/X11/extensions/render.h
+vendor/x11/include/X11/extensions/shape.h vendor/x11/include/X11/extensions/shape.h
+vendor/x11/include/X11/extensions/shapeconst.h vendor/x11/include/X11/extensions/shapeconst.h
+vendor/x11/include/X11/extensions/sync.h vendor/x11/include/X11/extensions/sync.h
+vendor/x11/include/X11/extensions/syncconst.h vendor/x11/include/X11/extensions/syncconst.h
+vendor/x11/include/X11/extensions/xfixeswire.h vendor/x11/include/X11/extensions/xfixeswire.h
+vendor/x11/include/X11/keysym.h vendor/x11/include/X11/keysym.h
+vendor/x11/include/X11/keysymdef.h vendor/x11/include/X11/keysymdef.h
+vendor/xdl/LICENSE vendor/xdl/LICENSE
+vendor/xdl/SOURCE vendor/xdl/SOURCE
+vendor/xdl/SHA256SUMS vendor/xdl/SHA256SUMS
+vendor/xdl/XDL.h vendor/xdl/XDL.h
+
+# Standalone support: canonical reader, JSON, PNG writer, base64, SHA-256.
+contexts/commons/packages/zbase64/include/zbase64/zbase64.h contexts/commons/packages/zbase64/include/zbase64/zbase64.h
+contexts/commons/packages/zbase64/src/zbase64.c contexts/commons/packages/zbase64/src/zbase64.c
+contexts/commons/packages/zplaytest/include/zplaytest/zplaytest.h contexts/commons/packages/zplaytest/include/zplaytest/zplaytest.h
+contexts/commons/packages/zplaytest/src/zplaytest.c contexts/commons/packages/zplaytest/src/zplaytest.c
+contexts/commons/packages/zsha256/include/zsha256/zsha256.h contexts/commons/packages/zsha256/include/zsha256/zsha256.h
+contexts/commons/packages/zsha256/src/zsha256.c contexts/commons/packages/zsha256/src/zsha256.c
+platform/modules/base/include/base/cleanse.h platform/modules/base/include/base/cleanse.h
+platform/modules/base/include/base/format_attribute.h platform/modules/base/include/base/format_attribute.h
+platform/modules/base/include/base/hex.h platform/modules/base/include/base/hex.h
+platform/modules/base/include/base/result.h platform/modules/base/include/base/result.h
+platform/modules/base/include/base/safe_alloc.h platform/modules/base/include/base/safe_alloc.h
+platform/modules/base/include/base/serialize_le.h platform/modules/base/include/base/serialize_le.h
+platform/modules/base/src/cleanse.c platform/modules/base/src/cleanse.c
+platform/modules/base/src/safe_alloc.c platform/modules/base/src/safe_alloc.c
+platform/modules/json/include/json/json.h platform/modules/json/include/json/json.h
+platform/modules/json/src/json.c platform/modules/json/src/json.c
+platform/modules/platform/include/platform/positioned_file.h platform/modules/platform/include/platform/positioned_file.h
+platform/modules/platform/include/platform/resident_wire.h platform/modules/platform/include/platform/resident_wire.h
+platform/modules/platform/include/platform/windows_path.h platform/modules/platform/include/platform/windows_path.h
+platform/modules/platform/src/positioned_file.c platform/modules/platform/src/positioned_file.c
+platform/modules/platform/src/windows_path_internal.h platform/modules/platform/src/windows_path_internal.h
+platform/modules/sha3/include/sha3/sha3.h platform/modules/sha3/include/sha3/sha3.h
+platform/modules/sha3/src/keccak_p1600_arm.c platform/modules/sha3/src/keccak_p1600_arm.c
+platform/modules/sha3/src/keccak_p1600_dispatch.c platform/modules/sha3/src/keccak_p1600_dispatch.c
+platform/modules/sha3/src/keccak_p1600_internal.h platform/modules/sha3/src/keccak_p1600_internal.h
+platform/modules/sha3/src/keccak_p1600_round.h platform/modules/sha3/src/keccak_p1600_round.h
+platform/modules/sha3/src/keccak_p1600_x86.c platform/modules/sha3/src/keccak_p1600_x86.c
+platform/modules/sha3/src/sha3.c platform/modules/sha3/src/sha3.c
+platform/modules/slhdsa/include/slhdsa/slhdsa.h platform/modules/slhdsa/include/slhdsa/slhdsa.h
+platform/modules/slhdsa/include/slhdsa/slhdsa_kat.h platform/modules/slhdsa/include/slhdsa/slhdsa_kat.h
+platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/fors.c
+platform/modules/slhdsa/src/hash.c platform/modules/slhdsa/src/hash.c
+platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/params.c
+platform/modules/slhdsa/src/slhdsa.c platform/modules/slhdsa/src/slhdsa.c
+platform/modules/slhdsa/src/slhdsa_internal.h platform/modules/slhdsa/src/slhdsa_internal.h
+platform/modules/slhdsa/src/tree.c platform/modules/slhdsa/src/tree.c
+platform/modules/slhdsa/src/wots.c platform/modules/slhdsa/src/wots.c
+platform/modules/util/include/util/png_writer.h platform/modules/util/include/util/png_writer.h
+platform/modules/util/include/util/result.h platform/modules/util/include/util/result.h
+platform/modules/util/include/util/safe_alloc.h platform/modules/util/include/util/safe_alloc.h
+platform/modules/util/src/png_writer.c platform/modules/util/src/png_writer.c

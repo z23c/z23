@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zbakeorch/zbakeorch",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbakeorch/zbakeorch.h",
+    "src/zbakeorch.c",
+    "src/zbakeorch_admit.c",
+    "src/zbakeorch_invalidate.c",
+    "src/zbakeorch_lease.c",
+    "src/zbakeorch_merge.c",
+    "tests/test_lease.h",
+    "tests/test_zbakeorch.c",
+    "zcode-package.json"
+  ]
+}

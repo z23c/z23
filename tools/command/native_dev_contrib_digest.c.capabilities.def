@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_digest.c", CAP_NONE, "Formats an in-memory weekly volunteer digest. Opens no file, starts no process, and touches no network.")

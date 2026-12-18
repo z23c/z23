@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zcellgossip/zcellgossip",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcellgossip/zcellgossip.h",
+    "src/zcellgossip.c",
+    "tests/test_zcellgossip.c",
+    "zcode-package.json"
+  ]
+}

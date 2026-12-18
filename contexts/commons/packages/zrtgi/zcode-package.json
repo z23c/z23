@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zrtgi/zrtgi",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/cornell.h",
+    "app/main.c",
+    "include/zrtgi/zrtgi.h",
+    "src/internal.h",
+    "src/zrtgi.c",
+    "src/zrtgi_bvh.c",
+    "src/zrtgi_denoise.c",
+    "src/zrtgi_reservoir.c",
+    "tests/test_zrtgi.c",
+    "zcode-package.json"
+  ]
+}

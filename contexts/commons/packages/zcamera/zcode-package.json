@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zcamera/zcamera",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcamera/zcamera.h",
+    "src/cam_director.c",
+    "src/cam_shake.c",
+    "src/cam_spring.c",
+    "src/zcam_internal.h",
+    "src/zcamera.c",
+    "tests/test_zcamera.c",
+    "zcode-package.json"
+  ]
+}

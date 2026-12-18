@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zshadowvsm/zshadowvsm",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshadowvsm/zshadowvsm.h",
+    "src/vsm_clipmap.c",
+    "src/vsm_pages.c",
+    "src/vsm_pcss.c",
+    "src/zshadowvsm.c",
+    "src/zvsm_internal.h",
+    "tests/test_zshadowvsm.c",
+    "zcode-package.json"
+  ]
+}

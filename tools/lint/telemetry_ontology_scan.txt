@@ -1,0 +1,96 @@
+# Telemetry-ontology scan manifest — the declared coverage surface of
+# tools/lint/lintc/gate_telemetry_ontology.c.
+#
+# One row per (subsystem, owning .c file, emitting function, JSON target
+# variable) tuple. The gate slices each named function out of its file,
+# extracts every scalar field emission inside it
+# (json_push_kv_int / _str / _bool / _dbl / _uint), maps the emission's target
+# object variable to the JSON path prefix named here, and requires the
+# resulting `<subsystem>|<prefix><field>` key to carry a meaning row in
+# platform/modules/util/include/util/telemetry_ontology.def.
+#
+# Two ways this bites:
+#   * a NEW field emitted inside a covered function with no ontology row
+#     -> UNANNOTATED FIELD (named, with file:line)
+#   * a NEW json target variable inside a covered function that this manifest
+#     does not map -> UNMAPPED EMISSION TARGET (the manifest must be extended
+#     before the field can ship)
+#
+# ── row kind 1: FUNC (a hand-written dumper) ─────────────────────────────
+# Columns: <subsystem> <file> <function> <objvar> <prefix>
+#   objvar  the literal first argument of the emission call ("out", "&pf", ...)
+#   prefix  the JSON path prefix that object sits at, or "-" for the dump root
+#           ("[]" in a prefix marks an array of objects)
+#
+# Covered subsystems are the six that answer the live peer/sync questions:
+# peer_lifecycle, connman, addrman, network, fast_sync, sync_rate.
+#
+# ── row kind 2: TABLE (a table-driven domain) ────────────────────────────
+# Columns: TABLE <domain> <path-to-fields.def> <min-rows>
+#
+# A table-driven domain emits every field from ONE generic renderer
+# (platform/modules/util/src/telemetry_render.c), so there is no per-domain function to
+# slice and no per-field json_push_kv_* call to grep: emission-grepping would
+# extract ZERO fields and the domain would read as covered while being
+# completely unchecked. A TABLE row proves coverage structurally instead —
+# every TL_LEAF in the named table must resolve to
+# "<domain>|values.<group>.<member>" in the merged ontology, the table must
+# declare the same domain the row does, the leaf count is floored SHRINK-ONLY
+# at <min-rows>, the domain's `*_fill.c` providers must contain no
+# json_push_kv_* at all, and each TL_LEAF must carry a non-empty `means`
+# (plus `implies`/`next` unless its rule is TFR_INFO).
+#
+# <min-rows> RATCHETS UP, NEVER DOWN. Raise it when a domain gains fields;
+# lowering it to make the gate pass is how a domain silently loses telemetry.
+
+# ── peer_lifecycle (core/modules/net/src/peer_lifecycle.c) ────────────────────────
+peer_lifecycle core/modules/net/src/peer_lifecycle.c summary_to_json out summary.
+peer_lifecycle core/modules/net/src/peer_lifecycle.c entry_to_json out peers[].
+peer_lifecycle core/modules/net/src/peer_lifecycle.c append_sources_locked &entry sources[].
+peer_lifecycle core/modules/net/src/peer_lifecycle.c peer_lifecycle_dump_state_json &reactor reactor.
+
+# ── connman (engine/controllers/src/diagnostics_connman.c) ──────────────────
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json out -
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &outbound outbound.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &inbound inbound.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &addnode addnode.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &zcl23_db zcl23_db.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &reactor reactor.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &socket_buffers_j socket_buffers.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &census_j noisetransport.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &msg message_cycle.
+connman engine/controllers/src/diagnostics_connman.c connman_diag_dump_state_json &am addrman_summary.
+connman engine/controllers/src/diagnostics_connman.c push_connman_floor_json &pf floor.
+connman engine/controllers/src/diagnostics_connman.c push_addnode_entries_json &e addnode.entries[].
+
+# ── addrman (engine/controllers/src/diagnostics_connman.c) ──────────────────
+addrman engine/controllers/src/diagnostics_connman.c addrman_diag_dump_state_json out -
+addrman engine/controllers/src/diagnostics_connman.c addrman_diag_dump_state_json &buckets buckets.
+addrman engine/controllers/src/diagnostics_connman.c addrman_diag_dump_state_json &index address_index.
+addrman engine/controllers/src/diagnostics_connman.c addrman_diag_dump_state_json &candidates candidates.
+
+# ── network rollup (engine/controllers/src/diagnostics_network.c) ───────────
+network engine/controllers/src/diagnostics_network.c push_connman_json &obj connman.
+network engine/controllers/src/diagnostics_network.c push_addnode_json &obj addnode.
+network engine/controllers/src/diagnostics_network.c push_peer_floor_json &pf peer_floor.
+network engine/controllers/src/diagnostics_network.c push_tip_comparison_json &tc tip_comparison.
+
+# ── fast_sync (core/modules/net/src/fast_sync.c) ──────────────────────────────────
+fast_sync core/modules/net/src/fast_sync.c fast_sync_dump_state_json &uc utxo_root_cache.
+fast_sync core/modules/net/src/fast_sync.c fast_sync_dump_state_json &sc snapshot_cache.
+
+# ── sync_rate (engine/conditions/src/sync_rate_below_floor.c) ───────────────
+sync_rate engine/conditions/src/sync_rate_below_floor.c sync_rate_below_floor_dump_state_json out -
+
+# ── TABLE rows: every domain in util/telemetry_domains.def ───────────────
+# Order matches the registry (node machinery outward to hosted applications).
+# Each table currently carries exactly one leaf — meta.collected_unix — so the
+# floor is 1. Raise each floor as its domain's lane lands real groups.
+TABLE runtime   platform/modules/util/include/util/telemetry/runtime_fields.def   26
+TABLE sync      platform/modules/util/include/util/telemetry/sync_fields.def      1
+TABLE network   platform/modules/util/include/util/telemetry/network_fields.def   1
+TABLE storage   platform/modules/util/include/util/telemetry/storage_fields.def   1
+TABLE wallet    platform/modules/util/include/util/telemetry/wallet_fields.def    1
+TABLE agents    platform/modules/util/include/util/telemetry/agents_fields.def    1
+TABLE zcode     platform/modules/util/include/util/telemetry/zcode_fields.def     1
+TABLE metaverse platform/modules/util/include/util/telemetry/metaverse_fields.def 14

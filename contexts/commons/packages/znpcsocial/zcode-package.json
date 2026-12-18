@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "znpcsocial/znpcsocial",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znpcsocial/znpcsocial.h",
+    "src/bond.c",
+    "src/event.c",
+    "src/gossip.c",
+    "src/internal.h",
+    "src/persist.c",
+    "src/query.c",
+    "src/znpcsocial.c",
+    "tests/test_znpcsocial.c",
+    "zcode-package.json"
+  ]
+}

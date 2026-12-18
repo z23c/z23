@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare read/write filesystem capability for ops.release.index-build. */
+ZCL_MODULE_CAPABILITY("tools/command/native_ops_release_index_build.c",
+    CAP_FS_READ|CAP_FS_WRITE,
+    "Creates and writes one canonical z23-pindex-v1 index file per call with O_CREAT|O_EXCL and removes it again when a write fails; open(2) itself classifies as FS_READ.")

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zvoice/zvoice",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvoice/zvoice.h",
+    "src/voice_codec.c",
+    "src/voice_jitter.c",
+    "src/voice_vad.c",
+    "src/zvoice.c",
+    "src/zvoice_internal.h",
+    "tests/test_zvoice.c",
+    "zcode-package.json"
+  ]
+}

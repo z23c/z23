@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "name": "znpcqual/znpcqual",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaipath/zaipath",
+      "root": "0f095ed71c7665c0d281d3e53f5ec00b0bac584a8db114b90c36daad7e20f9c8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zbehavior/zbehavior",
+      "root": "b0d50755118569ac310a8590da7fa5bf045c2c8f3f05717bf89a15f7dd7662b3",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcharacter/zcharacter",
+      "root": "c07838f2c1340e41affa0e7e6c83f319f20b3836db13c7f6cdf67851e2792bcb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcrowd/zcrowd",
+      "root": "325056b636eeb85e27663b0e83a67415f9def991c0bc6f2c7c0aa6ffcc96b4df",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znpcqual/znpcqual.h",
+    "src/znpcqual.c",
+    "src/znq_city.c",
+    "tests/test_znpcqual.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zflac/zflac",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zflac/zflac.h",
+    "src/zflac.c",
+    "src/zflac_bits.c",
+    "src/zflac_frame.c",
+    "src/zflac_internal.h",
+    "src/zflac_pcm.c",
+    "src/zflac_residual.c",
+    "src/zflac_stream.c",
+    "src/zflac_sub.c",
+    "tests/test_zflac.c",
+    "tests/zflac_synth.h",
+    "zcode-package.json"
+  ]
+}

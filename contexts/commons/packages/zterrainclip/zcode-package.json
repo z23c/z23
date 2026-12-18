@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "name": "zterrainclip/zterrainclip",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    }
+  ],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zterrainclip/zterrainclip.h",
+    "src/clip_height.c",
+    "src/clip_mesh.c",
+    "src/clip_mesh.h",
+    "src/clip_morph.c",
+    "src/ztc_internal.h",
+    "src/zterrainclip.c",
+    "tests/mesh_checks.h",
+    "tests/test_zterrainclip.c",
+    "zcode-package.json"
+  ]
+}

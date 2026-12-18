@@ -1,0 +1,591 @@
+/* plugin: the signed plugin store under ~/.z23/plugins and its confined
+ * supervisor (run). Consumer defines
+ * ZCL_COMMAND_*. docs/dev/PLUGINS.md describes the layout and refusal codes. */
+
+ZCL_COMMAND_BRANCH("plugin", "", "Signed plugin store",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.keygen", "plugin", "",
+    "Create signing key",
+    "Creates the key file exclusively (O_EXCL, mode 0600) from the host "
+    "CSPRNG: exactly the 32-byte Ed25519 seed. An existing path is refused "
+    "with PLUGIN_KEY_EXISTS. The reply carries only the public key, the "
+    "line to add to ~/.z23/plugins/publisher_keys; the secret is never "
+    "printed.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,keygen,key,ed25519,publisher,sign",
+    "zcl.plugin_keygen.input.v1", "zcl.plugin_keygen.v1",
+    "key", "key",
+    "z23 plugin keygen ./publisher.key",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_keygen)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.publisher", "plugin", "",
+    "Pin publisher key",
+    "Appends the 64-character lowercase hex Ed25519 public key (key) as one "
+    "line to ~/.z23/plugins/publisher_keys, the keys plugin.install, "
+    "plugin.switch, plugin.run and plugin.call verify signatures against. "
+    "Creates ~/.z23 and ~/.z23/plugins at mode 0700 when missing and writes "
+    "a new publisher_keys at mode 0600 through a sibling file and a rename. "
+    "A key already listed is reported as already_listed and changes "
+    "nothing. An existing directory or publisher_keys that is not owned by "
+    "you or is writable by group or others is refused with "
+    "PLUGIN_KEYS_INSECURE and nothing is written; a key that is not 64 "
+    "lowercase hex characters is refused with PLUGIN_ARGUMENT.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,publisher_key,verify,key,publisher,ed25519,keys",
+    "zcl.plugin_publisher.input.v1", "zcl.plugin_publisher.v1",
+    "key", "key",
+    "z23 plugin publisher 0000000000000000000000000000000000000000000000000000000000000000",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_publisher)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.pack", "plugin", "",
+    "Pack and sign",
+    "Copies the executable to dir (default the current directory) as NAME "
+    "and writes NAME.plugin.json (strict schema z23.plugin.v1, interface "
+    "version 1, 2 or 3 (interface, default 1), the executable SHA3-512 and the capabilities in "
+    "vocabulary order) and NAME.plugin.sig (ed25519 over SHA3-512 of the "
+    "domain tag, a NUL and the manifest bytes) signed with the key file. "
+    "The key file must be a regular file you own with mode 0600 and exactly "
+    "32 bytes. Equal inputs give byte-identical output. cap is a "
+    "comma-separated list or a JSON array.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,pack,publish,sign,manifest,ed25519,sha3,capabilities",
+    "zcl.plugin_pack.input.v1", "zcl.plugin_pack.v1",
+    "exe,name,version,key,cap,dir,interface", "exe",
+    "z23 plugin pack ./hello --name=hello --version=1.0.0 --key=./publisher.key --cap=fs.read,clock --dir=./dist",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_pack)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.install", "plugin", "",
+    "Install a signed plugin executable as a new generation",
+    "Verifies NAME.plugin.json (strict schema z23.plugin.v1, no unknown or "
+    "duplicate keys), its detached NAME.plugin.sig (ed25519 over SHA3-512 of "
+    "the domain tag, a NUL and the manifest bytes) against "
+    "~/.z23/plugins/publisher_keys, and the executable's SHA3-512. Stages the "
+    "files, verifies the staged copy again, then renames it to "
+    "~/.z23/plugins/NAME/generations/<signed-manifest SHA3-512> with the executable at mode "
+    "0555. It does not change the current link. Unsigned, unknown-key or "
+    "altered plugins are refused with a PLUGIN_* code and the next action.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,install,signed,manifest,ed25519,sha3,generation,publisher_key,verify",
+    "zcl.plugin_install.input.v1", "zcl.plugin_install.v1",
+    "manifest", "manifest",
+    "z23 plugin install ./hello.plugin.json",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_install)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.list", "plugin", "",
+    "List installed plugins with current, last-good and all generations",
+    "Reads ~/.z23/plugins and returns, per plugin, the current and last-good "
+    "generation ids and every stored generation, sorted. It verifies "
+    "nothing and changes nothing.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "plugin,list,generation,current,last-good",
+    "zcl.command.empty_input.v1", "zcl.plugin_list.v1", "", "",
+    "z23 plugin list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_list)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.status", "plugin", "",
+    "Show one installed plugin's current, last-good and generation count",
+    "Reads ~/.z23/plugins and returns, for the named plugin, the current and "
+    "last-good generation ids, the stored generation count and a work line "
+    "(plugins scanned, signatures verified, executables hashed). It starts "
+    "no run, verifies and hashes nothing, and changes nothing. Each part is "
+    "reported ok, missing, unreadable or corrupt; an unreadable or corrupt "
+    "part is refused as PLUGIN_IO, never reported as empty.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "plugin,status,generation,current,last-good",
+    "zcl.plugin_status.input.v1", "zcl.plugin_status.v1", "name", "name",
+    "z23 plugin status hello",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_status)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.switch", "plugin", "",
+    "Make an installed plugin generation current",
+    "Verifies the named generation again (signature, publisher key, executable "
+    "hash), records the previous current generation as last-good, then "
+    "replaces the current link atomically by symlink and rename. The generation "
+    "is the full 128-hex id, a unique prefix of it (4 or more hex characters) or "
+    "the version of exactly one installed generation, such as 1.0.0; several "
+    "matches are refused as PLUGIN_GENERATION_AMBIGUOUS. Switching stays an "
+    "explicit step. Switching to the generation that is already current changes "
+    "nothing.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,switch,activate,generation,current,last-good",
+    "zcl.plugin_switch.input.v1", "zcl.plugin_switch.v1",
+    "name,generation", "name,generation",
+    "z23 plugin switch hello <128-hex generation>",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_REVERSIBLE,
+    zcl_native_handle_plugin_switch)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.rollback", "plugin", "",
+    "Restore the last-good plugin generation as current",
+    "Verifies the last-good generation again and points the current link at "
+    "it atomically. Refuses with PLUGIN_NO_LAST_GOOD when no switch has "
+    "recorded one.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,rollback,restore,last-good,current",
+    "zcl.plugin_rollback.input.v1", "zcl.plugin_rollback.v1",
+    "name", "name",
+    "z23 plugin rollback hello",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_REVERSIBLE,
+    zcl_native_handle_plugin_rollback)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.uninstall", "plugin", "",
+    "Remove a plugin generation or the plugin",
+    "Removes exactly the files the store owns, under the plugin mutation "
+    "lock. With generation (128 hex, from plugin list), removes that one "
+    "generation's directory (NAME, NAME.plugin.json, NAME.plugin.sig) — "
+    "refused with PLUGIN_UNINSTALL_ACTIVE while the generation is current "
+    "or last-good, so a switch or rollback never loses the bytes its "
+    "pointers name. Without generation, removes the whole plugin: every "
+    "generation, the current and last-good pointers, a stale supervisor "
+    "registration and, when nothing else "
+    "remains, the plugin directory — a NAME/data state directory is never "
+    "touched; with state present the directory stays and the reply reports "
+    "state_preserved. Any other entry the store never wrote — anywhere under "
+    "the plugin "
+    "directory — refuses the operation with PLUGIN_UNINSTALL_LAYOUT before "
+    "a byte is removed: uninstall names exact owned files and never deletes "
+    "a stranger's data. A live registered supervisor refuses PLUGIN_BUSY — "
+    "stop the run first. Other refusals: "
+    "PLUGIN_ARGUMENT, PLUGIN_NOT_INSTALLED, PLUGIN_NO_GENERATION "
+    "and PLUGIN_IO.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,uninstall,remove,generation,cleanup",
+    "zcl.plugin_uninstall.input.v1", "zcl.plugin_uninstall.v1",
+    "name,generation", "name",
+    "z23 plugin uninstall upper",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_uninstall)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.stop", "plugin", "",
+    "Stop a plugin's supervised run",
+    "Finds the supervisor z23 plugin run registered for NAME in the store "
+    "and sends it SIGTERM; the supervisor stops its confined child and "
+    "exits, and stop waits a bounded time for that. A registration counts "
+    "as live only when the recorded pid is running and its process start "
+    "token matches the record, so a pid the kernel reused is never "
+    "signaled: stop never kills a stranger's process. No record, or a "
+    "record whose supervisor is already gone, is a successful stopped:false "
+    "with the stale record removed. A supervisor that ignores SIGTERM "
+    "refuses PLUGIN_BUSY after the wait. Other refusals: PLUGIN_ARGUMENT, "
+    "PLUGIN_NOT_INSTALLED, PLUGIN_IO and PLUGIN_UNINSTALL_LAYOUT (a NAME/run "
+    "the store never wrote). The daemon is not contacted.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,stop,supervisor,sigterm,signal",
+    "zcl.plugin_stop.input.v1", "zcl.plugin_stop.v1",
+    "name", "name",
+    "z23 plugin stop upper",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_stop)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.dev", "plugin", "",
+    "Build, prove, install and switch to a plugin in one development call",
+    "With dir alone, runs the developer loop for the executable DIR/NAME: dir "
+    "is the DIRECTORY that holds it and name defaults to the last component "
+    "of dir. Optional cases run against that executable under plugin.call "
+    "confinement before any write; failures are PLUGIN_DEV_CASES_FAILED and "
+    "malformed cases are PLUGIN_DEV_BAD_CASES. With file=SOURCE.c, dir is the "
+    "work directory and the command composes lab.promote instead: cases are "
+    "required and run against a fresh sanitized build, then a static release "
+    "build, then the confined release image. The source path always builds "
+    "interface 2, forwards cap, sanitize, timeout_ms and mem_mb, and leaves "
+    "the current generation unchanged on a lab refusal. The reply's proof "
+    "object carries the lab root, cases passed and release SHA3-512. Both "
+    "forms create ~/.z23/plugin_dev.key (or key) only when missing, pack into "
+    "dir/dist, list the publisher when needed, install and switch. version "
+    "defaults to 0.0.0-dev. The reply names each step, the generation and its "
+    "sequence. A running plugin run takes the generation up on SIGHUP; "
+    "one-shot plugin.call uses it immediately. A failed activation names its "
+    "step and leaves current unchanged.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,dev,hot,swap,reload,source,build,prove,pack,install,switch,generation,develop",
+    "zcl.plugin_dev.input.v1", "zcl.plugin_dev.v1",
+    "dir,file,name,version,key,cap,interface,cases,sanitize,timeout_ms,mem_mb,include-source", "dir",
+    "z23 plugin dev dir=./upper file=./upper.c cases='[{\"name\":\"up\",\"stdin\":\"abc\\n\",\"expect_stdout\":\"ABC\\n\"}]'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_REVERSIBLE, zcl_native_handle_plugin_dev)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.run", "plugin", "",
+    "Run resident",
+    "Starts the plugin's current verified executable as a confined child "
+    "(Landlock, seccomp, no_new_privs, resource limits) that holds only the "
+    "descriptors its manifest grants: a control socket, a log pipe and, for "
+    "fs.read or fs.write, its data directory. Sends a nonce-bound ping on the "
+    "control socket; an exit or missed pings restart the child with "
+    "exponential backoff, and three crashes of one generation restore the "
+    "last-good generation once. Runs until interrupted, or for the given "
+    "seconds; SIGHUP restarts the child on the current generation. Linux "
+    "only; other hosts refuse with PLUGIN_RUN_PLATFORM. Capability-gated "
+    "chain host calls use the configured node's canonical read-only RPC "
+    "authority and a dedicated read-only database connection.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,run,supervise,confined,restart,backoff,ping,landlock,seccomp",
+    "zcl.plugin_run.input.v1", "zcl.plugin_run.v1",
+    "name,seconds", "name,seconds",
+    "z23 plugin run hello",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_PERSISTENT, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_run)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.call", "plugin", "",
+    "Run an installed one-shot plugin once and return its output",
+    "Runs an interface 2 plugin through the existing confined Linux runner, "
+    "or an interface 3 riscv64-z23-user image in the deterministic RV64 "
+    "runner on Linux, macOS and Windows. stdin, args, stdout and stderr are "
+    "bounded. The signed SHA3-512 is checked over the exact executed bytes. "
+    "RV64 work, memory and syscall budgets are deterministic; no host "
+    "environment or filesystem is inherited. Capability-gated chain host "
+    "calls use only the configured node's canonical read-only RPC authority. "
+    "Interface 1 is refused with PLUGIN_INTERFACE. The command changes no "
+    "plugin generation and remains a read for the MCP adapter.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,call,one-shot,interface,stdin,stdout,confined,landlock,seccomp",
+    "zcl.plugin_call.input.v1", "zcl.plugin_call.v1",
+    "name,stdin,args,timeout_ms", "name",
+    "z23 plugin call upper --stdin=abc",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_call)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.index_add", "plugin", "",
+    "Add index entry",
+    "Verifies NAME.plugin.json and its detached NAME.plugin.sig under the "
+    "signing key (key), then writes one signed entry into the index directory "
+    "(index): plugin name, version, interface version, capabilities, package "
+    "root (root, 64 lowercase hex), the publisher public key and a timestamp, "
+    "signed with Ed25519 over a domain-separated SHA3-512 digest. The file is "
+    "named by the SHA3-512 of its bytes, so adding the same entry twice "
+    "writes nothing. An entry whose version is lower than one already in the "
+    "directory from the same publisher and plugin is refused "
+    "(PLUGIN_INDEX_ROLLBACK); the same version with a different root, "
+    "interface or capabilities is refused (PLUGIN_INDEX_EQUIVOCATION). It "
+    "fetches, installs and publishes nothing.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,index,discovery,publish,sign,entry,root,ed25519",
+    "zcl.plugin_index_add.input.v1", "zcl.plugin_index_add.v1",
+    "root,manifest,key,index", "manifest",
+    "z23 plugin index_add --root=<64-hex-package-root> --manifest=./dist/hello.plugin.json --key=./publisher.key --index=./plugin-index",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_index_add)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.search", "plugin", "",
+    "Search index",
+    "Reads every entry file in the index directory (index), verifies each "
+    "signature against the entry's own publisher key, folds to the latest "
+    "version per publisher and plugin, and lists the result, filtered by "
+    "exact name and by required capabilities (cap). Each row is marked "
+    "publisher_status pinned when its publisher key is in the key file "
+    "(publishers, one 64-hex key per line like ~/.z23/plugins/publisher_keys) "
+    "and unpinned otherwise. Malformed, badly signed, rolled-back and "
+    "conflicting entries are reported under refused, never listed. A listing "
+    "is a claim about where to look: it fetches nothing, installs nothing and "
+    "changes nothing.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "plugin,search,index,discovery,pinned,publisher,capabilities",
+    "zcl.plugin_search.input.v1", "zcl.plugin_search.v1",
+    "name,cap,index,publishers", "",
+    "z23 plugin search --name=hello --index=./plugin-index --publishers=$HOME/.z23/plugins/publisher_keys",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_search)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.publish", "plugin", "",
+    "Pin a packed plugin in the package store",
+    "Verifies the pack output directory (dir) self-consistently first: "
+    "exactly one NAME.plugin.json parses as schema z23.plugin.v1, its "
+    "detached NAME.plugin.sig verifies under the publisher key the signature "
+    "names, the manifest name matches its file name, the NAME executable "
+    "matches the signed SHA3-512 and LICENSE sits beside them. Then it "
+    "admits the flat directory as one ordinary content.v2 package into "
+    "<datadir>/zcode (manifest plus SHA3-verified chunks, cap 64 MiB) and "
+    "pins the root so quota pressure never evicts it, and reports "
+    "package_root, the generation (signed-manifest digest) and the claimed "
+    "publisher key. A node running -packagehost=1 serves the root to the "
+    "swarm from that store. Publish vouches for nothing beyond byte "
+    "coherence: every receiver re-verifies the signature, and install still "
+    "requires the receiver to list the publisher key. Refusals: "
+    "PLUGIN_PUBLISH_LAYOUT (missing required plugin members, or a non-flat, "
+    "non-regular or oversized member; optional inert files such as NAME.c and "
+    "cases.json are carried unchanged), "
+    "PLUGIN_PUBLISH_LICENSE (LICENSE is not the exact text of an "
+    "allowlisted permissive license, so no node may serve the root), "
+    "PLUGIN_PUBLISH_NO_STORE, PLUGIN_PUBLISH_STORE (the store admission "
+    "rule that refused) and the PLUGIN_* verification codes. Idempotent: "
+    "the same directory names the same root. With announce true the command "
+    "then publishes the POINTER and PROVIDER records naming the root into "
+    "the zclassic23.plugin DHT namespace through this node's running overlay "
+    "service (one-hour records, renewed while the node runs); when the "
+    "overlay is unreachable the publish stands but the reply refuses with "
+    "PLUGIN_ANNOUNCE_INCOMPLETE and names the retry.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,publish,package,swarm,cas,sign,distribute,root",
+    "zcl.plugin_publish.input.v1", "zcl.plugin_publish.v1",
+    "dir,datadir,announce", "dir",
+    "z23 plugin publish --dir=./dist --datadir=/tmp/plugin-swap",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_publish)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.fetch", "plugin", "",
+    "Fetch a plugin by root without installing",
+    "Starts (or idempotently resumes) a swarm download of one package root "
+    "(root, 64 hex, from plugin publish or a verified plugin index entry): "
+    "against a running -packagehost=1 node this drives the live engine "
+    "(live:true); a one-shot CLI persists the resumable record under "
+    "<datadir>/zcode/downloads and reports live:false. Until the store "
+    "holds every chunk the reply reports complete:false with the download "
+    "state; re-run to poll. Once complete, the verified tree is checked out "
+    "beneath the absent destination dir, the plugin set is verified under "
+    "the key its signature names (manifest parses, signature verifies, "
+    "executable matches the signed SHA3-512, LICENSE present), and "
+    "publisher_status reports pinned when that key is listed in "
+    "~/.z23/plugins/publisher_keys. A one-shot CLI given a namespace "
+    "(zclassic23.plugin) instead asks the running node to route the root to "
+    "authenticated DHT providers and start the bounded fetch in-process, "
+    "exactly like zcode.package.fetch; the reply then names the route and "
+    "chains the re-run that verifies and checks out once the download "
+    "completes. Fetch is inert: it never installs, "
+    "switches, builds or runs anything; plugin.install under the receiver's "
+    "own publisher_keys remains the activation step and is chained as next. "
+    "Refusals name the rule: PLUGIN_FETCH_BAD_ROOT, PLUGIN_FETCH_NO_STORE, "
+    "PLUGIN_FETCH_SLOTS_FULL, PLUGIN_FETCH_RECORD_IO, PLUGIN_FETCH_REFUSED, "
+    "PLUGIN_PROVIDER_DISCOVERY_FAILED (no authenticated provider routed the "
+    "root; transient, retry), "
+    "PLUGIN_FETCH_INCOMPLETE (re-run repairs from a peer), "
+    "PLUGIN_FETCH_CORRUPT (a stored chunk failed its hash and was "
+    "quarantined; re-run repairs), PLUGIN_FETCH_DESTINATION (dir exists), "
+    "PLUGIN_FETCH_LAYOUT and the PLUGIN_* signature/hash codes.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,fetch,download,swarm,verify,inert,root",
+    "zcl.plugin_fetch.input.v1", "zcl.plugin_fetch.v1",
+    "root,dir,datadir,day,namespace", "root,dir",
+    "z23 plugin fetch --root=<64-hex-package-root> --dir=./received --datadir=/tmp/plugin-swap",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_fetch)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.fetch_remote", "plugin", "",
+    "Install a plugin root fetched by the running node",
+    "Asks the node already running on this datadir (over its local RPC, no stop "
+    "needed) to start a bounded swarm fetch of one package root from its "
+    "connected peers, or from the one named peer_id handle, and returns a job id. "
+    "When the root is complete the node verifies the delivered root and installs "
+    "it. plugin fetch only checks the bytes out and never installs; this command "
+    "does. Each refusal and its next action come back in the job status (job=<id> asks "
+    "again, wait=<seconds> polls here). It installs a NEW generation only: it "
+    "never switches, never changes current and never runs the plugin. At most "
+    "two jobs run at once; each has a byte cap (max-bytes) and a deadline "
+    "(timeout seconds). The node must run with -packagehost=1 and the signing "
+    "key must already be in publisher_keys. When the client cannot read the "
+    "node's RPC cookie, pass -datadir (and -rpcport when not the default).",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,fetch,remote,p2p,package,swarm,root,verify,install,running,node,job",
+    "zcl.plugin_fetch_remote.input.v1", "zcl.plugin_fetch_job.v1",
+    "root,name,peer_id,max-bytes,timeout,wait,job,allow-downgrade", "",
+    "z23 plugin fetch_remote --root=<64hex> --name=upper --wait=60",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_BACKGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_plugin_fetch_remote)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.reproduce", "plugin", "",
+    "Reproduce build",
+    "Verifies one fetched plugin directory (dir) under the publisher key its "
+    "signature names, without trusting or changing publisher_keys, then "
+    "requires the interface 2 NAME.c and cases.json members exported by "
+    "lab.promote include-source. It re-derives the content.v2 manifest root "
+    "from every fetched member and refuses unless it equals source-root. "
+    "Rebuilds through the real confined "
+    "lab.promote pipeline with name, version and capabilities taken from the "
+    "verified manifest. The receiver's builder key (key) signs a new pack in "
+    "the absent output directory out. Only when the executable SHA3-512 and "
+    "signed-manifest generation both equal the fetched manifest does the "
+    "command reuse plugin.attest to file a builder attestation binding "
+    "source-root and toolchain to the matching image. The reply includes the "
+    "comparison and attestation path. It never installs, switches, runs the "
+    "selected plugin, changes current or last-good, or asserts physical "
+    "independence. Changed inputs and output collisions are refused; a "
+    "successfully rebuilt but divergent pack is retained for inspection and "
+    "gets no attestation. Mismatch replies carry full expected and actual "
+    "image and generation values in structured fields. A partial output is "
+    "reported mutated and names fresh-output recovery. Linux only.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,reproduce,rebuild,verify,attest,builder,source,cases,lab,one-shot",
+    "zcl.plugin_reproduce.input.v1", "zcl.plugin_reproduce.v1",
+    "dir,source-root,key,out,toolchain,sanitize,timeout_ms,mem_mb",
+    "dir,source-root,key,out,toolchain",
+    "z23 plugin reproduce --dir=./received --source-root=<64-hex-package-root> --key=./builder.key --out=./reproduced --toolchain=gcc-14-linux-x86_64",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_plugin_reproduce)
+
+ZCL_COMMAND_BRANCH("plugin.chunk", "plugin", "Signed chunks", ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.chunk.pack", "plugin.chunk", "",
+    "Pack a signed binary",
+    "Pack up to 64 chunks into fresh out. Supply a private 96-byte SHAKE-192s key "
+    "file and an absent separate zchk_key output path. Keep that capability secret. "
+    "Only mode public-gaming omits encryption.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,chunk,pack,rv64,manifest",
+    "zcl.plugin_chunk_pack.input.v1", "zcl.plugin_chunk_pack.v1",
+    "file,key,out,mode,zchk_key", "file,key,out",
+    "plugin chunk pack --file=payload --key=signing.key --out=bundle --zchk_key=private.cap",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_chunk_pack)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.chunk.verify", "plugin.chunk", "",
+    "Verify a signed binary",
+    "Check all stored chunks, the hex root and the 48-byte hex public_key. Private "
+    "bundles require their separate zchk_key file.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,chunk,verify,rv64,manifest",
+    "zcl.plugin_chunk_verify.input.v1", "zcl.plugin_chunk_verify.v1",
+    "dir,root,public_key,zchk_key", "dir,root,public_key",
+    "plugin chunk verify --dir=bundle --root=<hex> --public_key=<hex> --zchk_key=private.cap",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_chunk_verify)
+
+ZCL_COMMAND_READY_COMMAND(
+    "plugin.chunk.run", "plugin.chunk", "",
+    "Run a verified RV64 binary",
+    "Verify as in plugin.chunk.verify. Pin runner and auditor hex keys and distinct "
+    "author_family and auditor_family. Supply signed receipt (gate rv64.N) and "
+    "audit (model auditor) files for the candidate. N must fit max_steps (1 to "
+    "1000000).",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "plugin,chunk,run,rv64,manifest",
+    "zcl.plugin_chunk_run.input.v1", "zcl.plugin_chunk_run.v1",
+    "dir,root,public_key,runner,auditor,author_family,auditor_family,receipt,audit,max_steps,zchk_key", "dir,root,public_key,runner,auditor,author_family,auditor_family,receipt,audit,max_steps",
+    "plugin chunk run --dir=bundle --root=<hex> --public_key=<hex> --runner=<hex> --auditor=<hex> --author_family=a --auditor_family=b --receipt=pass --audit=review --max_steps=1000",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_plugin_chunk_run)

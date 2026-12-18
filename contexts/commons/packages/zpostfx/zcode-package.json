@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zpostfx/zpostfx",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpostfx/zpostfx.h",
+    "src/pfx_gtao.c",
+    "src/pfx_sharpen.c",
+    "src/pfx_tonemap.c",
+    "src/zpfx_internal.h",
+    "src/zpostfx.c",
+    "tests/test_zpostfx.c",
+    "zcode-package.json"
+  ]
+}

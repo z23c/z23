@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_fleet_fanout_pool.c", CAP_NONE, "Parses machines_json snapshots in memory and delegates local compute telemetry, host compute policy, and mesh_machines RPC queries to their owning modules")

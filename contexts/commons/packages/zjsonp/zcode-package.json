@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zjsonp/zjsonp",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zutf8/zutf8",
+      "root": "2b0c7be9ab16481cc1c447ad3744772dd91a15761e1fd3bbd8e0169772a952ad",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zjsonp/zjsonp.h",
+    "src/zjsonp.c",
+    "tests/test_zjsonp.c",
+    "zcode-package.json"
+  ]
+}

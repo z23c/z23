@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zterrain/zterrain",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zterrain/zterrain.h",
+    "src/terrain_cdlod.c",
+    "src/terrain_gen.c",
+    "src/terrain_ray.c",
+    "src/zterrain.c",
+    "tests/test_zterrain.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zchem/zchem",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zchem/zchem.h",
+    "src/zchem.c",
+    "tests/test_zchem.c",
+    "zcode-package.json"
+  ]
+}

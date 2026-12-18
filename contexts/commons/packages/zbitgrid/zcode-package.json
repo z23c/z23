@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zbitgrid/zbitgrid",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbitgrid/zbitgrid.h",
+    "src/alloc.c",
+    "src/internal.h",
+    "src/morph.c",
+    "src/query.c",
+    "src/raycast.c",
+    "src/zbitgrid.c",
+    "tests/brute.h",
+    "tests/cases_core.h",
+    "tests/cases_morph.h",
+    "tests/cases_ray.h",
+    "tests/model.h",
+    "tests/test_zbitgrid.c",
+    "zcode-package.json"
+  ]
+}

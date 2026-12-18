@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zrender/zrender",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrender/zrender.h",
+    "src/clustered_lights.c",
+    "src/frustum.c",
+    "src/hiz_pyramid.c",
+    "src/indirect_cull.c",
+    "src/layout.c",
+    "src/queue.c",
+    "src/raster.c",
+    "src/render_math.h",
+    "src/vsm_pages.c",
+    "src/zrender.c",
+    "tests/camera_checks.h",
+    "tests/render_checks.h",
+    "tests/test_zrender.c",
+    "zcode-package.json"
+  ]
+}

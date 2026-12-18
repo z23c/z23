@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zfem/zfem",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zfem/zfem.h",
+    "src/fem_step.c",
+    "src/fem_tet.c",
+    "src/fem_xpbd.c",
+    "src/zfem.c",
+    "src/zfem_internal.h",
+    "tests/test_zfem.c",
+    "zcode-package.json"
+  ]
+}

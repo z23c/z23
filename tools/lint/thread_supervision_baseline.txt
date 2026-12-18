@@ -1,0 +1,27 @@
+# Thread-supervision baseline (Gate #23 — check_thread_supervision.sh).
+#
+# Long-running threads spawned via thread_registry_spawn that are NOT yet on
+# the supervisor liveness tree. Each line: "<thread-name>  <disposition>
+# <one-line justification>". The FIRST token (the thread name literal, as
+# passed to thread_registry_spawn) is what the gate matches; the rest is
+# documentation for humans.
+#
+# RATCHET: this list may only SHRINK. To remove an entry, give the thread a
+# liveness contract via util/thread_liveness.h (exemplar:
+# engine/modules/health/src/heartbeat.c) or an inline // supervised: / //
+# thread-supervision-ok: marker at the spawn site, then delete the line. A
+# stale entry (thread renamed/removed/now-covered) fails the gate, forcing
+# the count down.
+#
+# STATUS: EMPTY (2026-12-04). No thread is baselined. The eleven bounded
+# one-shot workers this file used to list — the snapshot block-index, UTXO,
+# wallet and tx-index imports, the catch-up and legacy-db import jobs, the
+# UTXO import decoder pool and its writer, the boot-time block-file scan and
+# quick_check, and the explorer HODL-page refresh — carry their own
+# // thread-supervision-ok:<reason> marker on the spawn line, so the reason
+# is read where the thread is spawned. Their supervision did not change:
+# each terminates on its own and is joined by its owner or reaped by the
+# thread_registry shutdown join, and a hang still surfaces as a registry
+# straggler and through the job's own progress logging. A long-running loop
+# needs a liveness contract, not a marker; a row here remains the gate's
+# last resort.

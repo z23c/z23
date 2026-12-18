@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("platform/modules/zmath/src/zmath_batch.c", CAP_NONE, "Operates on caller-owned math values and spans")

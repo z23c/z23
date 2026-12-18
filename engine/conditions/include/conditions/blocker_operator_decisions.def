@@ -1,0 +1,976 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * blocker_operator_decisions — the OTHER half of a named blocker.
+ *
+ * Why this exists
+ * ----------------
+ * blocker_remedy_bindings.def already answers "does anything in the tree
+ * attempt a cure for this id?" — a condition healer, an ESCAPE(action), or
+ * the honest token OWNER. That table is a build-time ratchet and it works.
+ * What it cannot answer is the question the operator actually has when a
+ * blocker is bound OWNER: *what am I supposed to decide?*
+ *
+ * A reason that is honest and specific but offers the reader nothing to do
+ * teaches an operator to ignore alarms, which destroys the property this
+ * codebase is built around (a stall is always a named blocker, never a
+ * silent stop).
+ *
+ * So: every row here states, in plain words, the decision a person owns and
+ * the tradeoff between the options. It is deliberately NOT a place to
+ * invent an automatic repair. Several of these blockers genuinely require
+ * judgment — spending hours of bandwidth, or installing a state artifact
+ * this node has not independently verified — and a wrong automatic remedy
+ * on consensus-adjacent state is far worse than an honest hand-off.
+ *
+ * Row format
+ * ----------
+ *   ZCL_BLOCKER_DECISION(id_or_pattern, "text")
+ *
+ * `id_or_pattern` uses the SAME glob rule as blocker_remedy_bindings.def
+ * (`*` = any run of characters), matched by the one shared implementation,
+ * codeindex_emit_glob_match(). An exact id beats a pattern; among patterns
+ * the longest match wins, so `coin_backfill.unprovable.*` outranks
+ * `coin_backfill.*`.
+ *
+ * `text` is a static string literal rendered verbatim into
+ * `dumpstate blocker` as `operator_decision`. It should name the options
+ * and their costs; it must not restate the reason (the blocker already
+ * carries that, with the live heights filled in).
+ *
+ * This table is ADDITIVE and intentionally NOT a totality ratchet: a row is
+ * written when someone has actually read the raise site and can state the
+ * decision truthfully. An OWNER-bound blocker with no row here renders
+ * `needs_human: true` with an empty `operator_decision` and is counted in
+ * `undeclared_decision_count` — visible debt, never a silent gap. Inventing
+ * plausible-sounding decision text for a raise site nobody read would be
+ * worse than the empty string, because it would look answered.
+ *
+ * Rows are only meaningful for ids bound OWNER in blocker_remedy_bindings.
+ * def; an id with a real auto-remedy renders `remedy_kind: automatic` and
+ * needs no decision. */
+
+#ifndef ZCL_BLOCKER_DECISION
+#error "define ZCL_BLOCKER_DECISION(id_or_pattern, text) before including blocker_operator_decisions.def"
+#endif
+
+/* Boot diagnostics: boot_loop_guard.c and boot_flight_recorder.c.
+ * Both report observations and allow boot to proceed. */
+ZCL_BLOCKER_DECISION(boot.restart_loop,
+    "Inspect boot history, the last exit reason and any forced-shutdown "
+    "diagnostic before choosing another restart. Keep the current process "
+    "running while investigating, accepting the unresolved restart history, "
+    "or repair the identified cause and perform a controlled restart, paying "
+    "its downtime. Repeated restarts alone do not establish recovery.")
+ZCL_BLOCKER_DECISION(boot.stage_regression,
+    "Compare the named boot stage's elapsed time with its recorded median "
+    "and inspect host load and I/O. Accept this slower boot and monitor the "
+    "next startup, or investigate and repair the resource or code regression, "
+    "at the cost of investigation and possible maintenance downtime. Boot "
+    "continues; this observation does not justify rebuilding chain state.")
+
+/* self_heal.c: registration/spawn refusal versus a running remedy wedge. */
+ZCL_BLOCKER_DECISION(self_heal.unsupervised,
+    "Inspect whether supervisor registration or runner creation failed and "
+    "repair the reported resource or registration fault before a controlled "
+    "restart. Cost: downtime. Alternatively keep the process available while "
+    "investigating, accepting that the condition engine, blocker escape sweep "
+    "and remedy ladder have no driver. Do not rely on automatic recovery "
+    "while this failure stands.")
+ZCL_BLOCKER_DECISION(self_heal.worker_wedged,
+    "Identify the condition remedy that stopped returning. Choose to wait "
+    "for it to return, accepting delayed condition processing and recovery; "
+    "a completed runner pass clears this blocker. Alternatively diagnose "
+    "the hang and perform a controlled restart, paying node downtime. The "
+    "root supervisor sweep remains alive; it does not cancel the remedy.")
+
+/* supervisor.c and thread_liveness.c: a heartbeat is not a restart cure. */
+ZCL_BLOCKER_DECISION(supervisor.tick_runner_wedged,
+    "Inspect the named child's on_tick callback and dumpstate supervisor "
+    "last_tick_age. Wait for the callback to return, accepting delayed "
+    "tick-runner work, or diagnose the hang and perform a controlled restart "
+    "at the cost of downtime. The separate sweep heartbeat remains active; "
+    "node liveness alone does not prove these callbacks are progressing.")
+ZCL_BLOCKER_DECISION(thread_stalled_*,
+    "Inspect the named thread and stall reason to distinguish a slow loop "
+    "from a wedge or unretired exit. Wait for its heartbeat to resume, which "
+    "clears the transient blocker, accepting delayed work, or diagnose the "
+    "fault and perform a controlled restart at the cost of node downtime. "
+    "A live wedged thread must not be given a duplicate worker.")
+ZCL_BLOCKER_DECISION(thread_restart_storm_*,
+    "Inspect the named thread's repeated exit and spawn failures and repair "
+    "their cause before restarting the node. Cost: investigation and node "
+    "downtime. Alternatively leave the process running while investigating, "
+    "accepting that bounded respawn has given up on this worker. A resumed "
+    "heartbeat does not clear this permanent restart-storm diagnostic.")
+
+/* boot_worker_supervisor.c and boot_background_workers.c. */
+ZCL_BLOCKER_DECISION(worker.stall.*,
+    "Inspect the worker name, stall reason and progress evidence. Wait for "
+    "the worker to recover, accepting delayed work; workers that publish "
+    "progress and retire their stall clear the report. Alternatively diagnose "
+    "the fault and perform a controlled restart, paying downtime. The stall "
+    "callback only observes and reports; it does not tear down the worker.")
+ZCL_BLOCKER_DECISION(worker.projection_stuck,
+    "Inspect the missing connected height, repair cap and exhausted rewind "
+    "attempts. Preserve the datadir and investigate the missing source data "
+    "using an isolated recovery copy before choosing a verified repair, at "
+    "the cost of disk and recovery time. Alternatively accept incomplete "
+    "projection answers while investigating. Repeating the same exhausted "
+    "repair does not supply the missing block; do not fabricate index rows.")
+
+/* reducer_drain.c and staged_sync_supervisor.c: distinct progress predicates. */
+ZCL_BLOCKER_DECISION(stage_spin_*,
+    "Compare the named stage's reported advances with its durable cursor "
+    "and inspect its write failures. Continue observing while investigating, "
+    "accepting the unresolved progress divergence, or deploy a reviewed fix "
+    "after diagnosis, paying investigation and restart time. Actual cursor "
+    "movement clears the blocker; clearing the report or forcing a cursor "
+    "forward is not evidence that the stage completed its checks.")
+ZCL_BLOCKER_DECISION(stage_stalled_*,
+    "Compare the stage cursor with its upstream cursor and live network tip. "
+    "If no new input is available, wait and accept the quiet stage. Otherwise "
+    "investigate the upstream hold or local failure and choose a verified "
+    "repair, paying investigation and possible downtime. Progress resumption "
+    "retires the report. Do not force a cursor forward to silence a stall.")
+
+/* simnet_chaos_faults.c: isolated synthetic condition-engine exercise only. */
+ZCL_BLOCKER_DECISION(chaos.stage_stall,
+    "This is a synthetic chaos-harness stall whose fixture remedy clears it "
+    "after repeated attempts. Let the isolated exercise finish, accepting "
+    "its test time, or investigate a failed fixture recovery and rerun the "
+    "exercise, paying debugging time. Do not repair a production datadir in "
+    "response to this synthetic blocker.")
+
+/* REST worker liveness: api_controller_cache_liveness.c and
+ * api_controller_lookup.c. Neither stall callback restarts its worker. */
+ZCL_BLOCKER_DECISION(api_cache_refresh_stalled,
+    "Inspect the cache-refresh stall reason and worker logs. Choose a "
+    "controlled node restart after diagnosing the hang, at the cost of node "
+    "downtime, or keep serving while investigating, accepting stale "
+    "/api/blocks, /stats, /supply and /hodl cache answers. Do not present "
+    "those cached answers as current while the worker is stalled.")
+ZCL_BLOCKER_DECISION(api_lookup_stalled,
+    "Inspect the lookup-worker stall reason and logs. Choose a controlled "
+    "node restart after diagnosing the hang, at the cost of node downtime, "
+    "or keep the node running while investigating, accepting 503 responses "
+    "from /api/block, /tx and /address lookups until the worker recovers.")
+
+/* database_long_op.c: the progress callback observes, never cancels SQL. */
+ZCL_BLOCKER_DECISION(db.maintenance_slow,
+    "Inspect the named maintenance operation, elapsed time and host I/O. "
+    "Choose to wait for completion, accepting snapshot-based status while "
+    "the connection is busy; completion clears this blocker. Alternatively "
+    "plan a controlled maintenance stop and investigate storage performance, "
+    "at the cost of downtime and potentially repeating unfinished work. "
+    "Do not edit or delete the live database to clear this warning.")
+
+/* boot_sandbox_startup.c: a failed applicable request leaves confinement off. */
+ZCL_BLOCKER_DECISION(confine.apply_failed,
+    "Inspect the confinement failure and datadir grants. Choose to repair "
+    "the datadir or supported sandbox profile and kernel prerequisites, then "
+    "restart and verify the confinement witness, at the cost of downtime. "
+    "Alternatively stop the node until confinement is available. Continuing "
+    "to serve meanwhile explicitly accepts the reported UNCONFINED posture; "
+    "the confinement request alone is not evidence of isolation.")
+
+/* binary_staleness_service.c and binary_ab_fallback.c: deployment choices. */
+ZCL_BLOCKER_DECISION(ops.binary_stale,
+    "Verify the on-disk replacement's source identity and reviewed, landed "
+    "build evidence before choosing a controlled restart to load it. Cost: "
+    "node downtime. Alternatively keep the current process running while "
+    "investigating the replacement; the running image remains the old build "
+    "and does not acquire fixes merely because the path changed.")
+ZCL_BLOCKER_DECISION(binary.fallback_active,
+    "Inspect the failed activation logs and current versus last-good build "
+    "identities. Choose to deploy a working reviewed, landed binary and clear "
+    "the boot-failure streak through the managed launcher workflow, at the "
+    "cost of repair time and a controlled restart. Alternatively keep serving "
+    "from the last-good slot while investigating, accepting that the intended "
+    "build and its fixes are not active. Do not promote the failing slot "
+    "merely to silence the fallback report.")
+
+/* boot_declaration_drift.c: retry escapes leave unresolved drift visible. */
+ZCL_BLOCKER_DECISION(config.reload_diverged,
+    "Inspect the recorded configuration scope and requested versus effective "
+    "values. Choose to repair the reload path and reapply the intended "
+    "configuration under change control, accepting investigation time and "
+    "possible downtime, or retain the effective configuration and correct "
+    "the request to match the intended policy. Until convergence is observed, "
+    "treat the requested configuration as unapplied.")
+ZCL_BLOCKER_DECISION(service.declaration_diverged,
+    "Inspect the recorded service scope and compare the catalog with running "
+    "reality. Choose to correct a stale declaration, at the cost of review "
+    "and a source update, or separately authorize a service change if reality "
+    "is wrong, accepting its operational impact. The catalog is observation "
+    "only: re-observation must never start, stop or reshape services to make "
+    "the declaration true. Keep the divergence visible until resolved.")
+
+/* ── Optional shielded proving capability (engine/composition/src/boot_params_gate.c).
+ * Consensus validation remains armed from embedded verifying keys; only
+ * transaction creation requiring the large proving parameters is absent. */
+ZCL_BLOCKER_DECISION(utxo_apply.ironwood_bootstrap,
+    "Inspect the private checkpoint and authenticated historical body evidence. "
+    "Repair the underlying local fault using a verified copy or leave recovery "
+    "held; rebuilding history costs time, while accepting inconsistent state "
+    "could advance the node on an unauthenticated frontier.")
+ZCL_BLOCKER_DECISION(utxo_apply.value_overflow_owner_gate,
+    "utxo_apply holds at a value_overflow hole because the only repair "
+    "rewinds the coin frontier to re-apply that block, and that rewind "
+    "mutates consensus state. "
+    "OPTION A - copy the datadir, set ZCL_REDUCER_VALUE_OVERFLOW_REPAIR_ACK=1 "
+    "for the node running on the COPY, restart it, and let the repair run "
+    "there; it refuses a genuinely invalid block and never rewinds past a "
+    "moved cursor. Promote the copy only after it passes the same tip and "
+    "commitment checks. Cost: disk for the copy and a supervised restart. "
+    "OPTION B - leave the node held. Nothing is rewritten, but utxo_apply "
+    "does not advance past the hole, so everything downstream of it stays "
+    "behind until A is done or the datadir is rebuilt from a verified "
+    "snapshot. There is deliberately no automatic path: the ack exists so "
+    "that no consensus rewind runs without a person choosing it.")
+ZCL_BLOCKER_DECISION(shielded_spend_unavailable,
+    "A person must choose whether this node needs to create shielded "
+    "transactions. OPTION A - install the four pinned proving-parameter files "
+    "using tools/scripts/zcash_params.sh as documented in docs/PARAMS.md. "
+    "Cost: several GiB of trusted local storage and an explicit verified "
+    "installation. OPTION B - leave them absent. The node continues validating "
+    "and serving shielded consensus data, but refuses every operation that "
+    "would require creating a shielded proof. Consensus sync and transparent "
+    "transactions are unaffected.")
+
+/* A validation stage held because a check keeps running out of memory on this
+ * host (engine/jobs/src/stage_db_fault.c); permanent after the memory budget. */
+ZCL_BLOCKER_DECISION(*.local_out_of_memory,
+    "A person must give this node enough memory or move it. OPTION A - stop "
+    "other memory-heavy work on the host or raise the node's memory limit; the "
+    "held stage retries and clears itself on its next pass that does not run "
+    "out of memory. Cost: host capacity taken from other work. OPTION B - move "
+    "the node to a host with more memory. Cost: a node move and its downtime. "
+    "While held the node writes no verdict, marks no block invalid, scores no "
+    "peer and never escalates to a reindex, so waiting is safe, but the held "
+    "stage stays stopped at the held height (for bg_validation only background "
+    "re-verification stops; sync continues).")
+
+/* ── Projection index coverage floor (engine/services/src/index_fold_guard.c,
+ * raised for address_index / txindex / op_return_index). ─────────────── */
+ZCL_BLOCKER_DECISION(*.below_snapshot_seed,
+    "A person must choose; the node will not choose for you. This datadir was "
+    "seeded from a UTXO snapshot, so block bodies BELOW the seed height were "
+    "never downloaded. This index folds forward only and has no source to read "
+    "across that floor, and no safe automatic repair exists: synthesizing index "
+    "rows for blocks the node cannot read would be fabricating data. "
+    "OPTION A - backfill the historical bodies below the seed floor from peers. "
+    "The blocker then clears on its own and the index covers the whole chain. "
+    "Cost: a full historical body download, several GB of disk and hours of "
+    "bandwidth competing with tip sync. "
+    "OPTION B - accept partial coverage. The index serves heights at or above "
+    "the seed floor and answers nothing below it; pass -<index>=0 to stop the "
+    "fold and retire this blocker entirely. Cost: pre-seed history is "
+    "unqueryable through this index. "
+    "Consensus is unaffected either way - address_index, txindex and "
+    "op_return_index are rebuildable projections, never consensus state, and "
+    "this blocker never holds the reducer frontier.")
+
+/* ── Declared partial coverage (engine/services/src/index_fold_guard.c,
+ * index_fold_declare_partial_coverage). The successor to the spin above for
+ * op_return_index: the projection ADOPTS the seed floor as its declared base
+ * and folds forward from it, so it makes progress and its digest states the
+ * range it covers. Raised once per adoption, not per tick. ───────────── */
+ZCL_BLOCKER_DECISION(*.partial_coverage,
+    "Nothing is stuck; this is a standing coverage declaration a person owns. "
+    "The index adopted the snapshot-seed floor as its base and is folding "
+    "forward from it, and its running digest carries base_height/base_digest so "
+    "no verifier can mistake this range commitment for a whole-chain one. "
+    "OPTION A - accept it (the default, and what the node is doing now). The "
+    "index answers every height at or above the base and answers nothing below "
+    "it. Cost: pre-seed history is unqueryable through this index, and any "
+    "anchor published from this digest commits to the declared range only. "
+    "OPTION B - buy the history: backfill the pre-seed block bodies from peers, "
+    "then rebuild the index from genesis (`z23 app oprindex rebuild`). "
+    "The base returns to 0 and this declaration retires. Cost: a full "
+    "historical body download, several GB of disk and hours of bandwidth "
+    "competing with tip sync. "
+    "Consensus is unaffected either way - these are rebuildable projections, "
+    "never consensus state, and this blocker never holds the reducer frontier.")
+
+/* ── Torn body position (engine/services/src/index_fold_guard.c,
+ * index_fold_note_unreadable_body). NOT the same wall as below_snapshot_seed:
+ * there the body was never downloaded; here the index SAYS it has the body and
+ * the bytes at that position are something else. Typical cause: blk*.dat
+ * hardlinked into a running foreign node's datadir, whose appends overwrite
+ * records this node already indexed. ────────────────────────────────── */
+ZCL_BLOCKER_DECISION(*.body_unreadable,
+    "A person must choose; the node will not choose for you. The block index "
+    "flags this height BLOCK_HAVE_DATA and names a position in a blk*.dat file, "
+    "but the bytes there are not that block. Retrying cannot fix it - the "
+    "backfill was re-reading the same dead position every tick until this "
+    "blocker replaced the spin - and no safe automatic repair exists at a "
+    "height this far below the fold frontier. "
+    "FIRST, check whether the blk*.dat files are shared: `stat` them and look "
+    "at the link count. A blk file hardlinked into another running node's "
+    "datadir is rewritten under this node, which is exactly how a hash-valid "
+    "position goes dead. If so, stop sharing the files before repairing "
+    "anything, or the repair will be undone. "
+    "OPTION A - re-point the index at a surviving copy. If the block still "
+    "exists elsewhere in the blk files, the hash-targeted rescan "
+    "(block_index_repair_pos_from_disk) finds it and re-stores the position "
+    "through the verified path. Cost: a scan of the blk set. "
+    "OPTION B - clear BLOCK_HAVE_DATA for the height and let the body be "
+    "re-fetched from peers. Cost: bandwidth, and it only works while some peer "
+    "still serves that height. "
+    "OPTION C - accept partial coverage below the affected range (-<index>=0). "
+    "Cost: that history is unqueryable through this index. "
+    "Consensus is unaffected - these are rebuildable projections, never "
+    "consensus state, and this blocker never holds the reducer frontier.")
+
+/* ── Full-history authority publication
+ * (engine/services/src/bg_validation_authority.c). The live blocker reason names
+ * the exact missing proof or moving frontier; no trust override exists. ─── */
+ZCL_BLOCKER_DECISION(bg_validation.full_history_unproven,
+    "A person must choose; the node will not convert an incomplete historical "
+    "walk into durable trust. Read the live reason first. "
+    "OPTION A - preserve the datadir, restore or fetch every missing block body "
+    "and undo record (or restore the required root-bound snapshot evidence), "
+    "then rerun the validation campaign against a synchronized frontier. Cost: "
+    "history download, disk, and proof/script verification time. The blocker "
+    "clears only after exact tip and coins commitments agree with zero coverage "
+    "or script skips. "
+    "OPTION B - keep this datadir in assisted/bootstrap-trust posture. It may "
+    "continue serving under local policy, but it cannot provide FULLY_VALIDATED "
+    "evidence or qualify a release. "
+    "There is deliberately no accept-anyway option: doing so would turn a "
+    "missing consensus proof into an owner assertion.")
+
+/* ── Recovery-ladder escape hatches (engine/services/src/sticky_escalator.c).
+ * Raised when the self-heal routes ran and failed because the artifact they
+ * wanted does not exist. ─────────────────────────────────────────────── */
+ZCL_BLOCKER_DECISION(sticky_escalator.resnapshot_no_base,
+    "A person must choose. The rewind-to-a-self-verified-base rung ran and "
+    "found nothing to rewind to: this node has minted no self-valid seal yet, "
+    "and the compiled SHA3 checkpoint is a proven HASH rather than loadable "
+    "STATE, so it only serves as a base when its snapshot artifact is present "
+    "on disk - it is not. Nothing running in the node produces that artifact; "
+    "it comes from the anchor mint/export path or a fetched checkpoint bundle. "
+    "OPTION A - supply the verified utxo-anchor.snapshot for the compiled "
+    "checkpoint height, after which this rung has a base and rewinds on the "
+    "next escalation. Cost: obtaining and validating an external artifact. "
+    "OPTION B - do nothing. The escalator already falls through to the durable "
+    "from-bodies rungs (reindex / self_mint_refold), which re-derive forward "
+    "over on-disk bodies and need no artifact. Cost: substantially slower. "
+    "Never auto-attempted: manufacturing a base would mean adopting state this "
+    "node has not verified, which is the one thing the cure path forbids.")
+
+ZCL_BLOCKER_DECISION(sticky_escalator.refold_no_anchor_artifact,
+    "A person must choose. The refold-from-anchor rung refused to arm because "
+    "the verified anchor snapshot - utxo-anchor.snapshot, bound to the compiled "
+    "SHA3 checkpoint - is not reachable from this datadir. Arming without it "
+    "would make the next boot FATAL-refuse at the reset, so refusing to arm is "
+    "the correct behaviour, not a fault. That artifact is produced by the "
+    "anchor mint/export path or fetched as a checkpoint bundle; no running "
+    "subsystem creates it. "
+    "OPTION A - place the SHA3-checkpoint-bound utxo-anchor.snapshot in the "
+    "datadir; the rung then arms itself on the next escalation cycle. "
+    "OPTION B - leave it absent and let the reindex rung re-derive from genesis "
+    "over on-disk bodies. Cost: a full re-fold instead of an anchor jump. "
+    "Never auto-fetched: a borrowed state artifact is installable only after "
+    "independent validation of its transparent and shielded contents - matching "
+    "a header height or hash is not enough.")
+
+ZCL_BLOCKER_DECISION(sticky_escalator.resnapshot_no_consumer,
+    "A person must decide, but this is a BUILD fact, not an operator toggle. A "
+    "self-verified rewind base IS reachable, yet no in-process rewind consumer "
+    "(stage_rederive_range, or the seal window_rebuild) is linked into this "
+    "binary, so the rung cannot use the base it found. "
+    "OPTION A - run a binary built with the rewind consumer linked. "
+    "OPTION B - accept the fall-through to the durable reindex/refold rungs, "
+    "which is what the escalator already does. "
+    "Nothing to auto-attempt: a symbol that is not linked cannot be supplied at "
+    "runtime.")
+
+ZCL_BLOCKER_DECISION(body_persist.body_unfetchable,
+    "A person must choose. body_persist needs the block body at a height AT OR "
+    "BELOW the active chain tip, and those bytes are not on disk. It cannot "
+    "ask the network for them: the header-driven body queue only ever requests "
+    "heights strictly ABOVE the tip, so this height is unreachable by re-fetch "
+    "and the stage will hold here indefinitely rather than advance past a body "
+    "it never validated. The usual cause is a truncated or removed blk*.dat, "
+    "or a datadir copied without its block files - genesis itself is seeded at "
+    "boot on every network and is no longer a source of this hold. "
+    "OPTION A - run with -reindex. The on-disk block files are rescanned and "
+    "the index re-derived from what is genuinely present, which lowers the tip "
+    "to the last body actually held so every missing height above it becomes "
+    "requestable again. Cost: a full rescan of the block files. "
+    "OPTION B - replace the datadir's block files from a source that has them, "
+    "then restart. Cost: obtaining and trusting an external copy; the bodies "
+    "are re-validated against their headers on the way in either way. "
+    "Never auto-attempted: the only automatic escape would be rewinding the "
+    "active tip so the height becomes requestable, and silently moving the tip "
+    "to work around missing data is a chain-state mutation the node must not "
+    "make on its own.")
+
+/* ── Deep-reorg refusal (engine/jobs/src/utxo_apply_delta_reorg.c). Raised where
+ * the unwind is declined because the fork point is already final. The
+ * predicate is height_is_immutable / reorg_is_allowed
+ * (core/modules/validation/include/validation/checkpoint.h) over ZCL_FINALITY_DEPTH
+ * = 10 (core/modules/validation/include/validation/main_constants.h). ─────────── */
+ZCL_BLOCKER_DECISION(chain.reorg_refused_below_finality,
+    "A person must choose; the node deliberately will not. Some peer offered a "
+    "chain that branches away from ours BELOW the finality floor - more than 10 "
+    "blocks back. Following it would mean un-applying blocks this node already "
+    "treats as final, so it refused and is still following its own chain. That "
+    "refusal is correct behaviour, not a fault, but it does not resolve on its "
+    "own: past 10 blocks the two chains never reconverge, so one of them is "
+    "permanently not the one you are on. "
+    "FIRST, find out which side you are on: check whether independent peers, "
+    "block explorers and the wider network agree with this node's tip. Also "
+    "check `dumpstate blocker` for SUSPECTED_NETSPLIT, which fires when this "
+    "node already suspects it is on the minority side. "
+    "OPTION A - this node is on the chain the network accepts. Do nothing. "
+    "Clear the blocker; the deep branch was a stale or hostile peer and "
+    "refusing it is exactly what should have happened. Cost: none. "
+    "OPTION B - the network moved on without us and this node is the minority. "
+    "Re-sync from a height below the fork point, from block bodies, so the "
+    "node re-derives the majority chain itself. Cost: a re-fold from that "
+    "height, hours of bandwidth. "
+    "Never auto-attempted: an automatic escape would have to rewind final "
+    "state on the say-so of whichever peer shouted loudest, which is precisely "
+    "the attack the finality floor exists to stop. Money that can be un-spent "
+    "by a sufficiently patient stranger is not money.")
+
+/* ── First-run wallet refused for want of a terminal
+ * (engine/composition/src/boot_wallet_phrase.c, raised from boot_wallet_create_new's
+ * REFUSE plan). Nothing has been created at the point this stands: no seed,
+ * no keys, no flush. ──────────────────────────────────────────────────── */
+ZCL_BLOCKER_DECISION(wallet_phrase_no_terminal,
+    "A person must choose, because every way forward is a statement about "
+    "money only the owner can make. This datadir has no wallet yet, and this "
+    "run's stdout is a log file rather than a screen, so the twelve words a "
+    "new wallet is born from could only be written into node.log - a file "
+    "that is rotated, copied into backups and readable by anyone who can read "
+    "the disk. Writing them there would hand over the whole wallet; creating "
+    "the wallet without them would leave the owner a balance whose only backup "
+    "they were never shown. "
+    "OPTION A - run the node once from a terminal. The words are printed one "
+    "time, the owner writes them down, and every later start finds the wallet "
+    "already there and never asks again. Cost: one interactive start. "
+    "OPTION B - declare what this node is for with -operator-lane=dev|soak|"
+    "test|copy|standby (or -mint-anchor). A wallet is created with NO recovery "
+    "phrase at all - the words are never generated, so they cannot leak - and "
+    "the node says so loudly at every start. Cost: this wallet cannot be "
+    "recovered from words; it is disposable by declaration. "
+    "OPTION C - -wallet-no-phrase-backup, the same bargain as OPTION B for a "
+    "lane you do not want to relabel: create it, no phrase, back up node.db "
+    "yourself or accept the loss. "
+    "Never auto-attempted: picking any of these on the owner's behalf either "
+    "prints their spending authority into a log or silently decides that their "
+    "money needs no backup.")
+
+/* ── Degraded mode (SUSPECTED_NETSPLIT, raised by
+ * engine/services/src/directory_influence_policy.c and driven by
+ * engine/conditions/src/netsplit_degraded_mode.c) deliberately has NO row here,
+ * and the absence is the honest answer rather than an oversight.
+ *
+ * blocker_handoff_lookup() only surfaces a decision for an id bound OWNER —
+ * "a decision only means anything for a hand-off". SUSPECTED_NETSPLIT has a
+ * real automatic remedy: the same condition that raises it folds the verdict
+ * in both directions on its poll cadence and clears it the moment the
+ * corroborated evidence stops standing. A row here would therefore never
+ * reach an operator, and writing decision text that nothing renders is
+ * exactly the "looks answered" failure this table was built to avoid.
+ *
+ * What the operator needs while it stands is carried where they will
+ * actually read it — the blocker's own `reason`, which names what is
+ * withheld (influence for directory entries finalized at or after the onset
+ * height) and, just as importantly, what is NOT (tip-following, relay, the
+ * block explorer, wallet viewing). ─────────────────────────────────────── */
+
+/* ── Standing bundle-exporter outage (engine/composition/src/bundle_exporter.c,
+ * bx_name_degraded). Qualification and session recovery retry on a bounded
+ * backoff; the reason names the current failure. ────────────────────────── */
+ZCL_BLOCKER_DECISION(bundle_exporter.degraded,
+    "This node is not minting consensus-state bundles. Read the live reason: "
+    "it identifies the failure and the newest bundle's age. "
+    "The exporter retries qualification and producer-session recovery with "
+    "bounded backoff while the node runs; a restart alone cannot supply "
+    "missing validation or self-folded coin evidence. "
+    "OPTION A - establish the evidence named by the refusal using the "
+    "reviewed, copy-first recovery procedure. Export requires proven "
+    "authority, a self-folded coin set, and the other source and session "
+    "checks. When the stored source epoch matches, a foreign-binary session "
+    "may be retired and re-derived by the exporter; a different epoch does "
+    "not qualify by assertion. Recovery and minting consume disk and CPU. "
+    "OPTION B - keep the current posture and investigate later. The node may "
+    "continue its other work under local policy, but no new bundle is minted "
+    "while the failure persists. Any usable older bundle grows "
+    "staler, increasing the catch-up work for a peer that uses it.")
+
+/* zcode_dht.own_delegation_expired — the ZCODE DHT service disables itself
+ * when this node's own delegation.v1 document is past its expiry. Renewal is
+ * a signature under the master ZID seed, which this process does not read or
+ * hold; the choice below is therefore genuinely a person's, and the DHT
+ * service stays off in the meantime rather than serving under an expired
+ * claim. ─────────────────────────────────────────────────────────────────── */
+ZCL_BLOCKER_DECISION(zcode_dht.own_delegation_expired,
+    "A person must choose; the node cannot renew its own delegation. This "
+    "node's ZCODE DHT delegation has expired, so its DHT service is disabled: "
+    "it publishes and answers nothing on the DHT. Re-signing requires the "
+    "master ZID seed, which this process never reads or holds. "
+    "OPTION A - run the zcode.network.delegate command on the machine that "
+    "holds the master ZID seed file to issue a fresh delegation, then restart "
+    "this node (or wait for its retry) to pick it up. The DHT service comes "
+    "back and the blocker clears. Cost: the seed file has to be present, "
+    "briefly, wherever that command runs. "
+    "OPTION B - leave the delegation expired. Everything else on this node is "
+    "unaffected: consensus, relay, wallet and the rest of the commons keep "
+    "working. Cost is the DHT surface only — this node stops contributing "
+    "records and stops answering lookups, so peers that would have resolved "
+    "through it fall back to others. "
+    "There is deliberately no option that keeps serving under the expired "
+    "document. An expired delegation is exactly the claim other nodes are "
+    "supposed to reject, and honouring it locally would only hide that.")
+ZCL_BLOCKER_DECISION(sapling_tree.tip_root_missing,
+    "The block index has no Sapling root at the boot check endpoint, and the "
+    "tip block file could not supply one: boot reads that block's header and "
+    "uses its root only when the header hashes to the indexed block. A "
+    "validated chain cannot produce this, so the block file or index is "
+    "damaged and the loaded Sapling tree cannot be verified. A person must "
+    "choose how to restore it. OPTION A - restore the tip block file (for "
+    "example by re-fetching it from peers or from a verified snapshot) or "
+    "rebuild the block index with a supervised reindex, then restart; a "
+    "restart alone does not clear the blocker while the block file stays "
+    "unreadable. Cost is a restart and the time to re-fetch or reindex. "
+    "OPTION B - leave the node running: consensus, relay and serving are "
+    "unaffected, and every shielded spend is still checked against the chain "
+    "Sapling root and refused when they disagree, but the wallet refuses "
+    "shielded spends while no root is available to check them against. "
+    "There is deliberately no automatic repair of the index.")
+
+/* ── Failed reorg unwind (engine/services/src/explorer_unwind_service.c). The
+ * catchup cursor was rewound below a block a reorg removed, but undoing what
+ * the losing branch wrote to the projection failed (the transaction rolled
+ * back, so the projection is exactly as it was). ──────────────────────── */
+ZCL_BLOCKER_DECISION(explorer.unwind_failed,
+    "A person chooses; nothing here is stuck for consensus. The explorer "
+    "projection was not unwound after a reorg, so ZNAM/ZID/ZDIR names, token "
+    "and OP_RETURN catalogs and per-height rows may still describe the losing "
+    "branch until it is repaired. "
+    "OPTION A - do nothing: the next reorg unwind that succeeds clears this "
+    "blocker, and the projection is wrong only where the losing branch "
+    "differed from the winner. "
+    "OPTION B - restart with -reindex-explorer, which truncates the explorer "
+    "projections and re-walks the chain from genesis. Cost: the re-walk time, "
+    "during which explorer, name and token answers are incomplete. "
+    "Consensus, relay and wallet custody are unaffected either way - the "
+    "projection is rebuildable and never consulted by consensus.")
+
+ZCL_BLOCKER_DECISION(utxo_apply.ironwood,
+    "The private Ironwood reducer is waiting for the prerequisite named in "
+    "the blocker: full validation mode, v6 authorization evidence, or an "
+    "authenticated checkpoint replay. Replay progresses in bounded steps; "
+    "a successful preparation clears the hold. If full validation mode is "
+    "disabled, select a fully validated mode. If authorization evidence is "
+    "not implemented, wait for a reviewed implementation before advancing "
+    "the private chain. Restore access to missing canonical block bodies. "
+    "Inspect the separate fatal diagnostic if a stored checkpoint or body "
+    "contradicts verified history; do not treat a local integrity failure as "
+    "proof that a network block is invalid. No automatic data "
+    "repair or consensus bypass is provided.")
+
+/* Wave 3: integrity observations retain the authority's refusal. */
+/* invariant_sentinel.c: a refused pair write versus a confirmed sweep hold. */
+ZCL_BLOCKER_DECISION(authority.pair_self_check,
+    "Inspect the reported write site, published height and resolved height. "
+    "Preserve evidence and diagnose the inconsistent authority pair on a "
+    "recovery copy before choosing a reviewed repair, paying disk and "
+    "investigation time. Alternatively leave the write refused while "
+    "investigating, accepting the unresolved publication failure. Do not "
+    "force a height/hash pair or clear the report as proof of consistency.")
+ZCL_BLOCKER_DECISION(window.consistency,
+    "Inspect the named invariant and first bad height across consecutive "
+    "sweeps. Wait for normal recovery and a clean sweep to release the hold, "
+    "accepting delayed progress, or investigate persistent divergence on a "
+    "recovery copy and choose a reviewed repair, paying disk and recovery "
+    "time. Do not advance cursors or release the linkage hold by assertion.")
+/* authority_projection_audit.c: checkpoint adoption stays refused. */
+ZCL_BLOCKER_DECISION(authority_projection_divergence,
+    "Compare the reported authority and projection roots and audit detail. "
+    "Investigate and re-derive the damaged projection through a reviewed "
+    "recovery procedure on a copy, paying disk and replay time, or retain "
+    "the refusal while investigating. A subsequent matching audit can clear "
+    "the blocker; accepting a checkpoint without matching evidence cannot.")
+/* bg_validation_service.c: re-verification stopped at a formerly valid block. */
+ZCL_BLOCKER_DECISION(bg_validation.reverify_failed,
+    "Preserve the failing height and proof/script evidence and compare the "
+    "stored bytes and reviewed build on an isolated copy. Choose a verified "
+    "data or build repair after diagnosis, paying replay and downtime costs, "
+    "or leave re-verification stopped while investigating. Bit rot, a "
+    "miscompile and memory corruption require different repairs; do not "
+    "erase validation evidence or accept the failed check by assertion.")
+/* block_index_blocks_hydrate.c and block_index_loader.c: row quarantine. */
+ZCL_BLOCKER_DECISION(block_index.blocks_hydrate_quarantine,
+    "Inspect the quarantined height, hash, reason and quarantine count. "
+    "Allow header sync and body fetch to re-supply and revalidate the missing "
+    "data, paying download time, or investigate repeated or widespread "
+    "corruption on a preserved recovery copy before choosing a reviewed "
+    "rebuild, paying disk and replay time. Do not restore the rejected row "
+    "without validation; a quarantine report alone does not prove recovery.")
+ZCL_BLOCKER_DECISION(block_index.flat_row_quarantine,
+    "Inspect the rejected flat-cache height and high-hash evidence. Wait "
+    "for header sync and body fetch to re-supply validated data, accepting "
+    "catch-up time, or investigate gross or recurring corruption using a "
+    "recovery copy and the whole-file integrity/reindex procedure, paying "
+    "disk and rebuild time. Do not weaken PoW admission to reuse the row.")
+/* block_index_cache_envelope.c: demotion already discarded the bad cache. */
+ZCL_BLOCKER_DECISION(block_index_cache.integrity_demoted,
+    "Compare the stored and computed cache envelope and row counts. Allow "
+    "the next loader rung to re-derive the cache and observe a clean "
+    "verification, accepting extra boot work, or investigate recurring "
+    "storage corruption on a recovery copy before another restart, paying "
+    "diagnostic time and downtime. Do not reinstate the discarded cache "
+    "merely because it loads faster.")
+/* body_fetch_stage.c and validate_headers_stage.c: missing upstream headers. */
+ZCL_BLOCKER_DECISION(body_fetch.header_solution_missing,
+    "Inspect the upstream header at the held height and its missing real "
+    "Equihash solution. Wait for validated header backfill, accepting stalled "
+    "body-fetch progress, or investigate header availability and repair its "
+    "source through a reviewed recovery path, paying download and diagnostic "
+    "time. This upstream result is not a consensus rejection; do not invent "
+    "a solution or skip validation to move the cursor.")
+ZCL_BLOCKER_DECISION(validate_headers.window_resolve_miss,
+    "Compare the held height with the finalized window and best-header "
+    "frontier. Wait for the active chain to settle and resolve the entry, "
+    "accepting delayed header validation, or investigate a persistent "
+    "index/window gap on a recovery copy, paying disk and diagnostic time. "
+    "Do not fabricate a block_index entry or force the stage cursor forward.")
+/* chain_integrity_failed.c: observation does not cancel the restore worker. */
+ZCL_BLOCKER_DECISION(chain_integrity_restore_stuck,
+    "Inspect the restore worker's elapsed time and I/O. Wait for it to "
+    "return, accepting that the dedup guard prevents further chain-integrity "
+    "repairs, or diagnose the hang and choose a controlled restart, paying "
+    "node downtime and possible repeated restore work. Clearing the report "
+    "does not cancel the worker; do not start a competing restore.")
+/* checkpoint_ladder.c: divergent artifacts are never adopted by assertion. */
+ZCL_BLOCKER_DECISION(checkpoint_ladder.mismatch,
+    "Inspect dumpstate checkpoint_ladder for the offending artifact and "
+    "whether it conflicts with a baked commitment or ladder ordering. "
+    "Preserve it as evidence and choose a verified replacement or retire the "
+    "bad candidate through supervised maintenance, paying artifact recovery "
+    "time, or leave it rejected while investigating. A clean subsequent "
+    "verification clears the blocker; changing compiled commitments does not "
+    "validate the artifact.")
+/* utxo_recovery_frontier_gate.c and header_band_service.c: planner backfill. */
+ZCL_BLOCKER_DECISION(header_band_hole,
+    "Inspect the installed height, island root and trust-rooted frontier. "
+    "Let the periodic getheaders planner backfill the gap, accepting network "
+    "and catch-up time, or investigate unavailable peers or a persistent "
+    "linkage gap on a recovery copy, paying diagnostic time. Installation "
+    "alone does not connect the island to trusted ancestry; do not relabel "
+    "headers to hide the missing band.")
+/* boot_mint_anchor.c and boot_mint_anchor_bundle_export.c: one-shot mint. */
+ZCL_BLOCKER_DECISION(mint_fold.frontier_walled,
+    "Inspect the named wall stage and all reported cursors. Supply missing "
+    "header/body history or diagnose that stage's validation failure on the "
+    "mint copy, then rerun the mint, paying download and fold time. "
+    "Alternatively defer minting and retain the evidence. Repeated kicks "
+    "without the missing prerequisite do not produce a verified anchor; "
+    "do not stamp completion or advance cursors manually.")
+ZCL_BLOCKER_DECISION(mint_bundle.export_failed,
+    "Read the export refusal to distinguish marker stamping, output-path "
+    "access and source qualification failures. Repair the named prerequisite "
+    "on the mint copy and rerun the one-shot exporter, paying diagnostic and "
+    "export time, or defer distribution and retain the failed-run evidence. "
+    "A minted anchor alone is not a completed export; do not hand-stamp "
+    "authority markers or distribute an unqualified bundle.")
+/* node_db_catchup_lock_guard.c: clearing deliberately half-opens one pass. */
+ZCL_BLOCKER_DECISION(node_db_catchup.abort_storm,
+    "Inspect the repeated catchup abort reason and resolve its storage or "
+    "transaction failure before clearing this blocker to allow one real "
+    "pass. Cost: investigation and catchup time; clearing resets the abort "
+    "streak, and eight consecutive aborts park it again. Keep the worker "
+    "parked while investigating, accepting incomplete projection catchup. "
+    "Do not repeatedly clear the park without addressing the abort cause.")
+/* boot_node_db_gate.c: boot exits rather than running without persistence. */
+ZCL_BLOCKER_DECISION(node_db_unopened,
+    "Read bootstatus and the preceding database-open error. Preserve node.db "
+    "and its WAL/SHM together and make a verified private recovery copy while "
+    "quiescent before choosing a documented repair, paying disk and downtime. "
+    "Alternatively keep the node stopped until storage is recoverable. "
+    "Chain replay cannot restore wallet keys; do not delete the database "
+    "or boot without persistence to silence this refusal.")
+/* boot_params_gate.c, boot.c and proof_validate_stage.c: crypto readiness. */
+ZCL_BLOCKER_DECISION(params_missing,
+    "Read the precise parameter failure: embedded-key integrity, refused "
+    "disk parameters or loader-thread creation need different repairs. "
+    "Restore verified parameters or a reviewed build, or resolve the loader "
+    "resource failure before restarting, paying download and downtime costs. "
+    "Alternatively leave proof validation blocked while investigating. "
+    "Do not disable proof checks or treat loading alone as parameter integrity.")
+/* seed_integrity_gate.c and block_index_loader_torn_gate.c: refused seeds. */
+ZCL_BLOCKER_DECISION(seed.linkage_gate,
+    "Inspect the seed height and exact linkage or commitment refusal. "
+    "Preserve the source and investigate on an isolated recovery copy before "
+    "choosing a verified seed or re-derivation, paying disk and replay time. "
+    "Alternatively leave the seed refused while investigating. A trusted "
+    "label cannot substitute for the missing linkage or commitment proof; "
+    "do not force publication of the rejected seed.")
+ZCL_BLOCKER_DECISION(seed.torn_import,
+    "Preserve the imported datadir and unresolved-prevout evidence. Choose "
+    "a separate recovery datadir and the documented two-step cold import "
+    "followed by normal boot, verifying complete coin evidence before any "
+    "replacement, at the cost of disk, download and replay time. "
+    "Alternatively leave forward application held while investigating. "
+    "Do not wipe the live datadir, discard wallet keys or invent the missing "
+    "prevout to make an incomplete imported base appear valid.")
+/* sapling_checkpoint_hook.c: read failure is distinct from a missing anchor. */
+ZCL_BLOCKER_DECISION(sapling_checkpoint_hook.anchor_read_error,
+    "Inspect the anchor-store read error at the checkpoint height. Wait for "
+    "a subsequent successful anchor read to clear the blocker, accepting "
+    "deferred checkpoint work, or investigate persistent store failures on "
+    "a recovery copy and choose a reviewed repair, paying disk and diagnostic "
+    "time. Do not interpret a read error as an absent anchor or publish an "
+    "unverified Sapling checkpoint.")
+
+/* Final sweep: guidance only; the raising subsystem retains repair authority. */
+/* stage_helpers.h and index_fold_guard.c. */
+ZCL_BLOCKER_DECISION(*.body_read_failed,
+    "Read the held height and disk-read error. Restore access to the block "
+    "files or obtain the missing body through normal validated download, "
+    "accepting catch-up time. If reads keep failing, preserve the data and "
+    "diagnose storage on a recovery copy before choosing a repair. Leave "
+    "the stage held meanwhile; do not mark unreadable data as validated.")
+ZCL_BLOCKER_DECISION(*.disk_low,
+    "Free space on the reported filesystem by retiring expendable generated "
+    "files, or move the data to storage with enough room. The index retries "
+    "when space is available. Alternatively disable the optional index with "
+    "its reported configuration option, accepting unavailable index answers "
+    "and a restart. Preserve chain data, wallet files and recovery evidence.")
+/* stage_repair_coin_backfill_util.c: exact and longer patterns win. */
+ZCL_BLOCKER_DECISION(coin_backfill.*,
+    "Preserve the reported missing coin, block hash and refusal status. "
+    "Investigate the spent-coin or prior-refusal evidence on a recovery copy "
+    "before choosing a reviewed repair, at the cost of disk and replay time. "
+    "Leave application held meanwhile. Do not invent a coin or erase refusal "
+    "records to make a block pass.")
+ZCL_BLOCKER_DECISION(coin_backfill.owner_gate,
+    "Review the proposed historical coin backfill on an isolated recovery "
+    "copy. If you choose to permit it, use the acknowledgment setting named "
+    "in the blocker reason for that copy and restart it, then verify the "
+    "result before any replacement. Cost: disk, replay time and downtime. "
+    "Alternatively leave the repair held. Permission alone proves no coin.")
+ZCL_BLOCKER_DECISION(coin_backfill.unprovable.*,
+    "Obtain the missing historical block bodies through validated download "
+    "or the documented cold-import procedure on a separate recovery copy, "
+    "then retry the backfill. Cost: bandwidth, disk and replay time. "
+    "Alternatively leave application held until the evidence is available. "
+    "Do not assume a missing output was unspent or manufacture its value.")
+/* connman.c; header_admit_stage.c; boot_header_seed_import.c. */
+ZCL_BLOCKER_DECISION(connman_reactor_overflow,
+    "Reduce the configured listening sockets so the network event loop has "
+    "room for peer connections, then restart and check connectivity. Cost: "
+    "downtime and fewer listening endpoints. Alternatively keep P2P stopped "
+    "while reviewing the configuration. Lowering the peer limit alone cannot "
+    "help when listening sockets already fill the event loop.")
+ZCL_BLOCKER_DECISION(header_admit,
+    "Inspect the held header and its missing parent link. Allow normal "
+    "header download to supply the parent, accepting delayed sync, or "
+    "investigate a persistent index fault on a preserved recovery copy and "
+    "choose a reviewed repair, paying disk and recovery time. Do not invent "
+    "a parent link or skip the header checks to advance.")
+ZCL_BLOCKER_DECISION(header_seed.*,
+    "Read whether the optional header seed failed to stage, load or match "
+    "the compiled checkpoint. Let ordinary P2P header sync supply validated "
+    "headers, accepting a slower startup, or repair the reported file-access "
+    "fault and obtain a verified replacement seed. Cost: investigation and "
+    "download time. Do not force an unbound seed into the active chain.")
+/* snapshot_controller_import.c. */
+ZCL_BLOCKER_DECISION(importblockindex_row_quarantine,
+    "Inspect the skipped row's height, hash and rejection reason. Let the "
+    "bulk import continue and normal sync supply validated missing headers "
+    "and bodies, accepting catch-up time. If corruption recurs, preserve the "
+    "source and investigate on a recovery copy before choosing a reviewed "
+    "rebuild. Do not restore the rejected row without validation.")
+/* mirror_consensus.c and legacy_mirror_sync_service.c: mixed reasons. */
+ZCL_BLOCKER_DECISION(mirror.*,
+    "Read the specific mirror reason first. For an unavailable comparison, "
+    "restore access to the reference node and wait for a same-height check, "
+    "accepting delayed comparison. For a hash or validation disagreement, "
+    "preserve both results and investigate on a recovery copy before choosing "
+    "a reviewed repair, paying disk and replay time. A reachable reference "
+    "node does not settle a disagreement or override local validation.")
+/* proof_validate_stage.c and its upstream evidence gates. */
+ZCL_BLOCKER_DECISION(proof_validate.internal_error,
+    "Inspect the failing height, transaction and verifier error, including "
+    "memory pressure. Resolve the host resource fault or use a reviewed "
+    "build fix and retry verification, paying investigation and possible "
+    "restart time. Alternatively leave proof validation held. An internal "
+    "verifier failure proves neither that the block is valid nor invalid; "
+    "do not bypass proof checks or blame a peer for this local fault.")
+ZCL_BLOCKER_DECISION(proof_validate.invalid_upstream_verdict,
+    "Inspect the malformed upstream script verdict and selected block hash. "
+    "Investigate on a recovery copy and replay script validation to publish "
+    "an exact typed verdict: zero for rejection or one for success, bound to "
+    "that block. Cost: disk and verification time. Alternatively leave the "
+    "stage held. Do not coerce an unexpected stored value into success.")
+ZCL_BLOCKER_DECISION(proof_validate.upstream_evidence_mode,
+    "Compare the reported evidence with the expected validation profile. "
+    "Confirm the intended profile, then resume its matching offline producer "
+    "or replay script validation under that profile on a recovery copy. "
+    "Cost: disk and replay time. Alternatively leave proofs held. Verified "
+    "and checkpoint-fold results are different evidence; do not relabel "
+    "stored results or change profiles merely to bypass the refusal.")
+/* recovery_coordinator.c and reducer_frontier_replay.c (read-only context). */
+ZCL_BLOCKER_DECISION(recovery_coordinator.no_applicable_rung,
+    "Inspect the unresolved critical conditions and their earlier repair "
+    "results. Preserve the data and investigate a deeper repair on an "
+    "isolated copy, paying disk and recovery time, or keep the affected work "
+    "held while seeking a reviewed fix. The automatic coordinator has no "
+    "applicable repair here; repeated kicks or clearing this report do not "
+    "resolve the underlying inconsistency.")
+ZCL_BLOCKER_DECISION(reducer_frontier.script_undetermined,
+    "Preserve the failing height, transaction, input and script-check status. "
+    "Diagnose the local verifier fault on a recovery copy and choose a "
+    "reviewed resource or build repair before replaying validation. Cost: "
+    "disk and investigation time. Alternatively leave recovery held. An "
+    "undetermined script result must not be stamped valid or treated as a "
+    "proven consensus rejection.")
+/* boot_refold_body_rebind.c and rewind_driver.c. */
+ZCL_BLOCKER_DECISION(refold.body_gap,
+    "Fetch the missing block body from peers or a verified local source so "
+    "the entire requested fold range is readable, then retry the fold. "
+    "Cost: download and replay time. Alternatively defer the fold and retain "
+    "the current state. Do not arm a fold across a missing or pruned body "
+    "or mark the missing range complete.")
+ZCL_BLOCKER_DECISION(rewind_driver.*,
+    "Read the named repair's refusal and the requested rewind range. Fix "
+    "its missing prerequisite or investigate the refusal on an isolated "
+    "recovery copy before retrying through the normal repair path. Cost: "
+    "disk and replay time. Alternatively leave recovery held. Do not force "
+    "stage cursors backward or raise rewind limits to bypass the refusal.")
+/* sync_controller_sapling_tree_resume.c and _persist.c. */
+ZCL_BLOCKER_DECISION(sapling_tree_rebuild.fail_closed,
+    "Read the first failing height and rebuild reason. Supply missing block "
+    "bodies if history is incomplete; for a root mismatch, preserve the "
+    "evidence and diagnose it on a recovery copy before choosing a reviewed "
+    "repair. Retry only after addressing the cause, paying download and "
+    "replay time, or leave the rebuild held. Do not publish a partial tree "
+    "or accept a root that failed its check.")
+ZCL_BLOCKER_DECISION(sapling_tree_rebuild.persist_busy,
+    "Read the database-open or transaction error. Let the existing database "
+    "work finish, accepting delayed tree persistence, or investigate a "
+    "persistent lock, storage fault or connection failure before a controlled "
+    "retry, paying investigation and possible downtime. Do not commit another "
+    "worker's transaction or treat an in-memory tree as durably saved.")
+/* tip_finalize_post_step.c: observation only; the fold continues. */
+ZCL_BLOCKER_DECISION(sha3_window_mismatch,
+    "Preserve the reported block range and mismatching digest. Investigate "
+    "bad downloaded bodies or local corruption on a recovery copy and "
+    "re-fetch or rebuild through a reviewed procedure, paying disk and "
+    "replay time. The fold continues while this observation remains; choose "
+    "whether to stop serving pending investigation. Do not change the locked "
+    "commitment or clear the warning as proof that the bytes are correct.")
+/* simnet_byzantine.c and simnet_wire_byzantine.c. */
+ZCL_BLOCKER_DECISION(simnet_byz.*,
+    "Compare the simulation's rejection reason and blocker class with the "
+    "attack case's expected result. Keep an expected rejection as test "
+    "evidence, or investigate an unexpected result and rerun the isolated "
+    "scenario, paying debugging time. This report comes from a synthetic "
+    "adversarial exercise; it calls for no production database repair or "
+    "weakening of validation checks.")
+/* snapshot_sync_contract.h and msgprocessor_snapshot.c. */
+ZCL_BLOCKER_DECISION(snapshot_sync.activation_unified_installer_required,
+    "Continue ordinary validated sync, accepting its download and replay "
+    "time, or wait for a reviewed installer that can publish all snapshot "
+    "state and recovery metadata together. Peer snapshot activation is "
+    "currently refused even after download checks pass. Do not activate "
+    "individual state components or stamp the snapshot as installed.")
+ZCL_BLOCKER_DECISION(snapshot_sync.utxo_sha3_mismatch,
+    "Preserve the offered root and computed snapshot digest. Reject this "
+    "payload and obtain a fresh candidate from another source through the "
+    "normal verification path, paying bandwidth and download time, or "
+    "continue ordinary validated sync. Do not activate the mismatching "
+    "snapshot or replace the expected digest with the received value.")
+/* sovereign_promotion_service.c: borrowed service continues, no promotion. */
+ZCL_BLOCKER_DECISION(sovereign_promotion.seam_mismatch,
+    "Preserve the bundle source and independently derived result at the "
+    "reported comparison height. Investigate on a recovery copy and choose "
+    "a verified replacement or independent replay, paying disk and replay "
+    "time. Alternatively keep the existing assisted service while "
+    "investigating, accepting that its state remains borrowed and disputed. "
+    "Do not label it independently verified or force promotion.")
+/* tip_finalize_stage_observe.c, tip_finalize_evidence.c and rewind guard. */
+ZCL_BLOCKER_DECISION(tip_finalize.current_tip_missing,
+    "Inspect the missing current-tip height and header availability. Let "
+    "normal sync restore the missing chain data, accepting delayed finality. "
+    "If the gap persists, preserve the data and investigate the index and "
+    "finalized-hash records on a recovery copy, paying disk and recovery "
+    "time. Do not invent a current tip or advance finality past the gap.")
+ZCL_BLOCKER_DECISION(tip_finalize.rewind_churn,
+    "Compare the repeated rewind target with the unchanged verified "
+    "frontier and inspect the underlying validation or data gap. Let a "
+    "different applicable recovery step address that cause, or investigate "
+    "on a recovery copy before choosing a reviewed repair. Cost: delayed "
+    "finality, disk and recovery time. Do not keep clearing this warning "
+    "to repeat a rewind that has stopped producing progress.")
+ZCL_BLOCKER_DECISION(tip_finalize.uv_cursor_gap,
+    "Compare finality with the applied-coin cursor and its durable verdict "
+    "rows. Wait for upstream application and normal reconciliation, "
+    "accepting delayed finality, or investigate a persistent gap on a "
+    "recovery copy, paying disk and replay time. Do not advance either "
+    "cursor by hand or insert a success row to bridge missing evidence.")
+ZCL_BLOCKER_DECISION(tip_finalize.validation_evidence,
+    "Inspect the held block hash and the header, script, proof and coin "
+    "application evidence. Re-run the missing or unverified checks through "
+    "the normal validation path on a recovery copy, paying disk and replay "
+    "time, or leave finality held. Every required result must verify the "
+    "same block; do not relabel assisted results as locally verified.")
+/* utxo_drift_detected.c and reducer commit invariant diagnostics. */
+ZCL_BLOCKER_DECISION(utxo.parity_bh_drift,
+    "Compare the local and reference coin-state digests at the reported "
+    "height. Preserve both results and investigate on a recovery copy "
+    "before choosing a verified replay or replacement, paying disk and "
+    "recovery time. Alternatively retain the unresolved comparison while "
+    "investigating. A reference node's answer alone does not authorize a "
+    "live wipe, reimport or override of local validation.")
+ZCL_BLOCKER_DECISION(utxo_apply.commit_invariant_violation,
+    "Preserve the failing height and exact commit-invariant diagnostic. "
+    "Investigate the inconsistent state on an isolated recovery copy and "
+    "choose a reviewed repair before resuming application, paying disk, "
+    "replay and possible downtime. Alternatively leave application held. "
+    "Do not alter the invariant, force a commit or move a cursor to make "
+    "inconsistent state look complete.")
+/* utxo_apply_stage.c and utxo_apply_stage_observe.c. */
+ZCL_BLOCKER_DECISION(utxo_apply.fatal_store,
+    "Read the fatal storage error and preserve the data and logs. Repair "
+    "the reported storage or store fault on a recovery copy and verify it "
+    "before a controlled restart, paying disk, recovery time and downtime. "
+    "Alternatively keep application stopped. Repeated restarts do not "
+    "establish store integrity; do not delete the live store to clear this.")
+ZCL_BLOCKER_DECISION(utxo_apply.upstream_evidence_mode,
+    "Compare the script and proof evidence with the expected validation "
+    "profile for the held block. Confirm the intended profile, then resume "
+    "its matching offline producer or replay the upstream checks under that "
+    "profile on a recovery copy. Cost: disk and replay time. Alternatively "
+    "leave coin application held. Do not relabel verified or checkpoint-fold "
+    "results or change profiles merely to bypass the refusal.")
+/* utxo_root_ladder_tripwire.c and utxo_recovery_service.h. */
+ZCL_BLOCKER_DECISION(utxo_ladder_mismatch,
+    "Preserve the first divergent height and coin-root comparison. "
+    "Investigate on a recovery copy and restore independently validated "
+    "coin state through a reviewed recovery procedure, paying disk and "
+    "replay time, or leave trusted progress held. If observation-only mode "
+    "is already active, progress is not capped; decide whether to stop "
+    "serving during investigation. Do not enable that mode as a repair "
+    "or change the locked roots to match the suspect state.")
+ZCL_BLOCKER_DECISION(utxo_recovery.ancestry_tear,
+    "Obtain the missing parent headers through normal network download, "
+    "then retry the ancestry relink at the next controlled boot. Cost: "
+    "download time and downtime. If the hash-linkage break persists, "
+    "preserve the data and investigate on a recovery copy, leaving recovery "
+    "held meanwhile. Do not treat a broken parent hash as a height-label "
+    "error or invent links across the gap.")
+ZCL_BLOCKER_DECISION(utxo_recovery.rewind_overshoot,
+    "Inspect the tip height and the reported coin rows left above it after "
+    "recovery. Preserve the data and diagnose the incomplete cleanup on a "
+    "recovery copy before choosing a reviewed repair, paying disk and "
+    "replay time. Alternatively leave the inconsistency visible while "
+    "investigating. Do not delete live coin rows or move the tip merely "
+    "to make the counts agree.")

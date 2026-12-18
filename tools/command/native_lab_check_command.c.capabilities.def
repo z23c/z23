@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_lab_check_command.c", CAP_NONE, "Reduces the receipt lab.test or lab.run already produced; source and cases are read and receipts published through the lab modules, and this object performs no file, process, network or clock operations directly")

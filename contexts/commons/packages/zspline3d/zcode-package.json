@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zspline3d/zspline3d",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zspline3d/zspline3d.h",
+    "src/arc.c",
+    "src/geometry.c",
+    "src/internal.h",
+    "src/zspline3d.c",
+    "tests/test_zspline3d.c",
+    "zcode-package.json"
+  ]
+}

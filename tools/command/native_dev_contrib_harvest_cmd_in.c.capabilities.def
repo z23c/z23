@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: harvest input checks delegate IO to platform helpers. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_cmd_in.c", CAP_NONE, "Validates harvest inputs and reads an exclude file through platform/private_file; opens nothing itself")

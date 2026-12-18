@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zpuppetmotion/zpuppetmotion",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpuppetmotion/zpuppetmotion.h",
+    "src/zpuppetmotion.c",
+    "tests/test_zpuppetmotion.c",
+    "zcode-package.json"
+  ]
+}

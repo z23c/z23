@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for research datadir identity. */
+ZCL_MODULE_CAPABILITY("engine/entry/main_research.c", CAP_FS_READ|CAP_FS_WRITE, "research datadir selection and profile-marker recovery split from main: reads startup paths and atomically creates or validates only the selected research marker")

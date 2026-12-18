@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/modules/platform/src/socket_events.c", CAP_NETWORK|CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "Waits for socket readiness and reads and writes a local wake descriptor. The optional io_uring setup syscall creates an empty queue without elevating privileges.")

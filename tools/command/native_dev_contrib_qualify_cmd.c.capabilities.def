@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_qualify_cmd.c", CAP_NONE, "Validates qualification inputs, reads one regular diff file through platform_private_file, hashes it with SHA3-256, and delegates to zcl_dev_contrib_inspect_diff. No writes, process spawn, or network reach.")

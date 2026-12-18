@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zvkexec/zvkexec",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvkexec/zvkexec.h",
+    "src/exec_barriers.c",
+    "src/exec_cpu.c",
+    "src/exec_pipeline.c",
+    "src/exec_raster.c",
+    "src/exec_stream.c",
+    "src/zve_internal.h",
+    "src/zvkexec.c",
+    "tests/test_zvkexec.c",
+    "zcode-package.json"
+  ]
+}

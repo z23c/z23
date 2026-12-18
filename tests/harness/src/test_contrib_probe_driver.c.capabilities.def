@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_probe_driver.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "Isolated test-tmp fixtures: mock driver scripts, chmod, and a restored env sandbox. Never a live datadir, wallet, or canonical node")

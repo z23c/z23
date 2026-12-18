@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zmd/zmd",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "2b0c7be9ab16481cc1c447ad3744772dd91a15761e1fd3bbd8e0169772a952ad",
+      "name": "zutf8/zutf8",
+      "semver": "0.1.0"
+    },
+    {
+      "root": "5b4f7db51d0e32fd1a48c8671b8ab9c57a0d64b4c094dd76087e4dd3fb0a0f42",
+      "name": "zhtml/zhtml",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmd/zmd.h",
+    "src/zmd.c",
+    "tests/test_zmd.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zobjmesh/zobjmesh",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zobjmesh/zobjmesh.h",
+    "src/zobjmesh.c",
+    "src/zom_emit.c",
+    "src/zom_internal.h",
+    "src/zom_lex.c",
+    "src/zom_mtl.c",
+    "src/zom_normals.c",
+    "src/zom_parse.c",
+    "tests/test_zobjmesh.c",
+    "zcode-package.json"
+  ]
+}

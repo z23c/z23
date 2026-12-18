@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare zero-I/O capability for pure platform-index PQ authority. */
+ZCL_MODULE_CAPABILITY("platform/modules/install/src/front_door_pindex_auth.c",
+    CAP_NONE,
+    "Pure in-memory zrs1 pin-set parser, z23-pindex-sig-v1 parser, and k-of-n PQ-hybrid signature verifier over canonical platform-index bytes; reaches no file, clock, process, or network symbol.")

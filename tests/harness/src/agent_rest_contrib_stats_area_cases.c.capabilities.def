@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creiton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/agent_rest_contrib_stats_area_cases.c", CAP_NONE, "In-process Agent REST per-area and per-driver breakdown routes for contributor stats")

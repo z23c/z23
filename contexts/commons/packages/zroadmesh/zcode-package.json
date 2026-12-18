@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "zroadmesh/zroadmesh",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcity/zcity",
+      "root": "01c1ee77b4665ce5cd8543485a5f6388fb8aec6910200164cd3192052470db03",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "znavmesh/znavmesh",
+      "root": "84b99692351ac54f38caf630d71db815b3e6b43bd4b68b08778947fe43a74c94",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zspline3d/zspline3d",
+      "root": "8253c1d4d76da152218e2cb04654e0172889ee7b0df45560daefc16d5f22f9df",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zterrain/zterrain",
+      "root": "c8cdcbe33d983311181ee2cc986a2f1b3d97f82402a11fcad4fd2df477912025",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztraffic/ztraffic",
+      "root": "e6081d89607c9a1050c516ece5a4d07744f19a63c5a0481026d043ea5f84d26a",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zroadmesh/zroadmesh.h",
+    "src/internal.h",
+    "src/junction.c",
+    "src/mesh.c",
+    "src/profile.c",
+    "src/sweep.c",
+    "src/sweep.h",
+    "src/zroadmesh.c",
+    "tests/test_zroadmesh.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_fleet_fanout.c", CAP_NONE, "In-memory unit tests for fleet_fanout_plan and dev.fleet.fanout using mock transport seam and synthetic machine snapshots; zero filesystem, clock, network, or process reach")

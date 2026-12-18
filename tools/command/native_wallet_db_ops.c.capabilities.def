@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_wallet_db_ops.c", CAP_FS_READ|CAP_FS_WRITE, "Offline extract creates a new wallet.db and may unlink that new file on a parity mismatch; verify and the node.db read are read-only and never modify node.db")

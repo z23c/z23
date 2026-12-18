@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zprobe/zprobe",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zprobe/zprobe.h",
+    "src/probe_grid.c",
+    "src/probe_oct.c",
+    "src/probe_sample.c",
+    "src/zprb_internal.h",
+    "src/zprobe.c",
+    "tests/test_zprobe.c",
+    "zcode-package.json"
+  ]
+}

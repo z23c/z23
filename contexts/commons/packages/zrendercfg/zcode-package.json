@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zrendercfg/zrendercfg",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrendercfg/zrendercfg.h",
+    "src/rc_camera_mv.c",
+    "src/rc_color_photo.c",
+    "src/rc_pipeline_tier.c",
+    "src/zrc_internal.h",
+    "src/zrendercfg.c",
+    "tests/test_zrendercfg.c",
+    "zcode-package.json"
+  ]
+}

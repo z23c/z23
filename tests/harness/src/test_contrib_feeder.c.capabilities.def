@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: feeder unit proofs and one temp-file command call. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_feeder.c", CAP_NONE, "Feeder proofs over fabricated JSON buffers; no filesystem, network, or process reach")

@@ -1,0 +1,1559 @@
+/* The owner's private fleet ledger. Consumer defines ZCL_COMMAND_*.
+ *
+ * Leaves under the existing `fleet` root (declared once, in
+ * engine/composition/commands/fleet_board.def, alongside the fleet board and
+ * wiki) rather than a root of its own: `fleet` already exists as a wire
+ * contract, and a second ZCL_COMMAND_BRANCH row for the same path is a
+ * path collision the registry refuses to build with.
+ *
+ * Every leaf here answers from local files. Nothing contacts a peer, and
+ * nothing prints a row's contents anywhere a row could leave this machine.
+ * See docs/agent/FLEET_LEDGER.md. */
+
+ZCL_COMMAND_BRANCH("fleet.ledger", "fleet", "Fleet ledger",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND( /* a writer */
+    "fleet.ledger.add", "fleet.ledger", "",
+    "Append one signed row to this box's own chain",
+    "Appends one row to this machine's chain and returns its sequence "
+    "number. kind is usage, task or vitals; subject is that kind's own "
+    "closed vocabulary, so a vitals subject outside the declared catalog is "
+    "refused. Measurements are passed as named pairs; a pair that is not "
+    "passed is absent, which is a different fact from zero and is stored as "
+    "one. note is a short label such as a task id. The row is signed by this "
+    "node's delegated online key and carries its master key as the writer, "
+    "both read from the datadir; a box with no filed delegation cannot "
+    "write. It contacts no peer.", 0,
+    "fleet,ledger,usage,tokens,vitals,append,record",
+    "zcl.fleet_ledger_add.input.v1", "zcl.fleet_ledger_add.v1",
+    "kind,subject,note,tokens_in,tokens_out,tokens_cached,tokens_reasoning,"
+    "wall_ms,turns,tool_uses,cost_micro_usd,value,count,bytes,limit",
+    "kind,subject",
+    "z23 fleet ledger add --kind=usage --subject=grok --tokens_in=1200",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_ledger_add)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.ledger.status", "fleet.ledger", "",
+    "Per box: rows held, last sequence, and how stale the replica is",
+    "Reports every chain this machine holds — its own and one replica per "
+    "paired peer — with the rows held, the last sequence number, and the age "
+    "of the newest row in seconds. A replica answers instantly and that is "
+    "not the same as answering currently, so the age is always reported and "
+    "never rounded away. Also reports what the load cost, whether the index "
+    "had to fold any row out of its per-day window, how many peers the "
+    "replication lane refused because their delegation was no longer "
+    "current, and how many arriving batches found no free commit slot. It "
+    "contacts no peer. Optional vitals=true returns at most 64 latest recorded "
+    "vital values with source and completeness for held chains, not admitted-roster "
+    "coverage; signature-chain verification "
+    "does not establish delegation or current pairing.", 32768,
+    "fleet,ledger,status,replica,freshness,boxes",
+    "zcl.fleet_ledger_status.input.v1", "zcl.fleet_ledger_status.v1", "vitals", "",
+    "z23 fleet ledger status",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_ledger_status)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.usage", "fleet", "",
+    "What every box spent, per provider",
+    "Sums the usage rows every chain here holds over a window of whole UTC "
+    "days, grouped by box and provider, with cached tokens counted apart "
+    "from the rest. Absent measurements are reported absent, never as zero. "
+    "Each bucket's token_totals_complete reports whether all its indexed "
+    "rows carry both token counters and both sums fit; truncation and index "
+    "overflow are reported separately. "
+    "Where a quota row states a weekly cap for a provider, the share of it "
+    "already spent is reported too. No peer is asked. The ledger is opened "
+    "fresh on every call, which reads every chain from disk and re-verifies "
+    "every row's signature before the index is walked; the two costs are "
+    "reported separately as load_us and index_us so the claim can be "
+    "checked rather than believed. days is 1 to the index window and "
+    "defaults to 7; a longer "
+    "window is refused rather than answered from days the index does not "
+    "hold.", 16384,
+    "fleet,usage,tokens,spend,provider,quota,week",
+    "zcl.fleet_usage.input.v1", "zcl.fleet_usage.v1",
+    "days,provider,box", "",
+    "z23 fleet usage --days=7",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_usage)
+
+ZCL_COMMAND_BRANCH("fleet.vitals", "fleet", "Record machine vitals",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.vitals.sample", "fleet.vitals", "",
+    "Measure this box and append one signed vitals row per catalog metric",
+    "Reads host facts through the platform seam once and appends one signed "
+    "vitals row per catalog metric. An unknown id is refused by name. A fact "
+    "this platform cannot measure is stored ABSENT, never as zero. Optional "
+    "id samples one metric. It contacts no peer.", 0,
+    "fleet,vitals,sample,load,memory,disk",
+    "zcl.fleet_vitals_sample.input.v1", "zcl.fleet_vitals_sample.v1",
+    "id", "",
+    "z23 fleet vitals sample",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_vitals_sample)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.objectives", "fleet", "",
+    "Every objective z23 optimizes, with value and target",
+    "Prints one row per id in the closed catalog "
+    "(engine/composition/objectives.def): the objective id, the one file or "
+    "command its value is read from, whether lower or higher is better, "
+    "the current value, the target, the unit, and a status of met, unmet, "
+    "unmet(<reason>) for a failed run with no number, or "
+    "unmeasured(<reason>). landing_latency_s and "
+    "landing_attempts_per_train read the landing outcomes ledger; "
+    "proof_lint_wall_s and proof_test_wall_s read the newest landing "
+    "attempt's lint and test logs and phases.txt; "
+    "lint_families_over_ceiling, functions_over_complexity_cap (pin rows) "
+    "and baseline_hardening_banned_str read origin/main's blobs through the "
+    "no-shell spawn seam, and the working tree only when origin/main does not resolve "
+    "(note: working tree (origin/main unavailable)); an explicit lintc_dir or "
+    "baseline reads disk. "
+    "node_rss_mb and node_tip_lag_blocks require the local status brief; "
+    "node_warm_restart_s reports the latest readable serving boot beacon, "
+    "which does not establish current process or source association; "
+    "device_pair_ttl_h is the hours until the soonest expiry among the "
+    "newest-epoch device pairings in the local pairing store (0 when one "
+    "is expired or revoked, unmeasured naming the directory when it "
+    "cannot be read); "
+    "land_success_rate_7d, land_failure_repeats, "
+    "product_commit_share_7d and generated_churn_10d are the lab KPIs, and "
+    "the result carries a `screen` report card and `next`, the measured "
+    "unmet objective with the largest gap to its target, product "
+    "objectives (class product: the node a user runs) before lab ones "
+    "(null when every "
+    "measured one is met). A value this tree cannot measure today is "
+    "reported unmeasured with the reason named, never as a fabricated "
+    "zero. outcomes, attempts_dir, repo, lintc_dir, baseline and brief (a "
+    "status-brief JSON file) override "
+    "the paths a producer reads, for pointing the command at a "
+    "fixture. It asks only the local node, no peer, and writes nothing.",
+    32768,
+    "fleet,objectives,goals,targets,status,catalog",
+    "zcl.fleet_objectives_input.v1", "zcl.fleet_objectives.v1",
+    "outcomes,attempts_dir,repo,lintc_dir,baseline,brief", "",
+    "z23-dev fleet objectives",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_objectives)
+
+/* The lab-loop leaves hang under their own branch: the `fleet` menu is at
+ * ZCL_COMMAND_BRANCH_BUDGET. Paths stay fleet.objectives.*. */
+ZCL_COMMAND_BRANCH("fleet.loop", "fleet",
+                   "Work cards and landing verdicts",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.objectives.brief", "fleet.loop", "",
+    "A work card for the objective z23 should work on next",
+    "Picks the objective `fleet objectives` would pick as `next` (the "
+    "unmet row with the largest gap, product before lab, an unmet "
+    "fresh_node_sync_eta_s first and an unmet node_tip_lag_blocks next) and "
+    "skips a card a worktree already holds: a worktree whose branch or "
+    "directory name equals the card name or starts with it and '-' takes it. "
+    "The reply names the skipped cards in `taken`, sets `all_taken` when "
+    "every unmet card is taken (the top one is then returned), and reports "
+    "`worktree_scan` (ok, or unavailable: <why> when git cannot list "
+    "worktrees, which counts nothing as taken); worktrees is a file of "
+    "`git worktree list --porcelain` text read in its place. It prints "
+    "it as a zcl.work_card.v1-shaped card: name, level, outcome, owned and "
+    "forbidden paths, the acceptance command and the stop_if conditions from "
+    "engine/composition/objective_work.def, plus an `objective` object with "
+    "its id, value, target, gap, unit, why and runner_ok. runner_ok_only "
+    "narrows the pick to objectives whose work row is safe for an unattended "
+    "runner (behaviour-preserving or measurement-only work outside core/, the "
+    "reducer, the wallet and the land driver); when the unmet objective "
+    "ranking first overall is not runner_ok the reply also carries `skipped`, "
+    "[{objective, reason}], naming it. id briefs that one objective "
+    "instead; an id not in the catalog is refused by name, and one that is met "
+    "or unmeasured has nothing to brief. The card carries no base: take it "
+    "from origin/main. outcomes, attempts_dir, repo, lintc_dir, baseline and "
+    "brief override the paths the measurement reads, as for `fleet "
+    "objectives`. The complexity card is narrowed to one file chosen from the "
+    "baseline (the target_file and its pins); exclude is a comma list of "
+    "paths to skip, for files already in flight. It asks only the local "
+    "node, no peer, and writes nothing.",
+    32768,
+    "fleet,objectives,brief,work,card,next,runner",
+    "zcl.fleet_objectives_brief_input.v1", "zcl.work_card.v1",
+    "id,runner_ok_only,outcomes,attempts_dir,repo,lintc_dir,baseline,brief,"
+    "exclude,worktrees", "",
+    "z23-dev fleet objectives brief",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_objectives_brief)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.objectives.verdict", "fleet.loop", "",
+    "Did a landing move an objective: compare two objectives snapshot rows",
+    "Reads <state>/land/objectives.jsonl, the zcl.objectives_snapshot.v1 line "
+    "the land queue appends after each landing, and compares two rows: by "
+    "default the second-newest and newest, or the rows named by before_seq "
+    "and after_seq (a seq the file does not hold is refused by name). Per "
+    "objective it reports before, after, delta, direction, target, met_before, "
+    "met_after and a verdict of improved (the value moved in the objective's "
+    "direction: lower for min, higher for max), regressed, unchanged or "
+    "unmeasured (either side null, or the id in only one row, with the "
+    "reason). id narrows to one objective; an id in neither row is refused by "
+    "name. The result also carries the improved, regressed, unchanged and "
+    "unmeasured counts, a `regressions` array of ids, `skipped` (overlong, "
+    "malformed or other-schema lines, which are ignored) and a plain `screen`. "
+    "snapshot overrides the file path. The file is streamed once with a "
+    "bounded line reader, so it may grow; the leaf writes nothing.",
+    32768,
+    "fleet,objectives,verdict,snapshot,regression,landing,runner",
+    "zcl.fleet_objectives_verdict_input.v1", "zcl.fleet_objectives_verdict.v1",
+    "snapshot,before_seq,after_seq,id", "",
+    "z23-dev fleet objectives verdict",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_objectives_verdict)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.objectives.step", "fleet.loop", "",
+    "Decide the lab loop's next action: run, wait, paused or none",
+    "The glue of the self-improving loop; it launches nothing. A land row "
+    "whose note starts with `loop:<objective_id>:` was made by the loop (no "
+    "separate ledger: that prefix is the whole record). For each landed loop "
+    "row, newest first and at most 20, it compares the objectives snapshot at "
+    "the landing's seq with the newest snapshot below it (the rows "
+    "`fleet objectives verdict` reads, called in process) and reports the "
+    "verdict of that row's own objective in `verdicts`. If the newest two "
+    "landed loop rows both regressed their own objective the action is "
+    "`paused`, naming both seqs and objective ids; force: true overrides that "
+    "for one call and the result says so (`forced`); nothing is stored. If "
+    "max_in_flight (1..4, default 2) loop rows are not final in the land "
+    "queue the action is `wait`, naming their seqs. Otherwise the work order "
+    "of `fleet "
+    "objectives brief` is built in process: a runner_ok top objective gives "
+    "action `run` with next = {objective, level, runner_ok, lane "
+    "`loop-<objective_id>-<n>`, note_prefix `loop:<objective_id>:`, brief}; a "
+    "top objective that is not runner_ok is listed in `skipped` (the brief is "
+    "asked over the runner_ok rows only and reports what it passed over), so "
+    "the top runnable objective runs; none unmet and runnable gives action `none` with the "
+    "reason. A `run` also gives `dispatch` = {lane, note_prefix, engine, "
+    "engine_reason, group, group_reason, task_file, task_text, argv[]}: the "
+    "card as the task file engine_unit takes and the engine_unit command "
+    "without --yes-dispatch, which the step never runs. The result is "
+    "{action, reason, paused, forced, verdicts[], skipped[], dispatch, next, "
+    "screen}. snapshot overrides the objectives.jsonl path; "
+    "outcomes, attempts_dir, repo, lintc_dir, baseline, brief and exclude "
+    "steer the measurement as for `fleet objectives brief`. It asks only the "
+    "local node, no peer, and writes nothing.",
+    32768,
+    "fleet,objectives,step,loop,pause,regression,landing,runner",
+    "zcl.fleet_objectives_step_input.v1", "zcl.fleet_objectives_step.v1",
+    "force,snapshot,outcomes,attempts_dir,repo,lintc_dir,baseline,brief,"
+    "exclude,max_in_flight", "",
+    "z23-dev fleet objectives step",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_objectives_step)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.objectives.value", "fleet.loop", "",
+    "Token spend per worker role and model over lanes landed in 7 days",
+    "Joins the lanes landed in the trailing 7 days to their worker agents and "
+    "sums each agent's fresh tokens (uncached input plus output) and cache "
+    "reads from the experiment ledger. Groups the agents by role (write, cx, "
+    "review, review1, review2, fix, design, check) and recorded model family (haiku, "
+    "sonnet, opus, gpt, kimi, glm, fable, other); each row has the agents, the fresh total, the "
+    "median fresh and cache-read tokens per agent and the whole-percent share "
+    "of fresh tokens, largest first. lead is the lead's own transcript usage "
+    "(session, else the newest in this checkout's Claude project), with its "
+    "share of observed lead plus joined worker cache reads and outputs. Shares "
+    "are omitted without joined workers or a positive denominator. totals count the "
+    "landed lanes, the lanes that joined an agent, the agents and the fresh "
+    "tokens. skipped counts malformed ledger lines. outcomes, experiments and "
+    "session point the reader at a fixture. Writes nothing; asks no node.",
+    16384,
+    "fleet,objectives,value,tokens,spend,role,model,landed,loop,lead",
+    "zcl.fleet_objectives_value_input.v1", "zcl.fleet_objectives_value.v1",
+    "outcomes,experiments,session", "",
+    "z23-dev fleet objectives value",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_objectives_value)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.goals", "fleet", "",
+    "The live fleet report card: goals, criteria, milestones",
+    "Prints one row per id in the closed catalog "
+    "(engine/composition/goals.def): the id, title, a grade of pass, "
+    "partial, fail or unmeasured, the A+ bar, one evidence string from a "
+    "local probe, and the command or card that would raise it. Probes run "
+    "in this process: the landing outcomes ledger and a git log of "
+    "origin/main (G9), a warm code lookup (G7), the wiki read path (G4), "
+    "vitals history per admitted host (G8), the lane claims ledger (G13), "
+    "the shell-script allowlist (D8) and the release update leaf (G6). "
+    "Host-set goals (G1, G3, G5, G6, G8, G12) take their hosts from the "
+    "admitted roster and are unmeasured without one. A row whose probe is "
+    "missing is unmeasured with the reason, never a guessed grade, and a "
+    "row passes only when every numeric clause of its bar was measured and "
+    "met. repo overrides the git worktree G9 and G13 read; outcomes, "
+    "bash_allowlist and claims override the files G9, D8 and G13 read. "
+    "The G7 lookup uses the working directory's code index and may refresh "
+    "it, writing under .codeindex. With no_rebuild=true a missing or stale "
+    "index leaves G7 unmeasured. The leaf writes nothing else. "
+    "It contacts no peer.",
+    32768,
+    "fleet,goals,scorecard,report,grade,mvp",
+    "zcl.fleet_goals_input.v1", "zcl.fleet_goals.v1",
+    "repo,outcomes,bash_allowlist,claims,no_rebuild", "",
+    "z23 fleet goals",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_MAINTENANCE,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_goals)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.receipt.append", "fleet.loop", "",
+    "Append one receipt line for C1, C2, C4, C5 or C7",
+    "Appends one JSON line {ts,item,verdict,wall_s,build_commit,host,detail} "
+    "to $XDG_STATE_HOME (default $HOME/.local/state)/zclassic23-receipts/"
+    "<item>.jsonl, creating the directory 0700, so `fleet goals` can grade "
+    "that item from its newest line like C3. item is one of C1, C2, C4, C5, "
+    "C7 and verdict one of pass, fail, skip; anything else is refused by "
+    "name and nothing is written. wall_s is whole seconds and optional; "
+    "detail is cut at 256 bytes. build_commit is the first 12 hex digits of "
+    "the running binary's source id. It writes nothing else and contacts no "
+    "peer.", 0,
+    "fleet,receipt,append,goals,producer",
+    "zcl.fleet_receipt_append.input.v1", "zcl.fleet_receipt_append.v1",
+    "item,verdict,wall_s,detail",
+    "item,verdict",
+    "z23-dev fleet receipt append --item=C7 --verdict=pass --wall_s=95",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_receipt_append)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.receipt.parity", "fleet.loop", "",
+    "Append one block-hash parity sample of two loopback nodes (goal C8)",
+    "Asks two nodes on 127.0.0.1 for getblockcount, takes h = min(tips) - 100 "
+    "and asks both for getblockhash h, then appends one JSON line {ts,height,"
+    "our_hash,oracle_hash,match,source,ok} to parity.jsonl in dir (default "
+    "$ZCL_SOAK_EVIDENCE_DIR, else $HOME/.local/state/"
+    "zclassic23-soak-evidence), under an exclusive lock, creating the "
+    "directory 0700 and never truncating. a_ is our node and b_ the oracle. "
+    "Each node's RPC cookie is read by the node RPC client from "
+    "<cookie_dir>/.cookie; no secret travels in argv. When either node "
+    "cannot answer, the line is ok:false with null hashes and the leaf still "
+    "succeeds, since a hole is evidence; failing to lock or append is an "
+    "error. The reply echoes the sample. It reads no datadir itself and "
+    "contacts no peer.", 0,
+    "fleet,receipt,parity,hash,oracle,goals,c8,producer",
+    "zcl.fleet_parity_sample.input.v1", "zcl.fleet_parity_sample.v1",
+    "a_port,a_cookie_dir,b_port,b_cookie_dir,dir",
+    "a_port,a_cookie_dir,b_port,b_cookie_dir",
+    "z23-dev fleet receipt parity --a_port=18242 --a_cookie_dir=/path/to/our/node --b_port=8232 --b_cookie_dir=/path/to/oracle/node",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_parity_sample)
+
+ZCL_COMMAND_BRANCH("fleet.experiment", "fleet",
+                   "Delegation experiments",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.experiment.predict", "fleet.experiment", "",
+    "Append one signed predict row for a delegated task",
+    "Appends one kind=experiment subject=predict row to this machine's chain "
+    "and returns its sequence number. task_id is the note two rows of one "
+    "delegation link by. task_class, harness, model and effort are closed "
+    "vocabularies; a name that is not in the field's table, or the named "
+    "member unknown, is refused by that field's name rather than stored. "
+    "tokens and wall_s are the predicted cost, absent when omitted. It "
+    "contacts no peer.", 0,
+    "fleet,experiment,predict,delegation,tokens",
+    "zcl.fleet_experiment_predict.input.v1", "zcl.fleet_experiment_predict.v1",
+    "task_id,task_class,story,executor,harness,model,effort,tokens,wall_s,"
+    "outcome,note",
+    "task_id",
+    "z23 fleet experiment predict --task_id=u1 --task_class=read "
+    "--harness=manual --model=grok --effort=low --tokens=1200 --wall_s=30",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_experiment_predict)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.experiment.result", "fleet.experiment", "",
+    "Append one signed result row for a delegated task",
+    "Appends one kind=experiment subject=result row to this machine's chain "
+    "and returns its sequence number. task_id is the note that pairs it with "
+    "the predict, when one was written. task_class, model and outcome are "
+    "closed vocabularies; a name that is not in the field's table, or the "
+    "named member unknown, is refused by that field's name rather than "
+    "stored. in, out, cache, reasoning, tool_uses, turns, wall_s, added, "
+    "removed and defects are the measured cost, absent when omitted. A "
+    "result with no matching predict is stored and later counted as "
+    "unpredicted. It contacts no peer.", 0,
+    "fleet,experiment,result,delegation,outcome",
+    "zcl.fleet_experiment_result.input.v1", "zcl.fleet_experiment_result.v1",
+    "task_id,task_class,story,executor,harness,model,effort,in,out,cache,"
+    "reasoning,tool_uses,turns,wall_s,outcome,added,removed,defects,note",
+    "task_id",
+    "z23 fleet experiment result --task_id=u1 --task_class=read "
+    "--model=grok --outcome=LAND --in=800 --out=200 --wall_s=28",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_experiment_result)
+
+ZCL_COMMAND_BRANCH("fleet.triggers", "fleet",
+                   "Local event triggers",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.triggers.list", "fleet.triggers", "",
+    "Print the closed trigger registry",
+    "Prints every declared trigger (engine/composition/triggers.def): its "
+    "id, the source it reads, the field/op/value it matches, the action it "
+    "performs, and why it exists. Reads only the compiled-in registry; it "
+    "touches no file and contacts no peer.", 16384,
+    "fleet,triggers,registry,list",
+    "zcl.command.empty_input.v1", "zcl.fleet_triggers_list.v1", "", "",
+    "z23-dev fleet triggers list",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_triggers_list)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.triggers.check", "fleet.triggers", "",
+    "Run every trigger once against whatever is new in its source",
+    "Reads each source (landing outcomes, this box's board file, the "
+    "experiment TSV, ingested GitHub comment rows) from its own saved byte "
+    "cursor, evaluates every registered trigger against every row that is "
+    "new since last time, performs the matched action (print, append to "
+    "triggers/fired.jsonl, or post a fleet board note), and advances the "
+    "cursor past what it read. since, in seconds, skips evaluating a row "
+    "whose own timestamp is older than that; dry-run performs the same "
+    "actions but never moves the cursor, so a re-run sees the same rows "
+    "again. It starts no daemon: one call reads what is new and returns. "
+    "A board_post action reaches the local running node the same way "
+    "`fleet board post` does and fails closed when none answers; every "
+    "other action stays purely local.",
+    0,
+    "fleet,triggers,check,run,evaluate",
+    "zcl.fleet_triggers_check.input.v1", "zcl.fleet_triggers_check.v1",
+    "since,dry-run", "",
+    "z23-dev fleet triggers check --since=3600",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ | ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_PROSE,
+    zcl_native_handle_fleet_triggers_check)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.triggers.ingest", "fleet.triggers", "",
+    "Append already-fetched GitHub discussion comment rows to the "
+    "github_comments trigger source",
+    "z23 has no outbound HTTP seam, so this never reaches GitHub itself: a "
+    "tiny external adapter fetches new comments (e.g. via `gh api`) and "
+    "writes them as one JSON object per line, and this leaf validates and "
+    "appends the ones that carry every field the github_comments source "
+    "needs (kind, owner, repo, number, comment_id, author, url, body, ts) "
+    "to <state>/zclassic23/triggers/github_comments.jsonl. A line missing "
+    "a field is skipped, not fatal, so re-feeding an overlapping fetch "
+    "costs nothing; the per-source byte cursor `fleet triggers check` "
+    "already keeps is what actually prevents re-firing after a restart. "
+    "source is closed to \"github\". It contacts no peer.",
+    0,
+    "fleet,triggers,ingest,github,comments",
+    "zcl.fleet_triggers_ingest.input.v1", "zcl.fleet_triggers_ingest.v1",
+    "source,file", "source,file",
+    "z23-dev fleet triggers ingest --source=github --file=/path/comments.jsonl",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_triggers_ingest)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.experiment.stats", "fleet.experiment", "",
+    "Per task_class and model: counts, LAND rate, medians, predicted-vs-actual",
+    "Walks the experiment events this machine's index kept and prints one "
+    "line per (task_class, model) plus a total line. Each line reports "
+    "predict and result counts, LAND rate in basis points, median wall_s "
+    "and tokens of the results, predicted-versus-actual token ratio in "
+    "basis points, and how many results had no matching predict. task_class "
+    "and model, when passed, restrict the table; a name that is not in the "
+    "field's table is refused by that field's name. The answer comes from "
+    "the in-memory index alone: no peer is asked. Absent medians print as "
+    "absent, never as zero.", 16384,
+    "fleet,experiment,stats,delegation,model",
+    "zcl.fleet_experiment_stats.input.v1", "zcl.fleet_experiment_stats.v1",
+    "task_class,model", "",
+    "z23 fleet experiment stats --task_class=read --model=grok",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_experiment_stats)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.experiment.export", "fleet.experiment", "",
+    "Every kept experiment row as exp.sh's 22-column TSV, one line each",
+    "Walks the experiment events this machine's index kept and prints one "
+    "TSV line per predict or result row, in the exact column order and "
+    "header exp.sh writes: ts, kind, box, task_id, task_class, story, "
+    "executor, harness, model, effort, tokens_in, tokens_out, "
+    "tokens_cached, tokens_reasoning, tool_uses, turns, wall_s, outcome, "
+    "lines_added, lines_removed, defects, note. A column this build never "
+    "kept for that row (a closed-vocabulary field the row did not carry, "
+    "or `note`, which the leaf does not yet keep apart from task_id) "
+    "prints empty rather than a guess; an absent counter prints 0, same as "
+    "exp.sh's own convention. since, in hours, and box, a 64-hex-character "
+    "box id, both restrict which rows print; omitted, every kept row from "
+    "every box prints. The answer comes from the in-memory index alone: no "
+    "peer is asked and no file but this machine's own chains is read.",
+    65536,
+    "fleet,experiment,export,delegation,tsv",
+    "zcl.fleet_experiment_export.input.v1", "zcl.fleet_experiment_export.v1",
+    "since,box", "",
+    "z23 fleet experiment export --since=24",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_experiment_export)
+
+ZCL_COMMAND_BRANCH("fleet.roles", "fleet",
+                   "Fleet key roles",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.roles.list", "fleet.roles", "",
+    "Every fingerprint this node has ever granted or revoked a role",
+    "Reads this node's own signed role/grant store (see "
+    "engine/composition/roles.def) and reports every (fingerprint, role) "
+    "pair it has ever seen, newest state first: whether it is currently "
+    "active, and when it last changed. This node's own operator key is "
+    "never listed — it holds every role implicitly and is checked by "
+    "identity, not by a grant row. It contacts no peer.", 16384,
+    "fleet,roles,grants,access,permissions",
+    "zcl.command.empty_input.v1", "zcl.fleet_roles_list.v1", "", "",
+    "z23 fleet roles list",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_roles_list)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.roles.grant", "fleet.roles", "",
+    "Sign a row granting one role to one key's fingerprint",
+    "Appends one signed row to this node's own role store, granting `role` "
+    "(a name from the closed catalog in engine/composition/roles.def, never "
+    "`operator`) to the key whose SHA3-256 fingerprint is `fp` (64 hex "
+    "characters). The row is signed by this node's own delegated online "
+    "key: a grant is always this node's own decision about a key, never a "
+    "statement accepted from a peer. A later revoke of the same pair "
+    "supersedes it on the next check.", 0,
+    "fleet,roles,grant,access,permissions",
+    "zcl.fleet_roles_grant.input.v1", "zcl.fleet_roles_grant.v1", "fp,role",
+    "fp,role", "z23 fleet roles grant --fp=<64-hex> --role=worker",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_roles_grant)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.roles.revoke", "fleet.roles", "",
+    "Sign a row revoking one role from one key's fingerprint",
+    "Appends one signed row to this node's own role store, revoking `role` "
+    "from the key whose fingerprint is `fp`. Nothing is deleted: the grant "
+    "row still exists, but the next check of this pair sees the revoke and "
+    "refuses. Revoking a role never granted is accepted and has no further "
+    "effect.", 0,
+    "fleet,roles,revoke,access,permissions",
+    "zcl.fleet_roles_revoke.input.v1", "zcl.fleet_roles_revoke.v1",
+    "fp,role", "fp,role",
+    "z23 fleet roles revoke --fp=<64-hex> --role=worker",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_roles_revoke)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.roles.check", "fleet.roles", "",
+    "Would this key's roles allow this leaf (and board kind)?",
+    "Resolves every active role the key named by `fp` currently holds in "
+    "this node's own store and reports whether any of them grants `leaf` "
+    "(an exact `fleet.<a>.<b>` name), restricted to `kind` when the leaf is "
+    "a board post. `fp` equal to this node's own operator fingerprint is "
+    "always allowed, matching that every unsigned local CLI use by this "
+    "node's operator is unaffected by roles. A refusal names the exact "
+    "typed reason a caller would have seen. Alternatively, `machine` "
+    "resolves a unique signing key in this receiver's verified local roster; "
+    "unknown or ambiguous signers refuse. Machine checks only read existing "
+    "role state. This local role decision does not check roster revocation "
+    "or full transport admission. It contacts no peer.", 4096,
+    "fleet,roles,check,access,permissions",
+    "zcl.fleet_roles_check.input.v1", "zcl.fleet_roles_check.v1",
+    "fp,machine,leaf,kind", "fp,leaf",
+    "z23 fleet roles check --fp=<64-hex> --leaf=fleet.board.post "
+    "--kind=result",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_roles_check)
+
+/* ── the low-latency datagram link between two fleet boxes ────────────
+ *
+ * `fleet link probe` is the operator surface over engine/modules/gamelink:
+ * it opens a real UDP session, pings it, and prints round-trip microseconds,
+ * jitter and loss. It is a measurement tool, not a node service — the node
+ * never calls it, it touches no datadir, and it shares no code and no socket
+ * with block relay. See docs/node/GAMELINK.md. */
+
+ZCL_COMMAND_BRANCH("fleet.link", "fleet", "Measure peer links",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.link.probe", "fleet.link", "",
+    "Round-trip time, jitter and loss over the UDP datagram link",
+    "Opens an authenticated UDP datagram session, pings it for `seconds`, and "
+    "reports round-trip microseconds, jitter, loss in parts per million, and "
+    "every counter that says why a datagram did not arrive. mode is loopback, "
+    "echo or probe. loopback is the default and needs nothing: it runs both "
+    "ends inside this process over 127.0.0.1 with freshly drawn key material, "
+    "which measures this box's own floor — the kernel's UDP path plus the "
+    "per-packet crypto. echo holds a port open and answers pings so another "
+    "box can measure the path; probe measures the path to a box running echo "
+    "and needs its ip:port in peer. Both of those need the shared 32-byte key "
+    "as 64 hex characters in key, because no pairing plumbing hands this leaf "
+    "a live session's material yet. A probe that hears no pong FAILS rather "
+    "than printing zeros, since an unreachable peer must never read as a fast "
+    "one. It writes nothing and contacts no peer but the one named.", 0,
+    "fleet,link,latency,rtt,jitter,loss,udp,game,probe",
+    "zcl.fleet_link_probe.input.v1", "zcl.fleet_link_probe.v1",
+    "mode,peer,bind,key,seconds", "",
+    "z23 fleet link probe --seconds=2",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_link_probe)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.link.route", "fleet.link", "",
+    "Evaluate automatic transport selection for one peer",
+    "Reads candidate transport observations and returns the route "
+    "directlink_route_select would choose. Omitted policy is onion_only, so "
+    "selection stays on onion even when direct_udp or direct_tcp is faster, "
+    "and onion_only_enforced is true. direct_allowed ranks direct_udp, then "
+    "direct_tcp, then relay, then onion, and fails over when a higher "
+    "transport is lossy or backing off. scope is intra_fleet or inter_fleet "
+    "(intra_fleet when omitted). paired defaults true; join_in_progress "
+    "defaults false. now_ms defaults to 10000 and must be at least 1. samples "
+    "is an array, or a JSON string of that array, of at most 32 observations "
+    "with transport, reachable, rtt_us and loss_pct_x100. Unknown keys, bad "
+    "types and out-of-range numbers are INVALID_INPUT with mutated false. "
+    "The leaf writes nothing and contacts no peer.",
+    0,
+    "fleet,link,route,transport,onion,direct",
+    "zcl.fleet_link_route.input.v1", "zcl.fleet_link_route.v1",
+    "policy,scope,paired,join_in_progress,now_ms,samples", "",
+    "z23 fleet link route",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DETERMINISTIC,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_link_route)
+
+/* ── the thin remote-steering adapter ────────────────────────────────────
+ *
+ * One briefing call and one batch of instructions per steering cycle, over
+ * the leaves that already exist: dev.agent.mail, dev.agent.queue,
+ * fleet.board.list/show and fleet.ledger.status are called in-process with
+ * the caller's context, so each of them still enforces its own
+ * permissions. No new scheduler, ledger or workflow lives here. A `grant`
+ * key names an adapter bearer minted by the owner (fleet.steer.grant);
+ * without one the call is the local operator's own. */
+
+ZCL_COMMAND_BRANCH("fleet.steer", "fleet",
+                   "Remote agent steering",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.brief", "fleet.steer", "",
+    "One-call fleet brief: tasks, workers, blockers, capacity, candidates",
+    "offer_host opts into one offer page on this node for an exact enrolled "
+    "board signer. Requires brief+send or local operator; limit 1..20, paired "
+    "before_created_at/before_id, no mail modes. Returns IDs/signers and "
+    "has_more/continuation, no bodies; evidence reads exact posts. Invalid or "
+    "oversized pages refuse without advance. Default: missing[]/ages name "
+    "unavailable sources. Observed agents/sessions and verified mailbox_directory "
+    "labels prove no liveness or delivery. Workers: newest16, total/exact/truncated; "
+    "working means running/claimed work, blocked means refusal/intake failure, "
+    "idle means evidence within 900s and no open work. Unknown numbers null; "
+    "tokens need receipts. Own outbox proves no delivery; require same-ref "
+    "receiver reply/ACK. Queued>120s: no_receiver without later liveness, "
+    "carriage_blocked on hard local fault, otherwise overdue. "
+    "stale_worker_directives includes all stale queued; overdue counts overdue only. "
+    "Blockers newest8, rest counted. tasks are bounded local attempts, not canonical "
+    "joins; review/publication unknown, tasks_inventory_complete=false. "
+    "json=true omits screen; all=false is compact with stale_omitted counts. "
+    "changes_only=true needs token since and omits snapshots. Start 0|seq.max:0, "
+    "pass cursor_token until changes_truncated=false. Omitted rows stay pending; "
+    "zero-fit pages refuse without advance. Integer since is lossy; "
+    "changes_dropped/budget_truncated report cuts. caller reports mode, sender, "
+    "scopes/expiry or null+reason, never grant id. Read-only.", 65536,
+    "fleet,steer,brief,steering,chatgpt,cursor,agents,blockers,capacity",
+    "zcl.fleet_steer_brief.input.v1", "zcl.fleet_steer_brief.v1",
+    "grant,since,limit,json,changes_only,generation,all,offer_host,before_created_at,before_id", "",
+    "z23 fleet steer brief",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_brief)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.vitals", "fleet.steer", "",
+    "Measure machine vitals through a brief-scoped steering grant",
+    "Runs the native fleet.vitals.table read after brief-scope admission. "
+    "Omit machines or use local for this box; roster queries this box plus "
+    "the operator's enrolled fleet roster. deadline_ms is 1000 to 20000. "
+    "Arrays and caller-controlled routes, host aliases and executable paths "
+    "are refused before dispatch. No shell interpolation or state mutation.", 32768,
+    "fleet,steer,vitals,load,memory,disk,machines",
+    "zcl.fleet_vitals_table_input.v1", "zcl.fleet_vitals_table.v1",
+    "grant,machines,deadline_ms", "",
+    "z23 fleet steer vitals",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_vitals)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.apps-catalog", "fleet.steer", "",
+    "List app offers through a brief-scoped steering grant",
+    "Runs the read-only app.get catalog handler after brief-scope admission. "
+    "Only an optional absolute datadir is accepted. It never sweeps orphans, "
+    "fetches, receives, installs, copies or runs an app.", 16384,
+    "fleet,steer,apps,catalog,kept,installed",
+    "zcl.app_get.input.v1", "zcl.app_get.v1",
+    "grant,datadir", "",
+    "z23 fleet steer apps-catalog",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_apps_catalog)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.send", "fleet.steer", "",
+    "One bounded batch of directives to named fleet agents",
+    "Posts 1..8 directives to named agents through dev.agent.mail. The "
+    "sender is the presented grant's own label, so from must be stated and "
+    "must match it: a from that disagrees is refused rather than rewritten, "
+    "an unstated one is refused rather than defaulted, and the posted row "
+    "carries the grant's binding so a receiver admits on the credential "
+    "instead of on the name. Each item carries an "
+    "idempotency_key, checked after the sender: a retry returns the "
+    "recorded accept with "
+    "duplicate:true and posts nothing, so retries reconcile the same "
+    "request instead of duplicating work. Per-item states are queued or "
+    "refused with the sibling's typed reason. An item addressed to another "
+    "enrolled box travels as one signed fleet board note, so one whose "
+    "mail row could exceed that note's 2048 bytes is refused "
+    "STEER_REMOTE_BODY_TOO_LARGE before any mail is written. The batch "
+    "fails outright "
+    "only on bad batch input or a bad grant. Explicit result dispositions verify "
+    "a full read against exact evidence; acceptance is not execution. "
+    "recipient_presence is fresh/stale/none from local mail or receiver records. "
+    "require_ready=true refuses non-fresh recipients per item with "
+    "RECIPIENT_NOT_READY; omitted or false preserves normal append behavior. "
+    "It contacts no peer.", 65536,
+    "fleet,steer,send,steering,chatgpt,directive,idempotent",
+    "zcl.fleet_steer_send.input.v1", "zcl.fleet_steer_send.v1",
+    "grant,items,from,require_ready", "items",
+    "z23 fleet steer send --items=[...]",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_fleet_steer_send)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.presence", "fleet.steer", "",
+    "A live session posts its own presence row so the fleet brief counts it",
+    "Posts a local presence.v1 note to * as presence-<role> via dev.agent.mail. "
+    "Required: role (1..32 letters, digits, . _ -), task (short text) and phase "
+    "(active, running, build, test, busy, idle, blocked or completed). Optional: "
+    "live local pid (default this process), session, started (UTC timestamp, "
+    "default the recorded live start or now), source (default claude), head "
+    "(default checkout), progress and blockers. The writer omits binary_sha256. "
+    "Optional worker details: model, package, state (work_state in the brief), "
+    "evidence, consumer, benchmark and next_action. Detail rows show missing "
+    "details as UNKNOWN in the brief. Values are unauthenticated self-reports. "
+    "Invalid or credential-shaped input is refused before posting. Same role and "
+    "phase repeats within 30 s are skipped. The brief uses mail time and a 60 s "
+    "live window. A completed phase ends activity immediately. "
+    "hook=start|beat|end reads Claude Code session_id from stdin JSON or session "
+    "and takes the lowest free role in <source>-1..8 per host, reusing completed "
+    "or expired rows. Beats are limited to once per 30 s. End posts completed "
+    "and waits 1.1 s if needed to order the rows. Hook failures exit 0, log to "
+    "presence/hook.log and report skipped.", 4096,
+    "fleet,steer,presence,heartbeat,session,agent,liveness",
+    "zcl.fleet_steer_presence.input.v1", "zcl.fleet_steer_presence.v1",
+    "role,task,phase,pid,session,started,source,head,progress,blockers,hook,"
+    "model,package,state,evidence,consumer,benchmark,next_action", "",
+    "z23 fleet steer presence --role=A --task=card-1 --phase=active",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_steer_presence)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.evidence", "fleet.steer", "",
+    "One bounded evidence object by exact reference",
+    "Returns one object by exact reference (type mail|queue|board|land, ref "
+    "exact): queue accepts optional positive seq and attempt together to "
+    "bind one attempt; land requires both with the exact tip as ref. "
+    "Mail accepts optional kind for an exact row-kind match, and accepts stream,row_offset,seq,row_sha3 together for one exact retained JSONL line; ref-only mail remains latest-held when kind is absent. Ref-only queue behavior is unchanged. Otherwise returns the mail row "
+    "carrying the ref, the queue row or outcome "
+    "named by it, or the one board post with the id — never a log or a "
+    "repository. Unknown refs are typed refusals; a board without a "
+    "local node is unavailable, never empty. A land work_ref with an expected owner and optional exact owner_receipt adds only receiver-local verified disposition and a caller-selected relation. It contacts no peer and "
+    "never waits.", 32768,
+    "fleet,steer,evidence,steering,chatgpt,reference",
+    "zcl.fleet_steer_evidence.input.v1", "zcl.fleet_steer_evidence.v1",
+    "grant,type,ref,kind,seq,attempt,stream,row_offset,row_sha3,work_ref,owner,owner_receipt", "type,ref",
+    "z23 fleet steer evidence --type=mail --ref=<ref>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_evidence)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.mailbox", "fleet.steer", "",
+    "One recipient's mail, a bounded cursor page",
+    "Returns mail rows addressed to one recipient label (to, required), "
+    "optionally only from one sender (from) and a ref prefix (ref), "
+    "newest last. since is the cursor a previous page returned (omit for "
+    "the oldest); limit is 1..64 rows, default 20. Each row carries seq, "
+    "ts, from, to, kind, ref, stream, row_offset, row_end, row_sha3 and body; "
+    "a body is cut to 480 bytes and then "
+    "body_truncated=true with body_bytes naming the full length, never "
+    "silently. With evidence scope, use a nonempty ref plus stream,row_offset,"
+    "seq,row_sha3 in fleet.steer.evidence for exact full body; verify recipient. "
+    "cursor resumes on the very next row with no gap or repeat; "
+    "more says rows remain. A grant needs the brief scope and may read only "
+    "the mailbox whose to equals its own label (STEER_MAILBOX_FOREIGN "
+    "otherwise); operator mode reads any. screen lists one line per row "
+    "unless json=true. Distinct from fleet.steer.inbox, which lists "
+    "quarantined uploads. It contacts no peer and never waits.", 65536,
+    "fleet,steer,mailbox,mail,inbox,recipient,cursor,steering,chatgpt",
+    "zcl.fleet_steer_mailbox.input.v1", "zcl.fleet_steer_mailbox.v1",
+    "grant,to,from,ref,since,limit,json", "to",
+    "z23 fleet steer mailbox --to=<label>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_mailbox)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.wiki-find", "fleet.steer", "",
+    "Find wiki pages on another node through a steer grant",
+    "Requires the evidence grant scope when a grant is supplied. Required q "
+    "is a nonempty string of at most 128 bytes. Reuses local wiki "
+    "discovery with optional exact topic and applies_to filters (AND) and "
+    "exclusive after_slug continuation with unchanged filters. At most 256 "
+    "revisions are verified; blocked_slug and verification_budget are incomplete. "
+    "Returns at most 8 entries with exact signed revision ids and publisher/timestamps. "
+    "Omission flags distinguish compact projections. Wrapper answers default "
+    "to 4096 bytes, cap at 8192 and require at least 3072 including outer metadata. "
+    "Knowledge remains unverified and grants no execution authority. Fetch "
+    "each exact revision through fleet.steer.wiki-read id/offset/bytes; "
+    "latest-held does not mean globally latest or a snapshot.", 8192,
+    "fleet,steer,wiki,find,knowledge",
+    "zcl.fleet_steer_wiki_find.input.v1", "zcl.fleet_steer_wiki_find.v1",
+    "grant,q,topic,applies_to,after_slug", "q",
+    "z23 fleet steer wiki-find --q=kernel",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_wiki_find)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.wiki-read", "fleet.steer", "",
+    "Read a wiki revision on another node through a steer grant",
+    "Requires the evidence grant scope when a grant is supplied. Required id "
+    "is a 64-character lowercase signed wiki revision id. Offset is 0..16384 "
+    "bytes and bytes is 1..1024, defaulting to 0 and 1024. Reuses the native "
+    "receiver-verified retained-object read. Returns signed metadata and hex "
+    "body bytes, text_len and next_offset. Every chunk is partial, including "
+    "the final chunk: reconstruct and verify the full signed post locally. "
+    "Corrupt, evicted, missing and non-wiki objects refuse. Wrapper replies "
+    "default to 4096 bytes, cap at 8192 and require at least 3072 including "
+    "outer metadata. No retention lease or execution authority is granted.", 8192,
+    "fleet,steer,wiki,read,revision,chunk",
+    "zcl.fleet_steer_wiki_read.input.v1", "zcl.fleet_steer_wiki_read.v1",
+    "grant,id,offset,bytes", "id",
+    "z23 fleet steer wiki-read --id=<64 hex> --offset=0 --bytes=1024",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_wiki_read)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.wiki-write", "fleet.steer", "",
+    "Write a wiki page on another node through an attributable steer grant",
+    "Publishes PUBLIC knowledge signed by this node and replicated to peers. "
+    "Requires an explicit attributable wiki-write grant. Required request_key "
+    "is a stable token of at most 128 bytes; expected is absent for creation "
+    "or an exact retained revision id for revision. Slug and title obey signed "
+    "64/128-byte limits. Text is inline UTF-8, at most 16384 bytes; @path is "
+    "literal text, never a file read. "
+    "Plain prose remains readable by exact id; wiki-find returns valid "
+    "zcl.fleet_wiki_entry.v1 entries and plain pages matched by slug, title "
+    "or first line. Use the entry schema as inline text to make lessons "
+    "searchable by rule and why. "
+    "Admission checks current scope, expiry and revocation before retained "
+    "replay. Attribution derives from the exact "
+    "grant identity; caller-supplied agent is ignored. Atomic comparison uses "
+    "the receiver's verified newest retained page across local authors, not "
+    "distributed global latest. Corrupt newest refuses. Same grant/key and "
+    "payload replays the retained original; changed payload refuses. Replay "
+    "ends when that object evicts. Revocation does not cancel an already "
+    "admitted commit. Returns signed readback metadata, body SHA3-256 and exact "
+    "id for chunk reconstruction. Unknown outcomes require the same key for "
+    "reconciliation. Default budget 4096, cap 8192, minimum 3072. No execution "
+    "or retention lease is granted.", 8192,
+    "fleet,steer,wiki,write,revision",
+    "zcl.fleet_steer_wiki_write.input.v1", "zcl.fleet_steer_wiki_write.v1",
+    "grant,request_key,expected,slug,title,text", "grant,request_key,expected,slug,title,text",
+    "z23 fleet steer wiki-write --grant=<grant> --request_key=<stable-key> --expected=absent --slug=<slug> --title=<title> --text=<inline-text>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_fleet_steer_wiki_write)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.deliver", "fleet.steer", "",
+    "Upload one C source file into the inert quarantine inbox",
+    "Needs the deliver scope, which no other scope implies. One call carries "
+    "one 16 KiB chunk (data_hex, canonical lowercase hex, exactly "
+    "min(16384,size-offset) bytes) of a file of size 1..262144 bytes at an "
+    "offset aligned to 16384. from must equal the grant's label; the upload "
+    "is bound to that grant, so two grants sharing a label never share an "
+    "upload. Offset 0 creates and freezes ref, name (.c or .h), size and "
+    "sha3_512 (128 lowercase hex over the whole file). Later chunks must "
+    "name the next durable offset; a byte-identical retry returns "
+    "duplicate:true. The final chunk verifies SHA3-512 and replies "
+    "upload_state quarantined with verified_sha3_512; a mismatch is "
+    "STEER_DELIVER_HASH_MISMATCH and never ready. Quarantined means stored "
+    "and hash-checked, never reviewed or accepted. Bytes land under the "
+    "owner-private steer inbox and are never compiled, executed, "
+    "dispatched or written to a checkout. Quotas: one receiving upload and "
+    "8 retained per grant, 64 total, 2 MiB per grant, 16 MiB total; a "
+    "partial expires after 24 hours, a failed upload after 1 hour; a verified "
+    "one stays until fleet.steer.drop. Refusals STEER_DELIVER_BAD_INPUT, SIZE, "
+    "PART, OFFSET, NOT_FOUND, CONFLICT, HASH_MISMATCH, BUSY, QUOTA, "
+    "UNSAFE_PATH, STORE, EXPIRED_UPLOAD, UNSUPPORTED, and the retryable RATE "
+    "(60 requests a minute per grant), BYTE_RATE (16 MiB an hour per grant) "
+    "and OUTSTANDING (32 receiving uploads in total), plus the "
+    "STEER_GRANT_* and sender refusals. Reply under 4 KiB.", 65536,
+    "fleet,steer,deliver,upload,source,quarantine,chatgpt",
+    "zcl.fleet_steer_deliver.input.v1", "zcl.fleet_steer_deliver.v1",
+    "grant,from,ref,upload_id,name,size,sha3_512,offset,data_hex",
+    "from,ref,upload_id,name,size,sha3_512,offset,data_hex",
+    "z23 fleet steer deliver --from=<label> --ref=<ref> --upload_id=<32 hex> ...",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_fleet_steer_deliver)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.steer.inbox", "fleet.steer", "",
+    "List quarantined uploads for the local reviewer",
+    "Lists the quarantine inbox: upload identity, binding prefix, ref, name, "
+    "size, SHA3-512 (16-hex prefix), state receiving|quarantined|failed and "
+    "age. show=<upload identity> returns that one upload with the full "
+    "SHA3-512 and the payload file path. Local only, read-only, never a "
+    "gateway tool; it reads no payload bytes.", 4096,
+    "fleet,steer,inbox,quarantine,review",
+    "zcl.fleet_steer_inbox.input.v1", "zcl.fleet_steer_inbox.v1",
+    "show", "",
+    "z23 fleet steer inbox [--show=<upload>]",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_steer_inbox)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.drop", "fleet.steer", "",
+    "Remove one retained quarantine upload (owner cleanup)",
+    "Removes the payload and manifest of the upload named by its identity "
+    "(as listed by fleet.steer.inbox), unless it is being written at that "
+    "moment (STEER_DELIVER_BUSY). Local, owner only, never a gateway tool; "
+    "it reads no payload bytes and touches nothing outside the inbox.", 4096,
+    "fleet,steer,drop,inbox,cleanup",
+    "zcl.fleet_steer_drop.input.v1", "zcl.fleet_steer_drop.v1",
+    "upload", "upload",
+    "z23 fleet steer drop --upload=<identity>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_fleet_steer_drop)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.steer.grant", "fleet.steer", "",
+    "Mint and revoke the adapter's scoped bearer grants",
+    "mint draws 128 CSPRNG bits for one bearer id scoped to a subset of "
+    "brief,send,evidence,terminate,deliver with a bounded lifetime (ttl_seconds 0..2592000, "
+    "0 means no expiry) and appends it to the owner-private grant store; "
+    "the id is returned exactly once and never echoed elsewhere. list "
+    "inventories the store so the owner can see what there is to revoke: "
+    "one row per grant with its label, scopes, created, expires, revoked "
+    "and state, newest first in pages (limit 1..128, default 32; pass the "
+    "returned next as before for the following page; truncated says more "
+    "remain), and the id cut to an 8-character prefix "
+    "so the listing is never itself a credential file (revoke still needs "
+    "the whole 32). revoke "
+    "appends a superseding revoked row (revoking twice re-affirms). "
+    "Revoke drops queued work sent under the grant. A running row "
+    "continues unless the grant's scopes include terminate, which ends "
+    "that row's claim on later stages. "
+    "unknown ids are refused, never silently accepted. A revoked or "
+    "expired grant "
+    "fails every fleet.steer verb with STEER_GRANT_REVOKED or "
+    "STEER_GRANT_EXPIRED. peer=<roster name> (with a label and the send "
+    "scope) mints an admission record instead of a bearer: it lets the "
+    "receiver admit a directive that came over the signed fleet board from "
+    "that enrolled box under that label, and is refused as a bearer "
+    "(STEER_GRANT_PEER_ONLY). This governs only fleet.steer verbs: it is not "
+    "wallet authority and not a fleet key role. It contacts no peer.", 32768,
+    "fleet,steer,grant,list,revoke,bearer,scope,expiry,chatgpt",
+    "zcl.fleet_steer_grant.input.v1", "zcl.fleet_steer_grant.v1",
+    "action,scopes,ttl_seconds,label,id,peer,limit,before", "action",
+    "z23 fleet steer grant --action=mint --scopes=brief,send",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_steer_grant)
+
+ZCL_COMMAND_BRANCH("fleet.mission", "fleet",
+                   "Fleet work board",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.mission.board", "fleet.mission", "",
+    "Kanban of fleet work: backlog, claimed, building, review, proving, "
+    "landed, failed",
+    "Projects the dev agent queue (BACKLOG queued, BUILDING running), the "
+    "steer outbox (CLAIMED bodies starting CLAIM, deduplicated by sender and "
+    "ref; REVIEW bodies starting READY; both within hours) and the dev land "
+    "queue (PROVING queued or inflight; LANDED and FAILED within hours, "
+    "FAILED with its dimension) into seven columns. hours is 1..168, default "
+    "24; limit is 1..32 cards per column, default 12, and a column over its "
+    "limit reports the overflow count. Each card is one line of at most 46 "
+    "characters. Holds no state of its own and is read-only: it creates no "
+    "file, takes no queue or step lock and never advances a mail cursor; the "
+    "steer outbox is read only from its last 2 MiB and last 4096 rows, and "
+    "when it is absent CLAIMED and REVIEW show one card, steer bus not on "
+    "this host. A malformed row is skipped and counted in skipped. Output is "
+    "columns, counts and a box-drawn screen at most 120 columns wide. It "
+    "contacts no peer and never waits.", 65536,
+    "fleet,mission,board,kanban,backlog,claimed,building,review,proving,landed,failed,queue,land,steer",
+    "zcl.fleet_mission_board.input.v1", "zcl.fleet_mission_board.v1",
+    "hours,limit", "",
+    "z23 fleet mission board",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_mission_board)
+
+/* Hand a bounded file (a git bundle) to another node over the package
+ * swarm instead of scp+ssh. The carrier is an unsigned content.v2 package
+ * (vcs/bundle_carry.h); the land identity is the file's sha256, which the
+ * fetching side recomputes. Neither leaf executes the bytes. Both run in
+ * the node (its store and swarm engine), so the CLI forwards over RPC. */
+ZCL_COMMAND_BRANCH("fleet.bundle", "fleet",
+                   "Hand a file to a node",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.bundle.offer", "fleet.bundle", "",
+    "Share a file and report its package root, SHA-256 and size",
+    "Pin a file (1 byte to 5 MiB) without eviction and announce it to eligible "
+    "swarm peers. Internal fleet transfers use direct TCP with a paired Noise "
+    "identity. Advertise a dial address with --endpoint=<IP:port>. Tor (.onion) "
+    "is optional for public or anonymous use. Board scope controls who sees the "
+    "offer. Eligible peers can fetch a publicly serveable bundle by root.",
+    0,
+    "fleet,bundle,offer,swarm,onion,land,git,share,pointer",
+    "zcl.fleet_bundle_offer.input.v1", "zcl.fleet_bundle_offer.v1",
+    "file,endpoint", "file",
+    "z23 fleet bundle offer --file=/abs/path/change.bundle",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_fleet_bundle_offer)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.bundle.fetch", "fleet.bundle", "",
+    "Fetch an offered bundle by root and verify its sha256",
+    "Fetch 1 to 5242880 bytes and verify the size and SHA-256 before creating "
+    "a new mode-0600 file. For direct TCP, use --peer=noise:<64hex> with the "
+    "paired identity and optionally --endpoint=<IP:port> (bracket IPv6). Tor "
+    "(.onion) is optional for public or anonymous use. timeout_s defaults to "
+    "300 and allows up to 1800 seconds.",
+    0,
+    "fleet,bundle,fetch,swarm,onion,land,git,sha256,verify",
+    "zcl.fleet_bundle_fetch.input.v1", "zcl.fleet_bundle_fetch.v1",
+    "root,sha256,size,out,peer,peers,timeout_s,endpoint,endpoints", "root,sha256,size,out",
+    "z23 fleet bundle fetch --root=<64hex> --sha256=<64hex> --size=1234 --out=/abs/new.bundle",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_bundle_fetch)
+
+/* z23-toolgen:begin commands - generated, do not edit */
+ZCL_COMMAND_BRANCH("fleet.nodes", "fleet",
+    "Inspect the recorded peers",
+    ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.nodes.table", "fleet.nodes", "",
+    "The pairings recorded on this box, grouped by peer master fingerprint",
+    "Reads the local pairing store through the read-only seam in one "
+    "transaction: at most 64 recorded pairings, each with its state, "
+    "capability mask, delegation sequence and timestamps, grouped under "
+    "the full peer master fingerprint. Active, expired and revoked "
+    "pairings stay distinct, and masks are never combined. A row is a "
+    "recorded peer identity, not proof of a machine or that it is online. "
+    "An existing empty store answers with zero rows; a missing or "
+    "unreadable store, or more than 64 pairings, is refused. It contacts "
+    "no peer and writes nothing.",
+    65536,
+    "fleet,nodes,table,pairings,peers,master,fingerprint,owner",
+    "zcl.fleet_nodes_table_input.v1", "zcl.fleet_nodes_table.v1",
+    "datadir", "",
+    "z23 fleet nodes table",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_nodes_table)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.vitals.history", "fleet.vitals", "",
+    "Read a verified sequence page of recorded vitals",
+    "Reads one box's recorded VITALS in ascending sequence order, not "
+    "clock order. The page scans at most 64 sequence positions; verifying "
+    "the entire local ledger is not bounded by 64. No key, row, directory "
+    "or service is created. Signature and chain verification do not "
+    "establish delegated identity or current pairing authority. Missing "
+    "measurements are null, not zero.",
+    65536,
+    "fleet,vitals,history",
+    "zcl.fleet_vitals_history.input.v1", "zcl.fleet_vitals_history.v1",
+    "box,metric,after_seq,limit,datadir", "",
+    "z23 fleet vitals history --box=<64-lowercase-hex>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_vitals_history)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.vitals.read", "fleet.vitals", "",
+    "Measure this box now: load, memory, disk and uptime",
+    "Measures this machine once through the same platform seam that "
+    "fleet.vitals.sample uses and reports load 1/5/15, cpu count, memory "
+    "total/available/used, home-filesystem disk total/used/free and "
+    "uptime. A fact this platform cannot measure is null, never zero. It "
+    "appends no ledger row, writes no file and contacts no peer.",
+    4096,
+    "fleet,vitals,read,load,memory,disk",
+    "zcl.command.empty_input.v1", "zcl.fleet_vitals_read.v1",
+    "", "",
+    "z23 fleet vitals read",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_vitals_read)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.vitals.table", "fleet.vitals", "",
+    "Which machine has spare CPU: load, queue, memory and disk per machine",
+    "Measures this box and, for each named remote machine, runs the fixed "
+    "read leaf fleet vitals read over the host tunnel with one pinned ssh "
+    "argv, concurrently, each under its own deadline. At most 16 machines. "
+    "A machine that cannot be reached shows as unreachable with an error "
+    "code and never fails the call. With no input it shows this box alone. "
+    "Passing machines as the string roster reads the verified enrolment "
+    "roster already on disk: this box plus up to 15 enrolled machines. It "
+    "creates no key and writes nothing. An enrolled machine with no tunnel "
+    "route is shown and not probed. Every row reports transport, link "
+    "health and a slow-path reason. Each row carries spare cores, build "
+    "queue depth and age, and the screen ranks machines by spare cores; "
+    "every number is measured during the call. It writes nothing.",
+    32768,
+    "fleet,vitals,table,load,memory,disk,machines",
+    "zcl.fleet_vitals_table_input.v1", "zcl.fleet_vitals_table.v1",
+    "machines,deadline_ms", "",
+    "z23 fleet vitals table",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_vitals_table)
+/* z23-toolgen:end commands */
+
+ZCL_COMMAND_BRANCH("fleet.contrib", "fleet", "Contributor grants",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.agree", "fleet.contrib", "",
+    "Sign a contributor license grant",
+    "Accept with ZCL_CONTRIB_ACCEPT_APACHE_2_0=1 or the explicit flag. Attribution defaults to Git config; optional --github binds a GitHub handle.", 4096,
+    "fleet,contrib,apache,dco,agree",
+    "zcl.fleet_contrib_agree.input.v1", "zcl.fleet_contrib_agree.v1",
+    "name,email,github,accept_apache_2_0,out", "",
+    "z23 fleet contrib agree",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_agree)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.status", "fleet.contrib", "",
+    "Check your contributor grant",
+    "Reports whether the selected local receipt exists and verifies offline.", 4096,
+    "fleet,contrib,apache,dco,status",
+    "zcl.fleet_contrib_status.input.v1", "zcl.fleet_contrib_status.v1",
+    "file", "", "z23 fleet contrib status",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_status)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.verify", "fleet.contrib", "",
+    "Verify a contributor grant file",
+    "Checks the pinned pledge and the signature against the key in the file.", 0,
+    "fleet,contrib,apache,dco,verify",
+    "zcl.fleet_contrib_verify.input.v1", "zcl.fleet_contrib_verify.v1",
+    "file", "file", "z23 fleet contrib verify --file=apache2-grant.json",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_verify)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.submit", "fleet.contrib", "contrib.submit",
+    "Submit a contribution bundle",
+    "Checks your Apache-2.0 grant and chooses an inline board post or a package swarm offer. Use dry_run to preview the transport.", 4096,
+    "fleet,contrib,bundle,submit",
+    "zcl.fleet_contrib_submit.input.v1", "zcl.fleet_contrib_submit.v1",
+    "bundle,card,ref,summary,room,dry_run", "bundle",
+    "z23 contrib submit --bundle=change.bundle",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_submit)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.watch", "fleet.contrib", "contrib.watch",
+    "Check contribution replies",
+    "Checks recent posts held by your node for replies to a contribution or need. Board results report what a signer claims.", 4096,
+    "fleet,contrib,board,watch",
+    "zcl.fleet_contrib_watch.input.v1", "zcl.fleet_contrib_watch.v1",
+    "ref,room,limit", "ref", "z23 contrib watch --ref=<post-id>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_watch)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.stats", "fleet.contrib", "contrib.stats",
+    "Rank landed contribution impact",
+    "Counts each landed commit once and ranks contributors by landed slices, impact, and first-try rate. Reads one local verdicts file and writes nothing. Optional verify checks those verdicts against a git repository and ref.",
+    65536,
+    "fleet,contrib,stats,leaderboard",
+    "zcl.fleet_contrib_stats.input.v1", "zcl.contrib_stats.v1",
+    "verdicts_file,handle,key,limit,verify,repo_root,ref", "",
+    "z23 contrib stats",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_stats)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.init", "fleet.contrib", "contrib.init",
+    "Write a contributor worker policy",
+    "Writes a private worker policy and optional systemd, LaunchAgent, and Windows task units. from_node adds --from_node=true and omits board_file. mission or preset, not both, also writes policy.json.", 8192,
+    "contrib,init,policy",
+    "zcl.contrib_init.input.v1", "zcl.contrib_init.v1",
+    "handle,pinned_maintainer,areas,mode,driver,max_concurrency,daily_jobs_max,max_tokens,out,systemd_unit_out,systemd_timer_out,launchd_plist_out,windows_task_xml_out,force,from_node,mission,preset",
+    "handle,pinned_maintainer",
+    "z23 contrib init --handle=ada --pinned_maintainer=<64-hex>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_init)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.next", "fleet.contrib", "contrib.next",
+    "Pick the next contributor job",
+    "Selects one open pinned job and formats a verified brief. from_node reads public/contrib from the local node instead of board_file.", 16384,
+    "contrib,next,job",
+    "zcl.contrib_next.input.v1", "zcl.contrib_next.v1",
+    "config,board_file,claimant_pubkey,active_leases,from_node", "config",
+    "z23 contrib next --config=contrib-worker.json --board_file=board.json",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_next)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.probe", "fleet.contrib", "contrib.probe",
+    "Probe this host for volunteer compute",
+    "Reports OS, CPU, RAM, disk, C23 tools, installed drivers, and a recommended mode. Spawns nothing unless versions is true.",
+    16384,
+    "contrib,probe,host",
+    "zcl.contrib_probe.input.v1", "zcl.contrib_probe.v1",
+    "versions", "",
+    "z23 contrib probe",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_probe)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.me", "fleet.contrib", "contrib.me",
+    "Show this volunteer's live scorecard",
+    "Reads local telemetry, live status.json, the pause sentinel, and optional verdicts. Writes nothing, including when the state directory is absent.",
+    32768,
+    "contrib,me,scorecard",
+    "zcl.contrib_me.input.v1", "zcl.contrib_me.v1",
+    "state_dir,verdicts_file,key,handle,config", "",
+    "z23 contrib me",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_me)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.card", "fleet.contrib", "contrib.card",
+    "Show a shareable volunteer impact card",
+    "Reads optional local verdicts and renders a pure-ASCII or Markdown card with a proof link. Writes nothing, even when state_dir is absent.",
+    16384,
+    "contrib,card,impact",
+    "zcl.contrib_card.input.v1", "zcl.contrib_card.v1",
+    "format,state_dir,verdicts_file,key,handle,config", "",
+    "z23 contrib card",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_card)
+
+ZCL_COMMAND_READY_READ(
+    "fleet.contrib.propose", "fleet.contrib", "contrib.propose",
+    "Draft a volunteer improvement card",
+    "Validates offer or problem fields in memory and returns zcl.contrib_proposal.v1 JSON. Defaults kind to problem, difficulty to S, est_tokens to 2500, and derives a proposal id. Requires created_at. Writes nothing.",
+    16384,
+    "contrib,propose,volunteer",
+    "zcl.contrib_propose.input.v1", "zcl.contrib_propose_cmd.v1",
+    "kind,area,paths,difficulty,verify_group,proposer_pubkey,proposal_id,title,summary,est_tokens,created_at",
+    "",
+    "z23 contrib propose --area=cli-ux --paths=docs/a.md",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_contrib_propose)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.policy", "fleet.contrib", "contrib.policy",
+    "Show or set the volunteer mission policy",
+    "Returns compiled area weights in basis points, the role mask, the daily token budget, and paused. simulate adds at most ten cards with card_id, area, difficulty, roi_score, and reason. show, simulate, and dry_run write nothing.",
+    16384,
+    "contrib,policy,mission",
+    "zcl.fleet_contrib_policy.input.v1", "zcl.fleet_contrib_policy.v1",
+    "action,preset,mission,deny,role_tier,state_dir,jobs_file,dry_run",
+    "",
+    "z23 contrib policy --preset=cpu-only",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_policy)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.pause", "fleet.contrib", "contrib.pause",
+    "Pause volunteer compute",
+    "Writes an owner-only pause sentinel so new work waits. immediate stops at once; the default drains the current card.",
+    4096,
+    "contrib,pause",
+    "zcl.contrib_pause.input.v1", "zcl.contrib_pause.v1",
+    "state_dir,immediate,reason", "",
+    "z23 contrib pause",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_pause)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.resume", "fleet.contrib", "contrib.resume",
+    "Resume volunteer compute",
+    "Removes the pause sentinel when it is a regular file. An absent sentinel is already resumed.",
+    4096,
+    "contrib,resume",
+    "zcl.contrib_resume.input.v1", "zcl.contrib_resume.v1",
+    "state_dir", "",
+    "z23 contrib resume",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_resume)
+
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.contrib.autopilot", "fleet.contrib", "contrib.autopilot",
+    "Run the contributor autopilot",
+    "Ticks a pinned worker from a local policy and an offline board, then reports the last outcome. from_node reads public/contrib from the local node instead of board_file; the two sources cannot be combined.",
+    8192,
+    "contrib,autopilot,worker",
+    "zcl.contrib_autopilot.input.v1", "zcl.contrib_autopilot.v1",
+    "config,board_file,repo_root,claimant_pubkey,state_dir,scratch_parent,driver,driver_bin,model,max_ticks,dry_run,now,from_node",
+    "",
+    "z23 contrib autopilot --dry_run=true",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_WRITE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_contrib_autopilot)

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zquadtree/zquadtree",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zquadtree/zquadtree.h",
+    "src/evict_meta.c",
+    "src/interval_tree.c",
+    "src/quad_index.c",
+    "src/spatial_hash.c",
+    "src/zquadtree.c",
+    "tests/test_zquadtree.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_runner_e2e_support.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated test-tmp git repo, mock driver script, and bundle file. Spawn stays in native_contrib_spawn.c. Never a live datadir")

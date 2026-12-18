@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/block_index_arena_resume.c", CAP_FS_READ|CAP_FS_WRITE, "Persists and verifies the clean-shutdown block-index arena sidecar and resumes the file-backed arena via MAP_FIXED_NOREPLACE.")

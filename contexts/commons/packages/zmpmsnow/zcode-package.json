@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "zmpmsnow/zmpmsnow",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmpmsnow/zmpmsnow.h",
+    "src/material.h",
+    "src/zmpmsnow.c",
+    "tests/test_zmpmsnow.c",
+    "zcode-package.json"
+  ]
+}

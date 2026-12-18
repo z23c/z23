@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zcell/zcell",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcell/zcell.h",
+    "src/cell_budget.c",
+    "src/cell_rings.c",
+    "src/cell_state.c",
+    "src/zcell.c",
+    "src/zcell_internal.h",
+    "tests/test_zcell.c",
+    "zcode-package.json"
+  ]
+}

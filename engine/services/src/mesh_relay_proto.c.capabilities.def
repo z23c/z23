@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/mesh_relay_proto.c", CAP_NONE, "Pure allocation-free wire codec and admission invariants for the authenticated Mesh VPN NAT-traversal relay stream protocol.")

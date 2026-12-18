@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/cli_render_supply.c", CAP_NONE, "Renders the zcl.chain_supply.v1 human balance sheet into the caller's buffer: pure stdio/string work over an in-memory JSON tree, no filesystem, network or process reach")

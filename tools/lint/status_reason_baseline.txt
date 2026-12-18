@@ -1,0 +1,7 @@
+# check_status_reason_single baseline — files still carrying an inline operator-verdict
+# ladder instead of selecting an enum node_status_reason and reading
+# the verdict back from controllers/operator_needed_policy.def.
+#
+# Format: <path> <count>.  COUNTS MAY ONLY SHRINK.
+#
+# Regenerate: ZCL_LINT_MODE=UPDATE ./build/bin/z23-lint check-status-reason-single

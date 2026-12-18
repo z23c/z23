@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_cli_render_rest.c", CAP_NONE, "Pure in-memory renderer contract tests over fabricated canonical JSON documents: no filesystem, network or process reach")

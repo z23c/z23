@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "zroomview/zroomview",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zportal/zportal",
+      "root": "51b4c1216a91883395e64de76109f10cdcd7a027bcd3c7bd0e0a69289e3e04da",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zreflect/zreflect",
+      "root": "5f6eccf558f6cc34f24a40e47d79e710c0326b875d9adc49a835cf33c65d0b80",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrender/zrender",
+      "root": "87d1d7beb946893e4756d12c7860cf7d7edde133a0f923d7bf73f6a1649e6409",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zshadowvsm/zshadowvsm",
+      "root": "dcc667e5adb1e864cca18709393bdc204d1dbc760687984688f14035d5355c14",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zroomview/zroomview.h",
+    "src/view_geometry.c",
+    "src/view_internal.h",
+    "src/view_shadow.c",
+    "src/zroomview.c",
+    "tests/interior_fixture.h",
+    "tests/test_zroomview.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_collective_knowledge.c", CAP_NONE, "pure read-only advisory knowledge card and focus-scoped knowledge view projection")

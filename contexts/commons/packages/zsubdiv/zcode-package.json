@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zsubdiv/zsubdiv",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsubdiv/zsubdiv.h",
+    "src/masks.c",
+    "src/masks.h",
+    "src/zsubdiv.c",
+    "tests/test_zsubdiv.c",
+    "zcode-package.json"
+  ]
+}

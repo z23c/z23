@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "zworldsim/zworldsim",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaudio/zaudio",
+      "root": "0a4df3e4b1c4462ae3a06c8d87eb03be4dcbcb8108ee7e172a18eed3ddd73fd9",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zphysics/zphysics",
+      "root": "70bce76f287646afd87dff7e61f3b9d8f43cbed4dc940a664892fdbb50dca62a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zscene/zscene",
+      "root": "192c7029a610934d52edb3c7b699644605057f7f912b83605c62330653d137a1",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zworldsim/zworldsim.h",
+    "src/zworldsim.c",
+    "tests/test_zworldsim.c",
+    "zcode-package.json"
+  ]
+}

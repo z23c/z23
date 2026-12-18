@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zotp/zotp",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zsha1/zsha1",
+      "root": "de80f89480f2341a26b4fbb12138f320c6e755fea9dcb389bc857c08c93a3072",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zotp/zotp.h",
+    "src/zotp.c",
+    "tests/test_zotp.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zclothfem/zclothfem",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zclothfem/zclothfem.h",
+    "src/elements.c",
+    "src/internal.h",
+    "src/zclothfem.c",
+    "tests/test_zclothfem.c",
+    "zcode-package.json"
+  ]
+}

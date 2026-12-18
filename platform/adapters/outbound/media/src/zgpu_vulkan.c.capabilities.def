@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/media/src/zgpu_vulkan.c",
+    CAP_NONE,
+    "Linux Vulkan discovery and compute use the existing optional loader in media_hw_linux.c.")

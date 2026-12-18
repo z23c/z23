@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zdogace/zdogace",
+  "semver": "0.1.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zdogfight/zdogfight",
+      "root": "079c288cf55fc51d411798c2eb60999c58eda4458cc87034d7d3d588fe66136b",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zprng/zprng",
+      "root": "20a8e73520eb1b60db102772baf4f1e59c189ffe2ca41a0ecf982f51a1f2eb56",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdogace/zdogace.h",
+    "src/zdogace.c",
+    "tests/test_zdogace.c",
+    "zcode-package.json"
+  ]
+}

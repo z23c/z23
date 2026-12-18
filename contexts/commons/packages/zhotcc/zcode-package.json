@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "zhotcc/zhotcc",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zgamemodule/zgamemodule",
+      "root": "0fd29721454b270c6a70e9bf8d8521da2ed274d9e1828e87f20bce30294314c0",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsha256/zsha256",
+      "root": "d94d1e51beddf9b58bc16b8541ccfbbcee337f09b31c80bea0da0b5b0e23e181",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zhotcc/zhotcc.h",
+    "src/zhcc_cache.c",
+    "src/zhcc_internal.h",
+    "src/zhcc_plan.c",
+    "src/zhcc_stream.c",
+    "src/zhcc_verify.c",
+    "src/zhotcc.c",
+    "tests/test_zhotcc.c",
+    "zcode-package.json"
+  ]
+}

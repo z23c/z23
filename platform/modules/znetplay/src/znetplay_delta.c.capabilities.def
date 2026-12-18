@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for znetplay_delta.c. */
+ZCL_MODULE_CAPABILITY("platform/modules/znetplay/src/znetplay_delta.c", CAP_NONE, "pure Sans-IO snapshot delta encoding over caller-owned buffers")

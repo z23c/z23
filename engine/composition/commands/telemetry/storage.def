@@ -1,0 +1,65 @@
+/* The `ops.telemetry.storage` branch. Owned by the storage telemetry lane.
+ *
+ * summary/database/disk are READY: they render the typed `storage` snapshot
+ * (platform/modules/util/include/util/telemetry/storage_fields.def, filled by
+ * engine/services/src/storage_telemetry_fill.c) through the one shared renderer.
+ *
+ * cache reads only the last post-trim publication; the RPC does not query
+ * SQLite or take a connection lock. Hit ratios and eviction counts remain
+ * unknown and this measurement does not represent process RSS. */
+
+ZCL_COMMAND_BRANCH("ops.telemetry.storage", "ops.telemetry",
+                   "Databases, indexes, cache and disk",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.storage.summary", "ops.telemetry.storage", "",
+    "Check database health and available disk space.",
+    "Read live from the running node at call time from the typed storage snapshot: database reachability, block-index integrity and disk headroom against the refuse threshold.", 0,
+    "telemetry,storage,summary,database,disk",
+    "zcl.command.empty_input.v1", "zcl.telemetry.storage.summary.v1", "", "",
+    "z23 ops telemetry storage summary",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_telemetry_storage_summary)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.storage.database", "ops.telemetry.storage", "",
+    "Database handles and block-index integrity",
+    "Read live from the running node at call time from the typed storage snapshot: the progress and projection store handles with the split proof between them, block_index.bin integrity, and the transaction tracer's open-transaction holders.", 0,
+    "telemetry,storage,database,sqlite,wal,txn",
+    "zcl.command.empty_input.v1", "zcl.telemetry.storage.database.v1", "", "",
+    "z23 ops telemetry storage database",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_telemetry_storage_database)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.storage.disk", "ops.telemetry.storage", "",
+    "Disk headroom",
+    "Read live from the running node at call time from the typed storage snapshot: free bytes in the datadir with the warn and refuse thresholds it is judged against, plus the maintenance worker that reclaims space.", 0,
+    "telemetry,storage,disk,free,space,headroom",
+    "zcl.command.empty_input.v1", "zcl.telemetry.storage.disk.v1", "", "",
+    "z23 ops telemetry storage disk",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_telemetry_storage_disk)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.storage.cache", "ops.telemetry.storage", "",
+    "SQLite cache samples",
+    "Read the last post-trim SQLite cache-used samples and their collection bracket; values are not RSS, and hit ratios and evictions are not measured.", 0,
+    "telemetry,storage,cache,sqlite,memory",
+    "zcl.command.empty_input.v1", "zcl.telemetry.storage.cache.v1", "", "",
+    "z23 ops telemetry storage cache",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_telemetry_storage_cache)

@@ -1,0 +1,1363 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+ * purpose: Deterministic observation decoder witnesses, no transport/effects. */
+#include "test/test_core.h"
+#include "command/native_devagent_codex_observation_decode.h"
+#include <string.h>
+#include "base/safe_alloc.h"
+#include "json/json.h"
+#include <errno.h>
+#include <fcntl.h>
+#if defined(_WIN32)
+#include "platform/socket_compat.h"
+#include <afunix.h>
+#else
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
+#include <sys/time.h>
+#include <unistd.h>
+#include <time.h>
+static enum cga_result cgot_p3_local_fake(const struct cgo_passive_caller_request *, struct cgo_passive_owned **, char *, size_t);
+static enum cga_result cgot_p3_rhett2_fake(const struct cgo_passive_rhett2_request_v1 *, struct cgo_passive_owned **, char *, size_t);
+static int cgot_passive(void)
+{
+    int failures = 0;
+    char requests[3][4096], why[160];
+    size_t lengths[3];
+    const char *ids[] = { "m1-read", "m1-goal", "m1-turns" };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture;
+    TEST("passive M1: closed encoder, exact raw identity, non-atomic unknown authority") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i,
+                &legs[i].selection, requests[i], sizeof(requests[i]), &lengths[i], why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i];
+            legs[i].request_length = lengths[i];
+            ASSERT(!strstr(requests[i], "resume"));
+            ASSERT(!strstr(requests[i], "turn/start"));
+        }
+        ASSERT(strstr(requests[0], "\"includeTurns\":false"));
+        ASSERT(strstr(requests[2], "\"itemsView\":\"notLoaded\""));
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(capture.trace[0].request_sha256.state, CGO_KNOWN);
+        ASSERT_EQ(capture.trace[0].readback, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(capture.goal.effective_model.state, CGO_UNKNOWN);
+        ASSERT_EQ(capture.goal.runtime.state, CGO_UNQUALIFIED);
+        ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)3,
+            &legs[0].selection, requests[0], sizeof(requests[0]), &lengths[0], why, sizeof(why)), CGA_INVALID);
+        ASSERT_EQ(lengths[0], 0);
+    }
+_test_next:;
+    return failures;
+}
+
+static int cgot_passive_version_storage(void)
+{
+    int failures = 0;
+    char requests[3][512], why[160];
+    const char *ids[] = { "read", "goal", "turns" };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("review caller B1: unterminated bounded version refuses encoder and capture") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i,
+                &legs[i].selection, requests[i], sizeof(requests[i]),
+                &legs[i].request_length, why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i];
+        }
+        for (size_t i = 0; i < 3; i++) {
+            struct cgo_decode_context saved = legs[i].selection;
+            legs[i].selection.protocol_version[sizeof(legs[i].selection.protocol_version) - 1] = 'X';
+            char raw[512]; size_t length = 99;
+            memset(raw, 0xa5, sizeof(raw));
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i,
+                &legs[i].selection, raw, sizeof(raw), &length,
+                why, sizeof(why)), CGA_INVALID);
+            ASSERT_EQ(length, 0); ASSERT_EQ(raw[0], 0);
+            memset(&capture, 0xa5, sizeof(capture));
+            ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000,
+                &capture, why, sizeof(why)), CGA_INVALID);
+            ASSERT(!memcmp(&capture, &zero, sizeof(capture)));
+            legs[i].selection = saved;
+        }
+    }
+_test_next:;
+    return failures;
+}
+
+static int cgot_passive_refuse(void)
+{
+    int failures = 0;
+    char requests[3][4096], why[160];
+    size_t length;
+    const char *ids[] = { "read", "goal", "turns" };
+    const char *bad[] = {
+        "{\"jsonrpc\":\"2.0\",\"id\":\"read\",\"method\":\"thread/resume\",\"params\":{\"threadId\":\"thread\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"read\",\"method\":\"thread/read\",\"params\":{\"threadId\":\"thread\",\"includeTurns\":true}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"read\",\"method\":\"thread/read\",\"params\":{\"threadId\":\"thread\",\"includeTurns\":false,\"includeTurns\":false}}"
+    };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("passive M1: forbidden dispatch, correlation, partial goal and interval refuse whole capture") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i, &legs[i].selection,
+                requests[i], sizeof(requests[i]), &length, why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i]; legs[i].request_length = length;
+        }
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            legs[0].request = bad[i]; legs[0].request_length = strlen(bad[i]);
+            ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+            ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+        }
+        legs[0].request = requests[0]; legs[0].request_length = strlen(requests[0]);
+        const char *reply = "{\"id\":\"wrong\",\"result\":{}}";
+        legs[1].response = reply; legs[1].response_length = strlen(reply);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+        reply = "{\"id\":\"goal\",\"result\":{\"goal\":{\"threadId\":\"thread\"}}}";
+        legs[1].response = reply; legs[1].response_length = strlen(reply);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+        reply = "{\"id\":\"goal\",\"error\":{\"code\":-1,\"message\":\"unloaded\"}}";
+        legs[1].response = reply; legs[1].response_length = strlen(reply);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(capture.goal.readback, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(capture.trace[1].response_sha256.state, CGO_KNOWN);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 2, 1, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+        ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+    }
+_test_next:;
+    return failures;
+}
+
+/* Heap-balance assertions qualify release of unattached nested children
+ * in every ordinary registered JSON run, including EOF after a colon. */
+static int cgot_passive_nested_refusal(void)
+{
+    int failures = 0;
+    char requests[3][512], why[160], malformed[512];
+    const char *ids[] = { "read", "goal", "turns" };
+    const char *nested[] = {
+        "{\"kept\":\"allocated\",\"bad\":}",
+        "{\"kept\":\"allocated\",\"bad\":",
+        "[{\"kept\":\"allocated\",\"bad\":}]",
+        "[{\"kept\":\"allocated\",\"bad\":"
+    };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("review caller B3: nested request and reply refusals release all parsed children") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i,
+                &legs[i].selection, requests[i], sizeof(requests[i]),
+                &legs[i].request_length, why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i];
+        }
+        for (size_t i = 0; i < 3; i++) {
+            for (size_t j = 0; j < sizeof(nested) / sizeof(nested[0]); j++) {
+                int n = snprintf(malformed, sizeof(malformed),
+                    "{\"id\":\"%s\",\"result\":%s}", ids[i], nested[j]);
+                ASSERT(n > 0 && (size_t)n < sizeof(malformed));
+                legs[i].response = malformed; legs[i].response_length = (size_t)n;
+                size_t live = json_test_live_blocks();
+                memset(&capture, 0xa5, sizeof(capture));
+                ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000,
+                    &capture, why, sizeof(why)), CGA_INVALID);
+                ASSERT(!memcmp(&capture, &zero, sizeof(capture)));
+                ASSERT_EQ(json_test_live_blocks(), live);
+                legs[i].response = NULL; legs[i].response_length = 0;
+                const char *saved = legs[i].request;
+                size_t saved_length = legs[i].request_length;
+                legs[i].request = malformed; legs[i].request_length = (size_t)n;
+                memset(&capture, 0xa5, sizeof(capture));
+                ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000,
+                    &capture, why, sizeof(why)), CGA_INVALID);
+                ASSERT(!memcmp(&capture, &zero, sizeof(capture)));
+                ASSERT_EQ(json_test_live_blocks(), live);
+                legs[i].request = saved; legs[i].request_length = saved_length;
+            }
+        }
+    }
+_test_next:;
+    return failures;
+}
+
+static int cgot_passive_native_fields(void)
+{
+    int failures = 0;
+    char requests[3][4096], why[160];
+    size_t n;
+    const char *ids[] = { "read", "goal", "turns" };
+    const char *replies[] = {
+        "{\"id\":\"read\",\"result\":{\"thread\":{\"id\":\"thread\",\"status\":{\"type\":\"idle\"}}}}",
+        "{\"id\":\"goal\",\"result\":{\"goal\":null}}",
+        "{\"id\":\"turns\",\"result\":{\"data\":[{\"id\":\"turn\",\"status\":\"completed\",\"items\":[],\"itemsView\":\"notLoaded\"}]}}"
+    };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("passive M1: native status and latest turn are readback, never policy or quiescence") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i, &legs[i].selection,
+                requests[i], sizeof(requests[i]), &n, why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i]; legs[i].request_length = n;
+            legs[i].response = replies[i]; legs[i].response_length = strlen(replies[i]);
+        }
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 10, 20, 5000, &capture, why, sizeof(why)), CGA_OK);
+        ASSERT_STR_EQ(capture.thread_status.value, "idle");
+        ASSERT_STR_EQ(capture.turn_id.value, "turn");
+        ASSERT_STR_EQ(capture.turn_status.value, "completed");
+        ASSERT_EQ(capture.goal.goal_present, CGO_FALSE);
+        ASSERT_EQ(capture.goal.tokens_used.state, CGO_ABSENT);
+        ASSERT_EQ(capture.goal.effective_model.state, CGO_UNKNOWN);
+        ASSERT_EQ(capture.goal.quiescent, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(capture.goal.freshness, CGO_FRESHNESS_UNKNOWN);
+        const char *wrong = "{\"id\":\"read\",\"result\":{\"thread\":{\"id\":\"wrong\",\"status\":{\"type\":\"idle\"}}}}";
+        legs[0].response = wrong; legs[0].response_length = strlen(wrong);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 10, 20, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+        ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+        legs[0].response = replies[0]; legs[0].response_length = strlen(replies[0]);
+        wrong = "{\"id\":\"turns\",\"result\":{\"data\":[{\"id\":\"turn\",\"status\":\"completed\",\"items\":[],\"itemsView\":\"full\"}]}}";
+        legs[2].response = wrong; legs[2].response_length = strlen(wrong);
+        ASSERT_EQ(cgo_passive_capture_v1(legs, 10, 20, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+        ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+    }
+_test_next:;
+    return failures;
+}
+static const unsigned char cgot_m1_request_0[] = {
+  0x7b, 0x22, 0x6a, 0x73, 0x6f, 0x6e, 0x72, 0x70, 0x63, 0x22, 0x3a, 0x22,
+  0x32, 0x2e, 0x30, 0x22, 0x2c, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d,
+  0x31, 0x2d, 0x72, 0x65, 0x61, 0x64, 0x22, 0x2c, 0x22, 0x6d, 0x65, 0x74,
+  0x68, 0x6f, 0x64, 0x22, 0x3a, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64,
+  0x2f, 0x72, 0x65, 0x61, 0x64, 0x22, 0x2c, 0x22, 0x70, 0x61, 0x72, 0x61,
+  0x6d, 0x73, 0x22, 0x3a, 0x7b, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64,
+  0x49, 0x64, 0x22, 0x3a, 0x22, 0x30, 0x31, 0x61, 0x30, 0x66, 0x66, 0x36,
+  0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62, 0x30, 0x2d,
+  0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64, 0x38, 0x30,
+  0x32, 0x31, 0x37, 0x62, 0x62, 0x22, 0x2c, 0x22, 0x69, 0x6e, 0x63, 0x6c,
+  0x75, 0x64, 0x65, 0x54, 0x75, 0x72, 0x6e, 0x73, 0x22, 0x3a, 0x66, 0x61,
+  0x6c, 0x73, 0x65, 0x7d, 0x7d
+};
+static const unsigned char cgot_m1_response_0[] = {
+  0x7b, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d, 0x31, 0x2d, 0x72, 0x65,
+  0x61, 0x64, 0x22, 0x2c, 0x22, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x22,
+  0x3a, 0x7b, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64, 0x22, 0x3a, 0x7b,
+  0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x30, 0x31, 0x61, 0x30, 0x66, 0x66,
+  0x36, 0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62, 0x30,
+  0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64, 0x38,
+  0x30, 0x32, 0x31, 0x37, 0x62, 0x62, 0x22, 0x2c, 0x22, 0x65, 0x6e, 0x76,
+  0x69, 0x72, 0x6f, 0x6e, 0x6d, 0x65, 0x6e, 0x74, 0x73, 0x22, 0x3a, 0x5b,
+  0x7b, 0x22, 0x65, 0x6e, 0x76, 0x69, 0x72, 0x6f, 0x6e, 0x6d, 0x65, 0x6e,
+  0x74, 0x49, 0x64, 0x22, 0x3a, 0x22, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x22,
+  0x2c, 0x22, 0x63, 0x77, 0x64, 0x22, 0x3a, 0x22, 0x2f, 0x68, 0x6f, 0x6d,
+  0x65, 0x2f, 0x72, 0x68, 0x65, 0x74, 0x74, 0x2f, 0x64, 0x65, 0x76, 0x65,
+  0x6c, 0x6f, 0x70, 0x6d, 0x65, 0x6e, 0x74, 0x2d, 0x77, 0x6f, 0x72, 0x6b,
+  0x65, 0x72, 0x73, 0x2f, 0x7a, 0x32, 0x33, 0x2f, 0x7a, 0x63, 0x6c, 0x31,
+  0x22, 0x2c, 0x22, 0x72, 0x75, 0x6e, 0x74, 0x69, 0x6d, 0x65, 0x57, 0x6f,
+  0x72, 0x6b, 0x73, 0x70, 0x61, 0x63, 0x65, 0x52, 0x6f, 0x6f, 0x74, 0x73,
+  0x22, 0x3a, 0x5b, 0x22, 0x2f, 0x68, 0x6f, 0x6d, 0x65, 0x2f, 0x72, 0x68,
+  0x65, 0x74, 0x74, 0x2f, 0x64, 0x65, 0x76, 0x65, 0x6c, 0x6f, 0x70, 0x6d,
+  0x65, 0x6e, 0x74, 0x2d, 0x77, 0x6f, 0x72, 0x6b, 0x65, 0x72, 0x73, 0x2f,
+  0x7a, 0x32, 0x33, 0x2f, 0x7a, 0x63, 0x6c, 0x31, 0x22, 0x5d, 0x7d, 0x5d,
+  0x2c, 0x22, 0x65, 0x78, 0x74, 0x72, 0x61, 0x22, 0x3a, 0x6e, 0x75, 0x6c,
+  0x6c, 0x2c, 0x22, 0x73, 0x65, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x49, 0x64,
+  0x22, 0x3a, 0x22, 0x30, 0x31, 0x61, 0x30, 0x66, 0x66, 0x36, 0x36, 0x2d,
+  0x33, 0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62, 0x30, 0x2d, 0x39, 0x63,
+  0x36, 0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64, 0x38, 0x30, 0x32, 0x31,
+  0x37, 0x62, 0x62, 0x22, 0x2c, 0x22, 0x66, 0x6f, 0x72, 0x6b, 0x65, 0x64,
+  0x46, 0x72, 0x6f, 0x6d, 0x49, 0x64, 0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c,
+  0x2c, 0x22, 0x70, 0x61, 0x72, 0x65, 0x6e, 0x74, 0x54, 0x68, 0x72, 0x65,
+  0x61, 0x64, 0x49, 0x64, 0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22,
+  0x70, 0x72, 0x65, 0x76, 0x69, 0x65, 0x77, 0x22, 0x3a, 0x22, 0x4d, 0x61,
+  0x6e, 0x61, 0x67, 0x65, 0x64, 0x20, 0x73, 0x65, 0x73, 0x73, 0x69, 0x6f,
+  0x6e, 0x20, 0x69, 0x6e, 0x69, 0x74, 0x69, 0x61, 0x6c, 0x69, 0x7a, 0x61,
+  0x74, 0x69, 0x6f, 0x6e, 0x20, 0x6f, 0x6e, 0x6c, 0x79, 0x20, 0x66, 0x6f,
+  0x72, 0x20, 0x7a, 0x63, 0x6c, 0x31, 0x2e, 0x20, 0x52, 0x65, 0x70, 0x6c,
+  0x79, 0x20, 0x4d, 0x41, 0x4e, 0x41, 0x47, 0x45, 0x44, 0x5f, 0x52, 0x45,
+  0x41, 0x44, 0x59, 0x5f, 0x7a, 0x63, 0x6c, 0x31, 0x2e, 0x20, 0x44, 0x6f,
+  0x20, 0x6e, 0x6f, 0x74, 0x20, 0x75, 0x73, 0x65, 0x20, 0x74, 0x6f, 0x6f,
+  0x6c, 0x73, 0x2c, 0x20, 0x69, 0x6e, 0x73, 0x70, 0x65, 0x63, 0x74, 0x20,
+  0x66, 0x69, 0x6c, 0x65, 0x73, 0x2c, 0x20, 0x6f, 0x72, 0x20, 0x63, 0x68,
+  0x61, 0x6e, 0x67, 0x65, 0x20, 0x61, 0x6e, 0x79, 0x74, 0x68, 0x69, 0x6e,
+  0x67, 0x2e, 0x20, 0x4e, 0x6f, 0x20, 0x70, 0x72, 0x6f, 0x64, 0x75, 0x63,
+  0x74, 0x20, 0x67, 0x6f, 0x61, 0x6c, 0x20, 0x6f, 0x72, 0x20, 0x66, 0x75,
+  0x72, 0x74, 0x68, 0x65, 0x72, 0x20, 0x77, 0x6f, 0x72, 0x6b, 0x20, 0x69,
+  0x73, 0x20, 0x61, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x65, 0x64,
+  0x2e, 0x22, 0x2c, 0x22, 0x65, 0x70, 0x68, 0x65, 0x6d, 0x65, 0x72, 0x61,
+  0x6c, 0x22, 0x3a, 0x66, 0x61, 0x6c, 0x73, 0x65, 0x2c, 0x22, 0x73, 0x65,
+  0x63, 0x74, 0x69, 0x6f, 0x6e, 0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c,
+  0x22, 0x73, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x45, 0x6e, 0x74, 0x65,
+  0x72, 0x65, 0x64, 0x41, 0x74, 0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c,
+  0x22, 0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x49, 0x64, 0x22, 0x3a,
+  0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22, 0x68, 0x69, 0x73, 0x74, 0x6f, 0x72,
+  0x79, 0x4d, 0x6f, 0x64, 0x65, 0x22, 0x3a, 0x22, 0x70, 0x61, 0x67, 0x69,
+  0x6e, 0x61, 0x74, 0x65, 0x64, 0x22, 0x2c, 0x22, 0x6d, 0x6f, 0x64, 0x65,
+  0x6c, 0x50, 0x72, 0x6f, 0x76, 0x69, 0x64, 0x65, 0x72, 0x22, 0x3a, 0x22,
+  0x6f, 0x70, 0x65, 0x6e, 0x61, 0x69, 0x22, 0x2c, 0x22, 0x6d, 0x6f, 0x64,
+  0x65, 0x6c, 0x22, 0x3a, 0x22, 0x67, 0x70, 0x74, 0x2d, 0x36, 0x2e, 0x31,
+  0x2d, 0x73, 0x6f, 0x6c, 0x22, 0x2c, 0x22, 0x72, 0x65, 0x61, 0x73, 0x6f,
+  0x6e, 0x69, 0x6e, 0x67, 0x45, 0x66, 0x66, 0x6f, 0x72, 0x74, 0x22, 0x3a,
+  0x22, 0x6c, 0x6f, 0x77, 0x22, 0x2c, 0x22, 0x63, 0x72, 0x65, 0x61, 0x74,
+  0x65, 0x64, 0x41, 0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x30, 0x39, 0x39,
+  0x31, 0x32, 0x38, 0x34, 0x2c, 0x22, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65,
+  0x64, 0x41, 0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x37, 0x39,
+  0x39, 0x34, 0x30, 0x2c, 0x22, 0x72, 0x65, 0x63, 0x65, 0x6e, 0x63, 0x79,
+  0x41, 0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x37, 0x39, 0x38,
+  0x31, 0x37, 0x2c, 0x22, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73, 0x22, 0x3a,
+  0x7b, 0x22, 0x74, 0x79, 0x70, 0x65, 0x22, 0x3a, 0x22, 0x69, 0x64, 0x6c,
+  0x65, 0x22, 0x7d, 0x2c, 0x22, 0x70, 0x61, 0x74, 0x68, 0x22, 0x3a, 0x22,
+  0x2f, 0x68, 0x6f, 0x6d, 0x65, 0x2f, 0x72, 0x68, 0x65, 0x74, 0x74, 0x2f,
+  0x2e, 0x63, 0x6f, 0x64, 0x65, 0x78, 0x2f, 0x73, 0x65, 0x73, 0x73, 0x69,
+  0x6f, 0x6e, 0x73, 0x2f, 0x32, 0x30, 0x32, 0x36, 0x2f, 0x31, 0x30, 0x2f,
+  0x30, 0x33, 0x2f, 0x72, 0x6f, 0x6c, 0x6c, 0x6f, 0x75, 0x74, 0x2d, 0x32,
+  0x30, 0x32, 0x36, 0x2d, 0x31, 0x30, 0x2d, 0x30, 0x33, 0x54, 0x30, 0x31,
+  0x2d, 0x33, 0x34, 0x2d, 0x34, 0x34, 0x2d, 0x30, 0x31, 0x61, 0x30, 0x66,
+  0x66, 0x36, 0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62,
+  0x30, 0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64,
+  0x38, 0x30, 0x32, 0x31, 0x37, 0x62, 0x62, 0x2e, 0x6a, 0x73, 0x6f, 0x6e,
+  0x6c, 0x22, 0x2c, 0x22, 0x63, 0x77, 0x64, 0x22, 0x3a, 0x22, 0x2f, 0x68,
+  0x6f, 0x6d, 0x65, 0x2f, 0x72, 0x68, 0x65, 0x74, 0x74, 0x2f, 0x64, 0x65,
+  0x76, 0x65, 0x6c, 0x6f, 0x70, 0x6d, 0x65, 0x6e, 0x74, 0x2d, 0x77, 0x6f,
+  0x72, 0x6b, 0x65, 0x72, 0x73, 0x2f, 0x7a, 0x32, 0x33, 0x2f, 0x7a, 0x63,
+  0x6c, 0x31, 0x22, 0x2c, 0x22, 0x63, 0x6c, 0x69, 0x56, 0x65, 0x72, 0x73,
+  0x69, 0x6f, 0x6e, 0x22, 0x3a, 0x22, 0x30, 0x2e, 0x31, 0x36, 0x30, 0x2e,
+  0x30, 0x22, 0x2c, 0x22, 0x6f, 0x72, 0x69, 0x67, 0x69, 0x6e, 0x61, 0x74,
+  0x6f, 0x72, 0x22, 0x3a, 0x22, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x20, 0x44,
+  0x65, 0x73, 0x6b, 0x74, 0x6f, 0x70, 0x22, 0x2c, 0x22, 0x73, 0x6f, 0x75,
+  0x72, 0x63, 0x65, 0x22, 0x3a, 0x22, 0x76, 0x73, 0x63, 0x6f, 0x64, 0x65,
+  0x22, 0x2c, 0x22, 0x63, 0x61, 0x6e, 0x41, 0x63, 0x63, 0x65, 0x70, 0x74,
+  0x44, 0x69, 0x72, 0x65, 0x63, 0x74, 0x49, 0x6e, 0x70, 0x75, 0x74, 0x22,
+  0x3a, 0x74, 0x72, 0x75, 0x65, 0x2c, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61,
+  0x64, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x22, 0x3a, 0x6e, 0x75, 0x6c,
+  0x6c, 0x2c, 0x22, 0x61, 0x67, 0x65, 0x6e, 0x74, 0x4e, 0x69, 0x63, 0x6b,
+  0x6e, 0x61, 0x6d, 0x65, 0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22,
+  0x61, 0x67, 0x65, 0x6e, 0x74, 0x52, 0x6f, 0x6c, 0x65, 0x22, 0x3a, 0x6e,
+  0x75, 0x6c, 0x6c, 0x2c, 0x22, 0x67, 0x69, 0x74, 0x49, 0x6e, 0x66, 0x6f,
+  0x22, 0x3a, 0x7b, 0x22, 0x73, 0x68, 0x61, 0x22, 0x3a, 0x22, 0x33, 0x61,
+  0x39, 0x33, 0x65, 0x36, 0x30, 0x65, 0x62, 0x66, 0x39, 0x32, 0x32, 0x61,
+  0x66, 0x33, 0x64, 0x31, 0x31, 0x39, 0x62, 0x39, 0x66, 0x61, 0x63, 0x63,
+  0x31, 0x64, 0x39, 0x35, 0x38, 0x30, 0x33, 0x66, 0x34, 0x32, 0x38, 0x34,
+  0x34, 0x62, 0x22, 0x2c, 0x22, 0x62, 0x72, 0x61, 0x6e, 0x63, 0x68, 0x22,
+  0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22, 0x6f, 0x72, 0x69, 0x67, 0x69,
+  0x6e, 0x55, 0x72, 0x6c, 0x22, 0x3a, 0x22, 0x67, 0x69, 0x74, 0x40, 0x67,
+  0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x3a, 0x7a, 0x32,
+  0x33, 0x63, 0x2f, 0x7a, 0x32, 0x33, 0x2e, 0x67, 0x69, 0x74, 0x22, 0x7d,
+  0x2c, 0x22, 0x6e, 0x61, 0x6d, 0x65, 0x22, 0x3a, 0x22, 0x52, 0x65, 0x70,
+  0x6c, 0x79, 0x20, 0x43, 0x4f, 0x4e, 0x54, 0x52, 0x4f, 0x4c, 0x5f, 0x4c,
+  0x49, 0x4e, 0x4b, 0x5f, 0x4f, 0x4b, 0x22, 0x2c, 0x22, 0x64, 0x61, 0x79,
+  0x62, 0x72, 0x65, 0x61, 0x6b, 0x45, 0x6e, 0x61, 0x62, 0x6c, 0x65, 0x64,
+  0x22, 0x3a, 0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22, 0x74, 0x75, 0x72, 0x6e,
+  0x73, 0x22, 0x3a, 0x5b, 0x5d, 0x7d, 0x7d, 0x7d
+};
+static const unsigned char cgot_m1_request_1[] = {
+  0x7b, 0x22, 0x6a, 0x73, 0x6f, 0x6e, 0x72, 0x70, 0x63, 0x22, 0x3a, 0x22,
+  0x32, 0x2e, 0x30, 0x22, 0x2c, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d,
+  0x31, 0x2d, 0x67, 0x6f, 0x61, 0x6c, 0x22, 0x2c, 0x22, 0x6d, 0x65, 0x74,
+  0x68, 0x6f, 0x64, 0x22, 0x3a, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64,
+  0x2f, 0x67, 0x6f, 0x61, 0x6c, 0x2f, 0x67, 0x65, 0x74, 0x22, 0x2c, 0x22,
+  0x70, 0x61, 0x72, 0x61, 0x6d, 0x73, 0x22, 0x3a, 0x7b, 0x22, 0x74, 0x68,
+  0x72, 0x65, 0x61, 0x64, 0x49, 0x64, 0x22, 0x3a, 0x22, 0x30, 0x31, 0x61,
+  0x30, 0x66, 0x66, 0x36, 0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d, 0x37,
+  0x33, 0x62, 0x30, 0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65, 0x35,
+  0x31, 0x64, 0x38, 0x30, 0x32, 0x31, 0x37, 0x62, 0x62, 0x22, 0x7d, 0x7d
+};
+static const unsigned char cgot_m1_response_1[] = {
+  0x7b, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d, 0x31, 0x2d, 0x67, 0x6f,
+  0x61, 0x6c, 0x22, 0x2c, 0x22, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x22,
+  0x3a, 0x7b, 0x22, 0x67, 0x6f, 0x61, 0x6c, 0x22, 0x3a, 0x7b, 0x22, 0x74,
+  0x68, 0x72, 0x65, 0x61, 0x64, 0x49, 0x64, 0x22, 0x3a, 0x22, 0x30, 0x31,
+  0x61, 0x30, 0x66, 0x66, 0x36, 0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d,
+  0x37, 0x33, 0x62, 0x30, 0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65,
+  0x35, 0x31, 0x64, 0x38, 0x30, 0x32, 0x31, 0x37, 0x62, 0x62, 0x22, 0x2c,
+  0x22, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74, 0x69, 0x76, 0x65, 0x22, 0x3a,
+  0x22, 0x49, 0x6d, 0x70, 0x6c, 0x65, 0x6d, 0x65, 0x6e, 0x74, 0x20, 0x74,
+  0x68, 0x65, 0x20, 0x66, 0x69, 0x72, 0x73, 0x74, 0x20, 0x5a, 0x32, 0x33,
+  0x20, 0x74, 0x65, 0x6c, 0x65, 0x6d, 0x65, 0x74, 0x72, 0x79, 0x2d, 0x70,
+  0x6c, 0x75, 0x67, 0x69, 0x6e, 0x20, 0x63, 0x6f, 0x6e, 0x74, 0x72, 0x6f,
+  0x6c, 0x20, 0x73, 0x6c, 0x69, 0x63, 0x65, 0x3a, 0x20, 0x74, 0x72, 0x75,
+  0x74, 0x68, 0x66, 0x75, 0x6c, 0x20, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61,
+  0x2f, 0x72, 0x65, 0x61, 0x64, 0x62, 0x61, 0x63, 0x6b, 0x20, 0x70, 0x61,
+  0x72, 0x69, 0x74, 0x79, 0x2e, 0x20, 0x55, 0x73, 0x65, 0x20, 0x74, 0x68,
+  0x69, 0x73, 0x20, 0x65, 0x78, 0x69, 0x73, 0x74, 0x69, 0x6e, 0x67, 0x20,
+  0x67, 0x70, 0x74, 0x2d, 0x36, 0x2e, 0x31, 0x2d, 0x73, 0x6f, 0x6c, 0x20,
+  0x6c, 0x6f, 0x77, 0x20, 0x73, 0x65, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x2e,
+  0x20, 0x52, 0x65, 0x63, 0x6f, 0x6e, 0x63, 0x69, 0x6c, 0x65, 0x20, 0x63,
+  0x75, 0x72, 0x72, 0x65, 0x6e, 0x74, 0x20, 0x63, 0x68, 0x65, 0x63, 0x6b,
+  0x6f, 0x75, 0x74, 0x2c, 0x20, 0x41, 0x47, 0x45, 0x4e, 0x54, 0x53, 0x2e,
+  0x6d, 0x64, 0x2c, 0x20, 0x72, 0x65, 0x6c, 0x65, 0x76, 0x61, 0x6e, 0x74,
+  0x20, 0x73, 0x6b, 0x69, 0x6c, 0x6c, 0x73, 0x2c, 0x20, 0x73, 0x6f, 0x75,
+  0x72, 0x63, 0x65, 0x20, 0x48, 0x45, 0x41, 0x44, 0x2c, 0x20, 0x63, 0x6c,
+  0x61, 0x69, 0x6d, 0x73, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x61, 0x63, 0x74,
+  0x69, 0x76, 0x65, 0x20, 0x6a, 0x6f, 0x62, 0x73, 0x3b, 0x20, 0x75, 0x73,
+  0x65, 0x20, 0x61, 0x6e, 0x20, 0x69, 0x73, 0x6f, 0x6c, 0x61, 0x74, 0x65,
+  0x64, 0x20, 0x63, 0x6c, 0x61, 0x69, 0x6d, 0x65, 0x64, 0x20, 0x62, 0x72,
+  0x61, 0x6e, 0x63, 0x68, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x70, 0x72, 0x65,
+  0x73, 0x65, 0x72, 0x76, 0x65, 0x20, 0x51, 0x45, 0x44, 0x43, 0x2f, 0x73,
+  0x68, 0x61, 0x72, 0x65, 0x64, 0x20, 0x63, 0x61, 0x70, 0x61, 0x63, 0x69,
+  0x74, 0x79, 0x2e, 0x20, 0x4f, 0x77, 0x6e, 0x20, 0x74, 0x6f, 0x6f, 0x6c,
+  0x73, 0x2f, 0x66, 0x6c, 0x65, 0x65, 0x74, 0x5f, 0x67, 0x61, 0x74, 0x65,
+  0x77, 0x61, 0x79, 0x2e, 0x63, 0x2c, 0x20, 0x74, 0x6f, 0x6f, 0x6c, 0x73,
+  0x2f, 0x63, 0x6f, 0x6d, 0x6d, 0x61, 0x6e, 0x64, 0x2f, 0x6e, 0x61, 0x74,
+  0x69, 0x76, 0x65, 0x5f, 0x66, 0x6c, 0x65, 0x65, 0x74, 0x5f, 0x73, 0x74,
+  0x65, 0x65, 0x72, 0x2e, 0x63, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x64, 0x69,
+  0x72, 0x65, 0x63, 0x74, 0x6c, 0x79, 0x20, 0x72, 0x65, 0x6c, 0x61, 0x74,
+  0x65, 0x64, 0x20, 0x65, 0x78, 0x69, 0x73, 0x74, 0x69, 0x6e, 0x67, 0x20,
+  0x70, 0x61, 0x72, 0x69, 0x74, 0x79, 0x20, 0x74, 0x65, 0x73, 0x74, 0x73,
+  0x2e, 0x20, 0x46, 0x69, 0x72, 0x73, 0x74, 0x20, 0x6d, 0x61, 0x6b, 0x65,
+  0x20, 0x65, 0x78, 0x61, 0x63, 0x74, 0x20, 0x73, 0x65, 0x71, 0x2b, 0x61,
+  0x74, 0x74, 0x65, 0x6d, 0x70, 0x74, 0x20, 0x65, 0x76, 0x69, 0x64, 0x65,
+  0x6e, 0x63, 0x65, 0x20, 0x73, 0x65, 0x6c, 0x65, 0x63, 0x74, 0x69, 0x6f,
+  0x6e, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x63, 0x6f, 0x6d, 0x70, 0x6f, 0x73,
+  0x69, 0x74, 0x65, 0x20, 0x73, 0x74, 0x72, 0x69, 0x6e, 0x67, 0x20, 0x63,
+  0x75, 0x72, 0x73, 0x6f, 0x72, 0x20, 0x63, 0x6f, 0x6e, 0x74, 0x69, 0x6e,
+  0x75, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x73, 0x75, 0x72, 0x76, 0x69,
+  0x76, 0x65, 0x20, 0x67, 0x61, 0x74, 0x65, 0x77, 0x61, 0x79, 0x2f, 0x70,
+  0x6c, 0x75, 0x67, 0x69, 0x6e, 0x20, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61,
+  0x20, 0x61, 0x6e, 0x64, 0x20, 0x64, 0x69, 0x73, 0x70, 0x61, 0x74, 0x63,
+  0x68, 0x3b, 0x20, 0x70, 0x72, 0x65, 0x73, 0x65, 0x72, 0x76, 0x65, 0x20,
+  0x65, 0x78, 0x69, 0x73, 0x74, 0x69, 0x6e, 0x67, 0x20, 0x73, 0x65, 0x6d,
+  0x61, 0x6e, 0x74, 0x69, 0x63, 0x73, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x74,
+  0x79, 0x70, 0x65, 0x64, 0x20, 0x72, 0x65, 0x66, 0x75, 0x73, 0x61, 0x6c,
+  0x73, 0x2e, 0x20, 0x41, 0x64, 0x64, 0x20, 0x74, 0x72, 0x75, 0x74, 0x68,
+  0x66, 0x75, 0x6c, 0x20, 0x70, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x69,
+  0x6f, 0x6e, 0x20, 0x6f, 0x66, 0x20, 0x65, 0x78, 0x69, 0x73, 0x74, 0x69,
+  0x6e, 0x67, 0x20, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x20, 0x77, 0x6f,
+  0x72, 0x6b, 0x65, 0x72, 0x2f, 0x73, 0x65, 0x73, 0x73, 0x69, 0x6f, 0x6e,
+  0x2f, 0x67, 0x6f, 0x61, 0x6c, 0x2f, 0x63, 0x6f, 0x6e, 0x74, 0x72, 0x6f,
+  0x6c, 0x20, 0x66, 0x61, 0x63, 0x74, 0x73, 0x20, 0x6f, 0x6e, 0x6c, 0x79,
+  0x20, 0x77, 0x68, 0x65, 0x6e, 0x20, 0x74, 0x68, 0x65, 0x20, 0x6f, 0x77,
+  0x6e, 0x69, 0x6e, 0x67, 0x20, 0x61, 0x64, 0x61, 0x70, 0x74, 0x65, 0x72,
+  0x20, 0x73, 0x75, 0x70, 0x70, 0x6c, 0x69, 0x65, 0x73, 0x20, 0x74, 0x68,
+  0x65, 0x6d, 0x3b, 0x20, 0x75, 0x6e, 0x73, 0x75, 0x70, 0x70, 0x6f, 0x72,
+  0x74, 0x65, 0x64, 0x20, 0x6f, 0x72, 0x20, 0x73, 0x74, 0x61, 0x6c, 0x65,
+  0x20, 0x66, 0x61, 0x63, 0x74, 0x73, 0x20, 0x72, 0x65, 0x6d, 0x61, 0x69,
+  0x6e, 0x20, 0x55, 0x4e, 0x4b, 0x4e, 0x4f, 0x57, 0x4e, 0x2e, 0x20, 0x4d,
+  0x61, 0x69, 0x6c, 0x20, 0x71, 0x75, 0x65, 0x75, 0x65, 0x64, 0x2c, 0x20,
+  0x70, 0x72, 0x6f, 0x63, 0x65, 0x73, 0x73, 0x20, 0x61, 0x6c, 0x69, 0x76,
+  0x65, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x71, 0x75, 0x65, 0x75, 0x65, 0x20,
+  0x74, 0x65, 0x72, 0x6d, 0x69, 0x6e, 0x61, 0x74, 0x65, 0x20, 0x6d, 0x75,
+  0x73, 0x74, 0x20, 0x6e, 0x6f, 0x74, 0x20, 0x6d, 0x65, 0x61, 0x6e, 0x20,
+  0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x20, 0x65, 0x78, 0x65, 0x63, 0x75,
+  0x74, 0x69, 0x6f, 0x6e, 0x20, 0x6f, 0x72, 0x20, 0x73, 0x74, 0x6f, 0x70,
+  0x70, 0x65, 0x64, 0x20, 0x70, 0x72, 0x6f, 0x63, 0x65, 0x73, 0x73, 0x2e,
+  0x20, 0x44, 0x6f, 0x20, 0x6e, 0x6f, 0x74, 0x20, 0x69, 0x6d, 0x70, 0x6c,
+  0x65, 0x6d, 0x65, 0x6e, 0x74, 0x20, 0x74, 0x68, 0x65, 0x20, 0x43, 0x6f,
+  0x64, 0x65, 0x78, 0x20, 0x63, 0x6f, 0x6e, 0x74, 0x72, 0x6f, 0x6c, 0x6c,
+  0x65, 0x72, 0x20, 0x6f, 0x72, 0x20, 0x72, 0x65, 0x77, 0x72, 0x69, 0x74,
+  0x65, 0x20, 0x71, 0x75, 0x65, 0x75, 0x65, 0x2f, 0x66, 0x72, 0x65, 0x73,
+  0x68, 0x2d, 0x63, 0x68, 0x69, 0x6c, 0x64, 0x2f, 0x6f, 0x70, 0x65, 0x72,
+  0x61, 0x74, 0x69, 0x6f, 0x6e, 0x73, 0x20, 0x6f, 0x77, 0x6e, 0x65, 0x72,
+  0x73, 0x68, 0x69, 0x70, 0x2e, 0x20, 0x43, 0x6f, 0x6f, 0x72, 0x64, 0x69,
+  0x6e, 0x61, 0x74, 0x65, 0x20, 0x73, 0x68, 0x61, 0x72, 0x65, 0x64, 0x20,
+  0x69, 0x6e, 0x74, 0x65, 0x72, 0x66, 0x61, 0x63, 0x65, 0x73, 0x20, 0x62,
+  0x65, 0x66, 0x6f, 0x72, 0x65, 0x20, 0x63, 0x72, 0x6f, 0x73, 0x73, 0x2d,
+  0x6c, 0x61, 0x6e, 0x65, 0x20, 0x65, 0x64, 0x69, 0x74, 0x73, 0x2e, 0x20,
+  0x50, 0x72, 0x65, 0x73, 0x65, 0x72, 0x76, 0x65, 0x20, 0x43, 0x32, 0x33,
+  0x20, 0x61, 0x6e, 0x64, 0x20, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x20,
+  0x67, 0x61, 0x74, 0x65, 0x73, 0x2e, 0x20, 0x4e, 0x6f, 0x20, 0x63, 0x72,
+  0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x73, 0x2c, 0x20, 0x69,
+  0x6e, 0x73, 0x74, 0x61, 0x6c, 0x6c, 0x73, 0x2c, 0x20, 0x6c, 0x69, 0x73,
+  0x74, 0x65, 0x6e, 0x65, 0x72, 0x73, 0x2c, 0x20, 0x73, 0x65, 0x63, 0x75,
+  0x72, 0x69, 0x74, 0x79, 0x20, 0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x73,
+  0x2c, 0x20, 0x75, 0x6e, 0x61, 0x70, 0x70, 0x72, 0x6f, 0x76, 0x65, 0x64,
+  0x20, 0x63, 0x6f, 0x72, 0x65, 0x20, 0x75, 0x6e, 0x73, 0x65, 0x61, 0x6c,
+  0x2c, 0x20, 0x67, 0x61, 0x74, 0x65, 0x20, 0x62, 0x79, 0x70, 0x61, 0x73,
+  0x73, 0x2c, 0x20, 0x61, 0x75, 0x74, 0x6f, 0x6d, 0x61, 0x74, 0x69, 0x63,
+  0x20, 0x6d, 0x65, 0x72, 0x67, 0x65, 0x20, 0x6f, 0x72, 0x20, 0x64, 0x65,
+  0x70, 0x6c, 0x6f, 0x79, 0x6d, 0x65, 0x6e, 0x74, 0x2e, 0x20, 0x44, 0x65,
+  0x6c, 0x69, 0x76, 0x65, 0x72, 0x20, 0x61, 0x20, 0x72, 0x65, 0x76, 0x69,
+  0x65, 0x77, 0x61, 0x62, 0x6c, 0x65, 0x20, 0x70, 0x61, 0x74, 0x63, 0x68,
+  0x20, 0x77, 0x69, 0x74, 0x68, 0x20, 0x65, 0x78, 0x61, 0x63, 0x74, 0x20,
+  0x74, 0x65, 0x73, 0x74, 0x65, 0x64, 0x20, 0x63, 0x6f, 0x6d, 0x6d, 0x69,
+  0x74, 0x2c, 0x20, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x73, 0x2c,
+  0x20, 0x70, 0x61, 0x73, 0x73, 0x65, 0x64, 0x2f, 0x66, 0x61, 0x69, 0x6c,
+  0x65, 0x64, 0x2f, 0x6e, 0x6f, 0x74, 0x2d, 0x72, 0x75, 0x6e, 0x20, 0x63,
+  0x68, 0x65, 0x63, 0x6b, 0x73, 0x20, 0x61, 0x6e, 0x64, 0x20, 0x6e, 0x61,
+  0x72, 0x72, 0x6f, 0x77, 0x20, 0x72, 0x65, 0x6d, 0x61, 0x69, 0x6e, 0x69,
+  0x6e, 0x67, 0x20, 0x62, 0x6c, 0x6f, 0x63, 0x6b, 0x65, 0x72, 0x73, 0x2e,
+  0x20, 0x53, 0x74, 0x61, 0x72, 0x74, 0x20, 0x77, 0x69, 0x74, 0x68, 0x20,
+  0x74, 0x68, 0x65, 0x20, 0x63, 0x6f, 0x6e, 0x63, 0x72, 0x65, 0x74, 0x65,
+  0x20, 0x73, 0x65, 0x6c, 0x65, 0x63, 0x74, 0x6f, 0x72, 0x2f, 0x63, 0x75,
+  0x72, 0x73, 0x6f, 0x72, 0x20, 0x70, 0x61, 0x72, 0x69, 0x74, 0x79, 0x20,
+  0x66, 0x69, 0x78, 0x2c, 0x20, 0x6e, 0x6f, 0x74, 0x20, 0x61, 0x20, 0x6e,
+  0x65, 0x77, 0x20, 0x73, 0x63, 0x68, 0x65, 0x64, 0x75, 0x6c, 0x65, 0x72,
+  0x2e, 0x22, 0x2c, 0x22, 0x73, 0x74, 0x61, 0x74, 0x75, 0x73, 0x22, 0x3a,
+  0x22, 0x62, 0x6c, 0x6f, 0x63, 0x6b, 0x65, 0x64, 0x22, 0x2c, 0x22, 0x74,
+  0x6f, 0x6b, 0x65, 0x6e, 0x42, 0x75, 0x64, 0x67, 0x65, 0x74, 0x22, 0x3a,
+  0x31, 0x34, 0x30, 0x30, 0x30, 0x30, 0x30, 0x2c, 0x22, 0x74, 0x6f, 0x6b,
+  0x65, 0x6e, 0x73, 0x55, 0x73, 0x65, 0x64, 0x22, 0x3a, 0x39, 0x33, 0x37,
+  0x37, 0x33, 0x38, 0x2c, 0x22, 0x74, 0x69, 0x6d, 0x65, 0x55, 0x73, 0x65,
+  0x64, 0x53, 0x65, 0x63, 0x6f, 0x6e, 0x64, 0x73, 0x22, 0x3a, 0x36, 0x39,
+  0x32, 0x32, 0x2c, 0x22, 0x63, 0x72, 0x65, 0x61, 0x74, 0x65, 0x64, 0x41,
+  0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x35, 0x31, 0x33, 0x30,
+  0x30, 0x2c, 0x22, 0x75, 0x70, 0x64, 0x61, 0x74, 0x65, 0x64, 0x41, 0x74,
+  0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x37, 0x39, 0x39, 0x33, 0x34,
+  0x7d, 0x7d, 0x7d
+};
+static const unsigned char cgot_m1_request_2[] = {
+  0x7b, 0x22, 0x6a, 0x73, 0x6f, 0x6e, 0x72, 0x70, 0x63, 0x22, 0x3a, 0x22,
+  0x32, 0x2e, 0x30, 0x22, 0x2c, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d,
+  0x31, 0x2d, 0x74, 0x75, 0x72, 0x6e, 0x73, 0x22, 0x2c, 0x22, 0x6d, 0x65,
+  0x74, 0x68, 0x6f, 0x64, 0x22, 0x3a, 0x22, 0x74, 0x68, 0x72, 0x65, 0x61,
+  0x64, 0x2f, 0x74, 0x75, 0x72, 0x6e, 0x73, 0x2f, 0x6c, 0x69, 0x73, 0x74,
+  0x22, 0x2c, 0x22, 0x70, 0x61, 0x72, 0x61, 0x6d, 0x73, 0x22, 0x3a, 0x7b,
+  0x22, 0x74, 0x68, 0x72, 0x65, 0x61, 0x64, 0x49, 0x64, 0x22, 0x3a, 0x22,
+  0x30, 0x31, 0x61, 0x30, 0x66, 0x66, 0x36, 0x36, 0x2d, 0x33, 0x61, 0x62,
+  0x62, 0x2d, 0x37, 0x33, 0x62, 0x30, 0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d,
+  0x62, 0x65, 0x35, 0x31, 0x64, 0x38, 0x30, 0x32, 0x31, 0x37, 0x62, 0x62,
+  0x22, 0x2c, 0x22, 0x6c, 0x69, 0x6d, 0x69, 0x74, 0x22, 0x3a, 0x31, 0x2c,
+  0x22, 0x73, 0x6f, 0x72, 0x74, 0x44, 0x69, 0x72, 0x65, 0x63, 0x74, 0x69,
+  0x6f, 0x6e, 0x22, 0x3a, 0x22, 0x64, 0x65, 0x73, 0x63, 0x22, 0x2c, 0x22,
+  0x69, 0x74, 0x65, 0x6d, 0x73, 0x56, 0x69, 0x65, 0x77, 0x22, 0x3a, 0x22,
+  0x6e, 0x6f, 0x74, 0x4c, 0x6f, 0x61, 0x64, 0x65, 0x64, 0x22, 0x7d, 0x7d
+};
+static const unsigned char cgot_m1_response_2[] = {
+  0x7b, 0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x6d, 0x31, 0x2d, 0x74, 0x75,
+  0x72, 0x6e, 0x73, 0x22, 0x2c, 0x22, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74,
+  0x22, 0x3a, 0x7b, 0x22, 0x64, 0x61, 0x74, 0x61, 0x22, 0x3a, 0x5b, 0x7b,
+  0x22, 0x69, 0x64, 0x22, 0x3a, 0x22, 0x30, 0x31, 0x61, 0x31, 0x30, 0x34,
+  0x61, 0x64, 0x2d, 0x32, 0x31, 0x35, 0x37, 0x2d, 0x37, 0x63, 0x64, 0x31,
+  0x2d, 0x62, 0x38, 0x62, 0x36, 0x2d, 0x30, 0x31, 0x64, 0x64, 0x35, 0x32,
+  0x61, 0x35, 0x66, 0x35, 0x38, 0x31, 0x22, 0x2c, 0x22, 0x69, 0x74, 0x65,
+  0x6d, 0x73, 0x22, 0x3a, 0x5b, 0x5d, 0x2c, 0x22, 0x69, 0x74, 0x65, 0x6d,
+  0x73, 0x56, 0x69, 0x65, 0x77, 0x22, 0x3a, 0x22, 0x6e, 0x6f, 0x74, 0x4c,
+  0x6f, 0x61, 0x64, 0x65, 0x64, 0x22, 0x2c, 0x22, 0x73, 0x74, 0x61, 0x74,
+  0x75, 0x73, 0x22, 0x3a, 0x22, 0x63, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74,
+  0x65, 0x64, 0x22, 0x2c, 0x22, 0x65, 0x72, 0x72, 0x6f, 0x72, 0x22, 0x3a,
+  0x6e, 0x75, 0x6c, 0x6c, 0x2c, 0x22, 0x73, 0x74, 0x61, 0x72, 0x74, 0x65,
+  0x64, 0x41, 0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x37, 0x39,
+  0x38, 0x31, 0x37, 0x2c, 0x22, 0x63, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74,
+  0x65, 0x64, 0x41, 0x74, 0x22, 0x3a, 0x31, 0x37, 0x39, 0x31, 0x30, 0x37,
+  0x39, 0x39, 0x34, 0x30, 0x2c, 0x22, 0x64, 0x75, 0x72, 0x61, 0x74, 0x69,
+  0x6f, 0x6e, 0x4d, 0x73, 0x22, 0x3a, 0x31, 0x32, 0x32, 0x38, 0x37, 0x33,
+  0x7d, 0x5d, 0x2c, 0x22, 0x6e, 0x65, 0x78, 0x74, 0x43, 0x75, 0x72, 0x73,
+  0x6f, 0x72, 0x22, 0x3a, 0x22, 0x7b, 0x5c, 0x22, 0x72, 0x65, 0x71, 0x75,
+  0x65, 0x73, 0x74, 0x65, 0x64, 0x54, 0x68, 0x72, 0x65, 0x61, 0x64, 0x49,
+  0x64, 0x5c, 0x22, 0x3a, 0x5c, 0x22, 0x30, 0x31, 0x61, 0x30, 0x66, 0x66,
+  0x36, 0x36, 0x2d, 0x33, 0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62, 0x30,
+  0x2d, 0x39, 0x63, 0x36, 0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64, 0x38,
+  0x30, 0x32, 0x31, 0x37, 0x62, 0x62, 0x5c, 0x22, 0x2c, 0x5c, 0x22, 0x72,
+  0x6f, 0x6c, 0x6c, 0x6f, 0x75, 0x74, 0x4f, 0x72, 0x64, 0x69, 0x6e, 0x61,
+  0x6c, 0x5c, 0x22, 0x3a, 0x32, 0x34, 0x35, 0x39, 0x2c, 0x5c, 0x22, 0x69,
+  0x6e, 0x63, 0x6c, 0x75, 0x64, 0x65, 0x41, 0x6e, 0x63, 0x68, 0x6f, 0x72,
+  0x5c, 0x22, 0x3a, 0x66, 0x61, 0x6c, 0x73, 0x65, 0x2c, 0x5c, 0x22, 0x73,
+  0x63, 0x6f, 0x70, 0x65, 0x5c, 0x22, 0x3a, 0x7b, 0x5c, 0x22, 0x6b, 0x69,
+  0x6e, 0x64, 0x5c, 0x22, 0x3a, 0x5c, 0x22, 0x74, 0x75, 0x72, 0x6e, 0x73,
+  0x5c, 0x22, 0x7d, 0x7d, 0x22, 0x2c, 0x22, 0x62, 0x61, 0x63, 0x6b, 0x77,
+  0x61, 0x72, 0x64, 0x73, 0x43, 0x75, 0x72, 0x73, 0x6f, 0x72, 0x22, 0x3a,
+  0x22, 0x7b, 0x5c, 0x22, 0x72, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x65,
+  0x64, 0x54, 0x68, 0x72, 0x65, 0x61, 0x64, 0x49, 0x64, 0x5c, 0x22, 0x3a,
+  0x5c, 0x22, 0x30, 0x31, 0x61, 0x30, 0x66, 0x66, 0x36, 0x36, 0x2d, 0x33,
+  0x61, 0x62, 0x62, 0x2d, 0x37, 0x33, 0x62, 0x30, 0x2d, 0x39, 0x63, 0x36,
+  0x33, 0x2d, 0x62, 0x65, 0x35, 0x31, 0x64, 0x38, 0x30, 0x32, 0x31, 0x37,
+  0x62, 0x62, 0x5c, 0x22, 0x2c, 0x5c, 0x22, 0x72, 0x6f, 0x6c, 0x6c, 0x6f,
+  0x75, 0x74, 0x4f, 0x72, 0x64, 0x69, 0x6e, 0x61, 0x6c, 0x5c, 0x22, 0x3a,
+  0x32, 0x34, 0x35, 0x39, 0x2c, 0x5c, 0x22, 0x69, 0x6e, 0x63, 0x6c, 0x75,
+  0x64, 0x65, 0x41, 0x6e, 0x63, 0x68, 0x6f, 0x72, 0x5c, 0x22, 0x3a, 0x74,
+  0x72, 0x75, 0x65, 0x2c, 0x5c, 0x22, 0x73, 0x63, 0x6f, 0x70, 0x65, 0x5c,
+  0x22, 0x3a, 0x7b, 0x5c, 0x22, 0x6b, 0x69, 0x6e, 0x64, 0x5c, 0x22, 0x3a,
+  0x5c, 0x22, 0x74, 0x75, 0x72, 0x6e, 0x73, 0x5c, 0x22, 0x7d, 0x7d, 0x22,
+  0x7d, 0x7d
+};
+
+static int cgot_passive_recorded(void)
+{
+    int failures = 0;
+    const char *ids[] = { "m1-read", "m1-goal", "m1-turns" };
+    const unsigned char *requests[] = { cgot_m1_request_0, cgot_m1_request_1, cgot_m1_request_2 };
+    const size_t request_lengths[] = { sizeof(cgot_m1_request_0), sizeof(cgot_m1_request_1), sizeof(cgot_m1_request_2) };
+    const unsigned char *responses[] = { cgot_m1_response_0, cgot_m1_response_1, cgot_m1_response_2 };
+    const size_t response_lengths[] = { sizeof(cgot_m1_response_0), sizeof(cgot_m1_response_1), sizeof(cgot_m1_response_2) };
+    const char *hashes[] = {
+        "7bda8068bcd6e076470b7663aca2ebf9c37448c4ab4497862af7ef660f9d3698",
+        "3f6e2f6e1f418c2410e9b49a5d0ed3ade65f8ff810c5ca142b548efdd7c2a641",
+        "b30df39a2f6af476d6e89973ef0a90b5a4d5ce8480fe9edacfb0f0deda9054fa"
+    };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    const char *thread = "01a0ff66-3abb-73b0-9c63-be51d80217bb";
+    char why[160];
+    TEST("passive M1: exact actual recorded native capture is historical readback only") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), thread, strlen(thread) };
+            legs[i].request = (const char *)requests[i]; legs[i].request_length = request_lengths[i];
+            legs[i].response = (const char *)responses[i]; legs[i].response_length = response_lengths[i];
+        }
+        ASSERT_EQ(cgo_passive_capture_v1(legs, INT64_C(1791081378815), INT64_C(1791081378818),
+            5000, &capture, why, sizeof(why)), CGA_OK);
+        for (size_t i = 0; i < 3; i++)
+            ASSERT_STR_EQ(capture.trace[i].response_sha256.value, hashes[i]);
+        ASSERT_STR_EQ(capture.thread_status.value, "idle");
+        ASSERT_STR_EQ(capture.turn_id.value, "01a104ad-2157-7cd1-b8b6-01dd52a5f581");
+        ASSERT_STR_EQ(capture.turn_status.value, "completed");
+        ASSERT_EQ(capture.goal.goal_status, CGA_BLOCKED);
+        ASSERT_EQ(capture.goal.tokens_used.value, 937738);
+        ASSERT_EQ(capture.goal.token_budget.value, 1400000);
+        ASSERT_EQ(capture.goal.time_used_seconds.value, 6922);
+        ASSERT_EQ(capture.goal.effective_model.state, CGO_UNKNOWN);
+        ASSERT_EQ(capture.goal.effective_effort.state, CGO_UNKNOWN);
+        ASSERT_EQ(capture.goal.quiescent, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(capture.goal.freshness, CGO_FRESHNESS_UNKNOWN);
+        ASSERT_EQ(capture.goal.runtime.state, CGO_UNQUALIFIED);
+        /* Derived corruption, not a second live observation. */
+        legs[1].selection.thread_id = "wrong"; legs[1].selection.thread_length = 5;
+        ASSERT_EQ(cgo_passive_capture_v1(legs, INT64_C(1791081378815), INT64_C(1791081378818),
+            5000, &capture, why, sizeof(why)), CGA_INVALID);
+        ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+    }
+_test_next:;
+    return failures;
+}
+
+/* Derived fixture only: same native-shaped bytes, exact fixed thread changed. */
+static void cgot_rhett2_bytes(char *bytes, size_t length)
+{
+    const size_t n = sizeof(CGO_PASSIVE_M1_THREAD) - 1;
+    _Static_assert(sizeof(CGO_PASSIVE_M1_THREAD) == sizeof(CGO_PASSIVE_RHETT2_THREAD), "fixed thread lengths");
+    for (size_t i = 0; i + n <= length; i++)
+        if (!memcmp(bytes + i, CGO_PASSIVE_M1_THREAD, n))
+            memcpy(bytes + i, CGO_PASSIVE_RHETT2_THREAD, n);
+}
+
+struct cgot_caller_fake {
+    unsigned begins, exchanges, releases, ends, clocks;
+    bool rhett2;
+    int fail_method;
+    enum cga_result failure;
+    const char *bad_reply;
+    const char *bad_initialize;
+    char *poison_ids[3];
+    int64_t start_mono, end_mono;
+    char sent[3][2048];
+};
+static enum cga_result cgot_caller_reply(const void *bytes, size_t length,
+    char **reply, size_t *reply_length)
+{
+    if (length == SIZE_MAX) return CGA_LIMIT;
+    *reply = zcl_malloc(length + 1, "cgot.passive.reply");
+    if (!*reply) return CGA_LIMIT;
+    memcpy(*reply, bytes, length);
+    (*reply)[length] = '\0';
+    *reply_length = length;
+    return CGA_OK;
+}
+static enum cga_result cgot_caller_begin(void *context, const char *init, size_t n,
+    const char *inited, size_t m, char **reply, size_t *length, char *why, size_t cap)
+{
+    struct cgot_caller_fake *f = context;
+    (void)why; (void)cap;
+    f->begins++;
+    if (!strstr(init, "\"method\":\"initialize\"") ||
+        !strstr(inited, "\"method\":\"initialized\"") || n != strlen(init) || m != strlen(inited))
+        return CGA_INVALID;
+    for (size_t i = 0; i < 3; i++)
+        if (f->poison_ids[i]) memset(f->poison_ids[i], 'x', strlen(f->poison_ids[i]));
+    if (f->fail_method == -1) return f->failure;
+    const char *raw = f->bad_initialize ? f->bad_initialize :
+        "{\"id\":\"initialize\",\"result\":{}}";
+    return cgot_caller_reply(raw, strlen(raw), reply, length);
+}
+static enum cga_result cgot_caller_exchange(void *context, enum cgo_passive_method method,
+    const char *request, size_t n, char **reply, size_t *length, char *why, size_t cap)
+{
+    struct cgot_caller_fake *f = context;
+    (void)why; (void)cap;
+    if (method < CGO_PASSIVE_READ || method > CGO_PASSIVE_TURNS || n >= sizeof(f->sent[0]))
+        return CGA_INVALID;
+    f->exchanges++;
+    memcpy(f->sent[method], request, n); f->sent[method][n] = '\0';
+    if ((int)method == f->fail_method) {
+        if (f->bad_reply) return cgot_caller_reply(f->bad_reply, strlen(f->bad_reply), reply, length);
+        return f->failure;
+    }
+    const unsigned char *bytes[] = { cgot_m1_response_0, cgot_m1_response_1, cgot_m1_response_2 };
+    const size_t lengths[] = { sizeof(cgot_m1_response_0), sizeof(cgot_m1_response_1), sizeof(cgot_m1_response_2) };
+    enum cga_result result = cgot_caller_reply(bytes[method], lengths[method], reply, length);
+    if (result == CGA_OK && f->rhett2) cgot_rhett2_bytes(*reply, *length);
+    return result;
+}
+static void cgot_caller_release(void *context, char *reply, size_t length)
+{
+    struct cgot_caller_fake *f = context;
+    f->releases++;
+    memset(reply, 0xa5, length);
+    free(reply);
+}
+static void cgot_caller_end(void *context)
+{
+    struct cgot_caller_fake *f = context;
+    f->ends++;
+}
+static bool cgot_caller_clock(void *context, int64_t *wall, int64_t *mono)
+{
+    struct cgot_caller_fake *f = context;
+    *wall = INT64_C(1791081378815) + f->clocks;
+    *mono = f->clocks ? f->end_mono : f->start_mono;
+    f->clocks++;
+    return true;
+}
+static struct cgo_passive_caller_io cgot_caller_io(struct cgot_caller_fake *f)
+{
+    return (struct cgo_passive_caller_io){ f, cgot_caller_begin, cgot_caller_exchange,
+        cgot_caller_release, cgot_caller_end, cgot_caller_clock };
+}
+static struct cgo_passive_caller_request cgot_caller_selection(void)
+{
+    return (struct cgo_passive_caller_request){ CGO_PASSIVE_LOCAL_M1,
+        CGO_PASSIVE_M1_HOST, sizeof(CGO_PASSIVE_M1_HOST) - 1,
+        CGO_PASSIVE_M1_THREAD, sizeof(CGO_PASSIVE_M1_THREAD) - 1,
+        { "m1-read", "m1-goal", "m1-turns" }, { 7, 7, 8 } };
+}
+/* Retained historical wire bytes are independent of the caller's owned view. */
+static bool cgot_objective_matches_history(const struct cgo_passive_caller_view *view)
+{
+    struct json_value root = {0};
+    bool ok = json_read(&root, (const char *)cgot_m1_response_1,
+        sizeof(cgot_m1_response_1));
+    const struct json_value *result = json_get(&root, "result");
+    const struct json_value *goal = json_get(result, "goal");
+    const struct json_value *objective = json_get(goal, "objective");
+    ok = ok && objective && objective->type == JSON_STR && view->objective &&
+        view->objective_length == strlen(objective->val.s) &&
+        !memcmp(view->objective, objective->val.s, view->objective_length);
+    json_free(&root);
+    return ok;
+}
+static int cgot_caller_lifetime(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = { .fail_method = -2, .start_mono = 10, .end_mono = 11 };
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    char ids[3][16] = { "m1-read", "m1-goal", "m1-turns" }, why[160];
+    struct cgo_passive_owned *owned = NULL, *second = NULL;
+    struct cgo_passive_capture projection;
+    TEST("passive caller: direct owned capture survives callback and input lifetimes") {
+        for (size_t i = 0; i < 3; i++) { request.request_ids[i] = ids[i]; f.poison_ids[i] = ids[i]; }
+        struct cgo_passive_caller_io io = cgot_caller_io(&f);
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_OK);
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT(view != NULL);
+        ASSERT_EQ(f.begins, 1); ASSERT_EQ(f.exchanges, 3); ASSERT_EQ(f.releases, 4); ASSERT_EQ(f.ends, 1);
+        ASSERT_STR_EQ(view->legs[0].selection.request_id, "m1-read");
+        ASSERT_EQ(view->objective_length, 1332);
+        ASSERT(view->objective != NULL);
+        ASSERT_EQ(strlen(view->objective), view->objective_length);
+        ASSERT(cgot_objective_matches_history(view));
+        ASSERT_EQ(view->observation.goal.tokens_used.value, 937738);
+        memset(&f, 0xa5, sizeof(f)); /* callback context no longer exists */
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 20, &projection, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(projection.goal.tokens_used.value, 937738);
+        ASSERT_EQ(projection.goal.effective_model.state, CGO_UNKNOWN);
+        ASSERT_EQ(projection.goal.quiescent, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(projection.goal.freshness, CGO_FRESHNESS_UNKNOWN);
+        struct cgot_caller_fake other = { .fail_method = -2, .start_mono = 30, .end_mono = 31 };
+        io = cgot_caller_io(&other); request = cgot_caller_selection();
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &second, why, sizeof(why)), CGA_OK);
+        cgo_passive_caller_free_v1(second); second = NULL;
+        ASSERT_STR_EQ(view->legs[0].selection.request_id, "m1-read");
+        ASSERT_EQ(view->observation.goal.time_used_seconds.value, 6922);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    cgo_passive_caller_free_v1(second);
+    return failures;
+}
+static int cgot_caller_stale(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = { .fail_method = -2, .start_mono = 10, .end_mono = 11 };
+    struct cgo_passive_caller_io io = cgot_caller_io(&f);
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_capture p, zero = {0};
+    char why[160];
+    TEST("passive caller: oldest read reaches5000ms => whole UNKNOWN without freshness promotion") {
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 5009, &p, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(p.goal.freshness, CGO_FRESHNESS_UNKNOWN);
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 5010, &p, why, sizeof(why)), CGA_STALE);
+        ASSERT(!memcmp(&p, &zero, sizeof(p)));
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 9, &p, why, sizeof(why)), CGA_INVALID);
+        ASSERT(!memcmp(&p, &zero, sizeof(p)));
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_caller_refuse(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = { .fail_method = -2, .start_mono = 10, .end_mono = 11 };
+    struct cgo_passive_caller_io io = cgot_caller_io(&f);
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    struct cgo_passive_owned *owned = NULL;
+    char why[160];
+    TEST("passive caller: capability, host, thread and ID refusals enter no port") {
+        request.capability = CGO_PASSIVE_DISABLED;
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY); ASSERT(owned == NULL);
+        request = cgot_caller_selection(); request.host = "other"; request.host_length = sizeof("other") - 1;
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        request = cgot_caller_selection(); request.thread = "wrong"; request.thread_length = 5;
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        request = cgot_caller_selection(); request.request_ids[1] = "m1-read";
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        request = cgot_caller_selection(); request.request_ids[0] = "initialize"; request.request_id_lengths[0] = 10;
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT_EQ(f.begins, 0); ASSERT_EQ(f.exchanges, 0); ASSERT_EQ(f.clocks, 0); ASSERT_EQ(f.ends, 0);
+        ASSERT(owned == NULL);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_caller_failure(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_capture p, zero = {0};
+    char why[160];
+    TEST("passive caller: disconnect/malformed/wrong ack refuse, close once, never retry") {
+        const char *bad[] = { NULL, "not JSON", "{\"id\":\"wrong\",\"result\":{}}",
+            "{\"id\":\"m1-goal\",\"result\":{},\"error\":{}}" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            struct cgot_caller_fake f = { .fail_method = 1, .failure = CGA_UNCERTAIN,
+                .bad_reply = bad[i], .start_mono = 10, .end_mono = 11 };
+            struct cgo_passive_caller_io io = cgot_caller_io(&f);
+            struct cgo_passive_caller_request request = cgot_caller_selection();
+            enum cga_result expected = i ? CGA_INVALID : CGA_UNCERTAIN;
+            ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), expected);
+            ASSERT(owned != NULL);
+            ASSERT_EQ(f.exchanges, 2); ASSERT_EQ(f.ends, 1);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT(view->objective == NULL);
+            ASSERT_EQ(cgo_passive_caller_project_v1(owned, 20, &p, why, sizeof(why)), expected);
+            ASSERT(!memcmp(&p, &zero, sizeof(zero)));
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_caller_nested_initialize(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_capture zero = {0};
+    char why[160];
+    const char *bad[] = {
+        "{\"id\":\"initialize\",\"result\":{\"kept\":\"allocated\",\"bad\":}}",
+        "{\"id\":\"initialize\",\"result\":{\"kept\":\"allocated\",\"bad\":",
+        "{\"id\":\"initialize\",\"result\":[{\"kept\":\"allocated\",\"bad\":}]}",
+        "{\"id\":\"initialize\",\"result\":[{\"kept\":\"allocated\",\"bad\":"
+    };
+    TEST("review caller B3: nested initialization refusal releases reply and parsed children") {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            struct cgot_caller_fake f = { .fail_method = -2,
+                .bad_initialize = bad[i], .start_mono = 10, .end_mono = 11 };
+            struct cgo_passive_caller_io io = cgot_caller_io(&f);
+            struct cgo_passive_caller_request request = cgot_caller_selection();
+            size_t live = json_test_live_blocks();
+            ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned,
+                why, sizeof(why)), CGA_INVALID);
+            ASSERT_EQ(f.begins, 1); ASSERT_EQ(f.exchanges, 0);
+            ASSERT_EQ(f.releases, 1); ASSERT_EQ(f.ends, 1);
+            ASSERT_EQ(json_test_live_blocks(), live);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(view != NULL);
+            ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT(view->objective == NULL);
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+
+static int cgot_caller_native_error(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = { .fail_method = 1, .bad_reply =
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":-1,\"message\":\"unavailable\"}}",
+        .start_mono = 10, .end_mono = 11 };
+    struct cgo_passive_caller_io io = cgot_caller_io(&f);
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    struct cgo_passive_owned *owned = NULL;
+    char why[160];
+    TEST("passive caller: native error is UNKNOWN goal, never restoration") {
+        ASSERT_EQ(cgo_passive_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_OK);
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT_EQ(view->observation.goal.goal_present, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(view->observation.goal.tokens_used.state, CGO_UNKNOWN);
+        ASSERT(view->objective == NULL);
+        ASSERT_EQ(f.exchanges, 3); ASSERT_EQ(f.ends, 1);
+        ASSERT(!strstr(f.sent[0], "resume"));
+        ASSERT(!strstr(f.sent[1], "goal/set"));
+        ASSERT(!strstr(f.sent[2], "turn/start"));
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_caller_local_refuse(void)
+{
+    int failures = 0;
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    struct cgo_passive_owned *owned = NULL;
+    char why[160];
+    TEST("passive caller: actual linked local provider refuses disabled/wrong target before connection") {
+        request.capability = CGO_PASSIVE_DISABLED;
+        ASSERT_EQ(cgot_p3_local_fake(&request, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT(owned == NULL);
+        request = cgot_caller_selection(); request.thread_length--;
+        ASSERT_EQ(cgot_p3_local_fake(&request, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT(owned == NULL);
+        ASSERT(cgo_passive_caller_view_v1(NULL) == NULL);
+        cgo_passive_caller_free_v1(NULL);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+
+/* Mac M1-E1: exact independent malformed-error witnesses; history retained. */
+static int cgot_passive_malformed_error(void)
+{
+    int failures = 0;
+    const char *errors[] = {
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":-32603,\"c\\u006fde\":-32600,\"message\":\"duplicate code\"}}",
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":\"invalid integer\",\"message\":\"bad type\"}}",
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":-32603,\"message\":null}}"
+    };
+    char requests[3][4096], why[160];
+    const char *ids[] = { "m1-read", "m1-goal", "m1-turns" };
+    struct cgo_passive_leg legs[3] = {0};
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("Mac M1-E1: malformed native errors refuse whole capture including hashes") {
+        for (size_t i = 0; i < 3; i++) {
+            legs[i].selection = (struct cgo_decode_context){ "0.160.0", ids[i], strlen(ids[i]), "thread", 6 };
+            ASSERT_EQ(cgo_passive_request_v1((enum cgo_passive_method)i, &legs[i].selection,
+                requests[i], sizeof(requests[i]), &legs[i].request_length, why, sizeof(why)), CGA_OK);
+            legs[i].request = requests[i];
+        }
+        for (size_t i = 0; i < 3; i++) {
+            legs[1].response = errors[i]; legs[1].response_length = strlen(errors[i]);
+            memset(&capture, 0x5a, sizeof(capture));
+            ASSERT_EQ(cgo_passive_capture_v1(legs, 1, 2, 5000, &capture, why, sizeof(why)), CGA_INVALID);
+            ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+        }
+    }
+_test_next:;
+    return failures;
+}
+
+/* Mac M1-P3 independent witness, adapted into the existing registered group.
+ * Intercepts OS calls of the actual provider source, never a real endpoint.
+ * Original public test/report and typed assertion remain immutable in handoff. */
+static struct {
+    unsigned char incoming[65536], mask[4];
+    size_t used, cursor, count, declared;
+    char sent[8][4096];
+    int payload, bad, sockets, writes, random_opens, random_closes, socket_closes;
+} cgot_p3;
+static int cgot_p3_open(const char *path, int flags, ...)
+{
+    if (strcmp(path, "/dev/urandom") || flags != O_RDONLY) {
+        cgot_p3.writes++; errno = EPERM; return -1;
+    }
+    cgot_p3.random_opens++; return 103;
+}
+static int cgot_p3_close(int fd)
+{
+    if (fd == 103) cgot_p3.random_closes++;
+    else if (fd == 100) cgot_p3.socket_closes++;
+    else cgot_p3.bad = 1;
+    return 0;
+}
+static int cgot_p3_socket(int domain, int type, int protocol)
+{
+    (void)domain; (void)type; (void)protocol;
+    cgot_p3.sockets++; return 100;
+}
+static int cgot_p3_connect(int fd, const struct sockaddr *p, socklen_t n)
+{
+    (void)fd; (void)p; (void)n; return 0;
+}
+static int cgot_p3_setsockopt(int fd, int level, int opt, const void *p, socklen_t n)
+{
+    (void)fd; (void)level; (void)opt; (void)p; (void)n; return 0;
+}
+static int cgot_p3_clock(clockid_t id, struct timespec *ts)
+{
+    (void)id; ts->tv_sec = 100; ts->tv_nsec = 0; return 0;
+}
+static ssize_t cgot_p3_read(int fd, void *p, size_t n)
+{
+    if (n > (size_t)PTRDIFF_MAX) { errno = EINVAL; return -1; }
+    if (fd == 103) { memset(p, 0, n); return (ssize_t)n; }
+    if (fd != 100) { cgot_p3.bad = 1; return -1; }
+    size_t left = cgot_p3.used - cgot_p3.cursor;
+    if (n > left) n = left;
+    memcpy(p, cgot_p3.incoming + cgot_p3.cursor, n);
+    cgot_p3.cursor += n; return (ssize_t)n;
+}
+static ssize_t cgot_p3_write_header(const unsigned char *b, size_t n)
+{
+    size_t z = 2;
+    uint64_t length = b[1] & 127u;
+    if (length == 126) { length = ((uint64_t)b[2] << 8) | b[3]; z = 4; }
+    else if (length == 127) {
+        length = 0;
+        for (size_t i = 0; i < 8; i++) length = (length << 8) | b[2 + i];
+        z = 10;
+    }
+    if (n != z + 4 || length >= 4096 || (b[0] & 15) != 1 || !(b[1] & 128)) {
+        cgot_p3.bad = 1; return -1;
+    }
+    memcpy(cgot_p3.mask, b + z, 4);
+    cgot_p3.declared = (size_t)length; cgot_p3.payload = 1; return (ssize_t)n;
+}
+static ssize_t cgot_p3_write(int fd, const void *p, size_t n)
+{
+    if (fd != 100) { cgot_p3.writes++; return -1; }
+    if (n > 4 && !memcmp(p, "GET ", 4)) return (ssize_t)n;
+    if (!cgot_p3.payload) return cgot_p3_write_header(p, n);
+    if (n != cgot_p3.declared || cgot_p3.count >= 8) { cgot_p3.bad = 1; return -1; }
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++)
+        cgot_p3.sent[cgot_p3.count][i] = (char)(b[i] ^ cgot_p3.mask[i % 4]);
+    cgot_p3.sent[cgot_p3.count++][n] = 0;
+    cgot_p3.payload = 0; return (ssize_t)n;
+}
+#define open cgot_p3_open
+#define close cgot_p3_close
+#define socket cgot_p3_socket
+#define connect cgot_p3_connect
+#define setsockopt cgot_p3_setsockopt
+#define read cgot_p3_read
+#define write cgot_p3_write
+#define clock_gettime cgot_p3_clock
+#define cgo_passive_local_m1_v1 cgot_p3_local_fake
+#define cgo_passive_local_rhett2_v1 cgot_p3_rhett2_fake
+#define CGO_PROVIDER_FIXTURE_INTERCEPTED 1
+#include "../fixtures/codex_passive_provider.c"
+#undef CGO_PROVIDER_FIXTURE_INTERCEPTED
+#undef open
+#undef close
+#undef socket
+#undef connect
+#undef setsockopt
+#undef read
+#undef write
+#undef clock_gettime
+#undef cgo_passive_local_m1_v1
+#undef cgo_passive_local_rhett2_v1
+#undef CAP
+static bool cgot_p3_append(const char *bytes, size_t length)
+{
+    if (length > 65535 || cgot_p3.used + length + 4 > sizeof(cgot_p3.incoming)) return false;
+    cgot_p3.incoming[cgot_p3.used++] = 0x81;
+    if (length < 126) cgot_p3.incoming[cgot_p3.used++] = (unsigned char)length;
+    else {
+        cgot_p3.incoming[cgot_p3.used++] = 126;
+        cgot_p3.incoming[cgot_p3.used++] = (unsigned char)(length >> 8);
+        cgot_p3.incoming[cgot_p3.used++] = (unsigned char)length;
+    }
+    memcpy(cgot_p3.incoming + cgot_p3.used, bytes, length);
+    cgot_p3.used += length; return true;
+}
+static void cgot_p3_handshake(void)
+{
+    const char *handshake = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    memset(&cgot_p3, 0, sizeof(cgot_p3));
+    memcpy(cgot_p3.incoming, handshake, strlen(handshake));
+    cgot_p3.used = strlen(handshake);
+}
+static int cgot_provider_notification_bound(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_capture zero = {0};
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    char why[160];
+    const char *init = "{\"id\":\"initialize\",\"result\":{}}";
+    const char *notification = "{\"method\":\"native/notification\"}";
+    TEST("Mac M1-P3: 256 notifications preserve UNCERTAIN and empty reply span") {
+        for (size_t phase = 0; phase < 2; phase++) {
+            cgot_p3_handshake();
+            if (phase) ASSERT(cgot_p3_append(init, strlen(init)));
+            for (size_t i = 0; i < 256; i++)
+                ASSERT(cgot_p3_append(notification, strlen(notification)));
+            /* The acknowledgement after the cap must remain unread: EOF
+             * cannot substitute for the explicit notification bound. */
+            if (phase)
+                ASSERT(cgot_p3_append((const char *)cgot_m1_response_0,
+                    sizeof(cgot_m1_response_0)));
+            else
+                ASSERT(cgot_p3_append(init, strlen(init)));
+            enum cga_result result = cgot_p3_local_fake(&request, &owned, why, sizeof(why));
+            ASSERT_EQ(result, CGA_UNCERTAIN); /* Mac independent typed oracle unchanged */
+            ASSERT(cgot_p3.cursor < cgot_p3.used);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(view != NULL);
+            ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT(view->objective == NULL);
+            ASSERT_EQ(cgot_p3.count, phase ? 3 : 1);
+            ASSERT_EQ(cgot_p3.sockets, 1); ASSERT_EQ(cgot_p3.socket_closes, 1);
+            ASSERT_EQ(cgot_p3.random_opens, cgot_p3.random_closes);
+            ASSERT_EQ(cgot_p3.bad, 0); ASSERT_EQ(cgot_p3.writes, 0);
+            if (!phase) { ASSERT(view->initialize_response == NULL); ASSERT_EQ(view->initialize_response_length, 0); }
+            else { ASSERT(view->legs[0].response == NULL); ASSERT_EQ(view->legs[0].response_length, 0); }
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_provider_exact_refusal(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_capture zero = {0};
+    struct cgo_passive_caller_request request = cgot_caller_selection();
+    const char *bad[] = { "{\"id\":\"wrong\",\"result\":{}}", "{", "{}\0suffix" };
+    size_t lengths[] = { strlen(bad[0]), 1, sizeof("{}\0suffix") - 1 };
+    const char *init = "{\"id\":\"initialize\",\"result\":{}}";
+    char why[160];
+    TEST("provider: wrong ID malformed JSON and NUL suffix retain exact refusal spans") {
+        for (size_t i = 0; i < 3; i++) {
+            cgot_p3_handshake(); ASSERT(cgot_p3_append(init, strlen(init)));
+            ASSERT(cgot_p3_append(bad[i], lengths[i]));
+            ASSERT_EQ(cgot_p3_local_fake(&request, &owned, why, sizeof(why)), CGA_INVALID);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(view != NULL);
+            ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT_EQ(view->legs[0].response_length, lengths[i]);
+            ASSERT(!memcmp(view->legs[0].response, bad[i], lengths[i]));
+            ASSERT_EQ(cgot_p3.count, 3); ASSERT_EQ(cgot_p3.socket_closes, 1);
+            ASSERT_EQ(cgot_p3.random_opens, cgot_p3.random_closes);
+            ASSERT_EQ(cgot_p3.bad, 0); ASSERT_EQ(cgot_p3.writes, 0);
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+
+static struct cgo_passive_rhett2_request_v1 cgot_rhett2_selection(void)
+{
+    return (struct cgo_passive_rhett2_request_v1){ true,
+        { "m1-read", "m1-goal", "m1-turns" }, { 7, 7, 8 } };
+}
+static int cgot_rhett2_refusal(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = {0};
+    struct cgo_passive_caller_io io = cgot_caller_io(&f);
+    struct cgo_passive_owned *owned = NULL;
+    char why[160];
+    TEST("rhett2 caller: disabled and invalid exact IDs refuse all I/O") {
+        const char *bad[] = { NULL, "", "initialize", "m1-goal", "ab\0cd", "\xc0\xaf" };
+        const size_t sizes[] = { 7, 0, 10, 7, 5, 2 };
+        struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+        request.enabled = false;
+        ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT_EQ(cgot_p3_rhett2_fake(&request, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT_EQ(cgo_passive_rhett2_caller_v1(NULL, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            request = cgot_rhett2_selection(); request.request_ids[0] = bad[i]; request.request_id_lengths[0] = sizes[i];
+            ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+            ASSERT_EQ(cgot_p3_rhett2_fake(&request, &owned, why, sizeof(why)), CGA_AUTHORITY);
+            ASSERT(owned == NULL);
+        }
+        ASSERT_EQ(f.clocks + f.begins + f.exchanges + f.releases + f.ends, 0);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_rhett2_capture(void)
+{
+    int failures = 0;
+    struct cgot_caller_fake f = { .rhett2 = true, .fail_method = -2, .start_mono = 10, .end_mono = 11 };
+    struct cgo_passive_caller_io io = cgot_caller_io(&f);
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+    char ids[3][9] = { "m1-read", "m1-goal", "m1-turns" }, why[160];
+    struct cgo_passive_capture capture, zero = {0};
+    TEST("rhett2 caller: fixed three-leg correlation survives lifetime and age boundary") {
+        for (size_t i = 0; i < 3; i++) { request.request_ids[i] = ids[i]; f.poison_ids[i] = ids[i]; }
+        ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_OK);
+        memset(&request, 0, sizeof(request));
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT(view != NULL);
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT_STR_EQ(view->legs[i].selection.thread_id, CGO_PASSIVE_RHETT2_THREAD);
+            ASSERT(strstr(f.sent[i], CGO_PASSIVE_RHETT2_THREAD));
+            ASSERT(!strstr(f.sent[i], CGO_PASSIVE_M1_THREAD));
+            ASSERT(!strstr(f.sent[i], "resume")); ASSERT(!strstr(f.sent[i], "goal/set"));
+            ASSERT_EQ(view->observation.trace[i].readback, CGO_TRUE);
+        }
+        ASSERT(strstr(f.sent[0], "\"includeTurns\":false"));
+        ASSERT_EQ(f.begins, 1); ASSERT_EQ(f.exchanges, 3); ASSERT_EQ(f.releases, 4); ASSERT_EQ(f.ends, 1);
+        ASSERT_EQ(view->objective_length, 1332);
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 5009, &capture, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(capture.goal.quiescent, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(capture.goal.transport.state, CGO_UNQUALIFIED);
+        ASSERT_EQ(cgo_passive_caller_project_v1(owned, 5010, &capture, why, sizeof(why)), CGA_STALE);
+        ASSERT(!memcmp(&capture, &zero, sizeof(zero)));
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_rhett2_wrong_thread(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    char why[160];
+    struct cgo_passive_capture zero = {0};
+    TEST("rhett2 caller: old-thread capture cannot be relabelled; legacy target stays closed") {
+        struct cgot_caller_fake f = { .fail_method = -2, .start_mono = 10, .end_mono = 11 };
+        struct cgo_passive_caller_io io = cgot_caller_io(&f);
+        struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+        ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_INVALID);
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT(view != NULL); ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+        ASSERT_EQ(f.exchanges, 1); ASSERT_EQ(f.ends, 1);
+        cgo_passive_caller_free_v1(owned); owned = NULL;
+        struct cgo_passive_caller_request legacy = cgot_caller_selection();
+        legacy.host = CGO_PASSIVE_RHETT2_HOST; legacy.host_length = sizeof(CGO_PASSIVE_RHETT2_HOST) - 1;
+        legacy.thread = CGO_PASSIVE_RHETT2_THREAD;
+        unsigned clocks = f.clocks;
+        ASSERT_EQ(cgo_passive_caller_v1(&legacy, &io, &owned, why, sizeof(why)), CGA_AUTHORITY);
+        ASSERT(owned == NULL); ASSERT_EQ(f.clocks, clocks);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static bool cgot_rhett2_frames(void)
+{
+    cgot_p3_handshake();
+    const char *init = "{\"id\":\"initialize\",\"result\":{}}";
+    if (!cgot_p3_append(init, strlen(init))) return false;
+    const unsigned char *bytes[] = { cgot_m1_response_0, cgot_m1_response_1, cgot_m1_response_2 };
+    const size_t lengths[] = { sizeof(cgot_m1_response_0), sizeof(cgot_m1_response_1), sizeof(cgot_m1_response_2) };
+    for (size_t i = 0; i < 3; i++) {
+        char *copy = zcl_malloc(lengths[i], "cgot.rhett2.frame");
+        if (!copy) return false;
+        memcpy(copy, bytes[i], lengths[i]); cgot_rhett2_bytes(copy, lengths[i]);
+        bool ok = cgot_p3_append(copy, lengths[i]); free(copy);
+        if (!ok) return false;
+    }
+    return true;
+}
+static int cgot_rhett2_provider(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+    char why[160];
+    TEST("rhett2 provider: actual compiled AF_UNIX provider emits fixed read-only requests with intercepted OS") {
+        ASSERT(cgot_rhett2_frames());
+        ASSERT_EQ(cgot_p3_rhett2_fake(&request, &owned, why, sizeof(why)), CGA_OK);
+        ASSERT_EQ(cgot_p3.count, 5); ASSERT_EQ(cgot_p3.bad, 0); ASSERT_EQ(cgot_p3.writes, 0);
+        ASSERT_EQ(cgot_p3.sockets, 1); ASSERT_EQ(cgot_p3.socket_closes, 1);
+        for (size_t i = 2; i < 5; i++) {
+            ASSERT(strstr(cgot_p3.sent[i], CGO_PASSIVE_RHETT2_THREAD));
+            ASSERT(!strstr(cgot_p3.sent[i], CGO_PASSIVE_M1_THREAD));
+        }
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT(view != NULL); ASSERT_EQ(view->observation.goal.readback, CGO_TRUE);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_rhett2_errors(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+    struct cgo_passive_capture zero = {0};
+    const char *bad[] = { "{", "{\"id\":\"wrong\",\"result\":{}}",
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":\"bad\",\"message\":\"bad\"}}",
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":-1,\"message\":null}}",
+        "{\"id\":\"m1-goal\",\"error\":{\"code\":-1,\"c\\u006fde\":-2,\"message\":\"bad\"}}" };
+    char why[160];
+    TEST("rhett2 caller: goal ack/errors retain strict refusal and native UNKNOWN accounting") {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            struct cgot_caller_fake f = { .rhett2 = true, .fail_method = 1, .bad_reply = bad[i], .start_mono = 10, .end_mono = 11 };
+            struct cgo_passive_caller_io io = cgot_caller_io(&f);
+            ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_INVALID);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(view != NULL); ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT_EQ(f.exchanges, 2); ASSERT_EQ(f.ends, 1);
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+        struct cgot_caller_fake f = { .rhett2 = true, .fail_method = 1,
+            .bad_reply = "{\"id\":\"m1-goal\",\"error\":{\"code\":-1,\"message\":\"unavailable\"}}", .start_mono = 10, .end_mono = 11 };
+        struct cgo_passive_caller_io io = cgot_caller_io(&f);
+        ASSERT_EQ(cgo_passive_rhett2_caller_v1(&request, &io, &owned, why, sizeof(why)), CGA_OK);
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT_EQ(view->observation.goal.goal_present, CGO_TRUTH_UNKNOWN);
+        ASSERT_EQ(view->observation.goal.tokens_used.state, CGO_UNKNOWN); ASSERT(view->objective == NULL);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+}
+static int cgot_rhett2_init_bound(void)
+{
+    int failures = 0;
+    struct cgo_passive_owned *owned = NULL;
+    struct cgo_passive_rhett2_request_v1 request = cgot_rhett2_selection();
+    struct cgo_passive_capture zero = {0};
+    const char *bad[] = { "{", "{\"id\":\"wrong\",\"result\":{}}", "{\"id\":\"initialize\",\"error\":{\"code\":-1,\"message\":\"denied\"}}" };
+    char why[160];
+    TEST("rhett2 provider: invalid init and notification exhaustion never authorize initialized/read") {
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            cgot_p3_handshake(); ASSERT(cgot_p3_append(bad[i], strlen(bad[i])));
+            ASSERT_EQ(cgot_p3_rhett2_fake(&request, &owned, why, sizeof(why)), i == 2 ? CGA_UNSUPPORTED : CGA_INVALID);
+            const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+            ASSERT(view != NULL); ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+            ASSERT_EQ(cgot_p3.count, 1); ASSERT_EQ(cgot_p3.socket_closes, 1);
+            cgo_passive_caller_free_v1(owned); owned = NULL;
+        }
+        cgot_p3_handshake();
+        const char *notification = "{\"method\":\"native/notification\"}";
+        for (size_t i = 0; i < 256; i++) ASSERT(cgot_p3_append(notification, strlen(notification)));
+        const char *after_bound = "{\"id\":\"initialize\",\"result\":{}}";
+        ASSERT(cgot_p3_append(after_bound, strlen(after_bound)));
+        ASSERT_EQ(cgot_p3_rhett2_fake(&request, &owned, why, sizeof(why)), CGA_UNCERTAIN);
+        ASSERT(cgot_p3.cursor < cgot_p3.used);
+        const struct cgo_passive_caller_view *view = cgo_passive_caller_view_v1(owned);
+        ASSERT(view != NULL); ASSERT(!memcmp(&view->observation, &zero, sizeof(zero)));
+        ASSERT_EQ(view->initialize_response_length, 0); ASSERT(view->initialize_response == NULL);
+        ASSERT_EQ(cgot_p3.count, 1); ASSERT_EQ(cgot_p3.socket_closes, 1);
+    }
+_test_next:;
+    cgo_passive_caller_free_v1(owned);
+    return failures;
+
+}
+
+int cgo_passive_tests(void);
+int cgo_passive_tests(void)
+{
+    return cgot_passive() + cgot_passive_version_storage() + cgot_passive_malformed_error() +
+        cgot_passive_refuse() + cgot_passive_nested_refusal() + cgot_passive_native_fields() +
+        cgot_passive_recorded() + cgot_caller_lifetime() + cgot_caller_stale() +
+        cgot_caller_refuse() + cgot_caller_failure() + cgot_caller_native_error() +
+        cgot_caller_local_refuse() + cgot_caller_nested_initialize() + cgot_provider_notification_bound() +
+        cgot_provider_exact_refusal() + cgot_rhett2_refusal() +
+        cgot_rhett2_capture() + cgot_rhett2_wrong_thread() +
+        cgot_rhett2_provider() + cgot_rhett2_errors() + cgot_rhett2_init_bound();
+}

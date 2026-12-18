@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zframeloop/zframeloop",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zframeloop/zframeloop.h",
+    "src/budget.c",
+    "src/digest.c",
+    "src/internal.h",
+    "src/zframeloop.c",
+    "tests/test_zframeloop.c",
+    "zcode-package.json"
+  ]
+}

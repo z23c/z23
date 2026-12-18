@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/modules/storage/src/coins_kv_dump.c", CAP_FS_READ|CAP_FS_WRITE, "Executes read-only sorted SQLite queries over coins_kv and reports checked allocation failures.")

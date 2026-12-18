@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zmultigrid/zmultigrid",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmultigrid/zmultigrid.h",
+    "src/apic_transfer.c",
+    "src/flip_step.c",
+    "src/mg_vcycle.c",
+    "src/zmultigrid.c",
+    "tests/test_zmultigrid.c",
+    "zcode-package.json"
+  ]
+}

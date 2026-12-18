@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * End-to-end tests for live daemon distcc.sock IPC bridge, zcc offload, and mismatch quarantine. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/mesh_distcc_ipc_cases.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS|CAP_NETWORK|CAP_CLOCK, "Wires mesh_distcc_wire over an in-process Noise loopback fixture, invokes build/bin/zcc over <datadir>/distcc.sock with -MD -MF, verifies local cc parity, and proves mismatch quarantine failover.")

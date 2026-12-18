@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zbuilding/zbuilding",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbuilding/zbuilding.h",
+    "src/bld_code.c",
+    "src/bld_floorplan.c",
+    "src/bld_model.c",
+    "src/bld_openings.c",
+    "src/bld_stairs.c",
+    "src/zbld_internal.h",
+    "src/zbuilding.c",
+    "tests/test_zbuilding.c",
+    "tests/zbld_cases.h",
+    "tests/zbld_walk.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zworldcell/zworldcell",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zworldcell/zworldcell.h",
+    "src/zworldcell.c",
+    "src/zworldcell_digest.c",
+    "src/zworldcell_internal.h",
+    "src/zworldcell_lifecycle.c",
+    "src/zworldcell_prefetch.c",
+    "tests/test_zworldcell.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zpngcodec/zpngcodec",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpngcodec/zpngcodec.h",
+    "src/zpng_bits.c",
+    "src/zpng_chunk.c",
+    "src/zpng_deflate.c",
+    "src/zpng_filter.c",
+    "src/zpng_huff.c",
+    "src/zpng_inflate.c",
+    "src/zpng_internal.h",
+    "src/zpng_png.c",
+    "src/zpngcodec.c",
+    "tests/test_zpngcodec.c",
+    "zcode-package.json"
+  ]
+}

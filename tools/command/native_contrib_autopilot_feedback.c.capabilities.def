@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_autopilot_feedback.c", CAP_NONE, "Loads Top-3 guardrails, records one fingerprinted lesson, and formats the impact receipt. The lesson store owns the filesystem reach")

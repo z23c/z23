@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "zairengine/zairengine",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaircraft/zaircraft",
+      "root": "bfb34752419d9f4e7605ad6c2e20ddbe70d8eadfa765d1d41119a520ffacee09",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zpropeller/zpropeller",
+      "root": "dbb6221a5abc3f20d2ff9cb48bc42a8526ba50f66f54fadb2291b4a0bf14d072",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zairengine/zairengine.h",
+    "src/zairengine.c",
+    "tests/test_zairengine.c",
+    "zcode-package.json"
+  ]
+}

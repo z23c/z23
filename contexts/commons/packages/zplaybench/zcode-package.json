@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zplaybench/zplaybench",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zplaybench/zplaybench.h",
+    "src/zpb_common.c",
+    "src/zpb_compare.c",
+    "src/zpb_internal.h",
+    "src/zpb_openworld.c",
+    "src/zpb_ow_measure.c",
+    "src/zpb_stats.c",
+    "src/zplaybench.c",
+    "tests/test_alias.h",
+    "tests/test_ow.h",
+    "tests/test_zplaybench.c",
+    "zcode-package.json"
+  ]
+}

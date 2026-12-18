@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zchassis/zchassis",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zchassis/zchassis.h",
+    "src/drivetrain.c",
+    "src/dynamics.h",
+    "src/stability_abs.c",
+    "src/suspension_arb.c",
+    "src/tire_pacejka.c",
+    "src/zchassis.c",
+    "tests/test_zchassis.c",
+    "zcode-package.json"
+  ]
+}

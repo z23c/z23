@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: feeder ordering proofs and one temp-file command call. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_feeder_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Ordering and quota proofs plus one mkdtemp backlog file read by the native command; no live datadir, network, or process")

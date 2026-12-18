@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/mesh_buffer_budget.c", CAP_NONE, "Fixed-storage mesh reservation accounting with portable mutex synchronization and teardown diagnostics")

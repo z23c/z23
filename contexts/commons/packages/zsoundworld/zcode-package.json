@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "name": "zsoundworld/zsoundworld",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zacoustics/zacoustics",
+      "root": "a8f8e5569d2bacd732fdcb53eef4908c4ccb1f801a1e98cc881f2ff72988bc4c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zportal/zportal",
+      "root": "51b4c1216a91883395e64de76109f10cdcd7a027bcd3c7bd0e0a69289e3e04da",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zreverb/zreverb",
+      "root": "dbeedde286b5c77ee27648ce63f89851c1df65334857639dd8c93c4446839afe",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zspataudio/zspataudio",
+      "root": "6d4cecdb39a5caccf4e53e9aaa027cb2edf69bcc0c8c97ad05428e086a93dd75",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvoice/zvoice",
+      "root": "07811789a3dab2d54793c74eb16ab1b3c7c0867eca9b5cd3979cc7526e5ead62",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsoundworld/zsoundworld.h",
+    "src/zsoundworld.c",
+    "src/zsw_emit.c",
+    "src/zsw_graph.c",
+    "src/zsw_internal.h",
+    "src/zsw_path.c",
+    "src/zsw_render.c",
+    "tests/test_zsoundworld.c",
+    "zcode-package.json"
+  ]
+}

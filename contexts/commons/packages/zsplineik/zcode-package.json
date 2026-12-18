@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zsplineik/zsplineik",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsplineik/zsplineik.h",
+    "src/chain.c",
+    "src/internal.h",
+    "src/zsplineik.c",
+    "tests/test_zsplineik.c",
+    "zcode-package.json"
+  ]
+}

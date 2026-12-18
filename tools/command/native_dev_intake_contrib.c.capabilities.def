@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for public contrib intake helpers. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_intake_contrib.c", CAP_NONE, "decodes bounded inline bundle text and verifies contributor grants in memory; composes owner-private 0700 staging and no-clobber publication through platform adapters, which own filesystem reach; executes nothing")

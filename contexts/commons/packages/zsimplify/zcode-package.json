@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zsimplify/zsimplify",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsimplify/zsimplify.h",
+    "src/qem_bounds.c",
+    "src/qem_collapse.c",
+    "src/qem_quadric.c",
+    "src/zsimplify.c",
+    "src/zsmp_internal.h",
+    "tests/test_zsimplify.c",
+    "zcode-package.json"
+  ]
+}

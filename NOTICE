@@ -1,0 +1,269 @@
+zclassic23
+Copyright 2026 Rhett Creighton
+
+This product is licensed under the Apache License, Version 2.0 (see
+LICENSE file in the root of this source tree, or at
+http://www.apache.org/licenses/LICENSE-2.0).
+
+This product includes software originally developed by other projects,
+redistributed here under their respective licenses. All original
+copyright notices are preserved below as required by the Apache
+License, Version 2.0, Section 4(d) and by the upstream licenses
+themselves.
+
+================================================================================
+
+Bitcoin Core — MIT License
+Copyright (c) 2009-2019 The Bitcoin Core developers
+Copyright (c) 2009-2019 Bitcoin Developers
+
+  Script interpreter semantics (BIP-30 / BIP-34 / BIP-65 / BIP-66),
+  Bloom filter design, compact-blocks protocol, and general Bitcoin
+  consensus surface inherited via zcashd and zclassicd. All identifiable
+  Bitcoin Core code paths have been re-implemented in C23 from scratch
+  in zclassic23; the MIT copyright notice is preserved here because
+  the semantics and test vectors originate with Bitcoin Core.
+
+Repository: https://github.com/bitcoin/bitcoin
+License:    https://github.com/bitcoin/bitcoin/blob/master/COPYING
+
+--------------------------------------------------------------------------------
+
+Zcash (zcashd) — MIT License
+Copyright (c) 2016-2019 The Zcash developers
+
+  Sapling and Sprout zk-SNARK designs, Equihash 200/9 proof-of-work,
+  shielded-pool accounting rules, and nu-series network upgrade
+  ordering. Consensus-critical semantics match zcashd bit-for-bit via
+  the parity-diff service (see AGENT.md row P12.3).
+
+Repository: https://github.com/zcash/zcash
+License:    https://github.com/zcash/zcash/blob/master/COPYING
+
+--------------------------------------------------------------------------------
+
+ZClassic Community (zclassicd, legacy peer) — MIT License
+Copyright (c) 2017-2021 The SoloPool.org Team
+Copyright (c) 2021-2022 ZClassic Community
+
+  Chain history, checkpoint schedule, network magic, and the reference
+  behavior used by zclassic23's parity-diff service. zclassicd remains
+  the canonical legacy peer for bootstrap.
+
+Repository: https://github.com/ZclassicCommunity/zclassic
+License:    https://github.com/ZclassicCommunity/zclassic/blob/master/COPYING
+
+================================================================================
+
+VENDORED DEPENDENCIES
+
+The following third-party components are distributed in source form
+under vendor/ and retain their original licenses.
+
+--------------------------------------------------------------------------------
+
+Tor (modified fork with dynhost extension) — 3-Clause BSD License
+Copyright (c) The Tor Project, Inc.
+
+  Embedded Tor with in-process dynhost API for .onion hidden-service
+  hosting. Fork: https://github.com/RhettCreighton/tor
+
+Upstream:   https://gitlab.torproject.org/tpo/core/tor
+License:    https://gitlab.torproject.org/tpo/core/tor/-/blob/main/LICENSE
+Vendored:   vendor/tor/
+
+--------------------------------------------------------------------------------
+
+SQLite — Public Domain
+  Canonical UTXO store, wallet keystore, block index, application state.
+
+Upstream:   https://sqlite.org
+License:    https://www.sqlite.org/copyright.html
+Vendored:   vendor/ (amalgamation)
+
+--------------------------------------------------------------------------------
+
+RGFW 1.8.1 — zlib License
+Copyright (c) 2022-2025 Riley Mabb (@ColleagueRiley)
+
+  Cross-platform software-window backend for libzclpresentation. The project
+  public API does not expose RGFW types.
+
+Upstream:   https://github.com/ColleagueRiley/RGFW
+Revision:   d96684e6877d3ef11c731b122b8949942ed071c9
+Vendored:   vendor/rgfw/
+
+--------------------------------------------------------------------------------
+
+raylib 6.1-dev — zlib/libpng License
+Copyright (c) 2013-2026 Ramon Santamaria (@raysan5)
+
+  Cross-platform 3D/2D graphics and windowing library backing the opt-in
+  apps/skycombat showcase (Sky Combat and OpenWorld) and the standalone game
+  SDK window example. Never linked into the ZClassic node binary.
+
+Upstream:   https://github.com/raysan5/raylib
+Revision:   550dd0e3a86a0261f3cc7dd0bf59d1b8d03ea138
+Vendored:   vendor/raylib/
+
+--------------------------------------------------------------------------------
+
+X.Org client & OpenGL headers — X.Org MIT / Mesa MIT / Khronos MIT Licenses
+Copyright (c) The X.Org Foundation and contributors
+Copyright (c) Brian Paul, VMware, Inc., and The Khronos Group Inc.
+
+  Compile-time X11 and OpenGL headers so Linux builds of Sky Combat, OpenWorld,
+  and the presentation canvas need no system -dev packages; host display
+  libraries are loaded at runtime via XDL.
+
+Vendored:   vendor/x11/
+
+--------------------------------------------------------------------------------
+
+XDL (from RGFW 2.0.0-dev) — Public Domain / zlib License
+Copyright (c) Riley Mabb (@ColleagueRiley)
+
+  Dynamic loader for X11, GLX, and Xrandr at runtime (RGFW_USE_XDL).
+
+Upstream:   https://github.com/ColleagueRiley/RGFW
+Revision:   a649b2a40b25c7cd035a2c88c434c01b50f4b96f
+Vendored:   vendor/xdl/
+
+--------------------------------------------------------------------------------
+
+QR Code generator 1.8.0 — MIT License
+Copyright (c) Project Nayuki
+
+  Dependency-free QR Model 2 encoder behind platform/modules/encoding/qr.
+
+Upstream:   https://github.com/nayuki/QR-Code-generator
+Revision:   720f62bddb7226106071d4728c292cb1df519ceb
+Vendored:   vendor/qrcodegen/
+
+--------------------------------------------------------------------------------
+
+stb_truetype — MIT License or Public Domain
+Copyright (c) 2017 Sean Barrett
+
+  Private antialiased font rasterizer behind libzclpresentation and the
+  apps/skycombat Redshift HUD/UI.
+
+Upstream:   https://github.com/nothings/stb
+Revision:   2c980bb59875b0d32144a71867fbdebb2f77cd20
+Vendored:   vendor/typography/
+
+--------------------------------------------------------------------------------
+
+Inter v4.1 Basic Latin subsets — SIL Open Font License 1.1
+Copyright 2016 The Inter Project Authors
+
+  Embedded Medium and SemiBold Basic Latin font bytes for libzclpresentation's
+  software canvas and the apps/skycombat Redshift HUD/UI (subset recipe and
+  hashes in vendor/typography/SOURCE).
+
+Upstream:   https://github.com/rsms/inter
+Revision:   v4.1
+Vendored:   vendor/typography/
+
+--------------------------------------------------------------------------------
+
+secp256k1 — MIT License
+Copyright (c) Pieter Wuille and contributors
+
+  ECDSA curve operations for transparent-address cryptography.
+
+Upstream:   https://github.com/bitcoin-core/secp256k1
+Vendored:   vendor/
+
+--------------------------------------------------------------------------------
+
+LevelDB — BSD-3-Clause License
+Copyright (c) The LevelDB Authors
+
+  Legacy block-index read path (import-only; writes go through the
+  SQLite canonical store).
+
+Upstream:   https://github.com/google/leveldb
+Vendored:   vendor/
+
+--------------------------------------------------------------------------------
+
+dcrdex — Blue Oak Model License 1.0.0
+Copyright (c) The Decred Developers
+
+  Cross-chain atomic swap HTLC script format (97-byte P2SH-wrapped
+  contract). Used by the ZCL Atomic Swap Protocol (ZSWP).
+
+Upstream:   https://github.com/decred/dcrdex
+License:    https://blueoakcouncil.org/license/1.0.0
+Reimplemented from the dcrdex design in core/modules/script/ (script/htlc.*);
+no dcrdex source is vendored in this tree.
+
+--------------------------------------------------------------------------------
+
+System Reference Document 5.1 — Creative Commons Attribution 4.0
+
+  This work includes material taken from the System Reference Document
+  5.1 ("SRD 5.1") by Wizards of the Coast LLC and available at
+  https://dnd.wizards.com/resources/systems-reference-document. The
+  SRD 5.1 is licensed under the Creative Commons Attribution 4.0
+  International License available at
+  https://creativecommons.org/licenses/by/4.0/legalcode.
+
+  Used in contexts/commons/modules/metaverse/ (character_sheet.*): the six ability names
+  (Strength, Dexterity, Constitution, Intelligence, Wisdom, Charisma),
+  the ability modifier rule floor((score - 10) / 2), and the standard
+  array's point total of 72, which that module adopts as the fixed
+  total every character shares. Nothing else is taken, and no Product
+  Identity is used.
+
+License:    https://creativecommons.org/licenses/by/4.0/legalcode
+
+================================================================================
+
+CONCEPT ATTRIBUTIONS (no code; architectural inspiration only)
+
+Z23 adopts architectural concepts from the following projects
+without incorporating their source code. The implementations in
+Z23 are written in C23 from scratch and do not link against
+the original projects. We credit them here because it is the right
+thing to do. A per-concept breakdown with commit-level cross-references
+is maintained in ATTRIBUTIONS.md.
+
+  * Erigon (Ethereum execution client) — LGPL-3.0
+      Staged-sync pipeline, ETL bulk-write framework, temporal DB
+      interface, per-subsystem agents.md discipline, spectest harness
+      design, ruleguard-style lint gates. AGENT.md rows P15.5, P15.6,
+      P16.1-P16.7, P17.4, P17.5, P17.6. Apache-2.0 and LGPL-3.0 are
+      compatible per the Free Software Foundation; no verbatim
+      Erigon code is incorporated.
+      Upstream: https://github.com/erigontech/erigon
+
+  * AGENTS.md community convention
+      Portable AI-agent onboarding file at repo root. AGENT.md row P22.1.
+
+  * Codified Context Infrastructure (arXiv 2602.20478)
+      Three-tier hot/specialized/cold memory pattern for AI-native
+      codebases. AGENT.md group P22.
+
+================================================================================
+
+Z23 Flyover / Redshift — aircraft models — Apache License 2.0
+
+  Redshift.glb, Kestrel.glb and Propeller.glb are the original aircraft assets
+  from Z23-Redshift-Kit.zip, reproduced byte-identically for Z23 with the kit's
+  C23 generator. The source kit supplies the aircraft assets and new Redshift
+  code under the Apache License, Version 2.0 (see LICENSE in the root of this
+  source tree).
+
+  The six scenery models in the optional redshift-world-v2 collection and any
+  private pilot model are excluded from public distributions; public builds
+  render built-in Apache-2.0 procedural world and pilot geometry.
+
+================================================================================
+
+For the full concept-borrow breakdown (per-row cross-references and
+the machine-readable attribution matrix), see docs/ATTRIBUTIONS.md in
+this source tree.
+
+For questions about specific files, contact the project maintainer.

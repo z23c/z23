@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_wallet_db_cli.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated temp-datadir fixtures for wallet.db extract and verify CLI handlers, including one sqlite tamper of the fixture wallet.db; never a live node.db or wallet")

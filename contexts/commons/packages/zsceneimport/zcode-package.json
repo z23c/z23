@@ -1,0 +1,44 @@
+{
+  "schema": 1,
+  "name": "zsceneimport/zsceneimport",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zassetgraph/zassetgraph",
+      "root": "9fe5dcc70ebcf66765ba3e3552300d69498b5892bdfa1207f9690e0a5817c563",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zassetpipe/zassetpipe",
+      "root": "20f5d5cb8cabde5bacad492dfc1ca68ab6bd428f9349209fe5d10775f08709d4",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcook/zcook",
+      "root": "33b059c29af5f956ea66673aa12aae9060e02cde0f8080e54fff454541efaee6",
+      "semver": "0.2.0"
+    },
+    {
+      "name": "zhotload/zhotload",
+      "root": "70fd17fe6c8198eae6c0fa7767bf6f5f72135f3b2e24eedc4ee6a537106775a4",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsceneimport/zsceneimport.h",
+    "src/publish.c",
+    "src/zsceneimport.c",
+    "src/zsi_internal.h",
+    "tests/scene_fixture.h",
+    "tests/test_zsceneimport.c",
+    "zcode-package.json"
+  ]
+}

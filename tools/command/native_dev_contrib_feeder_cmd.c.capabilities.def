@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: pure handler delegating reads to platform/private_file. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_feeder_cmd.c", CAP_NONE, "Delegates backlog and board reads to platform/private_file and emits an in-memory feeder report")

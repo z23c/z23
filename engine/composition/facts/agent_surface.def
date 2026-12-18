@@ -1,0 +1,30 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: The consolidated local agent surface: MCP, native discovery,
+ *          Agent REST, the confined lab, and the Commons proof path.
+ *          Row shape and anchor rules live in index.def. */
+
+ZCL_FACT("agent.surface", "mcp_tool_set",
+         "The local MCP adapter exposes nineteen tools: four general tools, nine apps tools and six board or fleet tools.",
+         "tools/mcp/mcp_serve.c",
+         "tools, the same set tools/list returns:")
+ZCL_FACT("agent.surface", "mcp_fail_closed",
+         "Generic z23_run refuses wallet-risk, core-recovery, owner-authority and core-layer mutations; non-exempt mutations need a declared confirmation flow.",
+         "tools/mcp/mcp_policy.c",
+         "return confirmation_allows(spec, registry, input, why);")
+ZCL_FACT("agent.surface", "native_discovery",
+         "discover.help, discover.search and discover.schema provide deterministic node-free help, intent search and schemas from the static registry.",
+         "engine/composition/commands/root.def",
+         "The requested-side schema id and legacy allowed key list for one leaf.")
+ZCL_FACT("agent.surface", "agent_rest_health",
+         "Agent REST health returns ready, phase and chain metrics with HTTP 200, or HTTP 503 with detail while the chain is unavailable.",
+         "engine/composition/src/boot_agent_rest_ux.c",
+         "rest_health_unavailable")
+ZCL_FACT("agent.surface", "confined_lab_check",
+         "lab.check compiles one confined C file through lab.test or lab.run, then returns its receipt with a verdict and first suggested fix.",
+         "engine/composition/commands/lab.def",
+         "Check a C file and get a result with the first suggested fix.")
+ZCL_FACT("agent.surface", "commons_proof_fastpath",
+         "lint-commons-proof runs the Commons proof gate set and source scans; focused tests and the native land queue remain separate.",
+         "Makefile",
+         "lint-commons-proof: commons-proof-source-scans")

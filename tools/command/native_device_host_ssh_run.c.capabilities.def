@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_device_host_ssh_run.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "spawns the fixed ssh -Q kex probe and the bounded non-interactive ssh with posix_spawn and signals and reaps only those child PIDs, never a process group (CAP_PROCESS); reads their separately captured pipe streams (CAP_FS_READ); duplicates the pipe write ends above stdio with fcntl F_DUPFD_CLOEXEC exactly as the kex probe does and reports terminal spawn/reap diagnostics on stderr (CAP_FS_WRITE)")

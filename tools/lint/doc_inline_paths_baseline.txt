@@ -1,0 +1,22 @@
+# check_doc_inline_paths baseline — SHRINK-ONLY.
+#
+# Each line is "<doc> -> <backticked path that does not exist>".
+# A NEW unresolvable path fails the gate; these are the survivors at the time
+# the gate landed. Deleting a line is always allowed (and required once the
+# path resolves). Adding one is a review decision, not a convenience.
+#
+# Two kinds live here:
+#   (a) DESIGN MEMOS naming files the design would create. The doc is a plan,
+#       not a description of the tree. Delete the line when the file lands.
+#   (b) Genuinely dead references in files this lane does not own, or in
+#       dated logs whose text is historically accurate.
+#
+# For a path that is deliberately absent forever (a deleted file cited so it
+# can be recovered from git, an upstream project's file in an attribution),
+# use a per-line `<!-- doc-path-ok: <reason> -->` in the doc instead of a
+# baseline entry.
+
+# No rows at present. A path that does not resolve carries its reason in the
+# doc itself as a per-line `doc-path-ok` comment; pair that with a
+# `check-doc-claims` marker when the reason is "planned" or "deleted", so the
+# claim gate flags the doc the day the file appears.

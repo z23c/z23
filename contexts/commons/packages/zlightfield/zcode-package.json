@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zlightfield/zlightfield",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zlightfield/zlightfield.h",
+    "src/math3.h",
+    "src/trace.c",
+    "src/visibility.c",
+    "src/zlightfield.c",
+    "tests/test_zlightfield.c",
+    "zcode-package.json"
+  ]
+}

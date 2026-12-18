@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zstream/zstream",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zstream/zstream.h",
+    "src/stream_hash.c",
+    "src/stream_sched.c",
+    "src/stream_swap.c",
+    "src/zstr_internal.h",
+    "src/zstream.c",
+    "tests/test_zstream.c",
+    "zcode-package.json"
+  ]
+}

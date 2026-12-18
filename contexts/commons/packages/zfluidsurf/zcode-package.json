@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zfluidsurf/zfluidsurf",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zfluidsurf/zfluidsurf.h",
+    "src/grid.c",
+    "src/internal.h",
+    "src/zfluidsurf.c",
+    "tests/test_zfluidsurf.c",
+    "zcode-package.json"
+  ]
+}

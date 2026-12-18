@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "zvkpresent/zvkpresent",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcmdbuf/zcmdbuf",
+      "root": "5e35b6efd782b435238c507f6791592b14c4ce7a6c744d326f075010786b5fe8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zframegraph/zframegraph",
+      "root": "6ed541702debfa0fab518d707846aa38d4b00beb5bb9354e2798902048e9e247",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvulkan/zvulkan",
+      "root": "0714c2125db2fdacb7558e7ac6efe0535cf8ed78c4ff4219ccdb6d3cb4952e63",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvkpresent/zvkpresent.h",
+    "src/execute.c",
+    "src/graphics_abi.h",
+    "src/house.c",
+    "src/internal.h",
+    "src/native.c",
+    "src/native_graphics.c",
+    "src/pipeline.c",
+    "src/swapchain.c",
+    "src/upload.c",
+    "src/zvkpresent.c",
+    "tests/fixture.h",
+    "tests/frame_mock.h",
+    "tests/present_mock.h",
+    "tests/regression.h",
+    "tests/scene.h",
+    "tests/test_zvkpresent.c",
+    "zcode-package.json"
+  ]
+}

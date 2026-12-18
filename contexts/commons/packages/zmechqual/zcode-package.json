@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "name": "zmechqual/zmechqual",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcad/zcad",
+      "root": "9bd6751016ca85d97056373ada5033eff61a70e0e2125ca922c7a6b71d9ec766",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcalibrate/zcalibrate",
+      "root": "eecec6a170954c861125eeb2262ba18218812e13b213a87ba100137263f36c5a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmaterialdb/zmaterialdb",
+      "root": "d05c8881644c3e10c3e8aa05a6be817d32549c580e6d555223b2ad926b311ca1",
+      "semver": "0.2.0"
+    },
+    {
+      "name": "zmechanism/zmechanism",
+      "root": "6be1f3cd0a6b4b91df07deefe1435c666e68c77f493793866ad7c6fc29a8137d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmesher/zmesher",
+      "root": "e59f8ae5ac2230d41b03bfa60195215d48d09584bbabeb8c13f49954c9844e25",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmotor/zmotor",
+      "root": "f5b92b5e8fb7af2f61c8781c803db1e8209deda4414c9b124481da5b6c36e1ff",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmechqual/zmechqual.h",
+    "src/zmechqual.c",
+    "tests/test_zmechqual.c",
+    "zcode-package.json"
+  ]
+}

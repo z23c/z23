@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zarchmod/zarchmod",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zarchmod/zarchmod.h",
+    "src/am_facade.c",
+    "src/am_pool.c",
+    "src/am_stairs.c",
+    "src/zam_build.h",
+    "src/zarchmod.c",
+    "tests/test_zarchmod.c",
+    "zcode-package.json"
+  ]
+}

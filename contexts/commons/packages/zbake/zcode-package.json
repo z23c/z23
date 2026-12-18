@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zbake/zbake",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbake/zbake.h",
+    "src/bake_contact.c",
+    "src/bake_inval.c",
+    "src/bake_merge.c",
+    "src/bake_plan.c",
+    "src/zbake.c",
+    "src/zbk_internal.h",
+    "src/zbk_sha3.c",
+    "tests/test_zbake.c",
+    "tests/zbk_test_inval.h",
+    "tests/zbk_test_plan.h",
+    "zcode-package.json"
+  ]
+}

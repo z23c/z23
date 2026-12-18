@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zini/zini",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "b9c5fec187784aa8a213de81ba4820c53dd2e34953ae6fc5527ef92ec6ce59b3",
+      "name": "zmap/zmap",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zini/zini.h",
+    "src/zini.c",
+    "tests/test_zini.c",
+    "zcode-package.json"
+  ]
+}

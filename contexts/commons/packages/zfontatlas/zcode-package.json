@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zfontatlas/zfontatlas",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zfontatlas/zfontatlas.h",
+    "src/zfa_edt.c",
+    "src/zfa_pack.c",
+    "src/zfa_text.c",
+    "src/zfa_utf8.c",
+    "src/zfontatlas.c",
+    "tests/test_zfontatlas.c",
+    "zcode-package.json"
+  ]
+}

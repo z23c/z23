@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_agent_rest_contrib_sse.c", CAP_FS_READ | CAP_FS_WRITE, "Isolated verdict JSONL fixtures, including a rejected symlink")

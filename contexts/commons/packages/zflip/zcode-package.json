@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zflip/zflip",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zflip/zflip.h",
+    "src/grid.h",
+    "src/project.c",
+    "src/zflip.c",
+    "tests/test_zflip.c",
+    "zcode-package.json"
+  ]
+}

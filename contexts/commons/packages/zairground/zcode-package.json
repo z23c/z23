@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "zairground/zairground",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaerowing/zaerowing",
+      "root": "9e5d9883cb0b52d0d0b903459aa8ac9b3c7c1675138fc845617fd8013304da79",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zaircraft/zaircraft",
+      "root": "bfb34752419d9f4e7605ad6c2e20ddbe70d8eadfa765d1d41119a520ffacee09",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zchassis/zchassis",
+      "root": "f59f607e9185e0ef2c2808df7e57c42351f9abaaddbcfb2020b762e1118a11bb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpropeller/zpropeller",
+      "root": "dbb6221a5abc3f20d2ff9cb48bc42a8526ba50f66f54fadb2291b4a0bf14d072",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrotorcraft/zrotorcraft",
+      "root": "b631d422b76eecd27c63f377391918db1279549599a4c9e7c91071afa042ccc3",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenarios.h",
+    "include/zairground/zairground.h",
+    "src/aero.c",
+    "src/config.c",
+    "src/gear.c",
+    "src/internal.h",
+    "src/park.c",
+    "src/zairground.c",
+    "tests/test_zairground.c",
+    "zcode-package.json"
+  ]
+}

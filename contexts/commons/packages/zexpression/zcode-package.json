@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "zexpression/zexpression",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zblendshape/zblendshape",
+      "root": "0b7a562814f4027179afb04e59b8eaafce065fbde8d2609ebfa774af47ccee62",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zdialogue/zdialogue",
+      "root": "41dbd29c063349310598dfd50d275ee0522e5bef08844b282295e20be240e112",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zfacial/zfacial",
+      "root": "76d1cfaf69011d6f8181573d36d19f31611ddc780f2775acf61dd90ea6bc70b0",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpuppetmotion/zpuppetmotion",
+      "root": "87f4834d6e1ef3fc76d0dfb98c8f78bf872e1659e4d6c3c056e6a14dd3715765",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zexpression/zexpression.h",
+    "src/zexp_emotion.c",
+    "src/zexp_gaze.c",
+    "src/zexp_gesture.c",
+    "src/zexp_internal.h",
+    "src/zexpression.c",
+    "tests/test_zexpression.c",
+    "zcode-package.json"
+  ]
+}

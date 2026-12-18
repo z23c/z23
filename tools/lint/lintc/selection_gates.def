@@ -1,0 +1,184 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: the per-TU and per-file gates premise selection can describe, and the policy
+ * files that are part of every one of their premises.
+ *
+ * SELECTION_REMOTE(locator)   where the base's anchoring tip is read
+ * SELECTION_POLICY(path)      selection engine and policy bytes; an edit to
+ *                             any of them makes every unit of every gate fresh
+ * SELECTION_GATE(name, units, filter, gate_files, make_vars, baselines)
+ *   units       how the gate enumerates its units: the TUs of a per-TU gate
+ *               (unit premise: include closure), or SELECTION_UNITS_FILES
+ *               for a per-file gate (unit premise: the file's own bytes), or
+ *               SELECTION_UNITS_TUS for filtered per-TU units (premise: the
+ *               include closure), or SELECTION_UNITS_CATALOG_ROWS for
+ *               one unit per catalog row (unit premise: the row's own
+ *               variable text and the closure of every path it names), or
+ *               SELECTION_UNITS_DOC_CLAIMS for one unit per document
+ *               (unit premise: the paths its non-oracle claims read)
+ *   filter      the catalog path for SELECTION_UNITS_CATALOG_ROWS. For
+ *               SELECTION_UNITS_FILES, _TUS and _DOC_CLAIMS: POSIX ERE over tree
+ *               paths, "" for every path. It must match a SUPERSET of what
+ *               the gate scans: a scanned file outside the unit set would
+ *               never be rerun.
+ *   gate_files  space-separated: the gate script plus everything it sources
+ *               or reads as code (helpers, force-included headers, defs);
+ *               "dir/" names every path under dir. The include closure of
+ *               each .c/.h is gate code too.
+ *   make_vars   space-separated Makefile variables whose text the gate
+ *               reads; referenced variables are followed automatically.
+ *               Every word of that text naming a tree path is gate code, so
+ *               LINTC_SRCS brings in every source z23-lint is built from.
+ *   baselines   space-separated baseline files; a unit's own rows are its
+ *               premise, the rest of the file is not. A gate-wide baseline,
+ *               allowlist or ratchet whose rows are not keyed by unit goes
+ *               in gate_files, so every unit carries all of it.
+ *
+ * Toolchain identity is the in-tree pin tools/dev/toolchain.pin (absent
+ * until the pin slice lands; absence is itself a hashed state).
+ */
+
+SELECTION_REMOTE("https://github.com/z23c/z23.git")
+
+SELECTION_POLICY("tools/lint/lintc/premise.h")
+SELECTION_POLICY("tools/lint/lintc/premise.c")
+SELECTION_POLICY("tools/lint/lintc/premise_tree.c")
+SELECTION_POLICY("tools/lint/lintc/premise_git.c")
+SELECTION_POLICY("tools/lint/lintc/premise_include.c")
+SELECTION_POLICY("tools/lint/lintc/premise_make.c")
+SELECTION_POLICY("tools/lint/lintc/premise_catalog.c")
+SELECTION_POLICY("tools/lint/lintc/premise_doc_claims.c")
+SELECTION_POLICY("tools/lint/lintc/selection.c")
+SELECTION_POLICY("tools/lint/lintc/unit_exec.c")
+SELECTION_POLICY("tools/lint/lintc/selection_gates.def")
+
+/* Every gate runs through the lint driver's invocation table (gate_commands.def)
+ * and its Makefile rule ("gate:" in make_vars).
+ * A gate run by z23-lint names the variables that build it; their words
+ * bring in every linked source and, through the closure, every header. */
+#define SELECTION_DRIVER "tools/lint/lintc/gate_commands.def"
+#define SELECTION_LINTC_VARS "LINTC_SRCS LINTC_NODE_SRCS LINTC_CFLAGS"
+
+SELECTION_GATE("check-windows-cross-syntax", SELECTION_UNITS_NODE_C23_WINDOWS, "",
+    "tools/lint/lintc/gate_windows_cross_syntax.c tools/lint/lintc/gate_windows_cross_syntax_cache.c tools/lint/lintc/gate_windows_cross_syntax_digest.c tools/lint/lintc/gate_windows_cross_syntax_selftest.c tools/lint/lintc/gate_windows_cross_syntax_sweep.c tools/lint/lintc/gate_windows_cross_syntax_priv.h "
+    "tools/lint/tu_result_cache.sh tests/harness/include/test/windows_compat.h "
+    SELECTION_DRIVER,
+    "check-windows-cross-syntax: ZCL_WINDOWS_API_FLOOR ZCL_PLATFORM_CPPFLAGS",
+    "tools/lint/windows_cross_syntax_baseline.txt")
+
+SELECTION_GATE("check-clang-portability", SELECTION_UNITS_CLANG_ORACLE, "",
+    "tools/lint/lintc/gate_clang_portability_run.c "
+    "tools/lint/lintc/gate_clang_portability_scan.c tools/lint/lintc/gate_clang_portability_cache.c "
+    "tools/lint/lintc/gate_clang_portability_util.c tools/lint/lintc/gate_clang_portability_priv.h "
+    "tools/lint/lintc/gate_clang_portability_selftest.c tools/lint/lintc/gate_clang_portability_selftest_cache.c "
+    "tools/lint/gate_lib.sh "
+    "tools/lint/repo_shape.sh tools/lint/tu_result_cache.sh "
+    "engine/composition/lib_module_order.def " SELECTION_DRIVER,
+    "check-clang-portability: PRODUCT_CONTEXTS APP_DIRS CORE_CONTEXTS "
+    "APPLICATION_CONTEXTS",
+    "tools/lint/portability_baseline.clang.txt "
+    "tools/lint/portability_baseline.gcc.txt")
+
+/* Per-file: each tracked file's verdict is a regex scan of its own lines
+ * (gate_git_scan_a.c nak_scan_file). The skip list (vendor/, fuzz seeds,
+ * binary extensions, the gate script) is gate code, so the unit set is
+ * every path. The 1,000-file floor counts tracked paths: the path set.
+ * Residual: tracked files under a pruned directory (.claude/) are scanned
+ * by the gate but are in no premise, so a unit-selected run scans them
+ * fresh every time. */
+SELECTION_GATE("check-no-api-keys", SELECTION_UNITS_FILES, "",
+    "tools/lint/lintc/gate_git_scan_a.c " SELECTION_DRIVER,
+    "check-no-api-keys: " SELECTION_LINTC_VARS,
+    "")
+
+/* Per-TU: each seam file is compiled alone with mingw -fsyntax-only; its
+ * count is compared with its own baseline row. The gate reads the API floor,
+ * ZCL_PLATFORM_CPPFLAGS and the host-OS exemption guard straight out of the
+ * Makefile text, so the whole Makefile is gate code; the baseline goes in
+ * with it. Include roots and the file-count floor come from the path set. */
+SELECTION_GATE("check-windows-platform-seam", SELECTION_UNITS_TUS,
+    "^platform/modules/platform/src/[^/]+\\.c$",
+    "tools/lint/lintc/gate_windows_platform_seam.c "
+    "tools/lint/lintc/gate_windows_platform_seam_cache.c "
+    "tools/lint/lintc/gate_windows_platform_seam_cache.h "
+    "tools/lint/lintc/gate_windows_cross_syntax_digest.c "
+    "tools/lint/lintc/gate_windows_cross_syntax_priv.h "
+    "tools/lint/lintc/gate_windows_platform_seam_selftest.c "
+    "tools/lint/gate_lib.sh "
+    "tools/lint/repo_shape.sh engine/composition/lib_module_order.def "
+    "Makefile tools/lint/windows_platform_seam_baseline.txt " SELECTION_DRIVER,
+    "check-windows-platform-seam:",
+    "")
+
+/* Per-file: each .c the prefilter names is comment-stripped and grepped
+ * for calls into the masked set, which the gate measures from the
+ * toolchain alone, so it is carried by the toolchain pin. The baseline is
+ * empty by design. Residual: tracked .c files under a pruned directory
+ * (vendor/raylib/) are grepped by the gate but are in no premise, so a
+ * unit-selected run scans them fresh every time. */
+SELECTION_GATE("check-fortify-masked-decls", SELECTION_UNITS_FILES, "\\.c$",
+    "tools/lint/lintc/gate_fortify_masked_decls.c tools/lint/lintc/lib.c "
+    "tools/lint/lintc/lib_repo_shape.c "
+    SELECTION_DRIVER,
+    "check-fortify-masked-decls:",
+    "")
+
+/* Per-file: raw sqlite3_step lines, node.db sqlite3_exec DML, and wallet
+ * projection DML in controllers and services are each judged inside one
+ * file. The allowlist is whole-file keyed but read with comment and space
+ * stripping, so all of it is gate code. The only count that gates (context
+ * files >= 2) is over the path set. */
+SELECTION_GATE("check-raw-sqlite", SELECTION_UNITS_FILES,
+    "^(core|engine|contexts|cognition|platform|tools)/.*\\.[ch]$",
+    "tools/lint/lintc/gate_raw_sqlite.c tools/lint/lintc/gate_raw_sqlite_ctx.c "
+    "tools/lint/lintc/gate_raw_sqlite_exec.c tools/lint/lintc/gate_raw_sqlite_priv.h "
+    "tools/lint/lintc/gate_raw_sqlite_selftest.c tools/scripts/raw_sqlite_allowlist.txt "
+    "tools/lint/scan_exclusions.sh tools/lint/gate_lib.sh "
+    "tools/lint/repo_shape.sh engine/composition/lib_module_order.def "
+    SELECTION_DRIVER,
+    "check-raw-sqlite:",
+    "")
+
+/* Per catalog row: z23-lint check-windows-acceptance --row=ID cross-links one
+ * program in an emptied output directory, one mingw compile-and-link of
+ * the row's sources. A row reads its own four variables (<P>ID_SOURCES,
+ * _FLAGS, _LIBS, _LIBDEPS), every tree path they name with its include
+ * closure, and the catalog residue (tools/lint/lintc/premise_catalog.c).
+ * The four rows that link $(ZCL_WINDOWS_ACCEPTANCE_SQLITE) name a variable
+ * only the Makefile defines: a private archive built from the untracked
+ * vendor/sqlite3.c. Those rows have no finite premise and always rerun.
+ * Make evaluates the whole Makefile to build any row (exported
+ * variables, target-specific assignments, the generated rule), so all of
+ * it is gate code, as is the module list its $(error) guard reads. The
+ * global part (--self-test, then --global: reconcile, and make planning
+ * the whole cross-link, which also runs every generator the Makefile
+ * remakes before any goal) always runs; it is priced separately. */
+SELECTION_GATE("check-windows-acceptance", SELECTION_UNITS_CATALOG_ROWS,
+    "platform/modules/platform/tests/windows_acceptance.mk",
+    "tools/lint/lintc/gate_windows_acceptance.c tools/lint/lintc/gate_windows_acceptance_parse.c tools/lint/lintc/gate_windows_acceptance_reconcile.c tools/lint/lintc/gate_windows_acceptance_steps.c tools/lint/lintc/gate_windows_acceptance_selftest.c tools/lint/lintc/gate_windows_acceptance_priv.h Makefile "
+    "platform/modules/platform/tests/windows_acceptance_rules.mk "
+    "engine/composition/lib_module_order.def "
+    SELECTION_DRIVER,
+    "check-windows-acceptance:",
+    "")
+
+/* Per document: z23-lint check-doc-claims --doc=PATH evaluates every annotation
+ * of one tracked document except gate-passes/gate-fails. A unit reads its
+ * own bytes, the path set (file-present/absent), and the tracked files
+ * each symbol claim's git pathspec can match: every path with the
+ * pathspec's literal prefix (tools/lint/lintc/premise_doc_claims.c). An
+ * unbounded claim (pathspec magic, a prefix reaching a pruned directory,
+ * a path crossing a symlink or disagreeing with the path set) keeps its
+ * document fresh. The global part (--global: the self-check, which runs
+ * check-no-utxo-projection; every oracle claim, each running or waiting
+ * for another gate; the floors; the entry-document language scan) always
+ * runs; it is priced separately. Residual: the tracked documents under a
+ * pruned directory (.claude/, vendor/raylib/) are scanned by the gate but
+ * are in no premise, so a unit-selected run scans them fresh every time. */
+SELECTION_GATE("check-doc-claims", SELECTION_UNITS_DOC_CLAIMS, "\\.md$",
+    "tools/lint/lintc/gate_doc_claims.c tools/lint/lintc/gate_doc_claims_eval.c "
+    "tools/lint/lintc/gate_doc_claims_scan.c tools/lint/lintc/gate_doc_claims_selfcheck.c "
+    "tools/lint/lintc/gate_doc_claims_selftest.c tools/lint/lintc/gate_doc_claims_priv.h "
+    SELECTION_DRIVER,
+    "check-doc-claims: " SELECTION_LINTC_VARS,
+    "")

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zcloth/zcloth",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcloth/zcloth.h",
+    "src/cloth_aero.c",
+    "src/cloth_project.c",
+    "src/cloth_selfcol.c",
+    "src/cloth_solve.c",
+    "src/cloth_tear.c",
+    "src/soft_neohookean.c",
+    "src/zcloth.c",
+    "src/zcloth_internal.h",
+    "tests/test_zcloth.c",
+    "tests/zcloth_advanced_checks.h",
+    "zcode-package.json"
+  ]
+}

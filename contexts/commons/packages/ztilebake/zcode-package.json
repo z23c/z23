@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "ztilebake/ztilebake",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/ztilebake/ztilebake.h",
+    "src/admit.c",
+    "src/invalidate.c",
+    "src/merge.c",
+    "src/plan.c",
+    "src/ztb_internal.h",
+    "src/ztb_radiance.c",
+    "src/ztb_shade.c",
+    "src/ztilebake.c",
+    "tests/test_radiance.h",
+    "tests/test_ztilebake.c",
+    "zcode-package.json"
+  ]
+}

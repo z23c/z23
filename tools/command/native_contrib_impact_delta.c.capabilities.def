@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_impact_delta.c", CAP_NONE, "Pure in-memory impact delta lexer, token floor, and profile reducer; no filesystem, network, or process reach")

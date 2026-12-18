@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zcaustics/zcaustics",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcaustics/zcaustics.h",
+    "src/density.c",
+    "src/internal.h",
+    "src/zcaustics.c",
+    "tests/test_zcaustics.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_host_guard.c", CAP_FS_READ|CAP_CLOCK, "One bounded local snapshot: local minute via time, battery via /sys/class/power_supply, load via getloadavg, RAM via /proc/meminfo, disk via statvfs. No process spawn in this file")

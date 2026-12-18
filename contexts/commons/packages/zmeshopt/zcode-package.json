@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zmeshopt/zmeshopt",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmeshopt/zmeshopt.h",
+    "src/zmeshopt.c",
+    "src/zmeshopt_cache.c",
+    "src/zmeshopt_forsyth.c",
+    "src/zmeshopt_internal.h",
+    "src/zmeshopt_remap.c",
+    "src/zmeshopt_weld.c",
+    "tests/test_zmeshopt.c",
+    "zcode-package.json"
+  ]
+}

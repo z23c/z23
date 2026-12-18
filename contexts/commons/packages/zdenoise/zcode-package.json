@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zdenoise/zdenoise",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdenoise/zdenoise.h",
+    "src/common.h",
+    "src/quality_metrics.c",
+    "src/svgf_denoise.c",
+    "src/taa_upscale.c",
+    "src/zdenoise.c",
+    "tests/test_zdenoise.c",
+    "zcode-package.json"
+  ]
+}

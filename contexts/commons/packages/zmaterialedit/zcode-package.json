@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "zmaterialedit/zmaterialedit",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zmaterial/zmaterial",
+      "root": "40333601f682e133647eed065fff538842b5c7669e643398d174090ba96d755a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrendercfg/zrendercfg",
+      "root": "a1431dc50879ef7dc4cfdaa068ffe1456b84cc188c1aba5ea7672eb4a9777edb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zshader/zshader",
+      "root": "d5b5e0d56c9ab29498223690fc08c3874fde6e76a54796361d53e21b96bb76a6",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zworldedit/zworldedit",
+      "root": "64b75b8e824da7fb25db1e40636f7ab84e8b4342fe54dfbdb833ea2bc7dcb318",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmaterialedit/zmaterialedit.h",
+    "src/graph.c",
+    "src/history.c",
+    "src/internal.h",
+    "src/preview.c",
+    "src/texture.c",
+    "src/zmaterialedit.c",
+    "tests/test_zmaterialedit.c",
+    "zcode-package.json"
+  ]
+}

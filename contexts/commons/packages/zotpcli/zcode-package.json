@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "name": "zotpcli/zotpcli",
+  "semver": "0.1.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zarg/zarg",
+      "root": "64dc3a40a06e327961433cfb22b90c86ead9ac8d5e834e2e369e824bcc24b6f2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zbase64/zbase64",
+      "root": "00dc7e43745908f3558b02b0530d60b7324dd1cba1be3e92a0eee4f9e6d8e76a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zb32/zb32",
+      "root": "b6d33a2acc88a20079f887c1c533626b19d5ebaca8d49bd088e2baa182555a44",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zbuf/zbuf",
+      "root": "f03eca321465ce8bbdb42312450a5c0c3f9fea9e959576200c6b997d29872365",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zfmt/zfmt",
+      "root": "b3b279a35e5be1ecd20fb5bf023ec133face24e85379fe0a51580c6ef8fea462",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zhex/zhex",
+      "root": "838659b984d7cfef6178c50740a783162697ce1a31ad14faa03cb428d70243c1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zhkdf/zhkdf",
+      "root": "638d11aad1d6c3502f55c6b6368b585ece4b3c21eceb829a11fb09aa63a3c5f2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zjson/zjson",
+      "root": "51b4608b909db81eec9b48d6a84571cba250fe3ba9b5dc6d6967fbbf607873b5",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zjsonp/zjsonp",
+      "root": "9ef2fa170b9185ecf951572de86e1f0654afd890495214ae223a12fbcf07b875",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zlog/zlog",
+      "root": "e9e6c5788f6bc799a4d479e0ec486f8eed0d5a85b1d663fe38b2a0a719feb6f3",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zotp/zotp",
+      "root": "de7587840bee7098a11394c1ce3bdc755b01810dd7abfa162c6588e54434c523",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpct/zpct",
+      "root": "ef10487da36b5f1856c3aed16964b0bb75cd050a5346cdaf29e4e4a712ef035a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpem/zpem",
+      "root": "4d6716d8c2d1d7705d57bdfd597a0a703d16d3a49057551b81c38a13b10ff83c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zscrypt/zscrypt",
+      "root": "6cfc48e8dfc004beae5668a7d3f5f6d7abc66803c02ca1851f283961daf9867c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsha256/zsha256",
+      "root": "d94d1e51beddf9b58bc16b8541ccfbbcee337f09b31c80bea0da0b5b0e23e181",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zstr/zstr",
+      "root": "20d572ccd47244accac48bb07945f0dea6eaeee13303226f04e896079d4a8f3c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztime/ztime",
+      "root": "be1ca6637680829aa0bfe7bd449057da3dda9028fe5be43644689a1efc325bab",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zurl/zurl",
+      "root": "115a5bbe446546844c056031c8e6afc01b7748251723dc087de89ffe8d94ba4a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zutf8/zutf8",
+      "root": "2b0c7be9ab16481cc1c447ad3744772dd91a15761e1fd3bbd8e0169772a952ad",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvarint/zvarint",
+      "root": "8ab60fa80b105f10b8fb35c3da06f6a9a49588bf952abf2e593ed9aec5c89f3e",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zotpcli/zotpcli.h",
+    "src/zotpcli.c",
+    "tests/test_zotpcli.c",
+    "zcode-package.json"
+  ]
+}

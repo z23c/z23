@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zrotorcraft/zrotorcraft",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrotorcraft/zrotorcraft.h",
+    "src/rot_forces.c",
+    "src/rot_inflow.c",
+    "src/rot_step.c",
+    "src/zrot_internal.h",
+    "src/zrotorcraft.c",
+    "tests/test_zrotorcraft.c",
+    "zcode-package.json"
+  ]
+}

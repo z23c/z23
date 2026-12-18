@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_agent_rest_contrib_badge.c", CAP_NONE, "In-process Agent REST contribution badge route")

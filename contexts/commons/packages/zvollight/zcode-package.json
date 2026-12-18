@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zvollight/zvollight",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvollight/zvollight.h",
+    "src/zvl_froxel.c",
+    "src/zvl_inject.c",
+    "src/zvl_internal.h",
+    "src/zvl_temporal.c",
+    "src/zvollight.c",
+    "tests/test_zvollight.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zworldedit/zworldedit",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zworldedit/zworldedit.h",
+    "src/internal.h",
+    "src/journal.c",
+    "src/transaction.c",
+    "src/zworldedit.c",
+    "tests/test_zworldedit.c",
+    "zcode-package.json"
+  ]
+}

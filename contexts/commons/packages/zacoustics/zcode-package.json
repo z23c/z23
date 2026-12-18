@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zacoustics/zacoustics",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zacoustics/zacoustics.h",
+    "src/aco_portal.c",
+    "src/aco_reflections.c",
+    "src/aco_reverb.c",
+    "src/zaco_internal.h",
+    "src/zacoustics.c",
+    "tests/test_zacoustics.c",
+    "zcode-package.json"
+  ]
+}

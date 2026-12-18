@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "zshadowcache/zshadowcache",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zlightgrid/zlightgrid",
+      "root": "08cbc85ae2e32daa8fae8cc92d54c23beb21b58694aa32b222197e83342d3502",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrender/zrender",
+      "root": "87d1d7beb946893e4756d12c7860cf7d7edde133a0f923d7bf73f6a1649e6409",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zshadowvsm/zshadowvsm",
+      "root": "dcc667e5adb1e864cca18709393bdc204d1dbc760687984688f14035d5355c14",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshadowcache/zshadowcache.h",
+    "src/zsc_casters.c",
+    "src/zsc_internal.h",
+    "src/zshadowcache.c",
+    "tests/city_fixture.h",
+    "tests/test_zshadowcache.c",
+    "zcode-package.json"
+  ]
+}

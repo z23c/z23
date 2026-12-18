@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "name": "zassetbind/zassetbind",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zanim/zanim",
+      "root": "4a7534af3be439b2a37381d2a3494d481f483c7ab2606397862524aa2a781e6b",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zassetio/zassetio",
+      "root": "ecabc2b65a0e97abf4e4f483cebed643fc5498e9b29a3b89664226acbb98831e",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zktx2/zktx2",
+      "root": "1da10f44ae4fd65747c625fa37b0395d230d068405b877e89b351f29279c3742",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmaterial/zmaterial",
+      "root": "40333601f682e133647eed065fff538842b5c7669e643398d174090ba96d755a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpngdec/zpngdec",
+      "root": "d8bfd38037783564b09d85f4076777130258eeeaf71d3ad2b6b5838c9667263d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zscene/zscene",
+      "root": "192c7029a610934d52edb3c7b699644605057f7f912b83605c62330653d137a1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zskinmesh/zskinmesh",
+      "root": "04bbebcba22673d2e800fe63c66a535de93a3e83a8ccd01275d6016bd48b6eec",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/fixture.h",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zassetbind/zassetbind.h",
+    "src/evaluate.c",
+    "src/import_animation.c",
+    "src/import_geometry.c",
+    "src/import_texture.c",
+    "src/instance.c",
+    "src/math.c",
+    "src/sha3.c",
+    "src/zab_internal.h",
+    "src/zassetbind.c",
+    "tests/test_zassetbind.c",
+    "zcode-package.json"
+  ]
+}

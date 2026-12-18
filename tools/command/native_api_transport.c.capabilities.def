@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the ops.api wire transport. */
+ZCL_MODULE_CAPABILITY("tools/command/native_api_transport.c", CAP_NETWORK|CAP_FS_WRITE, "dials the node's cookie-free AF_UNIX api.sock and falls back to loopback TCP 127.0.0.1 with bounded socket timeouts; CAP_FS_WRITE is only the fcntl socket-mode flip back to blocking after the nonblocking connect (the same descriptor-flag seam the gamelink row carries)")

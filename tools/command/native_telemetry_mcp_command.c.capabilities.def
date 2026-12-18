@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+/* The checked allocator logs a failed allocation on stderr; the day files
+ * themselves are read through tools/mcp/mcp_telemetry.c. */
+ZCL_MODULE_CAPABILITY("tools/command/native_telemetry_mcp_command.c", CAP_FS_WRITE, "")

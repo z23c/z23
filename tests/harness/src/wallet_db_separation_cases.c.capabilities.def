@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the wallet_db_separation custody cases. */
+ZCL_MODULE_CAPABILITY("tests/harness/src/wallet_db_separation_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated temp-datadir fixtures shared with test_wallet_db_separation.c (extract, vacuum, fopen/fwrite, stat, access); operates only on its own fixture wallet.db and never a live node.db or wallet")

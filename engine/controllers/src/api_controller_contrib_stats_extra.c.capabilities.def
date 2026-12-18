@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creiton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/controllers/src/api_controller_contrib_stats_extra.c",
+    CAP_NONE,
+    "Folds in-memory ledger events into public JSON breakdowns; opens no file, starts no process, and touches no network")

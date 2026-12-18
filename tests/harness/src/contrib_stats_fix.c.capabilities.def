@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_stats_fix.c", CAP_NONE, "Builds in-memory verdict text for contributor stats proofs. Opens no file and starts no process.")

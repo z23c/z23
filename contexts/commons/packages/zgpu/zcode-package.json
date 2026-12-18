@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zgpu/zgpu",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/deferred.h",
+    "app/main.c",
+    "include/zgpu/zgpu.h",
+    "src/cmd_graph.c",
+    "src/graph_digest.c",
+    "src/transient_alias.c",
+    "src/zgpu.c",
+    "tests/graph_backend.h",
+    "tests/test_zgpu.c",
+    "zcode-package.json"
+  ]
+}

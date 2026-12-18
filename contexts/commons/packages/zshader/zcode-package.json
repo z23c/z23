@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zshader/zshader",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshader/zshader.h",
+    "src/cache_key.c",
+    "src/graph.c",
+    "src/internal.h",
+    "src/layout_merge.c",
+    "src/pso_cache.c",
+    "src/sha3.c",
+    "src/spirv_flow.c",
+    "src/spirv_types.c",
+    "src/spirv_validate.c",
+    "src/variants.c",
+    "src/zshader.c",
+    "tests/test_pipeline.h",
+    "tests/test_zshader.c",
+    "zcode-package.json"
+  ]
+}

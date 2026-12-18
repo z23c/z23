@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_receipt.c", CAP_NONE, "Renders the impact receipt and Markdown badge into in-memory buffers and checks fail-closed inputs; no filesystem, network, or process reach")

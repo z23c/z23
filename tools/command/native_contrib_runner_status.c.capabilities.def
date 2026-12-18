@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_runner_status.c", CAP_NONE, "Parses a porcelain buffer and rejects paths outside the job. No filesystem, process, or network reach")

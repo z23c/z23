@@ -1,0 +1,60 @@
+# z23-fleet-gateway-front@.service — public-TLS front for the loopback gateway.
+#
+# This is a USER-LINGER service. Install to ~/.config/systemd/user/ and run
+# with `systemctl --user`, NEVER as a system unit and NEVER with sudo. The
+# instance name is the PUBLIC listen port, e.g. `systemctl --user enable
+# --now z23-fleet-gateway-front@<front-port>`.
+#
+# The front is build/bin/zcl-fleet-front (tools/zcl_fleet_front.c): a tiny
+# project-owned TLS terminator holding one persistent listen socket — no
+# rebind gap — forking at most 16 bounded children that stream bytes both
+# ways to the loopback gateway. It terminates TLS with the operator's
+# existing certificate files, rewrites no bytes, stores nothing, and logs no
+# traffic and no credentials. Requires the gateway unit on the loopback port
+# named in the instance env file. See platform/deploy/fleet-gateway/README.md.
+#
+# Per-instance config OUTSIDE the repo in
+# ~/.config/z23-fleet-gateway/front-<port>.env, e.g.:
+#   GW_PORT=<gw-port>
+#   FRONT_CERT=%h/.zclassic-c23/ssl/fullchain.pem
+#   FRONT_KEY=%h/.zclassic-c23/ssl/privkey.pem
+#   FRONT_HOST=*           (public deploy: every address; the default
+#                          below binds loopback, which only qualification uses)
+#   GW_HOST=127.0.0.1      (optional; must stay loopback)
+#   FRONT_SITE=127.0.0.1:8443   (optional; the node HTTPS site that takes
+#                          every path the gateway does not own. Set it and
+#                          this front can BE the apex front: /steer and the
+#                          OAuth paths go to the gateway, everything else to
+#                          the node. Leave it unset and the front is the
+#                          original single-backend pipe.)
+# PORTS: this unit binds no privileged port itself. On the apex deploy it
+# listens on a HIGH loopback port and the capability-holding forwarder
+# (zcl-portfwd, docs/BLOCK_EXPLORER_HOSTING.md) maps public 443 onto it —
+# because a hosted AI client reaches 443 and nothing else.
+
+[Unit]
+Description=z23 fleet gateway TLS front (public :%i -> loopback gateway)
+Documentation=file:%h/development/z23/main/platform/deploy/fleet-gateway/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Environment=FRONT_HOST=127.0.0.1
+Environment=GW_HOST=127.0.0.1
+Environment=FRONT_PORT=%i
+EnvironmentFile=-%h/.config/z23-fleet-gateway/front-%i.env
+# Literal absolute path; a box whose checkout lives elsewhere overrides it,
+# together with the host/port variables above:
+#   systemctl --user edit z23-fleet-gateway-front@<front-port>
+# $FRONT_SITE is deliberately UNBRACED: unset it must contribute no
+# argument at all, which is what tells the front "no routing, one backend".
+ExecStart=%h/development/z23/main/build/bin/zcl-fleet-front ${FRONT_HOST} ${FRONT_PORT} ${GW_HOST} ${GW_PORT} ${FRONT_CERT} ${FRONT_KEY} $FRONT_SITE
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zruntime/zruntime",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zruntime/zruntime.h",
+    "src/frame_pacer.c",
+    "src/frame_pipeline.c",
+    "src/frame_profile.c",
+    "src/frame_tx.c",
+    "src/zrt_internal.h",
+    "src/zruntime.c",
+    "tests/test_zruntime.c",
+    "zcode-package.json"
+  ]
+}

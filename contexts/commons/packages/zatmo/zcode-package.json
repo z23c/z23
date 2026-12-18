@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zatmo/zatmo",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zatmo/zatmo.h",
+    "src/atm_multiscatter.c",
+    "src/atm_skyview.c",
+    "src/atm_transmittance.c",
+    "src/zatm_internal.h",
+    "src/zatmo.c",
+    "tests/test_zatmo.c",
+    "zcode-package.json"
+  ]
+}

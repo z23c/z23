@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zbcdec/zbcdec",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbcdec/zbcdec.h",
+    "src/bc1_codec.c",
+    "src/bc45_codec.c",
+    "src/zbcd_internal.h",
+    "src/zbcdec.c",
+    "tests/test_zbcdec.c",
+    "zcode-package.json"
+  ]
+}

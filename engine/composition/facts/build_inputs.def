@@ -1,0 +1,23 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Recheck the portable sysroot and depfile launcher fixtures when changing
+ * the mode dispatch, output paths or make arguments. */
+ZCL_FACT("build.inputs", "portable_host",
+         "Portable sysroot preparation requires an x86_64 host. A refusal on another architecture gives no evidence about compiler selection or ABI checks.",
+         "tools/dev/c23_portable_sysroot.c",
+         "the pinned release sysroot currently supports x86_64 only")
+ZCL_FACT("build.inputs", "portable_tools",
+         "Preparation checks for ar, tar, xz, sha256sum, mktemp and objdump before checking the host architecture. Verify the diagnostic as well as the exit code.",
+         "tools/dev/c23_portable_sysroot.c",
+         "if (cps_need_all() != 0)")
+ZCL_FACT("build.inputs", "portable_compiler",
+         "On successful portable sysroot preparation, prepare and cc-path print the compiler wrapper. Use root-path for the sysroot directory.",
+         "tools/dev/c23_portable_sysroot.c",
+         ", p->wrapper);")
+ZCL_FACT("build.inputs", "portable_root",
+         "The portable root-path mode prepares quietly and prints the sysroot directory. It does not print the compiler executable.",
+         "tools/dev/c23_portable_sysroot.c",
+         ", paths.sysroot);")
+ZCL_FACT("build.inputs", "scope_private_build",
+         "The POSIX depfile scope launcher passes ZCL_STANDALONE_CLEAN=1 to make and builds the tool in a private directory.",
+         "tools/dev/depfile_scope_launch.c",
+         "ZCL_STANDALONE_CLEAN=1")

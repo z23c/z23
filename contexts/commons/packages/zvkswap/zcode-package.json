@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zvkswap/zvkswap",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvkswap/zvkswap.h",
+    "src/zvkswap.c",
+    "src/zvs_lifecycle.c",
+    "src/zvs_loader.c",
+    "src/zvs_negotiate.c",
+    "src/zvs_pacing.c",
+    "src/zvs_probe.c",
+    "src/zvs_vk_adapter.c",
+    "src/zvs_vk_internal.h",
+    "tests/test_zvkswap.c",
+    "tests/zvs_fake.h",
+    "zcode-package.json"
+  ]
+}

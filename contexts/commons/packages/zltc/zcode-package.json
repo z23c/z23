@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zltc/zltc",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zltc/zltc.h",
+    "src/disk.c",
+    "src/ggx.c",
+    "src/math3.h",
+    "src/zltc.c",
+    "tests/test_zltc.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_fleet_board_thread.c", CAP_FS_WRITE, "Isolated SQLite corruption fixtures and harness output; no live board or node")

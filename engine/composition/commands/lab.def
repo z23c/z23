@@ -1,0 +1,275 @@
+/* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+/* The one-file lab: compile one C23 source with the in-tree compile cache,
+ * run it confined, and return the compiler diagnostics, exit status, output
+ * and sanitizer findings as one content-addressed receipt.
+ * Consumer defines ZCL_COMMAND_*; see engine/composition/src/command_catalog.c. */
+
+ZCL_COMMAND_BRANCH("lab", "",
+                   "Compile and run one C23 file confined, with ground truth",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "lab.run", "lab", "",
+    "Linux only: compile one C file and run it confined, returning exit, output and sanitizer findings",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
+    "Choose one input: `file` (a regular .c file you own, at most 256 KiB), "
+    "`source` (the same text inline), or `demo` (built-in Hello, world!). "
+    "Compiles with -std=c23 -O1 -g -Wall "
+    "-Wextra -Werror -pedantic and libc, libm and the `deps` packages, with "
+    "AddressSanitizer and UndefinedBehaviorSanitizer when the "
+    "toolchain has them, then runs it in a fresh private workdir under "
+    "Landlock, seccomp (no network, no fork), no_new_privs and rlimits, killing "
+    "it at timeout_ms. `deps` names at most 8 installed publisher/package "
+    "packages, each resolved to its active root with its own dependencies and "
+    "verified against its build receipt before anything compiles; its include "
+    "directory and static archives join the compile and the receipt's deps "
+    "array names every resolved root. An uninstalled name is LAB_DEP_MISSING "
+    "with next_action naming the install commands; a tree failing "
+    "verification is LAB_DEP_INVALID; a malformed member is LAB_BAD_INPUT; "
+    "none compiles. "
+    "The receipt zcl.lab_run.v1 carries parsed compiler "
+    "diagnostics, exit code or signal, stdout and stderr, sanitizer finding "
+    "count, and the confinement applied. The root is the SHA3-512 of the source, "
+    "the deps roots and the canonical inputs; an identical request is answered from the stored "
+    "receipt (cache.hit true) without compiling or running, so a program that "
+    "reads the clock or a random source is replayed, not re-measured: pass "
+    "fresh to bypass. Where Landlock or seccomp cannot be applied it refuses "
+    "with LAB_UNCONFINED and never runs or compiles (compile_only included). "
+    "Compile failures include data.next_action guidance to fix the diagnostics "
+    "and repeat the original command; they never suggest an automatic retry. "
+    "This isolated feedback grants no acceptance or publication authority.",
+    65536U,
+    "lab,c23,compile,run,sandbox,sanitizer,ubsan,asan,test,exit,stdout,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
+    "zcl.lab_run_input.v1", "zcl.lab_run.v1",
+    "file,source,demo,stdin,args,deps,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
+    "z23 lab run --demo",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_IDEMPOTENCY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_run)
+
+ZCL_COMMAND_READY_COMMAND(
+    "lab.test", "lab", "",
+    "Linux only: compile one C file once and run confined cases with pass or fail and a diff",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
+    "Compiles `file` or inline `source` as lab.run does (exactly one of the "
+    "two, with the same `deps` of at most 8 installed publisher/package names, "
+    "each resolved, pulled in with its own dependencies and verified before "
+    "anything compiles; the receipt's deps array names every resolved root, "
+    "LAB_DEP_MISSING, LAB_DEP_INVALID and LAB_BAD_INPUT refuse as lab.run's), "
+    "then runs each case from `cases` (a path "
+    "to a JSON file or an inline JSON array of up to 256 objects with name and "
+    "optional stdin, args, expect_stdout, expect_exit) confined and reports "
+    "passed and failed. Repeated case members, including JSON-escaped "
+    "spellings of the same name, are LAB_BAD_CASES before compilation or cache "
+    "lookup. Otherwise it reports "
+    "passed, failed and, per case, exit code, wall time and the first "
+    "differing line (expected against got, at most 512 bytes, 16 KiB over all "
+    "cases). Unambiguous short printable ASCII diffs retain their text; truncated or unsafe "
+    "lines identify the first differing byte column, exact hexadecimal byte "
+    "or EOF/LF, with bounded escaped context (inside the same byte budgets). "
+    "Failed cases retain stderr (at most 512 escaped bytes each) and "
+    "stderr_status (complete, truncated, omitted; passing cases: not_retained). "
+    "Diffs, stderr and added field framing share the existing 16 KiB diagnostic "
+    "budget. Test receipt roots version this output independently of lab.run. "
+    "A case passes when the program exits with expect_exit (default 0) "
+    "and, if given, stdout equals expect_stdout exactly. The receipt "
+    "zcl.lab_test.v1 is content addressed and cached like lab.run's; fresh "
+    "bypasses the cache. Refuses with LAB_UNCONFINED where Landlock or "
+    "seccomp cannot be applied. This isolated feedback grants no acceptance "
+    "or publication authority.",
+    65536U,
+    "lab,c23,test,cases,expect,diff,sandbox,sanitizer,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
+    "zcl.lab_test_input.v1", "zcl.lab_test.v1",
+    "file,source,deps,cases,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
+    "z23 lab test solve.c --cases=cases.json",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_IDEMPOTENCY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_test)
+
+ZCL_COMMAND_READY_COMMAND(
+    "lab.promote", "lab", "",
+    "Linux only: turn one C23 file that passes its lab cases into a signed one-shot plugin",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
+    "Runs `cases` against `file` exactly as lab.test does (fresh, sanitized "
+    "build) and refuses with LAB_PROMOTE_CASES_FAILED, writing nothing, unless "
+    "every case passes. Then builds a release image of the same source with "
+    "the lab compiler (-std=c23 -O2 -Wall -Wextra -Werror -pedantic "
+    "-static-pie, no sanitizers; failure is LAB_PROMOTE_BUILD_FAILED), runs "
+    "every case again against that image through the confined runner that "
+    "plugin.call uses (any failure is LAB_PROMOTE_RELEASE_DISAGREES), and only "
+    "then packs it as an interface 2 plugin through plugin.pack with the key "
+    "file you name: name, version and key are required, cap and dir are as "
+    "plugin.pack. It signs, so it needs the same authority as plugin.pack; it "
+    "installs nothing and never reads, creates or moves a key. The receipt "
+    "zcl.lab_promote.v1 carries the test root, cases passed, the release "
+    "command and SHA3-512, manifest and signature paths, the generation and the "
+    "public key. With include-source true, it also exports the exact loaded "
+    "source as NAME.c and the effective cases as cases.json for plugin.reproduce; "
+    "default output remains the three pack files. An export I/O failure reports "
+    "LAB_PROMOTE_EXPORT_FAILED and admits that the signed pack was already "
+    "written, so no reproduction is claimed. The reply next array names the "
+    "plugin install command. Linux only.",
+    65536U,
+    "lab,promote,plugin,pack,sign,one-shot,static,release,cases,include-source,reproduce",
+    "zcl.lab_promote_input.v1", "zcl.lab_promote.v1",
+    "file,cases,name,version,key,cap,dir,sanitize,timeout_ms,mem_mb,include-source", "file",
+    "z23 lab promote upper.c --cases=cases.json --name=upper --version=1.0.0 --key=./publisher.key --dir=./dist",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_promote)
+
+ZCL_COMMAND_READY_COMMAND(
+    "lab.live", "lab", "",
+    "Linux only: take one C23 file from its cases to a current plugin in one call, and run it once",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. Composes "
+    "existing leaves in order and stops at the first refusal. First "
+    "lab.promote, on `file` or inline `source` (exactly one of the two, as "
+    "for lab.run) with `cases`, `name`, `version` and `key` required and "
+    "`cap`, `dir`, `sanitize`, `timeout_ms` and `mem_mb` as its own: the "
+    "cases must pass a fresh sanitized build and the static release image, "
+    "which is then signed with your key, and NAME.c and cases.json are "
+    "always exported beside the pack for plugin.reproduce. Then plugin.install "
+    "of that manifest, then plugin.switch to that generation. Then, only when "
+    "`stdin` or `args` is given, one plugin.call of the result, with `stdin`, "
+    "`args` and `timeout_ms` as its own; `timeout_ms` bounds every confined "
+    "run, the cases and the call alike. A refusal carries the refusing leaf's "
+    "own code, message, evidence and next action, with phase naming the stage "
+    "(promote, install, switch or call); mutated admits what the stages "
+    "before it wrote, and the signed pack is on disk from the install stage "
+    "on. The receipt zcl.lab_live.v1 carries the promote receipt under "
+    "`promote`, the installed `generation` under `install`, the `current` "
+    "generation under `switch`, and under `call` the run's `stdout`, "
+    "`exit_code` and `sha3_512`, or null when no run was requested, plus "
+    "`name` and `version`. It signs and makes a generation current, so it "
+    "needs the authority of plugin.switch and the MCP adapter refuses it. "
+    "The reply next array names plugin.call and plugin.status.",
+    65536U,
+    "lab,live,promote,install,switch,call,plugin,sign,current,one-shot,deploy",
+    "zcl.lab_live_input.v1", "zcl.lab_live.v1",
+    "file,source,cases,name,version,key,cap,dir,stdin,args,sanitize,timeout_ms,mem_mb", "file",
+    "z23 lab live upper.c --cases=cases.json --name=upper --version=1.0.0 --key=./publisher.key --dir=./dist --stdin=abc",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_live)
+
+ZCL_COMMAND_READY_READ(
+    "lab.show", "lab", "",
+    "Linux only: show the stored lab receipt for one root",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
+    "Returns the receipt stored under a 128-hex root from an earlier lab.run "
+    "or lab.test, exactly as stored (compiler diagnostics, run result, "
+    "sanitizer and confinement sections). Reads only the lab state directory "
+    "($Z23_LAB_DIR, else ~/.z23/lab/receipts); a root never stored is "
+    "LAB_NOT_FOUND.",
+    ZCL_COMMAND_RESULT_BUDGET * 16,
+    "lab,receipt,show,root,cache",
+    "zcl.lab_show_input.v1", "zcl.lab_show.v1",
+    "root", "root",
+    "z23 lab show 4f2c0a9e...",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_lab_show)
+
+/* lab.brief: "where is the lab right now?" in at most 3 KiB. It composes
+ * existing leaves (native_devagent_brief.c) and keeps no state of its own.
+ * It stays READY_READ rather than a dev leaf on purpose: the release binary
+ * binds every source but dev.agent.queue, so `z23 lab brief` answers every
+ * section there but agents, and a leaf a build does not bind is typed
+ * LEAF_MISSING, never an error; the developer binary is the complete call.
+ * The cap is a guard far above the worst case, not a size target: what keeps
+ * the brief small is what it composes. */
+ZCL_COMMAND_READY_READ(
+    "lab.brief", "lab", "",
+    "One 3 KiB orient: checkout, node, land, plan, goals, card, agents, "
+    "deadlines, throughput, next",
+    "The one read that orients a restarted agent. Checkout branch, head, "
+    "dirty files and distance from origin/main (dev.agent.start, behind and "
+    "ahead counted with git rev-list), node tip, gap and peers "
+    "(core.status.brief, asked of the release node from the developer build "
+    "unless a datadir was named), the land queue with its last landed and "
+    "last failed outcome (dev.land.status), the first three Now titles of "
+    "docs/work/FORWARD_PLAN.md at HEAD, the fleet scorecard tally with up to "
+    "three failing goals (fleet.goals), the one unclaimed work card or "
+    "all_taken (fleet.objectives.brief), queued and running agent units "
+    "(dev.agent.queue status), the soonest pairing expiry "
+    "(ops.mesh.device.pair.status), the land queue's measured 24 h "
+    "throughput (dev.loop.land_stats: rows landed, failed, in conflict and "
+    "cancelled, the failure rate against its target, the landed median and "
+    "p90, the wait median, resubmits, the first-pass yield of notes and "
+    "their median lead to main, and the top failure) and the one "
+    "command to run next. Every "
+    "section names the leaf it came from; a source that fails is a typed "
+    "`unavailable` field with a code and a reason, never an error; a clipped "
+    "string ends in `...`. The lessons a restart needs live in the orient "
+    "topic of dev.agent.orient. The lookup grade (goals.lookup) uses "
+    "fleet.goals with no_rebuild=true. A missing or stale index leaves G7 "
+    "unmeasured. Run code.find to refresh the index on demand.", 3072,
+    "agent,brief,lab,state,orient,start,first,next,queue,plan,node,checkout,goals,card,throughput",
+    "zcl.agent_brief_input.v1", "zcl.agent_brief.v1", "state_dir", "",
+    "z23 lab brief",
+    ZCL_COMMAND_LAYER_DEV, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_MAINTENANCE,
+    ZCL_COMMAND_COST_MODERATE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DEV_ONLY,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_lab_brief)
+
+/* lab.check: lab.test (or lab.run without cases) plus the reduction the agent
+ * loop used to do by hand. Same root, cache and stored receipt; the verdict
+ * and brief are derived in memory, so nothing is compiled or run twice. */
+ZCL_COMMAND_READY_COMMAND(
+    "lab.check", "lab", "",
+    "Check a C file and get a result with the first suggested fix.",
+    "Linux only: compile one C file or inline source exactly as lab.test does "
+    "(with cases and deps) or as lab.run does (without cases, one run with "
+    "stdin, args and deps), then reduce the unchanged receipt in memory. Same "
+    "root, cache and stored receipt zcl.lab_test.v1 or zcl.lab_run.v1, so "
+    "lab.show answers the root and nothing is compiled or run twice. The "
+    "reply zcl.lab_check.v1 carries root, kind, file, verdict, brief and "
+    "body. verdict.status is exactly one of pass, compile_failed, "
+    "sanitizer_failed, timeout, crash or case_failed under that precedence: "
+    "a sanitizer finding fails a program that exited 0, a timed-out case "
+    "outranks a crash, a crash outranks a diff. verdict also gives "
+    "cases_passed, cases_total, sanitizer_findings and first: the lab-source "
+    "line and column of a compile or sanitizer failure that carries one, or "
+    "the failing case name and index. brief quotes the evidence (the "
+    "diagnostic message or the bounded diff), places it with the exact source "
+    "line (bounded, escaped) or the case with its stdin and args, gives one "
+    "deterministic fix sentence built from the diagnostic or the case (no "
+    "model) and exactly one next entry: lab.check with the caller's input "
+    "document again, deps included. body is the full receipt as that leaf "
+    "returns it; a reply too large for its budget instead names the echoed "
+    "keys it carries over (carry_over) and holds the receipt by reference "
+    "(body.ref, for lab.show). Refuses with LAB_UNCONFINED where Landlock or "
+    "seccomp cannot be applied. This isolated feedback grants no acceptance "
+    "or publication authority.",
+    65536U,
+    "lab,check,verdict,fix,reduce",
+    "zcl.lab_check_input.v1", "zcl.lab_check.v1",
+    "file,source,deps,cases,stdin,args,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
+    "z23 lab check solve.c --cases=cases.json",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_IDEMPOTENCY, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_check)

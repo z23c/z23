@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: harvest command reads through platform/private_file
+ * and forces the staged backlog to mode 0600 before the rename. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_cmd.c", CAP_FS_WRITE, "Stages a private backlog with platform/private_file and fchmod 0600 before the atomic rename; scans and exclude reads stay inside platform helpers")

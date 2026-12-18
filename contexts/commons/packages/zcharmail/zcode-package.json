@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "zcharmail/zcharmail",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcharmail/zcharmail.h",
+    "src/zcharmail.c",
+    "tests/test_zcharmail.c",
+    "zcode-package.json"
+  ]
+}

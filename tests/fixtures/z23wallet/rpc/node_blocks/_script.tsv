@@ -1,0 +1,10 @@
+getblock	0	0	1	six.json
+getblock	0	0	1	five.json
+getblock	0	0	1	four.json
+getblock	0	0	1	three.json
+getblock	0	0	1	two.json
+getblock	0	0	1	one.json
+getblock	0	0	1	seven.json
+getblock	0	0	1	three.json
+getblock	0	0	1	six.json
+getblock	0	0	-1	missing.err

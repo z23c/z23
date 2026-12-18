@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "znpcactivity/znpcactivity",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znpcactivity/znpcactivity.h",
+    "src/select.c",
+    "src/zna_internal.h",
+    "src/znpcactivity.c",
+    "tests/test_znpcactivity.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/media/src/zgpu_vulkan_pipeline.c",
+    CAP_NONE,
+    "Vulkan qualification uses native optional driver dispatch.")

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zpem/zpem",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zbase64/zbase64",
+      "root": "00dc7e43745908f3558b02b0530d60b7324dd1cba1be3e92a0eee4f9e6d8e76a",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpem/zpem.h",
+    "src/zpem.c",
+    "tests/test_zpem.c",
+    "zcode-package.json"
+  ]
+}

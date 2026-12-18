@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zocean/zocean",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zocean/zocean.h",
+    "src/fft2d.c",
+    "src/ocean_fft.c",
+    "src/vol_clouds.c",
+    "src/zocean.c",
+    "tests/test_zocean.c",
+    "zcode-package.json"
+  ]
+}

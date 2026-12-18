@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "ztracequal/ztracequal",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcamera/zcamera",
+      "root": "2ca63b68d08d7f7570332f1cd1ddf1e19acef635d860643a35420f0a24b1d4b4",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmaterial/zmaterial",
+      "root": "40333601f682e133647eed065fff538842b5c7669e643398d174090ba96d755a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmesh/zmesh",
+      "root": "546c8f9a865a14524f4a9c4577967bf263f13da84aeba8211b80081b5a9553b7",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpathtrace/zpathtrace",
+      "root": "ab82fcc01537bbbbe0b6fe3c9f485a4b38cfecb04d311d378d259e9cf8ce290e",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zraytrace/zraytrace",
+      "root": "01944573c4ef4ff94f2ab42024941c1d2abcbcca5ade127ec7ffa3dd75a597cb",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/ztracequal/ztracequal.h",
+    "src/ztracequal.c",
+    "tests/test_ztracequal.c",
+    "zcode-package.json"
+  ]
+}

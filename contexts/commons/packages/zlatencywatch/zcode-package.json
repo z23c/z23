@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zlatencywatch/zlatencywatch",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": [
+    "app/main.c"
+  ],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zlatencywatch/zlatencywatch.h",
+    "src/zlatencywatch.c",
+    "src/zlw_cards.c",
+    "src/zlw_parse.c",
+    "tests/test_zlatencywatch.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zcsg/zcsg",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcsg/zcsg.h",
+    "src/zcsg.c",
+    "tests/test_zcsg.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "zclassic23/rvmachine",
+  "semver": "0.1.0-dev.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "3ba502f0c75223925fdd53c4cc016ed7b8348b826473defe1adb94c180c42bf5",
+      "name": "zclassic23/base",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "35afbd1777cd47864c4c6b20b727bcb5a523da8d3b1adcb0b64b8da7be6f6c6c",
+      "name": "zclassic23/fdt",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "73888d9852cc8035739f0cf7f7fc14d54d2e02924eb63b3329b638eb1e06d530",
+      "name": "zclassic23/rvemu",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "0fdc418cd5e882c029e9f7a74f94d9c63060a56d0f3d476a034bd449d57ab2f5",
+      "name": "zclassic23/rvplat",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "99d0edcb26c1c63909f1946ece442763b56baef7c6a2b7ef8843338909442e01",
+      "name": "zclassic23/rvvirtio",
+      "semver": "0.1.0-dev.1"
+    }
+  ],
+  "capabilities": ["CAP_FS_WRITE"]
+}

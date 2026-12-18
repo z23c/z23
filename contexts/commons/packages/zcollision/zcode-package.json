@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "name": "zcollision/zcollision",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcollision/zcollision.h",
+    "src/ccd_sweep.c",
+    "src/convex.c",
+    "src/fracture.c",
+    "src/internal.h",
+    "src/joints_solver.c",
+    "src/manifold_obb.c",
+    "src/obb.c",
+    "src/penetration.c",
+    "src/simplex.h",
+    "src/sweep.c",
+    "src/zcollision.c",
+    "tests/primitive.h",
+    "tests/range.h",
+    "tests/regression.h",
+    "tests/test_zcollision.c",
+    "zcode-package.json"
+  ]
+}

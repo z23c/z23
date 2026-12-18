@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "znavbake/znavbake",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcell/zcell",
+      "root": "9f6ab1dd498dd46cfa4deac31f8ea3c5573948d51190f80b553388161e8895a8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "znavgraph/znavgraph",
+      "root": "1d365487161e068d635e667c805eee4ed9b272717429e44fdf5504e98cb28ada",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "znavmesh/znavmesh",
+      "root": "84b99692351ac54f38caf630d71db815b3e6b43bd4b68b08778947fe43a74c94",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpathfind/zpathfind",
+      "root": "c2fb7e0dc2a0f083b6180b74a001a10e3adbf07591758fa4c1b5c3e5cbd93f29",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znavbake/znavbake.h",
+    "src/znavbake.c",
+    "src/znb_graph.c",
+    "src/znb_internal.h",
+    "src/znb_mesh.c",
+    "src/znb_raster.c",
+    "tests/scenario.h",
+    "tests/test_znavbake.c",
+    "zcode-package.json"
+  ]
+}

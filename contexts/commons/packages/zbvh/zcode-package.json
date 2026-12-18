@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zbvh/zbvh",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbvh/zbvh.h",
+    "src/bvh_dynamic.c",
+    "src/bvh_queries.c",
+    "src/bvh_refit.c",
+    "src/bvh_wide4.c",
+    "src/internal.h",
+    "src/zbvh.c",
+    "tests/qualification.h",
+    "tests/test_zbvh.c",
+    "zcode-package.json"
+  ]
+}

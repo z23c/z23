@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zcmdbuf/zcmdbuf",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcmdbuf/zcmdbuf.h",
+    "src/encode.c",
+    "src/packet.c",
+    "src/validate.c",
+    "src/zcmdbuf.c",
+    "src/zcmdbuf_internal.h",
+    "tests/test_zcmdbuf.c",
+    "zcode-package.json"
+  ]
+}

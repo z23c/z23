@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zsample/zsample",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsample/zsample.h",
+    "src/imp_bsdf.c",
+    "src/imp_mis_alias.c",
+    "src/qmc_sobol.c",
+    "src/zsample.c",
+    "src/zsmp_internal.h",
+    "tests/test_zsample.c",
+    "zcode-package.json"
+  ]
+}

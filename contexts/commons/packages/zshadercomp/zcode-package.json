@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zshadercomp/zshadercomp",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshadercomp/zshadercomp.h",
+    "src/sc_cache.c",
+    "src/sc_link.c",
+    "src/sc_reflect.c",
+    "src/zsc_internal.h",
+    "src/zshadercomp.c",
+    "tests/test_zshadercomp.c",
+    "zcode-package.json"
+  ]
+}

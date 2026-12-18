@@ -1,0 +1,43 @@
+name: C23 Game / SDK / Demo bug report
+description: Report a bug or a getting-started snag in a C23 game, the SDK, or a demo.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying Z23! Tell us where you got stuck, even if you never got the demo running.
+
+        Please follow the [security policy](https://github.com/z23c/z23/blob/main/.github/SECURITY.md)
+        to report vulnerabilities privately.
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS and compiler
+      description: Give your OS version and compiler version. If you used a prebuilt release, give your OS version and say "prebuilt."
+    validations:
+      required: true
+
+  - type: input
+    id: build
+    attributes:
+      label: Exact commit or release artifact
+      description: Paste the Git commit hash, or give the release tag and artifact filename or download URL.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Name the game, SDK example, or demo. Paste the exact command and flags, or list the steps if you got stuck before running a command.
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect, and what happened instead? Include any relevant error text or screenshot.
+    validations:
+      required: true

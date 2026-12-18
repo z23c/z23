@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zbroadphase/zbroadphase",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbroadphase/zbroadphase.h",
+    "src/internal.h",
+    "src/query.c",
+    "src/zbroadphase.c",
+    "tests/test_zbroadphase.c",
+    "zcode-package.json"
+  ]
+}

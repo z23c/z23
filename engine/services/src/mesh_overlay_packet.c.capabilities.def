@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/mesh_overlay_packet.c", CAP_NONE, "Pure in-memory L3 overlay packet validator/router and RFC 1928 SOCKS5 wire codec: inspects caller buffers and overlay table only; no filesystem, network, clock, process or heap reach")

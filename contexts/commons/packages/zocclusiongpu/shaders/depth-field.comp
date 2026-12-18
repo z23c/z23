@@ -1,0 +1,78 @@
+// Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
+// Adapted from nim442/cdmx-eagle 94d5096d864e3847968b1efdf0bc9f74d928d27a
+// src/native/visibility.js and src/native/shaders/depth-field.wgsl
+// MIT, Copyright (c) 2026 nim442. See LICENSE.
+#version 450
+layout(binding=0) uniform sampler2D depthField;
+
+#ifndef QUERY
+// Bind a single source level and a separate view of the next level.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=1, r32f) uniform writeonly image2D reduced;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(reduced)))) return;
+    ivec2 size = textureSize(depthField, 0);
+    ivec2 taps = min(size, 2 + size % 2);
+    float z = 1.0;
+    for (int y = 0; y < taps.y; ++y)
+        for (int x = 0; x < taps.x; ++x)
+            z = min(z, texelFetch(depthField, 2*p + ivec2(x,y), 0).r);
+    imageStore(reduced, p, vec4(z));
+}
+#else
+// Bind the entire current chain. Each invocation owns one indexed draw.
+layout(local_size_x=64) in;
+struct Box { vec4 lo; vec4 hi; };
+layout(binding=1, std430) readonly buffer Bounds { Box boxes[]; };
+layout(binding=2, std430) buffer Commands { uint words[]; };
+layout(push_constant) uniform View { mat4 clip; uint count; };
+
+// Outward interval for each clip component, including cancellation.
+bool projectBox(Box b, out vec4 rect, out float nearest)
+{
+    rect = vec4(1,1,-1,-1);
+    nearest = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        vec4 p = vec4(mix(b.lo.xyz, b.hi.xyz, notEqual(ivec3(i) & ivec3(1,2,4), ivec3(0))), 1);
+        vec4 c = clip * p;
+        vec4 e = 2e-6 * (abs(clip[0]*p.x) + abs(clip[1]*p.y)
+                       + abs(clip[2]*p.z) + abs(clip[3])) + 1e-30;
+        if (any(isnan(c)) || any(isinf(e)) || c.w <= e.w || c.z + e.z >= c.w - e.w)
+            return false;
+        vec3 a = c.xyz - e.xyz, d = c.xyz + e.xyz;
+        vec3 lo = min(a/(c.w-e.w), a/(c.w+e.w));
+        vec3 hi = max(d/(c.w-e.w), d/(c.w+e.w));
+        rect.xy = min(rect.xy, lo.xy);
+        rect.zw = max(rect.zw, hi.xy);
+        nearest = max(nearest, hi.z);
+    }
+    return all(lessThan(rect.xy, rect.zw));
+}
+
+bool hidden(vec4 rect, float nearest)
+{
+    vec4 uv = clamp(0.5 * rect + 0.5 + vec4(-2e-6,-2e-6,2e-6,2e-6), 0.0, 1.0);
+    for (int m = 0; m < textureQueryLevels(depthField); ++m) {
+        ivec2 size = textureSize(depthField, m);
+        ivec4 t = min(ivec4(uv * vec4(size.xyxy)), size.xyxy - 1);
+        if (any(greaterThan(t.zw-t.xy, ivec2(1)))) continue;
+        float z = min(min(texelFetch(depthField,t.xy,m).r, texelFetch(depthField,t.zy,m).r),
+                      min(texelFetch(depthField,t.xw,m).r, texelFetch(depthField,t.zw,m).r));
+        return nearest < z - 2e-6;
+    }
+    return false;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    vec4 rect;
+    float nearest;
+    if (projectBox(boxes[i], rect, nearest) && hidden(rect, nearest))
+        words[5*i + 1] = 0;
+}
+#endif

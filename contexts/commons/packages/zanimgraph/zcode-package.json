@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "name": "zanimgraph/zanimgraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zanim/zanim",
+      "root": "4a7534af3be439b2a37381d2a3494d481f483c7ab2606397862524aa2a781e6b",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zposeblend/zposeblend",
+      "root": "447200b6c42593b4f79d2634d163ea4fd52a4dfa04edf42a65b4a87bb7577d73",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zskinmesh/zskinmesh",
+      "root": "04bbebcba22673d2e800fe63c66a535de93a3e83a8ccd01275d6016bd48b6eec",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zanimgraph/zanimgraph.h",
+    "src/inertia.c",
+    "src/internal.h",
+    "src/pose.c",
+    "src/timeline.c",
+    "src/validate.c",
+    "src/zanimgraph.c",
+    "tests/scenario.h",
+    "tests/test_zanimgraph.c",
+    "zcode-package.json"
+  ]
+}

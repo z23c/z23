@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "znetsess/znetsess",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znetsess/znetsess.h",
+    "src/znetsess.c",
+    "src/znetsess_authority.c",
+    "src/znetsess_digest.c",
+    "src/znetsess_interest.c",
+    "src/znetsess_internal.h",
+    "src/znetsess_predict.c",
+    "src/znetsess_session.c",
+    "src/znetsess_snapshot.c",
+    "tests/test_znetsess.c",
+    "zcode-package.json"
+  ]
+}

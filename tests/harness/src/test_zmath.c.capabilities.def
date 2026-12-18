@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_zmath.c", CAP_NONE, "Exercises pure math fixtures and reports CPU timings")

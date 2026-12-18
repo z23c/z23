@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zmaterial/zmaterial",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmaterial/zmaterial.h",
+    "src/bsdf_hair.c",
+    "src/bsdf_organic.c",
+    "src/bsdf_pbr.c",
+    "src/color_hdr.c",
+    "src/textures.c",
+    "src/zmaterial.c",
+    "src/zmaterial_internal.h",
+    "tests/render.inc",
+    "tests/test_zmaterial.c",
+    "tests/textures.inc",
+    "zcode-package.json"
+  ]
+}

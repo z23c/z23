@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/mesh_dns_proto.c", CAP_NONE, "Pure in-memory RFC 1035 MagicDNS query parser and A/AAAA answer encoder: inspects caller buffers and overlay table only; no filesystem, network, clock, process or heap reach")

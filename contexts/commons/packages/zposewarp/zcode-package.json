@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "name": "zposewarp/zposewarp",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zanim/zanim",
+      "root": "4a7534af3be439b2a37381d2a3494d481f483c7ab2606397862524aa2a781e6b",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zfootik/zfootik",
+      "root": "1a58fa85308cf323e2f8dbe8572698592f4d178844818174a6c753f2e6749216",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zikchain/zikchain",
+      "root": "c4bba51893e0c66a009ce647273e1e2919e6882be4e410c35fb9cf5a3ac340f8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zposeblend/zposeblend",
+      "root": "447200b6c42593b4f79d2634d163ea4fd52a4dfa04edf42a65b4a87bb7577d73",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zskinmesh/zskinmesh",
+      "root": "04bbebcba22673d2e800fe63c66a535de93a3e83a8ccd01275d6016bd48b6eec",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zposewarp/zposewarp.h",
+    "src/hand.c",
+    "src/legs.c",
+    "src/motion.c",
+    "src/warp_internal.h",
+    "src/zposewarp.c",
+    "tests/scenario.h",
+    "tests/test_zposewarp.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the landed stack base. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_stack.c", CAP_FS_READ|CAP_FS_WRITE, "reads the bounded land outcome ledger; git object access and synthetic commit creation use caller-supplied runners")

@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the ops.api STREAM half. */
+ZCL_MODULE_CAPABILITY("tools/command/native_api_sse.c", CAP_NETWORK, "consumes the node's Server-Sent Events over the cookie-free <datadir>/api.sock AF_UNIX socket or loopback TCP through the dialers tools/command/native_api_transport.c exports, reading incrementally and stopping at the caller's event budget; no filesystem reach of its own")

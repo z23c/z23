@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "znpcschedule/znpcschedule",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znpcschedule/znpcschedule.h",
+    "src/cohort.c",
+    "src/persist.c",
+    "src/schedule.c",
+    "src/validate.c",
+    "src/znpcschedule.c",
+    "src/zns_internal.h",
+    "tests/test_edges.h",
+    "tests/test_znpcschedule.c",
+    "zcode-package.json"
+  ]
+}

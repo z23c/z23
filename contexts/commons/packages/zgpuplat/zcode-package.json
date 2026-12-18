@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zgpuplat/zgpuplat",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgpuplat/zgpuplat.h",
+    "src/gpl_conventions.c",
+    "src/gpl_governor.c",
+    "src/gpl_portability.c",
+    "src/zgpl_internal.h",
+    "src/zgpuplat.c",
+    "tests/test_zgpuplat.c",
+    "zcode-package.json"
+  ]
+}

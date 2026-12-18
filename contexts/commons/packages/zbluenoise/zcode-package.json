@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zbluenoise/zbluenoise",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbluenoise/zbluenoise.h",
+    "src/mask.c",
+    "src/quality.c",
+    "src/zbluenoise.c",
+    "tests/test_zbluenoise.c",
+    "zcode-package.json"
+  ]
+}

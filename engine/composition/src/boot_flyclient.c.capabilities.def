@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare stderr OOM diagnostic capability via zcl_calloc. */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_flyclient.c",
+    CAP_FS_WRITE,
+    "Allocates the MMB verification chunk via zcl_calloc (logs OOM to stderr).")

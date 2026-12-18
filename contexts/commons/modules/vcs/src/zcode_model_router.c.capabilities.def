@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_model_router.c", CAP_NONE, "pure integer advisory empirical model summary and cross-family selection")

@@ -1,0 +1,19 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/z23c/z23/blob/main/.github/SECURITY.md
+    about: >
+      Do not open a public issue. Follow the private disclosure process so the
+      report stays confidential until there is a fix.
+  - name: "Consensus change (read first \u2014 declined on principle)"
+    url: https://github.com/z23c/z23/blob/main/docs/CONSENSUS_PARITY_DOCTRINE.md
+    about: >
+      Equihash parameters, activation heights, block/transaction validity:
+      z23 never ships a consensus change first, so these are declined
+      even when opt-in or miner-signaled. Read this before building one.
+  - name: GitHub Discussions
+    url: https://github.com/z23c/z23/discussions
+    about: Ask questions about getting started or discuss ideas with the community.
+  - name: Z23 Chat on Telegram
+    url: https://t.me/z23_chat
+    about: Chat with the Z23 community about setup, games, demos, and the SDK.

@@ -1,0 +1,4 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/adapters/outbound/network/src/mesh_tun_utun.c",
+    CAP_NETWORK | CAP_PRIVILEGE | CAP_PROCESS | CAP_FS_READ | CAP_FS_WRITE,
+    "Opens and configures an owned Darwin utun, runs fixed ifconfig and route commands, and reads and writes tunnel packets.")

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_agent_rest.c", CAP_FS_WRITE, "Checked allocation logs failures to stderr before returning an HTTP error")

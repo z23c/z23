@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "name": "zattachment/zattachment",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zscene/zscene",
+      "root": "192c7029a610934d52edb3c7b699644605057f7f912b83605c62330653d137a1",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zattachment/zattachment.h",
+    "src/pose.c",
+    "src/registry.c",
+    "src/scene.c",
+    "src/zattachment.c",
+    "src/zattachment_internal.h",
+    "tests/test_edges.h",
+    "tests/test_zattachment.c",
+    "zcode-package.json"
+  ]
+}

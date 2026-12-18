@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_mesh_buffer_budget.c", CAP_NONE, "In-memory mesh reservation policy tests with registered worker threads and portable mutex synchronization")

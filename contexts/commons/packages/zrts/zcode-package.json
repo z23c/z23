@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "zrts/zrts",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrts/zrts.h",
+    "src/zrts.c",
+    "tests/test_zrts.c",
+    "zcode-package.json"
+  ]
+}

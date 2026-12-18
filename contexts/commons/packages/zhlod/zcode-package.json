@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zhlod/zhlod",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zhlod/zhlod.h",
+    "src/hlod_budget.c",
+    "src/hlod_impostor.c",
+    "src/hlod_math.h",
+    "src/hlod_tree.c",
+    "src/zhlod.c",
+    "tests/test_zhlod.c",
+    "tests/zhlod_budget_checks.h",
+    "tests/zhlod_stream_checks.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zsdfgi/zsdfgi",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsdfgi/zsdfgi.h",
+    "src/zsdf_cards.c",
+    "src/zsdf_field.c",
+    "src/zsdf_private.h",
+    "src/zsdf_solve.c",
+    "src/zsdfgi.c",
+    "tests/test_zsdfgi.c",
+    "zcode-package.json"
+  ]
+}

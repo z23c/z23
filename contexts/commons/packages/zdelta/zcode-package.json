@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zdelta/zdelta",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdelta/zdelta.h",
+    "src/zdelta.c",
+    "tests/test_zdelta.c",
+    "zcode-package.json"
+  ]
+}

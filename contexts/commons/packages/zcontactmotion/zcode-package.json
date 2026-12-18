@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "name": "zcontactmotion/zcontactmotion",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcharacter/zcharacter",
+      "root": "c07838f2c1340e41affa0e7e6c83f319f20b3836db13c7f6cdf67851e2792bcb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zfootik/zfootik",
+      "root": "1a58fa85308cf323e2f8dbe8572698592f4d178844818174a6c753f2e6749216",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmotionmatch/zmotionmatch",
+      "root": "895b0f8856965d0dec0d0bbfa88264c4653d3ba60a5ad308cbcfe21118c1056b",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpuppetmotion/zpuppetmotion",
+      "root": "87f4834d6e1ef3fc76d0dfb98c8f78bf872e1659e4d6c3c056e6a14dd3715765",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcontactmotion/zcontactmotion.h",
+    "src/zcm_clearance.c",
+    "src/zcm_features.c",
+    "src/zcm_gait.c",
+    "src/zcm_ground.c",
+    "src/zcm_internal.h",
+    "src/zcm_platform.c",
+    "src/zcontactmotion.c",
+    "tests/scenarios.h",
+    "tests/test_zcontactmotion.c",
+    "zcode-package.json"
+  ]
+}

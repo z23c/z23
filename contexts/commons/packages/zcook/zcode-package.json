@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zcook/zcook",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcook/zcook.h",
+    "src/cook_cache.c",
+    "src/cook_dag.c",
+    "src/cook_sha3.c",
+    "src/cook_stream.c",
+    "src/zcook.c",
+    "src/zcook_batch.c",
+    "src/zcook_internal.h",
+    "tests/test_batch.h",
+    "tests/test_zcook.c",
+    "zcode-package.json"
+  ]
+}

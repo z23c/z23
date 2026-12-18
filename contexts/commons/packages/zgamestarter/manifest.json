@@ -1,0 +1,14 @@
+{
+  "name": "zgamestarter",
+  "version": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "policy": "HASH_PQ_ONLY",
+  "program": "app/main.c",
+  "templates": [
+    "3d-sandbox",
+    "arcade-physics",
+    "vehicle-flight",
+    "p2p-room"
+  ]
+}

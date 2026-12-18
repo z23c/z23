@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zragdoll/zragdoll",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zragdoll/zragdoll.h",
+    "src/zrag_graph.c",
+    "src/zragdoll.c",
+    "src/zragdoll_ik.c",
+    "src/zrg_joints.c",
+    "src/zrg_math.h",
+    "tests/test_zrag_graph.c",
+    "tests/test_zragdoll.c",
+    "zcode-package.json"
+  ]
+}

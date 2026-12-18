@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("platform/modules/znetplay/src/znetplay_interest.c", CAP_NONE, "pure Sans-IO znetplay over caller-owned buffers")

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/boot_mesh_game_bridge.c", CAP_NETWORK|CAP_FS_READ|CAP_FS_WRITE, "Binds and polls a same-UID local game socket, and removes the socket path on close.")

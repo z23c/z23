@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_story_attention_command.c", CAP_NONE, "Read-only advisory attention projection over reverified CAS focus, bids, heuristics, and forecasts")

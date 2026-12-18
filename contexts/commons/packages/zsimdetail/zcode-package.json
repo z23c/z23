@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "name": "zsimdetail/zsimdetail",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcell/zcell",
+      "root": "9f6ab1dd498dd46cfa4deac31f8ea3c5573948d51190f80b553388161e8895a8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zsimscale/zsimscale",
+      "root": "2ed25f7c75c53580cdc8d4d8e4a30dfccad620c04b27aa2f44fc70f3f0de2c11",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsimdetail/zsimdetail.h",
+    "src/budget.c",
+    "src/score.c",
+    "src/step.c",
+    "src/zsd_internal.h",
+    "src/zsimdetail.c",
+    "tests/test_zsimdetail.c",
+    "zcode-package.json"
+  ]
+}

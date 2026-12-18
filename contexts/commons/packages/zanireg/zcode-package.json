@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "zanireg/zanireg",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zanireg/zanireg.h",
+    "src/zani_codec.c",
+    "src/zani_decode.c",
+    "src/zani_deps.c",
+    "src/zani_hash.c",
+    "src/zani_registry.c",
+    "src/zani_skeleton.c",
+    "src/zanireg.c",
+    "src/zanireg_internal.h",
+    "tests/test_zanireg.c",
+    "tests/zanireg_fixture.h",
+    "tests/zanireg_fuzz_cases.h",
+    "tests/zanireg_image_cases.h",
+    "tests/zanireg_record_cases.h",
+    "zcode-package.json"
+  ]
+}

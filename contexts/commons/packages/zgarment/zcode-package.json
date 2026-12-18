@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zgarment/zgarment",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgarment/zgarment.h",
+    "src/grm_aero.c",
+    "src/grm_collide.c",
+    "src/grm_xpbd.c",
+    "src/zgarment.c",
+    "src/zgrm_internal.h",
+    "tests/test_zgarment.c",
+    "zcode-package.json"
+  ]
+}

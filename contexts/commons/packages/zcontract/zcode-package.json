@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zcontract/zcontract",
+  "semver": "1.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zcontract/zcontract.h",
+    "src/asset.c",
+    "src/budget.c",
+    "src/coords.c",
+    "src/tick.c",
+    "src/zcontract.c",
+    "tests/test_zcontract.c",
+    "zcode-package.json"
+  ]
+}

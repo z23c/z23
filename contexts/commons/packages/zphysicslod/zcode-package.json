@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "zphysicslod/zphysicslod",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcell/zcell",
+      "root": "9f6ab1dd498dd46cfa4deac31f8ea3c5573948d51190f80b553388161e8895a8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zphysics/zphysics",
+      "root": "70bce76f287646afd87dff7e61f3b9d8f43cbed4dc940a664892fdbb50dca62a",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsimscale/zsimscale",
+      "root": "2ed25f7c75c53580cdc8d4d8e4a30dfccad620c04b27aa2f44fc70f3f0de2c11",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zphysicslod/zphysicslod.h",
+    "src/contacts.c",
+    "src/internal.h",
+    "src/islands.c",
+    "src/solver.c",
+    "src/zphysicslod.c",
+    "tests/scenario.h",
+    "tests/test_zphysicslod.c",
+    "zcode-package.json"
+  ]
+}

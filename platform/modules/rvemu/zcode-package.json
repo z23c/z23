@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "name": "zclassic23/rvemu",
+  "semver": "0.1.0-dev.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "3ba502f0c75223925fdd53c4cc016ed7b8348b826473defe1adb94c180c42bf5",
+      "name": "zclassic23/base",
+      "semver": "0.1.0-dev.1"
+    }
+  ],
+  "capabilities": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "include/rvemu/rvemu.h",
+    "include/rvemu/translate.h",
+    "src/rvemu_alu.c",
+    "src/rvemu_atomic.c",
+    "src/rvemu_csr.c",
+    "src/rvemu_exec.c",
+    "src/rvemu_fpu.c",
+    "src/rvemu_icache.c",
+    "src/rvemu_internal.h",
+    "src/rvemu_mem.c",
+    "src/rvemu_priv.c",
+    "src/rvemu_rvc.c",
+    "src/rvemu_softcvt.c",
+    "src/rvemu_softfp.c",
+    "src/rvemu_softfp.h",
+    "src/rvemu_translate.c",
+    "src/rvemu_trap.c",
+    "src/rvemu_vm.c",
+    "tests/test_rvemu.c",
+    "zcode-package.json"
+  ]
+}

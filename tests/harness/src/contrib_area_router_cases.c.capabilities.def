@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_area_router_cases.c", CAP_NONE, "In-memory proofs for volunteer area weights, 7-day deficit round-robin and SHA3 anti-herd choice: no filesystem, network or process reach")

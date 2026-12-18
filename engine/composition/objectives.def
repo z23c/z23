@@ -1,0 +1,162 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * objectives — the CLOSED catalog of named objective functions z23
+ * optimizes. Before this file, what the project was steering toward lived
+ * in prose (docs/commons/ARCHITECTURE_NORTH_STAR.md, the owner's standing
+ * directives) and in an agent's head, never in the binary. An id not
+ * written here is not an objective: `fleet objectives` prints only the
+ * rows below, and a producer that cannot answer prints `unmeasured` with
+ * the reason rather than a fabricated number.
+ *
+ * This file is the ONE declaration. Everything else derives from it:
+ *
+ *   tools/command/native_fleet_objectives.c   the producer table
+ *   docs/agent/FLEET.md                            the objectives summary
+ *
+ * Row shape:
+ *
+ *   Z23_OBJECTIVE(id_, class_, source_, direction_, target_, unit_, why_)
+ *
+ *   id_        the objective id, verbatim and stable.
+ *   class_     "product" when the number is about the node a user runs
+ *              (its memory, lag, restart time, sync time) or "lab" when it
+ *              is about the machinery that builds it. `next` picks the
+ *              biggest unmet PRODUCT gap first and a lab gap only when no
+ *              measured product objective is unmet.
+ *   source_    the one thing the value is read from, named plainly:
+ *              "outcomes.jsonl", "rows.tsv", "phases.txt", "lint.log",
+ *              "test.log", "git_log", "lintc_line_counts",
+ *              "cyclomatic_baseline", "hardening_baseline", "status_brief",
+ *              "boot_status.json", "pair_state", or
+ *              "unmeasured" when no producer exists in the tree yet.
+ *   direction_ "min" (lower is better) or "max" (higher is better).
+ *   target_    the numeric threshold `met` is judged against.
+ *   unit_      what the value counts. Non-empty.
+ *   why_       one plain sentence naming the decision this number is for.
+ *
+ * ORDER IS NOT IDENTITY here — nothing outside this file indexes a row by
+ * position — but append new rows at the end anyway, so a diff against an
+ * older catalog reads as an addition rather than a reshuffle.
+ */
+
+Z23_OBJECTIVE("landing_latency_s", "lab", "outcomes.jsonl", "min", 1200, "s",
+             "wall seconds from the newest landed row's own submit (its ts) "
+             "to its landed_at, queue wait included; a land should take the "
+             "time one proof takes, not several; queue wait across the whole "
+             "train and the lane's resubmit gap are measured separately by "
+             "landing_queue_wait_s and landing_resubmit_gap_s")
+
+Z23_OBJECTIVE("landing_attempts_per_train", "lab", "outcomes.jsonl", "min", 1,
+             "count",
+             "per train, by its note; a landed row ends its train: the "
+             "newest landed train's count of distinct landed-or-failed "
+             "attempts since the previous landed row of the same note; a "
+             "train that needs more than one attempt is throwing finished "
+             "proof work away")
+
+Z23_OBJECTIVE("proof_lint_wall_s", "lab", "lint.log", "min", 300, "s",
+             "lint is the gate a lane pays before it may ask for a proof, "
+             "and it should be fast enough nobody skips it")
+
+Z23_OBJECTIVE("proof_test_wall_s", "lab", "test.log", "min", 600, "s",
+             "the test wall is the dominant cost of landing anything")
+
+Z23_OBJECTIVE("lint_families_over_ceiling", "lab", "lintc_line_counts", "min", 0,
+             "count",
+             "a lint family past the line ceiling is a file nobody can "
+             "read on one screen")
+
+Z23_OBJECTIVE("functions_over_complexity_cap", "lab", "cyclomatic_baseline", "min",
+             0, "count",
+             "a function past the complexity cap hides a bug the reviewer "
+             "cannot see")
+
+Z23_OBJECTIVE("fresh_node_sync_eta_s", "product", "unmeasured", "min", 3600, "s",
+             "a stranger joining the network should be caught up within an "
+             "hour, not days")
+
+Z23_OBJECTIVE("tokens_per_landed_commit", "lab", "rows.tsv",
+             "min", 200000, "tokens",
+             "the cost of one landed commit is what the whole delegation "
+             "loop is spending to make progress; it is the median, over "
+             "lanes landed in the last 7 days, of tokens_in+tokens_out "
+             "(cache reads excluded) summed over the worker agents labelled "
+             "with that lane; the ledger producer over-counted 3-4.5x "
+             "before 2026-10-23 18:05Z, so the value is mixed until "
+             "2026-10-30")
+
+Z23_OBJECTIVE("proof_wall_s", "lab", "phases.txt", "min", 900, "s",
+             "the whole proof, from first phase to the end of lint and "
+             "test, is what a train waits on before it can land")
+
+Z23_OBJECTIVE("land_success_rate_7d", "lab", "outcomes.jsonl", "max", 90,
+             "percent",
+             "landed over landed plus failed outcomes in the last 7 days; "
+             "a failed proof is a full proof's wall thrown away")
+
+Z23_OBJECTIVE("land_failure_repeats", "lab", "outcomes.jsonl", "min", 1,
+             "count",
+             "a failure that repeats across land rows is a flake or trap "
+             "every agent will hit until it is fixed once at the root")
+
+Z23_OBJECTIVE("product_commit_share_7d", "lab", "git_log", "max", 60, "percent",
+             "share of origin/main commits in 7 days that touch core/, "
+             "engine/, contexts/, apps/ or platform/ rather than only "
+             "tooling and docs")
+
+Z23_OBJECTIVE("generated_churn_10d", "lab", "git_log", "min", 0, "count",
+             "origin/main commits in 10 days that touch the generated "
+             "capability inventory or API reference; a generated file "
+             "should not be a commit's reason to exist")
+
+Z23_OBJECTIVE("node_rss_mb", "product", "status_brief", "min", 1024, "MB",
+             "the resident memory of the running node, read from its status "
+             "brief; a node that needs more than a gigabyte cannot run on "
+             "the small machines a user owns")
+
+Z23_OBJECTIVE("node_tip_lag_blocks", "product", "status_brief", "min", 2,
+             "blocks",
+             "how far the node's served tip trails the best height it knows "
+             "(headers or a peer's tip); a node that stays in sync is "
+             "within a block or two")
+
+Z23_OBJECTIVE("node_warm_restart_s", "product", "boot_status.json", "min",
+             10, "s",
+             "seconds from process start to serving in the datadir's latest "
+             "boot beacon; a restart should hand the node back to its user "
+             "in seconds, not minutes")
+
+Z23_OBJECTIVE("baseline_hardening_banned_str", "lab", "hardening_baseline",
+             "min", 0, "count",
+             "each banned-str row in the hardening ratchet is a strcpy, "
+             "strcat, sprintf, vsprintf or gets call with no length bound; "
+             "the baseline may only shrink, so the sum is the work still owed")
+
+Z23_OBJECTIVE("device_pair_ttl_h", "lab", "pair_state", "max", 72, "h",
+             "hours until the soonest expiry among the newest-epoch device "
+             "pairings in the local pairing store; below the 72 h renewal "
+             "window a tunnel grant is about to lapse and deliveries over it "
+             "will fail, and 0 means a current pairing is already expired or "
+             "revoked")
+
+Z23_OBJECTIVE("landing_queue_wait_s", "lab", "outcomes.jsonl", "min", 1200,
+             "s",
+             "seconds the newest landed train's submits sat queued before "
+             "their proof started, summed over every attempt (started minus "
+             "ts); a row that waits longer than one proof is the land "
+             "queue's own latency, even when the attempt then fails")
+
+Z23_OBJECTIVE("landing_resubmit_gap_s", "lab", "outcomes.jsonl", "min", 3600,
+             "s",
+             "seconds the newest landed train's lane sat idle between an "
+             "attempt ending (terminal_recorded_at) and its next submit "
+             "(ts), summed; a lane that fails and is not resubmitted for "
+             "hours is work the fleet owes, not queue latency")
+
+Z23_OBJECTIVE("shm_scratch_dead_bytes", "lab", "unmeasured", "min", 0, "bytes",
+             "bytes of provably dead test-runner tmpfs scratch that a sweep "
+             "would reap: nonzero means the runner reaper and the host "
+             "janitor are not keeping up and RAM is being pinned from the "
+             "build admitter; read today from the janitor dry run "
+             "(host_gc.sh --only ramscratch --dry-run, field "
+             "shm_scratch_dead_bytes), not yet wired as a producer")

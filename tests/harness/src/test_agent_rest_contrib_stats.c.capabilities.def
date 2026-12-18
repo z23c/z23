@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_agent_rest_contrib_stats.c", CAP_NONE, "In-process Agent REST contributor leaderboard and self-rank routes")

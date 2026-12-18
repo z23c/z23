@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "ztelemetry/ztelemetry",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/ztelemetry/ztelemetry.h",
+    "src/tlm_animreg.c",
+    "src/tlm_budget.c",
+    "src/tlm_frame.c",
+    "src/ztelemetry.c",
+    "src/ztlm_internal.h",
+    "tests/test_ztelemetry.c",
+    "zcode-package.json"
+  ]
+}

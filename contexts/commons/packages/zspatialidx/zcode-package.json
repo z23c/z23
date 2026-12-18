@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zspatialidx/zspatialidx",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zspatialidx/zspatialidx.h",
+    "src/zspatialidx.c",
+    "src/zspatialidx_internal.h",
+    "src/zspatialidx_query.c",
+    "tests/test_zspatialidx.c",
+    "zcode-package.json"
+  ]
+}

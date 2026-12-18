@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_supply_accounting.c", CAP_NONE, "Pure in-memory tests for monetary supply accounting, subsidy parity, and command catalog registration.")

@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "zhex/zhex",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zhex/zhex.h",
+    "src/zhex.c",
+    "tests/encode_cases.h",
+    "tests/test_zhex.c",
+    "zcode-package.json"
+  ]
+}

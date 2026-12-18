@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_job_cancel.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "Reads the job handle and pid pointer under the owner-private dev job state root, appends the terminal cancelled/rc marker to the job log under <worktree>/build/scratch, and times the bounded stop grace window via platform monotonic clock and sleep while delegating process-session signaling to devloop")

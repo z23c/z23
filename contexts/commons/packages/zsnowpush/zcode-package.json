@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "zsnowpush/zsnowpush",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zmpmsnow/zmpmsnow",
+      "root": "c3f942ac269eff662834a74cee72b7e1cf665f50e398da92ab0ff633185d17f1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zplow/zplow",
+      "root": "c71b019371a0f843a953e8b70a8236deea2d0922b3c2862723e16f690dad606d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsnowfield/zsnowfield",
+      "root": "9f07dd1907108074848f80248dfd805cdab389d9a783a8c8287004c2090099e8",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsnowpush/zsnowpush.h",
+    "src/zsnowpush.c",
+    "src/zsnowpush_internal.h",
+    "src/zsnowpush_mpm.c",
+    "src/zsnowpush_repose.c",
+    "src/zsnowpush_sweep.c",
+    "tests/test_zsnowpush.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zaircraft/zaircraft",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zaircraft/zaircraft.h",
+    "src/aero_mach.c",
+    "src/aero_wind.c",
+    "src/internal.h",
+    "src/rotor_vtol.c",
+    "src/trim.h",
+    "src/vtol_sas.c",
+    "src/zaircraft.c",
+    "tests/fixed_wing.h",
+    "tests/test_zaircraft.c",
+    "zcode-package.json"
+  ]
+}

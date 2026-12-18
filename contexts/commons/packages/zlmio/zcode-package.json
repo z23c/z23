@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zlmio/zlmio",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zlmio/zlmio.h",
+    "src/lm_container.c",
+    "src/lm_hdr_pack.c",
+    "src/lm_rubble.c",
+    "src/zlmi_internal.h",
+    "src/zlmio.c",
+    "tests/test_zlmio.c",
+    "zcode-package.json"
+  ]
+}

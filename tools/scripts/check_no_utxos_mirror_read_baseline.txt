@@ -1,0 +1,21 @@
+# Program H4 baseline — CURRENT readers of the node.db `utxos` mirror in the
+# demotion-relevant trees (see ./build/bin/z23-lint check-no-utxos-mirror-read).
+# One repo-relative path per line. Program H4 shrinks this file to comments-only
+# as it re-points readers at the kernel coins store; a stale row (reader gone)
+# FAILS the gate. Never add a new row.
+engine/conditions/src/orphan_utxo_above_tip.c
+engine/services/src/consensus_snapshot_export_service.c
+engine/services/src/invariant_sentinel.c
+engine/services/src/utxo_mirror_sync_service.c
+engine/services/src/utxo_recovery_cleanup.c
+engine/services/src/utxo_recovery_mirror_walk.c
+engine/services/src/utxo_recovery_service.c
+engine/services/src/utxo_recovery_stale_cursor.c
+engine/services/src/utxo_recovery_torn_anchor.c
+engine/composition/src/boot_address_backfill.c
+engine/composition/src/boot_index.c
+engine/composition/src/boot_steps.c
+engine/composition/src/boot_wallet_rebuild.c
+engine/composition/src/boot_snapshot_import.c
+engine/composition/src/consensus_state_install_derived_state.c
+engine/composition/src/runtime.c

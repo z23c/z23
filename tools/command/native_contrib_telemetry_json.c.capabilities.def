@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_telemetry_json.c", CAP_NONE, "Formats volunteer telemetry JSON in caller memory; no filesystem, network, or process reach")

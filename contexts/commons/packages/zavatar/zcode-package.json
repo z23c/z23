@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zavatar/zavatar",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zavatar/zavatar.h",
+    "src/avatar_codec.c",
+    "src/avatar_morph.c",
+    "src/avatar_sockets.c",
+    "src/zav_snapshot.c",
+    "src/zavatar.c",
+    "src/zavt_internal.h",
+    "src/zavt_wire.c",
+    "tests/test_zavatar.c",
+    "tests/zav_legacy_cases.h",
+    "tests/zav_legacy_support.h",
+    "tests/zavt_cases.h",
+    "zcode-package.json"
+  ]
+}

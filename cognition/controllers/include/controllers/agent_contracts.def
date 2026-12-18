@@ -1,0 +1,207 @@
+/* C-owned first-call agent API registry.
+ *
+ * Consumer must define:
+ *   AGENT_CONTRACT(method, capability, schema, native, rest, api_cli_field,
+ *                  ops_surface, ops_rank, ops_name, ops_purpose, purpose)
+ *
+ * Keep this as data only. Static CLI dispatch remains explicit because it
+ * carries function pointers and parameter behavior; this table owns the
+ * repeated method/schema/tool vocabulary used by discovery and probes. */
+
+AGENT_CONTRACT("agent", "full_compatibility_status", "zcl.public_status.v3",
+               "z23 agent", "GET /api/v1/agent",
+               "first_command",
+               "direct", 2, "live_status",
+               "full compatibility status: serving state, heights, peers, blockers, lane, readiness",
+               "full compatibility status document: build, lane safety, heights, peers, blocker, and next action")
+AGENT_CONTRACT("operatorsnapshot", "authoritative_operator_snapshot",
+               "zcl.operator_snapshot.v3",
+               "z23 operatorsnapshot", "",
+               "",
+               "direct", 4, "operator_snapshot",
+               "one target-owned bounded capture with typed evidence and invariants",
+               "observationally pure target snapshot with native operator-summary projection")
+AGENT_CONTRACT("agentops", "operator_command_center", "zcl.agent_ops.v2",
+               "z23 agentops", "",
+               "ops_command",
+               "direct", 1, "no_jq_contract",
+               "compact top-level fields for common agent decisions",
+               "compact no-jq command center: API routes, quality summary, and next-work list")
+AGENT_CONTRACT("agentdiagnose", "bounded_diagnosis",
+               "zcl.agent_diagnose.v2", "z23 agentdiagnose", "",
+               "diagnose_command",
+               "direct", 3, "diagnose",
+               "bounded status, peer incidents, mirror, timeline, and next action",
+               "bounded first-call diagnosis with status, peer incidents, mirror, and timeline pointers")
+AGENT_CONTRACT("agentinterface", "discover_interface",
+               "zcl.agent_interface.v2", "z23 agentinterface", "",
+               "interface_command",
+               "", 0, "", "",
+               "ranked transports, payload rules, and C ownership boundaries")
+AGENT_CONTRACT("agentcontracts", "contract_registry",
+               "zcl.agent_contracts.v2", "z23 agentcontracts", "",
+               "contracts_command",
+               "", 0, "", "",
+               "versioned native and REST contract registry for agent-facing APIs")
+AGENT_CONTRACT("agentbuild", "build_loop", "zcl.agent_build.v2",
+               "z23 agentbuild", "",
+               "build_command",
+               "drilldown", 4, "build_loop",
+               "fast-ci, background quality lanes, reproducibility",
+               "cache-aware compile, test, background quality, and reproducibility contract")
+AGENT_CONTRACT("agentdevstatus", "dev_lane_status",
+               "zcl.agent_dev_status.v2",
+               "z23 agentdevstatus", "",
+               "dev_status_command",
+               "direct", 5, "dev_lane_status",
+               "read-only staged binary, linger service, RPC, and recovery status",
+               "typed read-only dev-lane status contract with next safe action")
+AGENT_CONTRACT("anchorstatus", "sovereign_anchor_status",
+               "zcl.anchor_mint_status.v1",
+               "z23 anchorstatus [-datadir=<anchor-datadir>]", "",
+               "anchor_status_command",
+               "direct,drilldown", 8, "anchor_mint_status",
+               "offline anchor producer progress, stale rows, validated backlog, and next action",
+               "read-only offline/transient anchor mint progress, stage cursors, stale rows, and next action")
+AGENT_CONTRACT("proofbundle", "operator_proof_bundle",
+               "zcl.operator_proof_bundle.v2",
+               "z23 proofbundle [anchor_datadir]", "",
+               "proof_bundle_command",
+               "direct", 4, "proof_bundle",
+               "single read-only bundle of live status, MVP proofs, anchor mint, lanes, and dev status",
+               "versioned proof artifact bundle for agents to capture the current operator evidence state")
+AGENT_CONTRACT("agentmap", "code_map", "zcl.agent_map.v3",
+               "z23 agentmap", "",
+               "map_command",
+               "", 0, "", "",
+               "AI-coder code/docs/test map")
+AGENT_CONTRACT("agentlanes", "lane_topology", "zcl.agent_lanes.v2",
+               "z23 agentlanes", "",
+               "lanes_command",
+               "drilldown", 2, "lanes",
+               "canonical/soak/dev safety contracts",
+               "canonical, soak, and dev lane topology with restart/deploy rules")
+AGENT_CONTRACT("agentliveness", "unified_liveness",
+               "zcl.agent_liveness.v2", "z23 agentliveness", "",
+               "liveness_command",
+               "direct,drilldown", 4, "unified_liveness",
+               "lane, listener, supervisor, and background quality liveness",
+               "one lane, listener, supervisor, and background quality liveness rollup")
+AGENT_CONTRACT("peerincidents", "peer_lifecycle_incidents",
+               "zcl.peer_incidents.v2", "z23 peerincidents", "",
+               "peer_incidents_command",
+               "direct,drilldown", 5, "peer_incidents",
+               "compact peer reconnect, duplicate, and bootstrap stability view",
+               "bounded peer lifecycle incident packet with reconnect counts, duplicate hosts, disconnect reasons, services, advertised heights, and bootstrap usefulness")
+AGENT_CONTRACT("agentimpact", "changed_files_to_tests",
+               "zcl.agent_impact.v2", "z23 agentimpact <files...>", "",
+               "impact_command",
+               "direct", 9, "test_routing",
+               "changed files mapped to focused tests and risk",
+               "map edits to risk flags, docs, and focused validation")
+AGENT_CONTRACT("agentdeployguard", "deploy_guard",
+               "zcl.agent_deploy_guard.v1",
+               "z23 agentdeployguard [action]", "",
+               "deploy_guard_command",
+               "drilldown", 1, "deploy_guard",
+               "allow/refuse before any restart or deploy",
+               "machine allow/refuse decision before restart or deploy")
+AGENT_CONTRACT("agentcopyprove", "copy_prove_launch",
+               "zcl.agent_copy_prove.v2",
+               "z23 agentcopyprove slug [src] [args] [expect_climb_past] [deadline_secs] [full] [no_run]", "",
+               "copy_prove_command",
+               "drilldown", 3, "copy_prove",
+               "launch tools/repro_on_copy.sh on a throwaway COPY, async",
+               "kicks off the copy-prove H* CLIMB harness on a throwaway datadir COPY in the background and returns immediately; poll via z23 dumpstate agent_copy_prove <slug>")
+AGENT_CONTRACT("agenttest", "test_launch",
+               "zcl.agent_test.v2",
+               "z23 agenttest kind name", "",
+               "test_command",
+               "drilldown", 7, "agent_test",
+               "launch one allowlisted test_parallel group or chaos scenario, async",
+               "kicks off build/bin/test_parallel --exact=<name> or build/bin/z23-chaos --scenario=<name> in the background and returns immediately; poll via z23 dumpstate agent_test <kind>-<name>")
+AGENT_CONTRACT("healthcheck", "full_health_drilldown",
+               "zcl.healthcheck.v1", "z23 healthcheck", "",
+               "drilldown_command",
+               "", 0, "", "",
+               "bounded health drilldown with chain, peers, mirror, and resource warnings")
+AGENT_CONTRACT("milestone", "milestone_progress",
+               "zcl.milestone_status.v2", "z23 milestone", "GET /api/v1/milestone",
+               "milestone_command",
+               "", 0, "", "",
+               "node-computed milestone progress with MVP criteria and ASCII bars")
+AGENT_CONTRACT("refold", "refold_readiness",
+               "zcl.refold_status.v2", "z23 refold", "GET /api/v1/refold",
+               "refold_command",
+               "", 0, "", "",
+               "sovereign refold readiness and copy-prove next action")
+AGENT_CONTRACT("statecatalog", "state_catalog", "zcl.state_catalog.v2",
+               "z23 statecatalog", "",
+               "state_catalog_command",
+               "direct", 5, "state_catalog",
+               "catalog of dumpstate subsystems, key hints, cost, and owners",
+               "machine-readable dumpstate subsystem catalog with keys, cost, and owner hints")
+AGENT_CONTRACT("dumpstate", "subsystem_state",
+               "subsystem-specific diagnostic JSON",
+               "z23 dumpstate <subsystem> [key]", "",
+               "diagnostics_drilldown_command",
+               "direct,drilldown", 6, "state_drilldown",
+               "subsystem-specific diagnostics through the C diagnostics registry",
+               "generic state dump primitive for diagnostics-registry subsystem internals")
+AGENT_CONTRACT("getnodelog", "node_log_search", "zcl.node_log.v1",
+               "z23 getnodelog <pattern>", "",
+               "log_search_command",
+               "direct,drilldown", 7, "log_search",
+               "bounded server-side regex search over node.log",
+               "reverse-scanned node.log search with pattern, time, level, and line limits")
+AGENT_CONTRACT("dbquery", "sql_inspection", "zcl.sql_result.v1",
+               "z23 dbquery <SELECT>", "",
+               "sql_command",
+               "", 0, "", "",
+               "bounded SELECT-only node.db inspection with validation, timeout, and row caps")
+AGENT_CONTRACT("eventlog", "raw_event_ring", "zcl.event_log.v1",
+               "z23 eventlog <count>", "",
+               "eventlog_command",
+               "", 0, "", "",
+               "bounded raw recent event ring snapshot; prefer timeline for semantic filters")
+AGENT_CONTRACT("timeline", "semantic_timeline", "zcl.timeline.v2",
+               "z23 timeline '{\"category\":\"sync\",\"count\":50,\"since_secs\":3600}'", "",
+               "timeline_command",
+               "direct", 8, "semantic_timeline",
+               "versioned event timeline with bounded filters and seq cursors",
+               "category-filtered structured event timeline with bounded semantic filters, log refs, summaries, and seq cursors")
+AGENT_CONTRACT("getmirrorstatus", "mirror_status", "zcl.mirror_status.v2",
+               "z23 getmirrorstatus", "",
+               "mirror_command",
+               "drilldown", 6, "mirror",
+               "advisory mirror lag/blocker contract",
+               "mirror reachability, lag, hash agreement, and active blocker contract")
+AGENT_CONTRACT("api", "api_index", "zcl.api_index.v1",
+               "z23 api", "GET /api/v1",
+               "api_command",
+               "", 0, "", "",
+               "native and REST API discovery index")
+AGENT_CONTRACT("appprotocols", "application_protocol_catalog",
+               "zcl.application_protocols.index.v2",
+               "z23 appprotocols",
+               "GET /api/v1/protocols",
+               "app_protocols_command",
+               "direct", 10, "app_protocols",
+               "ZSLP, ZNAM, market, messaging, and script-contract overlay catalog",
+               "base-layer/application-layer protocol catalog for z23 overlay services")
+AGENT_CONTRACT("servicecatalog", "sovereign_service_catalog",
+               "zcl.service_catalog.v2",
+               "z23 servicecatalog",
+               "GET /api/v1/service-catalog",
+               "service_catalog_command",
+               "direct", 11, "service_catalog",
+               "names, services, Tor/P2P, bootstrap, CRUD, and verification catalog",
+               "UX-oriented sovereign service catalog with REST, native, transport, CRUD, and trust boundaries")
+AGENT_CONTRACT("serviceoperations", "sovereign_service_operations",
+               "zcl.service_operations.index.v2",
+               "z23 serviceoperations [operation_id|key=value...]",
+               "GET /api/v1/service-operations",
+               "service_operations_command",
+               "direct", 12, "service_operations",
+               "stable CRUD operation contracts, write safety, and preferred callable surfaces",
+               "operation-level sovereign service catalog for names, bootstrap, Tor/P2P, files, market, messaging, contracts, and telemetry")

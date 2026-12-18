@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_harvest_card.c", CAP_NONE, "Ranks and fingerprints harvested cards in memory; no filesystem, network, or process reach")

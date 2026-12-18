@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zatlas/zatlas",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zatlas/zatlas.h",
+    "src/atlas_pack.c",
+    "src/atlas_uv.c",
+    "src/zatl_internal.h",
+    "src/zatlas.c",
+    "tests/test_zatlas.c",
+    "zcode-package.json"
+  ]
+}

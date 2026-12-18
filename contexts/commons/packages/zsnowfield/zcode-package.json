@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "name": "zsnowfield/zsnowfield",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zsnowcover/zsnowcover",
+      "root": "f43dbf4220a3bb8cd12c5bc545abe5642622fd4e3dfc71ee4535a661277f86b8",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zsnowfield/zsnowfield.h",
+    "src/zsnowfield.c",
+    "src/zsnowfield_codec.c",
+    "src/zsnowfield_internal.h",
+    "src/zsnowfield_thermo.c",
+    "tests/test_zsnowfield.c",
+    "zcode-package.json"
+  ]
+}

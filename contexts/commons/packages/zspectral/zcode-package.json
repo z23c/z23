@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "zspectral/zspectral",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zspectral/zspectral.h",
+    "src/transport.c",
+    "src/zspectral.c",
+    "tests/test_zspectral.c",
+    "zcode-package.json"
+  ]
+}

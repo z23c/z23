@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zweather/zweather",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zweather/zweather.h",
+    "src/ephemeris.c",
+    "src/weather_state.c",
+    "src/wind_surface.c",
+    "src/zweather.c",
+    "src/zwx_internal.h",
+    "tests/test_zweather.c",
+    "zcode-package.json"
+  ]
+}

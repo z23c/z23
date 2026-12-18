@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "zjobexec/zjobexec",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zconc/zconc",
+      "root": "8d17a252d82c2983db4d94a0d92687bcaaff3cdbcdcc082c771b869da3d7d972",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zjobdag/zjobdag",
+      "root": "d6af172333ad22c74dd4278078a7a2f1dec6615b497b108086dca3b672d18a01",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zprofile/zprofile",
+      "root": "0ed7be7f0cd444ad4311b8e3294f7ce4c995a6b03f6715d9380ad56dc4d311bc",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/workload.h",
+    "include/zjobexec/zjobexec.h",
+    "src/schedule.h",
+    "src/submission.c",
+    "src/zjobexec.c",
+    "tests/test_zjobexec.c",
+    "zcode-package.json"
+  ]
+}

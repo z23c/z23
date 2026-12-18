@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_stats_ingest.c", CAP_NONE, "Parses caller-provided verdict text. Opens no file, starts no process, and touches no network.")

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_probe_json.c", CAP_NONE, "In-memory zcl.contrib_probe.v1 writer over a caller buffer: no filesystem, clock, or process reach")

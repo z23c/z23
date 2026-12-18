@@ -1,0 +1,144 @@
+/* Multi-user-server identity surface, mounted under the `app` root (the frozen
+ * root set stays at seven: status/core/app/dev/ops/discover/code). app.auth.* is
+ * challenge/response public-key login (PUBLIC); app.account.* manage principals.
+ * app.account.add/role/suspend/unsuspend are the first executable mutating
+ * native leaves (OWNER). Consumer defines ZCL_COMMAND_*. */
+
+ZCL_COMMAND_BRANCH("app.auth", "app", "Public-key login",
+                   ZCL_COMMAND_LAYER_APP)
+ZCL_COMMAND_BRANCH("app.account", "app", "Account administration",
+                   ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.auth.challenge", "app.auth", "", "Issue a single-use login challenge to sign",
+    "A freshly minted single-use nonce for the given address, persisted server "
+    "side with a short expiry; sign it and pass it to app.auth.verify.", 0,
+    "auth,login,challenge,nonce", "zcl.auth_challenge_input.v1",
+    "zcl.auth_challenge.v1", "server,address", "address",
+    "z23 app auth challenge --input='{\"address\":\"t1...\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_auth_challenge)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.auth.verify", "app.auth", "", "Verify a signed challenge and mint a session",
+    "A newly minted session token and its resolved role/capabilities when the "
+    "signature validates against the outstanding nonce; the challenge is "
+    "consumed either way.", 0,
+    "auth,login,verify,session,signature", "zcl.auth_verify_input.v1",
+    "zcl.auth_session.v1", "server,address,nonce,signature,pubkey", "",
+    "z23 app auth verify --input='{\"address\":\"t1...\",\"nonce\":\"..\","
+    "\"signature\":\"..\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_auth_verify)
+
+ZCL_COMMAND_READY_READ(
+    "app.account.list", "app.account", "", "List principals (public projection)",
+    "Every registered principal as a public projection (address, role, status; "
+    "no secrets) from the local principal store; complete at call time, "
+    "unpaged.", ZCL_COMMAND_LIST_BUDGET,
+    "account,principals,list", "zcl.command.empty_input.v1",
+    "zcl.account_index.v1", "", "", "z23 app account list",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_account_list)
+
+ZCL_COMMAND_READY_READ(
+    "app.account.show", "app.account", "", "Show one principal by address",
+    "One principal's full record — role, capabilities, status, key kind — from "
+    "the local store; an error if no principal is registered for that address.",
+    0,
+    "account,principal,show", "zcl.account_ref_input.v1",
+    "zcl.account.v1", "address", "address",
+    "z23 app account show t1...",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_account_show)
+
+ZCL_COMMAND_READY_READ(
+    "app.account.whoami", "app.account", "", "Resolve one address to its role/caps",
+    "The role and capability set the given address currently resolves to from "
+    "the local store; the least-privilege public floor when the address is not "
+    "a registered principal.", 0,
+    "account,whoami,role,capabilities", "zcl.account_ref_input.v1",
+    "zcl.account.v1", "address", "address",
+    "z23 app account whoami t1...",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_account_whoami)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.account.add", "app.account", "", "Register or update a principal with a role",
+    "The principal's record as persisted after the upsert; idempotent, so "
+    "re-adding the same address returns the settled current state.", 0,
+    "account,principal,add,role", "zcl.account_add_input.v1",
+    "zcl.account.v1", "address,pubkey,role,key_kind", "address",
+    "z23 app account add --input='{\"address\":\"t1...\",\"pubkey\":\"..\","
+    "\"role\":\"operator\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_account_add)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.account.role", "app.account", "", "Set a principal's role",
+    "The principal's record after the role change, reflecting the new "
+    "role and derived capability set; idempotent for an already-set role.", 0,
+    "account,principal,role,authorize", "zcl.account_role_input.v1",
+    "zcl.account.v1", "address,role", "address",
+    "z23 app account role --input='{\"address\":\"t1...\",\"role\":\"owner\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_account_role)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.account.suspend", "app.account", "", "Suspend a principal",
+    "The principal's record with status set to suspended; idempotent, so "
+    "suspending an already-suspended principal returns that settled state.", 0,
+    "account,principal,suspend,disable", "zcl.account_ref_input.v1",
+    "zcl.account.v1", "address", "address",
+    "z23 app account suspend t1...",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_account_suspend)
+
+ZCL_COMMAND_READY_COMMAND(
+    "app.account.unsuspend", "app.account", "", "Reactivate a suspended principal",
+    "The principal's record with status restored to active; idempotent, so "
+    "reactivating an active principal returns that settled state.", 0,
+    "account,principal,unsuspend,enable", "zcl.account_ref_input.v1",
+    "zcl.account.v1", "address", "address",
+    "z23 app account unsuspend t1...",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_account_unsuspend)

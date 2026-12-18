@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "name": "zflightqual/zflightqual",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaircraft/zaircraft",
+      "root": "bfb34752419d9f4e7605ad6c2e20ddbe70d8eadfa765d1d41119a520ffacee09",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontrol/zcontrol",
+      "root": "2615b22d7bb2463ee5eb25714a05bca891bb5b6fd9ef47dbf3e75f3184c18766",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zflightqual/zflightqual.h",
+    "src/zflightqual.c",
+    "src/zfq_airport.c",
+    "src/zfq_airport_internal.h",
+    "src/zfq_guidance.c",
+    "tests/test_zflightqual.c",
+    "zcode-package.json"
+  ]
+}

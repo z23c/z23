@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+#include "config/capability_macro.h"
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_stream_wake.c", CAP_NONE, "One-shot mesh_stream credit-wake state, refusal token lookup, and monotonic wake-to-send delay accounting via platform clock helper; reaches no classified symbol directly")

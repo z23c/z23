@@ -1,0 +1,43 @@
+# check_pipefail_status_pipe baseline — scripts still deciding something on the exit
+# status of a `… | grep -q` pipeline (any producer) while
+# pipefail is set. Under pipefail a MATCH can report the producer's
+# SIGPIPE 141 instead of grep's 0, so the decision can silently invert.
+#
+# Format: <path> <count>.  COUNTS MAY ONLY SHRINK.
+#
+# Fix a row: use str_contains/str_lacks from tools/scripts/sh_str.sh, or
+# extract the match into a variable (drop -q, so grep drains stdin) and
+# test the STRING. For a REGEX needle, where str_contains (fixed-needle
+# only) does not apply, feed grep a here-string instead:
+#     grep -qE "$RE" <<<"$haystack"
+# which is not a pipeline, so nothing can invert. Then lower or delete
+# the number here. Adding a row for a NEW file is not a fix — a file
+# with no row may carry ZERO.
+#
+# Regenerate: ZCL_LINT_MODE=UPDATE build/bin/z23-lint check-pipefail-status-pipe
+platform/deploy/migrate-role-names-selftest.sh 3
+platform/deploy/z23-bundle-export.sh 2
+tools/deploy_guard.sh 2
+tools/dev/agent-dev-status.sh 4
+tools/dev/agent-doctor.sh 1
+tools/dev/deploy-dev-lane.sh 12
+tools/dev/hotswap-module-fast.sh 2
+tools/dev/recover-dev-lane-selftest.sh 1
+tools/dev/zcode_adapter_benchmark.sh 1
+tools/dev/zcode_dht_acceptance.sh 1
+tools/mvp_gate.sh 6
+tools/scripts/ci_install_gate.sh 2
+tools/scripts/ci_install_linger_gate.sh 1
+tools/scripts/cold_start_to_tip_probe.sh 3
+tools/scripts/cold_start_to_tip_stopwatch.sh 3
+tools/scripts/intervention_ledger.sh 14
+tools/scripts/lane_health.sh 1
+tools/scripts/lane_recover.sh 1
+tools/scripts/mvp_scoreboard.sh 2
+tools/scripts/network_disruption_recovery_stopwatch.sh 3
+tools/scripts/promotion_receipt.sh 8
+tools/scripts/soak_evidence.sh 4
+tools/scripts/stopwatch_skip_class.sh 1
+tools/scripts/worktree_gc.sh 3
+tools/scripts/zcl-portfwd-setup.sh 1
+tools/scripts/zcl_intervene.sh 2

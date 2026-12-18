@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_job_adapter_win.c", CAP_NONE, "The portable build compiles out the native WinSock transport")

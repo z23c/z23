@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "zworldsync/zworldsync",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zassetgraph/zassetgraph",
+      "root": "9fe5dcc70ebcf66765ba3e3552300d69498b5892bdfa1207f9690e0a5817c563",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zchunkcache/zchunkcache",
+      "root": "1ee3913ac35ab40c35eb020c0c4320e0351f96530f96217a7e7fd2d598903785",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zchunkswarm/zchunkswarm",
+      "root": "5fd3f89dc86f864792f0700bda45e915f9dd0f2bffe38e79ba123a67c5e9d6e1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zhotload/zhotload",
+      "root": "70fd17fe6c8198eae6c0fa7767bf6f5f72135f3b2e24eedc4ee6a537106775a4",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zworldsync/zworldsync.h",
+    "src/activate.c",
+    "src/internal.h",
+    "src/manifest.c",
+    "src/transfer.c",
+    "src/zworldsync.c",
+    "tests/round2.h",
+    "tests/test_zworldsync.c",
+    "zcode-package.json"
+  ]
+}

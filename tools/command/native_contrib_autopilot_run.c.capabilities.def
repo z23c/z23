@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_autopilot_run.c", CAP_FS_READ|CAP_FS_WRITE, "Creates the owner-only 0700 state directory and reads prior status counts. Spool, pause, and bundle bytes are written by the telemetry and runner modules")

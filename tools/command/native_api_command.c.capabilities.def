@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the ops.api policy half. */
+ZCL_MODULE_CAPABILITY("tools/command/native_api_command.c", CAP_NONE, "validates input, chooses the auth plan and renders the reply; the .cookie read is carried by the rpc_client row through node_rpc_client_read_file and every socket by tools/command/native_api_transport.c")

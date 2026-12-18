@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_digest_cmd_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Writes temp verdict and job fixtures, including a symlink, and checks the digest command creates nothing")

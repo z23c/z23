@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "zlifesim/zlifesim",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zbehavior/zbehavior",
+      "root": "b0d50755118569ac310a8590da7fa5bf045c2c8f3f05717bf89a15f7dd7662b3",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zdialogue/zdialogue",
+      "root": "41dbd29c063349310598dfd50d275ee0522e5bef08844b282295e20be240e112",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zeconomy/zeconomy",
+      "root": "4d936404079966ff289300c058e22b67af7199362c775fe3814078c28d239c14",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zinventory/zinventory",
+      "root": "ae52281938ed8651b85a3fc087689b47c761e481b1fae6b00bf7a1af3d110fe2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpersistence/zpersistence",
+      "root": "c0bec89a6a5e01a11d43400285ddfddb7d0fac24c198f4a630d36c3a2183edc6",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/neighborhood.h",
+    "include/zlifesim/zlifesim.h",
+    "src/internal.h",
+    "src/memory.c",
+    "src/persistence.c",
+    "src/simulation.c",
+    "src/zlifesim.c",
+    "tests/test_zlifesim.c",
+    "tests/validation.h",
+    "zcode-package.json"
+  ]
+}

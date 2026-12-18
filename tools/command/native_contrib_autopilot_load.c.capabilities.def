@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_autopilot_load.c", CAP_NONE, "Loads a private worker policy and an offline board through platform_private_file. This TU references no classified libc symbol")

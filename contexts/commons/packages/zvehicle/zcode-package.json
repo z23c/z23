@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zvehicle/zvehicle",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvehicle/zvehicle.h",
+    "src/zvehicle.c",
+    "tests/test_zvehicle.c",
+    "zcode-package.json"
+  ]
+}

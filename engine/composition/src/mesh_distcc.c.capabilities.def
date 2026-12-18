@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Registers and drives the c23cc mesh stream service and its session state. */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_distcc.c", CAP_FS_WRITE, "Logs registration failures and drives c23cc mesh stream session buffers.")

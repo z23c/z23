@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zmeshlet/zmeshlet",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "programs": ["app/main.c"],
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmeshlet/zmeshlet.h",
+    "src/meshlet_cull.c",
+    "src/meshlet_pack.c",
+    "src/meshlet_qem.c",
+    "src/zmeshlet.c",
+    "src/zml_vec.h",
+    "tests/test_zmeshlet.c",
+    "tests/test_zmeshlet_geom.h",
+    "tests/test_zmeshlet_lod.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "name": "zreplay/zreplay",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zreplay/zreplay.h",
+    "src/replay_diff.c",
+    "src/replay_log.c",
+    "src/replay_seek.c",
+    "src/stream_play.c",
+    "src/stream_record.c",
+    "src/stream_scan.c",
+    "src/zrep_internal.h",
+    "src/zreplay.c",
+    "tests/stream_cases.h",
+    "tests/stream_limits.h",
+    "tests/test_zreplay.c",
+    "zcode-package.json"
+  ]
+}

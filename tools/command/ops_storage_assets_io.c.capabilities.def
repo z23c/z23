@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/ops_storage_assets_io.c", CAP_NONE, "All filesystem, environment, and clock operations route through existing platform/ adapters with zero direct OS calls")

@@ -1,0 +1,15 @@
+# Search exclusions for generated output, external trees and large evidence.
+# Git grep still searches tracked files. Use rg --no-ignore to include these paths.
+
+build/
+test-tmp/
+.claude/worktrees/
+.codeindex/
+chaos-output/
+vendor/tor/
+vendor/zclassic-ref/
+vendor/.cache/
+vendor/.build/
+docs/work/retrieval-gold-evidence/*.jsonl
+contexts/commons/corpus/evidence-*.json
+tools/lint/cyclomatic_complexity_baseline.txt

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zlightgrid/zlightgrid",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zlightgrid/zlightgrid.h",
+    "src/lg_assign.c",
+    "src/lg_clusters.c",
+    "src/lg_eval.c",
+    "src/zlg_internal.h",
+    "src/zlightgrid.c",
+    "tests/test_zlightgrid.c",
+    "zcode-package.json"
+  ]
+}

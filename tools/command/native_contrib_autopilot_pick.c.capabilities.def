@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_autopilot_pick.c", CAP_NONE, "Selects an allowlisted ready driver and the deterministic pinned job in memory. Probe and policy modules own their own reach")

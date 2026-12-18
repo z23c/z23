@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "zneohook/zneohook",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zneohook/zneohook.h",
+    "src/algebra.h",
+    "src/zneohook.c",
+    "tests/test_zneohook.c",
+    "zcode-package.json"
+  ]
+}

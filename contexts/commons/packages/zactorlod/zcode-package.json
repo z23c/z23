@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "zactorlod/zactorlod",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zbehavior/zbehavior",
+      "root": "b0d50755118569ac310a8590da7fa5bf045c2c8f3f05717bf89a15f7dd7662b3",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcrowdsim/zcrowdsim",
+      "root": "1d13caf068ecea40bb87f8781800935b9b47291337f5a0ce49a05f7c096c25c5",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zperception/zperception",
+      "root": "e09557004eda510ec19565f68398401deeabe91e290a0b226f5d5ff5f8c83153",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsimscale/zsimscale",
+      "root": "2ed25f7c75c53580cdc8d4d8e4a30dfccad620c04b27aa2f44fc70f3f0de2c11",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zactorlod/zactorlod.h",
+    "src/internal.h",
+    "src/motion.c",
+    "src/population.c",
+    "src/validate.c",
+    "src/zactorlod.c",
+    "tests/test_zactorlod.c",
+    "zcode-package.json"
+  ]
+}

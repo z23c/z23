@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/services/src/bg_validation_undo_cache.c", CAP_FS_READ|CAP_FS_WRITE, "Caches one read-only rev file and one read-only progress.db connection for the background validation walk. stat identifies a replaced rev file; sqlite3_close and the log path write stderr.")

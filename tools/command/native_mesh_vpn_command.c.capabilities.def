@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_mesh_vpn_command.c", CAP_NONE, "Native CLI handlers bridging ops.mesh.ping and ops.mesh.vpn.{up,down,status} to node RPCs")

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zworldrt/zworldrt",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zworldrt/zworldrt.h",
+    "src/rt_frame.c",
+    "src/rt_tx.c",
+    "src/rt_world.c",
+    "src/zworldrt.c",
+    "src/zwrt_internal.h",
+    "tests/test_zworldrt.c",
+    "zcode-package.json"
+  ]
+}

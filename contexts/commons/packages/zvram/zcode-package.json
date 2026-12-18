@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zvram/zvram",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvram/zvram.h",
+    "src/vram_alloc.c",
+    "src/vram_residency.c",
+    "src/vram_staging.c",
+    "src/zvram.c",
+    "src/zvram_internal.h",
+    "tests/test_zvram.c",
+    "zcode-package.json"
+  ]
+}

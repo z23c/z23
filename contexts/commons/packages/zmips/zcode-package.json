@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zmips/zmips",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmips/zmips.h",
+    "src/zmips.c",
+    "src/zmips_alpha.c",
+    "src/zmips_color.c",
+    "src/zmips_filter.c",
+    "src/zmips_internal.h",
+    "src/zmips_kernel.c",
+    "src/zmips_layout.c",
+    "src/zmips_normal.c",
+    "tests/test_zmips.c",
+    "zcode-package.json"
+  ]
+}

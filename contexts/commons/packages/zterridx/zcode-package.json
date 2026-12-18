@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zterridx/zterridx",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zterridx/zterridx.h",
+    "src/zterridx.c",
+    "src/zterridx_balance.c",
+    "src/zterridx_internal.h",
+    "src/zterridx_neighbor.c",
+    "src/zterridx_query.c",
+    "tests/test_zterridx.c",
+    "tests/zterridx_ref.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_job_cancel_policy.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "Isolated test-tmp fixture only: a throwaway git repository, a private XDG_STATE_HOME, a policy file the test owns, and real forked job sessions (setsid, sleep, kill, waitpid) cancelled through the production handler. Never a live datadir, wallet, canonical node, or another user's process")

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_autopilot.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated test-tmp state, a mock driver, and one scratch git repo for the autopilot feedback loop. Never a live datadir")

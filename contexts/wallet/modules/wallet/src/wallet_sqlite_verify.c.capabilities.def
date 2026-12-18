@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the read-only parity verifier. */
+ZCL_MODULE_CAPABILITY("contexts/wallet/modules/wallet/src/wallet_sqlite_verify.c", CAP_FS_READ|CAP_FS_WRITE, "opens both node.db and wallet.db strictly read-only (SQLITE_OPEN_READONLY on the SQLite paged-file seam) to integrity-check and SHA3-256 digest their wallet rows; not a single byte is ever written to either file")

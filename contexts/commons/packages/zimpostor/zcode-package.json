@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "name": "zimpostor/zimpostor",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zinstancing/zinstancing",
+      "root": "3ff930daf94a8eff76c48f633eb694fad3f10c36d935514e2ad1fcabe3120ffa",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmaterial/zmaterial",
+      "root": "40333601f682e133647eed065fff538842b5c7669e643398d174090ba96d755a",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenarios.h",
+    "include/zimpostor/zimpostor.h",
+    "src/bake.c",
+    "src/oct.c",
+    "src/sample.c",
+    "src/zimpostor.c",
+    "src/zimpostor_internal.h",
+    "tests/test_zimpostor.c",
+    "zcode-package.json"
+  ]
+}

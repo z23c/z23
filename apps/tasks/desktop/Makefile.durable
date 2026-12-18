@@ -1,0 +1,34 @@
+# Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+# Trusted host variant; invoke from repository root. Ordinary Makefile stays transient.
+APP := tasks-desktop-durable
+tasks_dir := contexts/commons/packages/ztasks
+APP_SRCS := apps/tasks/desktop/main.c apps/tasks/desktop/tasks_host.c \
+ $(tasks_dir)/src/ztasks.c contexts/commons/models/src/task_document.c \
+ contexts/commons/models/src/package_resident.c engine/models/src/query_builder.c \
+ platform/modules/platform/src/private_directory.c platform/modules/base/src/result.c \
+ platform/modules/base/src/log_level.c engine/models/src/ar_after_commit.c engine/modules/event/src/event.c platform/modules/platform/src/clock.c platform/modules/util/src/thread_registry.c \
+ platform/modules/util/src/signal_handler.c
+APP_CPPFLAGS := -DTASKS_DURABLE_HOST -I$(tasks_dir)/include \
+ -Icontexts/commons/models/include -Iengine/models/include -Iengine/modules/event/include
+# Prefer the checkout's matched SQLite headers and archive on native Linux.
+# Either variable may be overridden by the caller.
+ifeq ($(shell uname -s),Linux)
+ifneq ($(and $(wildcard vendor/include/sqlite3.h),$(wildcard vendor/lib/libsqlite3.a)),)
+TASKS_SQLITE_CPPFLAGS ?= -Ivendor/include
+TASKS_SQLITE_LIBS ?= vendor/lib/libsqlite3.a
+endif
+endif
+TASKS_SQLITE_CPPFLAGS ?=
+TASKS_SQLITE_LIBS ?= -lsqlite3
+APP_CPPFLAGS += $(TASKS_SQLITE_CPPFLAGS)
+CFLAGS += -ffunction-sections -fdata-sections
+include platform/modules/gui/desktop.mk
+ifneq ($(ZCL_HOST_WINDOWS),)
+$(error The optional durable Tasks desktop host currently supports POSIX hosts only)
+endif
+ifeq ($(ZCL_HOST_OS),Darwin)
+LDFLAGS += -Wl,-dead_strip
+else
+LDFLAGS += -Wl,--gc-sections
+endif
+LDLIBS += $(TASKS_SQLITE_LIBS)

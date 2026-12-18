@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "zwheelcontact/zwheelcontact",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zchassis/zchassis",
+      "root": "f59f607e9185e0ef2c2808df7e57c42351f9abaaddbcfb2020b762e1118a11bb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsuspension/zsuspension",
+      "root": "f4e4265a163607dd0e2102ac896d8c9eb4781810b731dee00757e82aa863f342",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zterrainlod/zterrainlod",
+      "root": "0bd5a8d8c26a16e80e085c336cfc726b97fdfbce13a16be567f3b203739e31d7",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztire/ztire",
+      "root": "079060ea42994d03735644dbb866a2393d9dd36db04a0dd2ed1b32ad07c4a6b9",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zwheelcontact/zwheelcontact.h",
+    "src/zwc_force.c",
+    "src/zwc_internal.h",
+    "src/zwc_query.c",
+    "src/zwc_step.c",
+    "src/zwheelcontact.c",
+    "tests/test_zwheelcontact.c",
+    "zcode-package.json"
+  ]
+}

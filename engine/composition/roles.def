@@ -1,0 +1,117 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * purpose: The closed set of fleet ROLES and the leaves each one may call.
+ *
+ * A fleet leaf that accepts a signed request from another machine's key
+ * checks that key's signature and, for a board post, the post's SCOPE — but
+ * neither says which LEAVES that key may call. This file is the missing
+ * map: one row per role, and one grant row per (role, leaf pattern) it may
+ * reach. A key with no active grant for a leaf is refused BY NAME before
+ * the leaf runs; there is no default-permit path.
+ *
+ * `operator` is never listed in the grant table below: it is not stored
+ * anywhere, because it does not need to be. It is this node's OWN key, and
+ * a node's own key can already do everything on its own node — a grant row
+ * for it would be a fact this file states about itself. Local, unsigned CLI
+ * use by the operator is unaffected by any of this: role enforcement is
+ * about a request signed by a key OTHER than the node's own.
+ *
+ * `leaf_pattern_` is an exact `fleet.<a>.<b>` name from
+ * engine/composition/commands/fleet.def and fleet_board.def, or such a name
+ * with a trailing `*` matching any leaf under that prefix. Two leaves here
+ * are named by no command file, because they are not commands: they are the
+ * two places another machine's SIGNED BYTES enter this node.
+ * `fleet.ledger.replicate` is one row a peer replicates into this box's
+ * copy of its chain, and `fleet.board.post` is one gossiped board post.
+ * Both are checked at their ingress, not at a CLI leaf.
+ *
+ * `kinds_` is the comma-separated closed vocabulary the grant additionally
+ * restricts when the leaf carries a kind: the post kind for
+ * `fleet.board.post` (problem, need, offer, claim, result, note, wiki,
+ * bundle) and
+ * the ledger ROW kind for `fleet.ledger.replicate` (usage, task, attest,
+ * reward, vitals, experiment). `"*"` means every kind the leaf itself
+ * accepts, and a leaf that carries no kind ignores `kinds_`. */
+
+#ifndef Z23_ROLE
+#define Z23_ROLE(role_, why_)
+#endif
+
+Z23_ROLE(operator, "everything on this node; this node's own key, implicit")
+Z23_ROLE(worker,
+        "post board rows of kind note, result, claim, problem, need, "
+        "offer, agents, chat or bundle in fleet-private scope; replicate its own "
+        "ledger rows into this box; write experiment predict/result rows; "
+        "read everything")
+Z23_ROLE(observer, "read-only leaves")
+Z23_ROLE(landing,
+        "the landing machine's key: post board results about trains, "
+        "read the ledger")
+Z23_ROLE(scribe,
+        "replicate fleet wiki pages: post board rows of kind wiki only; "
+        "read the wiki; no other write")
+
+#undef Z23_ROLE
+
+#ifndef Z23_ROLE_GRANT
+#define Z23_ROLE_GRANT(role_, leaf_pattern_, kinds_)
+#endif
+
+/* worker: read everything, write board rows (restricted kinds) and
+ * experiment rows. Every board kind but wiki (scribe) is a worker kind:
+ * `offer` answers a `need`, and `agents` is the fleet-scoped snapshot
+ * `fleet agents --publish` posts for `--fleet` on other hosts to merge;
+ * left out, both were stored by their author and refused at every peer. */
+Z23_ROLE_GRANT(worker, "fleet.board.post",
+               "note,result,claim,problem,need,offer,agents,chat,bundle")
+Z23_ROLE_GRANT(worker, "fleet.board.list", "*")
+Z23_ROLE_GRANT(worker, "fleet.board.show", "*")
+Z23_ROLE_GRANT(worker, "fleet.board.status", "*")
+Z23_ROLE_GRANT(worker, "fleet.wiki.*", "*")
+Z23_ROLE_GRANT(worker, "fleet.experiment.predict", "*")
+Z23_ROLE_GRANT(worker, "fleet.experiment.result", "*")
+Z23_ROLE_GRANT(worker, "fleet.experiment.stats", "*")
+Z23_ROLE_GRANT(worker, "fleet.ledger.status", "*")
+/* A worker is a machine that does work and reports it, so every ledger row
+ * kind it can write is a kind this box will take from it. `attest` and
+ * `reward` are in the vocabulary and no build writes them yet; naming them
+ * by wildcard rather than by list means the day one is written is not also
+ * the day replication silently stops. */
+Z23_ROLE_GRANT(worker, "fleet.ledger.replicate", "*")
+Z23_ROLE_GRANT(worker, "fleet.usage", "*")
+Z23_ROLE_GRANT(worker, "fleet.vitals.sample", "*")
+Z23_ROLE_GRANT(worker, "fleet.roles.check", "*")
+
+/* observer: read-only leaves. */
+Z23_ROLE_GRANT(observer, "fleet.board.list", "*")
+Z23_ROLE_GRANT(observer, "fleet.board.show", "*")
+Z23_ROLE_GRANT(observer, "fleet.board.status", "*")
+Z23_ROLE_GRANT(observer, "fleet.wiki.read", "*")
+Z23_ROLE_GRANT(observer, "fleet.wiki.list", "*")
+Z23_ROLE_GRANT(observer, "fleet.wiki.find", "*")
+Z23_ROLE_GRANT(observer, "fleet.wiki.history", "*")
+Z23_ROLE_GRANT(observer, "fleet.ledger.status", "*")
+Z23_ROLE_GRANT(observer, "fleet.usage", "*")
+Z23_ROLE_GRANT(observer, "fleet.experiment.stats", "*")
+Z23_ROLE_GRANT(observer, "fleet.roles.check", "*")
+
+/* landing: board results about trains, plus ledger reads. */
+Z23_ROLE_GRANT(landing, "fleet.board.post", "result")
+Z23_ROLE_GRANT(landing, "fleet.board.list", "*")
+Z23_ROLE_GRANT(landing, "fleet.board.show", "*")
+Z23_ROLE_GRANT(landing, "fleet.board.status", "*")
+Z23_ROLE_GRANT(landing, "fleet.ledger.status", "*")
+Z23_ROLE_GRANT(landing, "fleet.usage", "*")
+
+/* scribe: wiki replication and nothing else. A wiki page travels as a board
+ * post of kind wiki, which no other role may carry, so an operator grants
+ * this deliberately; per-key wiki ceilings and windows still bound volume.
+ * It grants no board read: a peer that also PULLS needs observer or worker
+ * on its online key (fleet.board.list), a separate grant. */
+Z23_ROLE_GRANT(scribe, "fleet.board.post", "wiki")
+Z23_ROLE_GRANT(scribe, "fleet.wiki.read", "*")
+Z23_ROLE_GRANT(scribe, "fleet.wiki.list", "*")
+Z23_ROLE_GRANT(scribe, "fleet.wiki.find", "*")
+Z23_ROLE_GRANT(scribe, "fleet.wiki.history", "*")
+Z23_ROLE_GRANT(scribe, "fleet.roles.check", "*")
+
+#undef Z23_ROLE_GRANT

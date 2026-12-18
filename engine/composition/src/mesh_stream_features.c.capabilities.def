@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_stream_features.c", CAP_NONE, "Verifies current local pairing through the pairing model and records stream feature state in memory.")

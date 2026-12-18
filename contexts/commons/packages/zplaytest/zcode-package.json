@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zplaytest/zplaytest",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zplaytest/zplaytest.h",
+    "src/play_assertions.c",
+    "src/play_budget.c",
+    "src/play_oracle.c",
+    "src/play_scenario.c",
+    "src/zplaytest.c",
+    "src/zpt_internal.h",
+    "tests/profile_cases.h",
+    "tests/qualification_cases.h",
+    "tests/test_zplaytest.c",
+    "zcode-package.json"
+  ]
+}

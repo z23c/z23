@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zlightmap/zlightmap",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zlightmap/zlightmap.h",
+    "src/lm_contact.c",
+    "src/lm_integrate.c",
+    "src/lm_merge.c",
+    "src/lm_uv_rast.c",
+    "src/zlightmap.c",
+    "src/zlm_internal.h",
+    "tests/test_zlightmap.c",
+    "zcode-package.json"
+  ]
+}

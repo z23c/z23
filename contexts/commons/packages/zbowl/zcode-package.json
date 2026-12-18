@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zbowl/zbowl",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbowl/zbowl.h",
+    "src/bowl_core.c",
+    "src/bowl_dynamics.c",
+    "src/bowl_oil.c",
+    "src/zbowl.c",
+    "src/zbowl_internal.h",
+    "tests/test_zbowl.c",
+    "zcode-package.json"
+  ]
+}

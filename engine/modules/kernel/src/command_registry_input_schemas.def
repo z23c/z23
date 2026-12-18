@@ -1,0 +1,827 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * command_registry_input_schemas.def - the leaf-scoped command input
+ * schema rows behind command_registry_input_types.c, declared once each
+ * as field tuples (kernel/command_schema_desc.h) instead of hand-written
+ * bound helpers.
+ *
+ * Included ONLY by engine/modules/kernel/src/command_registry_input_types.c
+ * (after kernel/command_schema_desc.h); it defines two row lists and no
+ * functions:
+ *
+ *   CR_INPUT_DESC_BOUNDS   leaf fields whose bounds BOTH the descriptor
+ *                          arm publishes to discover.schema and the
+ *                          validator enforces;
+ *   CR_INPUT_MATCH_BOUNDS  leaf fields the validator enforces while the
+ *                          descriptor arm leaves them untyped, so they
+ *                          must never appear in a discover.schema
+ *                          document.
+ *
+ * A row's path is a CSV of command paths; a token ending in '*' matches
+ * every path with that prefix (lab.* covers every lab leaf, including
+ * lab.show and lab.brief). The validator consults the match rows first
+ * and then the descriptor rows, which preserves the old cr_match_* twins
+ * for the leaves both arms used to spell out separately.
+ *
+ * Bounds are exact: migrating a row is a move, not a review. Every number
+ * here was enforced by the hand-written helper it replaced.
+ */
+
+#define CR_DEVICE_HOST_PATHS \
+    "ops.mesh.device.plan,ops.mesh.device.commit," \
+    "ops.mesh.device.prepare-secret,ops.mesh.device.host.client," \
+    "ops.mesh.device.host.receiver"
+
+#define CR_INPUT_DESC_BOUNDS \
+    { "ops.gpu.qualify", ZCL_DESC_ROW(ZCL_DESC_INT(adapter, 0, 63), "local adapter index, default 0") }, \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(passphrase, 1, 512), \
+                   "new wallet passphrase, stdin only, at least 12 bytes") }, \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(passphrase_confirmation, 1, 512), \
+                   "repeat the new passphrase, stdin only") }, \
+    { "core.wallet.setup", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(confirm), \
+                   "authorize scripted creation and receipt of the only phrase copy") }, \
+    /* ops.mesh.device.pair: whole days to renew, seconds before expiry. */ \
+    { "ops.mesh.device.pair.renew", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(grant_days, 1, 30), \
+                   "pairing grant lifetime in whole days") }, \
+    { "ops.mesh.device.pair.renew,ops.mesh.device.pair.status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(renew_before_s, 3600, 2592000), \
+                   "seconds before pairing expiry to warn or renew") }, \
+    /* ops.mesh.pair.revoke: 64-hex pairing_id and 112-hex confirmation token.
+     * confirm is a string token here, not the generic boolean flag. */ \
+    { "ops.mesh.pair.revoke", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(pairing_id, 64, 64), \
+                   "64 lowercase hex pairing identifier to revoke") }, \
+    { "ops.mesh.pair.revoke", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(confirm, 112, 112), \
+                   "112 lowercase hex confirmation token returned by the plan stage") }, \
+    /* core.consensus.utxo.compare.offline: examples per row. */ \
+    { "core.consensus.utxo.compare.offline", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(example_limit, 0, 32), \
+                   "number of comparison examples to return") }, \
+    /* fleet.invite: whole hours (FLEET_ENROL_TTL_HOURS_MIN/MAX). */ \
+    { "fleet.invite", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_hours, 1, 168), \
+                   "invitation lifetime in whole hours") }, \
+    { "plugin.chunk.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_steps, 1, 1000000), \
+                   "maximum RV64 instruction budget") }, \
+    /* plugin.attest_verify: attestation quorum threshold. */ \
+    { "plugin.attest_verify", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(threshold, 1, 256), \
+                   "attestation quorum threshold") }, \
+    /* dev.fleet.job: bounded CLI wait in seconds. */ \
+    { "dev.fleet.job", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 230), \
+                   "bounded wait for the job in seconds") }, \
+    /* dev.fleet.tunnel.{open,close,allow,deny}: TCP port and tunnel id
+     * inputs as integers; bounds match native_dev_fleet_tunnel.c. */ \
+    { "dev.fleet.tunnel.open", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(remote_port, 1, 65535), \
+                   "target loopback TCP port on the paired peer (1..65535)") }, \
+    { "dev.fleet.tunnel.open", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(local_port, 0, 65535), \
+                   "local 127.0.0.1 listen port (0 picks an ephemeral port)") }, \
+    { "dev.fleet.tunnel.close", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(tunnel_id, 1, INT64_MAX), \
+                   "positive tunnel identifier returned by open or list") }, \
+    { "dev.fleet.tunnel.allow,dev.fleet.tunnel.deny", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(port, 1, 65535), \
+                   "loopback TCP port to allow or deny (1..65535)") }, \
+    /* dev.fleet.fanout: LPT fanout workload inputs and public-node floor. */ \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
+                   "workload kind: test, build, or ai (default test)") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "plan only with zero execution side effects") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_spare_pct, 0, 90), \
+                   "minimum spare CPU percentage floor (default 20)") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(arch, 1, 31), \
+                   "required CPU architecture token") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_ram_mb, 0, 1048576), \
+                   "minimum free RAM requirement in MiB") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(required_os, 0, 31), \
+                   "default OS requirement; empty allows portable jobs") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(required_toolchain_fp, 0, 64), \
+                   "default exact toolchain fingerprint; empty allows any toolchain") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_disk_free_mb, 0, INT64_MAX), \
+                   "default minimum free disk requirement in MiB") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(require_ai), \
+                   "require machines advertising AI capability") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(cwd, 1, 1023), \
+                   "checkout root path for non-dry-run job dispatch") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(expected_head, 40, 40), \
+                   "40-hex commit SHA pinned for non-dry-run dispatch") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(peer_binary, 1, 511), \
+                   "optional fallback remote z23-dev binary path") }, \
+    { "dev.fleet.fanout", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(transport, 1, 15), \
+                   "optional dev.fleet.job transport: ssh or tunnel") }, \
+    /* dev.loop.job.wait: handler clamps (1..230 s, 1..40 lines); the
+     * transport admits the wider range it reports back. */ \
+    { "dev.loop.job.wait", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1000000), \
+                   "job wait timeout in seconds") }, \
+    { "dev.loop.job.wait", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(tail_lines, 1, 1000000), \
+                   "job log tail lines to report") }, \
+    /* ops.host.policy: the receiver compute policy bounds (the handler
+     * re-validates; quiet_hours and allowed_tasks are bounded strings). */ \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_concurrent_jobs, 0, 64), \
+                   "concurrent remote jobs this machine admits; 0 refuses all") }, \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_load_pct, 10, 100), \
+                   "whole-machine load percentage ceiling for admission") }, \
+    { "ops.host.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_ram_mib, 0, 1048576), \
+                   "available RAM floor in MiB for admission") }, \
+    /* dev.android.status: same bounded wait shape. */ \
+    { "dev.android.status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1000000), \
+                   "status wait timeout in seconds") }, \
+    /* dev.cx.next: count is a whole number of units; the handler owns the
+     * 1..200 refusal so the transport admits any positive integer. */ \
+    { "dev.cx.next", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(count, 1, 1000000), \
+                   "number of next-step units to return") }, \
+    /* plugin.pack: package interface selector. */ \
+    { "plugin.pack", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(interface, 1, 3), \
+                   "package interface selector") }, \
+    /* Any lab.* spec (lab.show and lab.brief too): confined run caps. */ \
+    { "lab.*", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "lab.*", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    /* plugin.call and plugin.dev share the confined run caps. */ \
+    { "plugin.call", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "plugin.call", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    { "plugin.dev", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_ms, 1, 60000), \
+                   "confined run timeout in milliseconds") }, \
+    { "plugin.dev", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(mem_mb, 1, 2048), \
+                   "confined run memory cap in MiB") }, \
+    /* fleet.vitals.history paging. */ \
+    { "fleet.vitals.history", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(after_seq, 0, INT64_MAX), \
+                   "vitals snapshot sequence to page after") }, \
+    { "fleet.vitals.history", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 64), \
+                   "vitals rows per page") }, \
+    /* story.attention calibration summary inputs. */ \
+    { "story.attention", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(n_eff_bp, 0, 100000000), \
+                   "Kish effective sample size in basis points") }, \
+    { "story.attention", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bss_bp, -100000, 10000), \
+                   "rolling-H0 Brier skill score in basis points") }, \
+    /* discover.read doc chunk window. */ \
+    { "discover.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
+                   "byte offset into the document") }, \
+    { "discover.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 16384), \
+                   "document chunk bytes to return") }, \
+    /* fleet.board.thread paging. */ \
+    { "fleet.board.thread", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 10000), \
+                   "thread posts to skip") }, \
+    { "fleet.board.thread", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 32), \
+                   "thread posts per page") }, \
+    /* app.adopt / app.personalize: revision the caller already holds. */ \
+    { "app.adopt", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(kept_generation, 1, INT64_MAX), \
+                   "release generation the adopter already holds") }, \
+    { "app.personalize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(expected_revision, 1, INT64_MAX), \
+                   "personalization revision the caller already holds") }, \
+    /* app.edit: bounded content window (ZCL_COMMAND_APP_EDIT_CONTENT_MAX). */ \
+    { "app.edit", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX), \
+                   "byte offset into the editable content") }, \
+    { "app.edit", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(delete_length, 0, ZCL_COMMAND_APP_EDIT_CONTENT_MAX), \
+                   "bytes to delete at the edit offset") }, \
+    /* app.customize paging window. */ \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(expected_revision, 0, INT64_MAX), \
+                   "customization revision the caller already holds") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 1024 * 1024), \
+                   "byte offset into the custom content") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(limit, 1, 2048), \
+                   "custom content bytes per page") }, \
+    { "app.customize", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(page, 0, 16384), \
+                   "custom content page number") }, \
+    /* HOST integers are leaf-scoped: other commands may use string keys
+     * with the same names. */ \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(backend, 1, UINT32_MAX), \
+                   "numeric transport backend selector") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(inbound_port, 0, UINT16_MAX), \
+                   "inbound listen port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(outbound_port, 0, UINT16_MAX), \
+                   "outbound connect port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(paired_at, 1, INT64_MAX), \
+                   "pairing timestamp in unix seconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(key_epoch, 1, INT64_MAX), \
+                   "paired key epoch") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_port, 1, UINT16_MAX), \
+                   "target peer port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(route_port, 1, UINT16_MAX), \
+                   "routed peer port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(listen_port, 0, UINT16_MAX), \
+                   "host listener port") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(connect_ms, 1, 10000), \
+                   "connect phase deadline in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(handshake_ms, 1, 10000), \
+                   "handshake phase deadline in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(session_ms, 1, 28800000), \
+                   "session lifetime ceiling in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(idle_ms, 1, 1800000), \
+                   "idle timeout in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(lifetime_ms, 1, 86400000), \
+                   "host session budget in milliseconds") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_sessions, 1, 64), \
+                   "maximum concurrent sessions") }, \
+    { CR_DEVICE_HOST_PATHS, \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_active, 1, 4), \
+                   "maximum simultaneously active sessions") }, \
+    /* ops.mesh.device.host.package.run: one package execution's phases. */ \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(launch_ms, 1, 10000), \
+                   "package launch deadline in milliseconds") }, \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(execution_ms, 1, 600000), \
+                   "package execution deadline in milliseconds") }, \
+    { "ops.mesh.device.host.package.run", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(cleanup_ms, 1, 10000), \
+                   "package cleanup deadline in milliseconds") }, \
+    /* ops.mesh.device.host.shell: the bounded non-interactive inputs. The
+     * handler re-validates both and owns the command_refused and
+     * timeout_refused details; the default string bound already equals the
+     * 4096-byte command ceiling. */ \
+    { "ops.mesh.device.host.shell", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(command, 1, 4096), \
+                   "non-interactive remote command; no embedded NUL") }, \
+    { "ops.mesh.device.host.shell", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 3600), \
+                   "non-interactive deadline in seconds, default 30") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(force), \
+                   "overwrite an existing worker policy") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_concurrency, 1, 4), \
+                   "worker jobs allowed in flight") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(daily_jobs_max, 1, 100), \
+                   "worker jobs allowed in one day") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_tokens, 1000, 500000), \
+                   "token budget for one job") }, \
+    /* fleet.contrib.init: optional private timer unit path; the handler
+     * re-validates the destination with the same fail-closed checks as
+     * systemd_unit_out. */ \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(systemd_timer_out, 1, 4095), \
+                   "optional private systemd user timer unit path") }, \
+    /* fleet.contrib.init: optional LaunchAgent plist path; the handler
+     * re-validates the destination with the same fail-closed checks as
+     * systemd_timer_out. */ \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(launchd_plist_out, 1, 4095), \
+                   "optional private LaunchAgent plist path") }, \
+    /* fleet.contrib.init: optional Windows Task Scheduler task XML path; the
+     * handler re-validates the destination with the same fail-closed checks
+     * as launchd_plist_out. */ \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(windows_task_xml_out, 1, 4095), \
+                   "optional private Windows Task Scheduler XML path") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(from_node), \
+                   "when true, generated autopilot commands pass --from_node=true") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(mission, 1, 199), \
+                   "id or id:percent list summing to 100") }, \
+    { "fleet.contrib.init", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(preset, 1, 32), \
+                   "cpu-only, night-owl, light-review, balanced, or max-frontier") }, \
+    { "fleet.contrib.next", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(active_leases, 0, 16), \
+                   "leases this worker already holds") }, \
+    { "fleet.contrib.autopilot,fleet.contrib.next", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(from_node), \
+                   "when true, read public/contrib from the local node") }, \
+    { "fleet.contrib.probe", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(versions), \
+                   "when true, probe installed driver versions") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional landed-verdict jsonl") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(key, 64, 64), \
+                   "contributor key, 64 lowercase hex") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "contributor handle") }, \
+    { "fleet.contrib.me", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
+                   "worker policy or budget overlay json") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(format, 1, 16), \
+                   "ascii or markdown; omitted means ascii") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional landed-verdict jsonl") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(key, 64, 64), \
+                   "contributor key, 64 lowercase hex") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "contributor handle") }, \
+    { "fleet.contrib.card", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 4095), \
+                   "optional worker policy json, read only") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(kind, 1, 16), \
+                   "offer or problem; omitted means problem") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(area, 1, 23), \
+                   "one canonical volunteer area") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(paths, 1, 511), \
+                   "comma-separated repo-relative paths, 1 to 4") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(difficulty, 1, 3), \
+                   "S, M, or L; omitted means S") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verify_group, 1, 63), \
+                   "test group of [a-z0-9_]") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(proposer_pubkey, 1, 64), \
+                   "proposer key, 64 lowercase hex") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(proposal_id, 1, 64), \
+                   "id of [a-z0-9._-]; omitted derives prop- plus 12 hex") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(title, 1, 255), \
+                   "printable ASCII title") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(summary, 1, 240), \
+                   "optional printable ASCII note, echoed beside the card") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(est_tokens, 1, 500000), \
+                   "estimate; omitted means 2500") }, \
+    { "fleet.contrib.propose", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(created_at, 1, 99999999999), \
+                   "positive unix seconds; required for a valid card") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(action, 1, 16), \
+                   "show, preset, mission, pause, resume, or simulate") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(preset, 1, 32), \
+                   "cpu-only, night-owl, light-review, balanced, or max-frontier") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(mission, 1, 199), \
+                   "mission id or id:percent list summing to 100") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(deny, 1, 160), \
+                   "comma-separated areas excluded from the blend") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(role_tier, 1, 16), \
+                   "cpu, fast, frontier, or all") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "private contrib state directory") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(jobs_file, 1, 4095), \
+                   "open jobs jsonl used by simulate") }, \
+    { "fleet.contrib.policy", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "preview a preset or mission without writing") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(immediate), \
+                   "stop at once instead of draining the current card") }, \
+    { "fleet.contrib.pause", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reason, 1, 63), \
+                   "printable pause reason") }, \
+    { "fleet.contrib.resume", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "volunteer state directory") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(config, 1, 900), \
+                   "private contrib-worker.json path") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(board_file, 1, 900), \
+                   "offline board snapshot path") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 900), \
+                   "local git checkout") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(claimant_pubkey, 64, 64), \
+                   "volunteer pubkey, 64 lowercase hex") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 900), \
+                   "telemetry and bundle directory") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(scratch_parent, 1, 900), \
+                   "parent for detached worktrees") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver, 1, 16), \
+                   "allowlisted driver id override") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver_bin, 1, 900), \
+                   "resolved driver binary override") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(model, 1, 64), \
+                   "model name, never a leading dash") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_ticks, 1, 100), \
+                   "bounded autopilot ticks, default 1") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "select and report without invoking a driver") }, \
+    { "fleet.contrib.autopilot", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
+                   "unix time override for a deterministic tick") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
+                   "check landed verdicts against git ancestry and trailers") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
+                   "git repository used when verify is true") }, \
+    { "fleet.contrib.stats", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(ref, 1, 128), \
+                   "git ref verified verdicts must be ancestors of") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(base_commit, 40, 40), \
+                   "lowercase sha1 the jobs are stamped with") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(ttl_s, 300, 604800), \
+                   "need lifetime in seconds") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_open, 1, 32), \
+                   "desired count of open needs") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now, 0, INT64_MAX), \
+                   "unix seconds used as the feeder clock") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(harvest_repo, 1, 4095), \
+                   "existing real directory harvested in-process instead of backlog_file") }, \
+    { "dev.fleet.contrib.feed", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_harvest, 1, 64), \
+                   "maximum cards fed from harvest_repo, default 16") }, \
+    /* core.wallet.db: offline extract and parity paths. verify is a
+     * bool only on extract; absent means re-verify and unlink. */ \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(datadir, 1, 495), \
+                   "datadir holding node.db and wallet.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(node_db, 1, 495), \
+                   "path of the source node.db") }, \
+    { "core.wallet.db.extract,core.wallet.db.verify", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(wallet_db, 1, 495), \
+                   "path of the standalone wallet.db") }, \
+    { "core.wallet.db.extract", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(verify), \
+                   "re-verify parity after extract and remove a mismatch") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(repo_root, 1, 4096), \
+                   "existing real directory to scan") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(out, 1, 4096), \
+                   "optional private backlog path") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(exclude_file, 1, 4096), \
+                   "newline-separated 64-hex fingerprints") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_cards, 1, 64), \
+                   "maximum harvested cards") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(min_complexity_m, 2, 100), \
+                   "minimum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_complexity_m, 2, 100), \
+                   "maximum function complexity") }, \
+    { "dev.fleet.contrib.harvest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_file_loc, 50, 5000), \
+                   "maximum lines read from one file") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "optional verdicts jsonl path") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(jobs_file, 1, 4095), \
+                   "optional jobs jsonl path") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(days, 1, 90), \
+                   "window length in days, default 7") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(now_unix, 0, INT64_MAX), \
+                   "unix seconds, 0 means the current time") }, \
+    { "dev.fleet.contrib.digest", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(state_dir, 1, 4095), \
+                   "directory holding contrib-verdicts.jsonl and jobs.jsonl") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "private verdicts jsonl path") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(card_id, 1, 63)), \
+                   "volunteer card id") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(area, 6, 17)), \
+                   "canonical contribution area") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(contributor_key, 64, 64)), \
+                   "64 lowercase hex contributor key") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(handle, 1, 32), \
+                   "display handle, default first 8 key hex") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(status, 6, 12), \
+                   "landed, needs_repair, or rejected") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(landed_commit, 40, 40), \
+                   "40 lowercase hex commit, required when landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(land_seq, 1, INT64_MAX), \
+                   "positive land sequence, required when landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(attempt, 1, 5), \
+                   "attempt number, default 1") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(turnaround_s, 0, INT64_MAX), \
+                   "seconds from claim to decision, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(assertions_added, 0, 1000000000), \
+                   "assertions added, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(defects_resolved, 0, 1000000000), \
+                   "defects resolved, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(commons_repros, 0, 1000000000), \
+                   "commons reproductions, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(warnings_delta, -1000000000, 1000000000), \
+                   "warning delta, default 0") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reviewer_model, 1, 64), \
+                   "reviewer token") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(driver, 1, 64), \
+                   "printable driver name") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(reason_code, 1, 64), \
+                   "reason token, required unless landed") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(decided_at_unix, 1, INT64_MAX), \
+                   "decision unix time, default now") }, \
+    { "dev.fleet.contrib.verdict", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "validate and render without writing") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(repo_root, 1, 4095)), \
+                   "git repository to read") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(ref, 1, 128), \
+                   "git ref, default origin/main") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_commits, 1, 500), \
+                   "maximum commits to scan, default 200") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(verdicts_file, 1, 4095), \
+                   "private verdicts jsonl path") }, \
+    { "dev.fleet.contrib.sync", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(dry_run), \
+                   "scan and count without writing") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(diff_file, 1, 4095)), \
+                   "regular unified diff file path") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(owned_paths, 1, 4095)), \
+                   "comma-separated owned repo-relative paths or globs") }, \
+    { "dev.fleet.contrib.qualify", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_added_lines, 1, 20000), \
+                   "maximum allowed added lines, default 2000") }, \
+    /* story.focus / story.show: opt-in advisory forecast projection. */ \
+    { "story.focus,story.show", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(include_forecasts), \
+                   "append read-only advisory_forecasts (default false)") }, \
+    /* zcode.focus.forecast / zcode.focus.calibrate: integer and array inputs. */ \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(prob_bp, 0, 10000), \
+                   "probability in basis points (0..10000)") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(horizon_unix, 1, INT64_MAX), \
+                   "resolution deadline unix seconds") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(created_unix, 1, INT64_MAX), \
+                   "forecast creation unix seconds") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(subject_kind, 1, 5), \
+                   "subject kind enum (1..5)") }, \
+    { "zcode.focus.forecast,zcode.focus.calibrate", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(threshold, INT64_MIN, INT64_MAX), \
+                   "domain predicate threshold") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(prompt_tokens, 0, UINT32_MAX), \
+                   "measured prompt tokens") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(completion_tokens, 0, UINT32_MAX), \
+                   "measured completion tokens") }, \
+    { "zcode.focus.forecast", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(forecast_latency_ms, 0, UINT32_MAX), \
+                   "measured forecast latency ms") }, \
+    { "zcode.focus.calibrate", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(baseline_window, 1, 512), \
+                   "rolling H0 window size") }, \
+    /* dev.hotcc.status and dev.hotcc.daemon: streaming game-module compiler. */ \
+    { "dev.hotcc.status", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(plan, 1, 4095), \
+                   "frozen game-module build plan path") }, \
+    { "dev.hotcc.daemon", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(plan, 1, 4095), \
+                   "frozen game-module build plan path") }, \
+    { "dev.hotcc.daemon", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(cache_dir, 1, 4095), \
+                   "object and PCH cache directory") }, \
+    { "dev.hotcc.daemon", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(publish_dir, 1, 4095), \
+                   "directory where compiled modules and .live pointers publish") }, \
+    { "dev.hotcc.daemon", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(jobs, 1, 64), \
+                   "parallel compiler worker cap") }, \
+    { "dev.hotcc.daemon", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(pch), \
+                   "pre-warm and reuse the frozen ABI precompiled header") }, \
+    { "dev.hotcc.inspect", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(root, 1, 4095), \
+                   "checkout or sandbox root directory") }, \
+    { "dev.hotcc.inspect", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(source, 1, 4095), \
+                   "allowlisted live C23 source relative path") }, \
+    { "dev.hotcc.inspect", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_bytes, 1, 32768), \
+                   "maximum source byte budget to read") }, \
+    { "dev.hotcc.submit", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(root, 1, 4095), \
+                   "checkout or sandbox root directory") }, \
+    { "dev.hotcc.submit", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(source, 1, 4095), \
+                   "allowlisted live C23 source relative path") }, \
+    { "dev.hotcc.submit", \
+      ZCL_DESC_ROW(ZCL_DESC_REQ(ZCL_DESC_STR(content, 1, 32768)), \
+                   "UTF-8 C23 source bytes to write atomically") }, \
+    { "dev.hotcc.submit", \
+      ZCL_DESC_ROW(ZCL_DESC_BOOL(save_backup), \
+                   "save previous valid source as last-valid backup before replace") }, \
+    { "dev.hotcc.submit", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(expected_sha3, 64, 64), \
+                   "optional optimistic-concurrency SHA3-256 of existing source") }, \
+    { "dev.hotcc.observe", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(publish_dir, 1, 4095), \
+                   "hotcc publish directory containing <module>.live") }, \
+    { "dev.hotcc.observe", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(module, 1, 63), \
+                   "live module identifier") }, \
+    { "dev.hotcc.observe", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(status_file, 0, 4095), \
+                   "optional live status JSON sidecar path") }, \
+    { "dev.hotcc.revert", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(root, 1, 4095), \
+                   "checkout or sandbox root directory") }, \
+    { "dev.hotcc.revert", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(source, 1, 4095), \
+                   "allowlisted live C23 source relative path") }, \
+    { "dev.hotcc.revert", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(publish_dir, 1, 4095), \
+                   "hotcc publish directory for live generation rollback") }, \
+    { "dev.hotcc.revert", \
+      ZCL_DESC_ROW(ZCL_DESC_STR(module, 1, 63), \
+                   "live module identifier") }, \
+    { "dev.hotcc.revert", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(target_generation, 1, 1000000000), \
+                   "verified prior generation number to reactivate") }
+
+#define CR_INPUT_MATCH_BOUNDS \
+    /* core.wallet.security.unlock: the timeout the unlock arm enforces
+     * (same range wallet_lock_arm_timeout and walletunlock RPC use). */ \
+    { "core.wallet.security.unlock", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_seconds, 1, 3600), \
+                   "unlock timeout in seconds") }, \
+    /* core.wallet.recovery.restore: the {height, hash} birthday object a
+     * wallet create reply gave; the handler checks its members. */ \
+    { "core.wallet.recovery.restore", \
+      ZCL_DESC_ROW(ZCL_DESC_OBJ(birthday, 2), \
+                   "wallet birthday object {height, hash}") }, \
+    /* core.network.onion.remote-status: fetch deadline in seconds. */ \
+    { "core.network.onion.remote-status", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_secs, 5, 60), \
+                   "remote status fetch deadline in seconds") }, \
+    /* fleet.wiki chunk reads (both aliases of the same leaf). */ \
+    { "fleet.wiki.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 16384), \
+                   "wiki page byte offset") }, \
+    { "fleet.wiki.read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 1024), \
+                   "wiki page chunk bytes") }, \
+    { "fleet.steer.wiki-read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, 16384), \
+                   "wiki page byte offset") }, \
+    { "fleet.steer.wiki-read", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(bytes, 1, 1024), \
+                   "wiki page chunk bytes") }, \
+    /* core.network.onion.vanity: bounds scoped to the leaf, since the
+     * names threads, max_tries and timeout_s are generic. */ \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(threads, 1, 64), \
+                   "vanity search worker threads") }, \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_tries, 1, INT64_MAX), \
+                   "vanity search try budget") }, \
+    { "core.network.onion.vanity", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 31536000), \
+                   "vanity search deadline in seconds") }, \
+    /* fleet.bundle.fetch: package size (1 B to the 5 MiB bundle cap) and
+     * the bounded wait. Leaf-scoped because size and timeout_s are
+     * generic names. */ \
+    { "fleet.bundle.fetch", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size, 1, 5242880), \
+                   "bundle payload bytes to accept") }, \
+    { "fleet.bundle.fetch", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(timeout_s, 1, 1800), \
+                   "bundle fetch wait in seconds") }, \
+    /* dev.land.attach_publish: bounded publish wait. */ \
+    { "dev.land.attach_publish", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(wait_ms, 1, 900000), \
+                   "publish attach wait in milliseconds") }, \
+    /* dev.app.machine.data: payload size in MiB. */ \
+    { "dev.app.machine.data", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size_mib, 1, INT64_MAX), \
+                   "machine data payload size in MiB") }, \
+    /* fleet.steer.deliver: size and offset are integers; the handler owns
+     * the 1..262144 and alignment refusals so each gets its typed code. */ \
+    { "fleet.steer.deliver", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(size, INT64_MIN, INT64_MAX), \
+                   "deliver chunk size in bytes") }, \
+    { "fleet.steer.deliver", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, INT64_MIN, INT64_MAX), \
+                   "deliver chunk offset in bytes") }, \
+    /* fleet.objectives.step: max_in_flight is an integer; the handler owns
+     * the 1..4 refusal so it carries STEP_MAX_IN_FLIGHT. */ \
+    { "fleet.objectives.step", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(max_in_flight, INT64_MIN, INT64_MAX), \
+                   "maximum concurrent objective steps") }, \
+    /* fleet.machines: paging offset as an integer. */ \
+    { "fleet.machines", \
+      ZCL_DESC_ROW(ZCL_DESC_INT(offset, 0, INT64_MAX), \
+                   "machines rows to skip") }
+
+/* CR_DEVICE_HOST_PATHS stays defined: row lists expand at their use site
+ * in command_registry_input_types.c, after this file ends. */

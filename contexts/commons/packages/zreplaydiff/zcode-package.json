@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zreplaydiff/zreplaydiff",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zreplaydiff/zreplaydiff.h",
+    "src/zrd_bisect.c",
+    "src/zrd_decode.c",
+    "src/zrd_encode.c",
+    "src/zrd_hash.c",
+    "src/zrd_internal.h",
+    "src/zrd_seek.c",
+    "src/zrd_snap.c",
+    "src/zreplaydiff.c",
+    "tests/test_bisect.h",
+    "tests/test_zreplaydiff.c",
+    "zcode-package.json"
+  ]
+}

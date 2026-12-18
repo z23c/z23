@@ -1,0 +1,310 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* purpose: GLSL 330 shaders for Project Snowplow PBR winter city, wet asphalt reflections, and HDR bloom/ACES. */
+#ifndef SKY_COMBAT_OPENWORLD_SNOWPLOW_SHADERS_H
+#define SKY_COMBAT_OPENWORLD_SNOWPLOW_SHADERS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+
+static inline bool sp_join_chunks(const char *const *chunks, size_t count,
+                                  char *out, size_t cap)
+{
+    if (!chunks || !out || cap == 0) return false;
+    size_t pos = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t len = strlen(chunks[i]);
+        if (pos + len + 1 > cap) return false;
+        memcpy(out + pos, chunks[i], len);
+        pos += len;
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+/* ── Shader 1: PBR Winter City & Truck Vertex Shader (GLSL 330) ─────────── */
+static const char *const k_sp_pbr_vs_chunks[] = {
+    "#version 330\n"
+    "in vec3 vertexPosition;\n"
+    "in vec2 vertexTexCoord;\n"
+    "in vec3 vertexNormal;\n"
+    "in vec4 vertexColor;\n"
+    "uniform mat4 mvp;\n"
+    "uniform mat4 matModel;\n"
+    "uniform mat4 matNormal;\n"
+    "out vec3 fragWorldPos;\n"
+    "out vec3 fragNormal;\n"
+    "out vec2 fragTexCoord;\n"
+    "out vec4 fragColor;\n"
+    "void main() {\n"
+    "    vec4 wp = matModel * vec4(vertexPosition, 1.0);\n"
+    "    fragWorldPos = wp.xyz;\n"
+    "    vec3 wn = mat3(matNormal) * vertexNormal;\n"
+    "    fragNormal = wn / max(length(wn), 1e-5);\n"
+    "    fragTexCoord = vertexTexCoord;\n"
+    "    fragColor = vertexColor;\n"
+    "    gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+    "}\n"
+};
+
+/* ── Shader 1: PBR Winter City & Truck Fragment Shader (GLSL 330) ───────── */
+static const char *const k_sp_pbr_fs_chunks[] = {
+    "#version 330\n"
+    "in vec3 fragWorldPos;\n"
+    "in vec3 fragNormal;\n"
+    "in vec2 fragTexCoord;\n"
+    "in vec4 fragColor;\n"
+    "uniform vec4 colDiffuse;\n"
+    "uniform vec3 uCameraPos;\n"
+    "uniform vec4 uSkyZenith;\n"
+    "uniform vec4 uSkyHorizon;\n"
+    "uniform vec3 uMoonDir;\n"
+    "uniform vec3 uMoonColor;\n"
+    "uniform vec4 uMatParams;\n"  /* x=roughness, y=metallic, z=emissive, w=wetness */
+    "uniform vec4 uMatExtra;\n"   /* x=snowCap, y=surfaceMode(0=solid,1=terrain,2=window), z=time, w=fogDens */
+    "uniform int uLightCount;\n"
+    "uniform vec4 uLightPosRange[12];\n"
+    "uniform vec4 uLightColorInt[12];\n"
+    "uniform vec4 uLightDirCone[12];\n"
+    "out vec4 finalColor;\n"
+    "const float PI = 3.14159265;\n",
+
+    "float hash21(vec2 p) {\n"
+    "    p = fract(p * vec2(123.34, 456.21));\n"
+    "    p += dot(p, p + 45.32);\n"
+    "    return fract(p.x * p.y);\n"
+    "}\n"
+    "float distGGX(vec3 N, vec3 H, float r) {\n"
+    "    float a = r * r;\n"
+    "    float a2 = a * a;\n"
+    "    float ndh = max(dot(N, H), 0.0);\n"
+    "    float d = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+    "    return a2 / max(PI * d * d, 0.0001);\n"
+    "}\n"
+    "float geomSchlick(float ndv, float r) {\n"
+    "    float k = (r + 1.0) * (r + 1.0) * 0.125;\n"
+    "    return ndv / max(ndv * (1.0 - k) + k, 0.0001);\n"
+    "}\n"
+    "vec3 fresnelSchlick(float c, vec3 F0) {\n"
+    "    return F0 + (1.0 - F0) * pow(clamp(1.0 - c, 0.0, 1.0), 5.0);\n"
+    "}\n",
+
+    "vec3 evalPbrLight(vec3 N, vec3 V, vec3 L, vec3 rad, vec3 alb, float r, float m, vec3 F0, float wrap) {\n"
+    "    vec3 hv = V + L;\n"
+    "    vec3 H = hv / max(length(hv), 1e-5);\n"
+    "    float ndl = max(dot(N, L), 0.0);\n"
+    "    float ndlWrap = max((dot(N, L) + wrap) / (1.0 + wrap), 0.0);\n"
+    "    float ndv = max(dot(N, V), 0.001);\n"
+    "    float D = distGGX(N, H, max(r, 0.06));\n"
+    "    float G = geomSchlick(ndv, r) * geomSchlick(max(ndl, 0.001), r);\n"
+    "    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);\n"
+    "    vec3 spec = (D * G * F) / max(4.0 * ndv * max(ndl, 0.001), 0.001);\n"
+    "    vec3 kD = (vec3(1.0) - F) * (1.0 - m);\n"
+    "    return (kD * alb / PI) * rad * ndlWrap + spec * rad * ndl;\n"
+    "}\n",
+
+    "vec3 evalWetReflection(vec3 P, vec3 N, vec3 V, float wet, vec3 lp, vec3 lc, float range, vec3 sdir, float cone) {\n"
+    "    if (wet < 0.15) return vec3(0.0);\n"
+    "    vec3 toL = lp - P;\n"
+    "    float dist = length(toL);\n"
+    "    if (dist > range * 1.45 || dist < 0.1) return vec3(0.0);\n"
+    "    vec3 L = toL / dist;\n"
+    "    vec3 sn = vec3(N.x, N.y * 0.48, N.z);\n"
+    "    vec3 streakN = sn / max(length(sn), 1e-5);\n"
+    "    vec3 hv = V + L;\n"
+    "    vec3 H = hv / max(length(hv), 1e-5);\n"
+    "    float lobe = pow(max(dot(streakN, H), 0.0), 42.0);\n"
+    "    float fres = 0.06 + 0.94 * pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 4.0);\n"
+    "    float att = 1.0 / (1.0 + 0.022 * dist * dist);\n"
+    "    float spot = 1.0;\n"
+    "    if (cone > -0.5) {\n"
+    "        vec3 sd = sdir / max(length(sdir), 1e-5);\n"
+    "        float ca = dot(-L, sd);\n"
+    "        spot = smoothstep(cone - 0.18, cone + 0.12, ca);\n"
+    "    }\n"
+    "    return lc * lobe * fres * att * spot * wet * 2.85;\n"
+    "}\n",
+
+    "vec3 evalSpotFog(vec3 camPos, vec3 worldPos, vec3 lp, vec3 lc, vec3 sdir, float cone, float range) {\n"
+    "    if (cone <= -0.5) return vec3(0.0);\n"
+    "    vec3 ray = worldPos - camPos;\n"
+    "    float rayLen = min(length(ray), 38.0);\n"
+    "    vec3 rd = ray / max(length(ray), 1e-5);\n"
+    "    vec3 sd = sdir / max(length(sdir), 1e-5);\n"
+    "    vec3 acc = vec3(0.0);\n"
+    "    for (int s = 0; s < 4; ++s) {\n"
+    "        float t = (float(s) + 0.5) * (rayLen * 0.25);\n"
+    "        vec3 sp = camPos + rd * t;\n"
+    "        vec3 toS = sp - lp;\n"
+    "        float d = length(toS);\n"
+    "        if (d < range && d > 1.2) {\n"
+    "            float ca = dot(toS / d, sd);\n"
+    "            float inCone = smoothstep(cone - 0.04, cone + 0.14, ca);\n"
+    "            float fall = (1.0 - d / range);\n"
+    "            acc += lc * inCone * fall * fall * 0.0042;\n"
+    "        }\n"
+    "    }\n"
+    "    return acc;\n"
+    "}\n",
+
+    "void main() {\n"
+    "    vec3 N = fragNormal / max(length(fragNormal), 1e-5);\n"
+    "    vec3 toCam = uCameraPos - fragWorldPos;\n"
+    "    vec3 V = toCam / max(length(toCam), 1e-5);\n"
+    "    vec3 albedo = pow(max(colDiffuse.rgb, vec3(0.001)), vec3(2.2));\n"
+    "    float rough = uMatParams.x;\n"
+    "    float metal = uMatParams.y;\n"
+    "    float emiss = uMatParams.z;\n"
+    "    float wet = uMatParams.w;\n"
+    "    float snowWrap = 0.0;\n"
+    "    int mode = int(uMatExtra.y + 0.5);\n",
+
+    "    if (mode == 1) {\n"
+    "        float snowCov = fragColor.r;\n"
+    "        float cellWet = fragColor.g;\n"
+    "        float track = fragColor.b;\n"
+    "        float isRoad = 1.0 - step(0.35, fragColor.a);\n"
+    "        float grain = hash21(floor(fragWorldPos.xz * 7.0));\n"
+    "        vec3 asphaltCol = vec3(0.018, 0.024, 0.036) * (0.88 + 0.24 * grain);\n"
+    "        vec3 walkCol = vec3(0.11, 0.13, 0.16) * (0.90 + 0.20 * grain);\n"
+    "        vec3 baseSurf = mix(walkCol, asphaltCol, isRoad);\n"
+    "        vec3 snowCol = vec3(0.74, 0.83, 0.95);\n"
+    "        vec3 trackCol = mix(asphaltCol * 1.15, vec3(0.28, 0.36, 0.48), snowCov * 0.65);\n"
+    "        albedo = mix(baseSurf, snowCol, smoothstep(0.08, 0.62, snowCov));\n"
+    "        albedo = mix(albedo, trackCol, track * 0.78);\n"
+    "        wet = max(cellWet * (1.0 - snowCov * 0.88), track * 0.55 * isRoad);\n"
+    "        rough = mix(mix(0.58, 0.09, wet), 0.74, smoothstep(0.15, 0.72, snowCov));\n"
+    "        snowWrap = smoothstep(0.20, 0.80, snowCov) * 0.40;\n"
+    "        float sparkle = step(0.986, hash21(floor(fragWorldPos.xz * 18.0 + V.xz * 4.0)));\n"
+    "        emiss += sparkle * snowCov * 0.12;\n"
+    "    } else if (mode == 2) {\n"
+    "        float grad = clamp(fragTexCoord.y, 0.0, 1.0);\n"
+    "        vec2 mullions = abs(fract(fragTexCoord * vec2(3.0, 2.0)) - 0.5);\n"
+    "        float bar = smoothstep(0.45, 0.49, max(mullions.x, mullions.y));\n"
+    "        vec3 glow = albedo * mix(1.35, 0.72, grad);\n"
+    "        albedo = mix(glow, vec3(0.04, 0.05, 0.07), bar);\n"
+    "        emiss *= (1.0 - bar * 0.88);\n"
+    "        rough = 0.10;\n"
+    "    } else {\n"
+    "        float brick = hash21(floor(fragWorldPos.xy * 3.5 + fragWorldPos.zy * 3.5));\n"
+    "        albedo *= (0.92 + 0.16 * brick);\n"
+    "        float snowMask = uMatExtra.x * smoothstep(0.55, 0.90, N.y);\n"
+    "        albedo = mix(albedo, vec3(0.78, 0.86, 0.96), snowMask);\n"
+    "        rough = mix(rough, 0.74, snowMask);\n"
+    "        snowWrap = snowMask * 0.35;\n"
+    "    }\n",
+
+    "    vec3 F0 = mix(vec3(0.04 + wet * 0.05), albedo, metal);\n"
+    "    vec3 hemi = mix(vec3(0.035, 0.062, 0.125), uSkyZenith.rgb * 1.35, N.y * 0.5 + 0.5);\n"
+    "    vec3 color = albedo * hemi * 0.62;\n"
+    "    vec3 moonL = uMoonDir / max(length(uMoonDir), 1e-5);\n"
+    "    float shadowFac = mix(0.38, 1.0, smoothstep(-0.1, 0.55, dot(N, moonL)));\n"
+    "    color += evalPbrLight(N, V, moonL, uMoonColor * shadowFac, albedo, rough, metal, F0, snowWrap);\n",
+
+    "    if (wet > 0.15) {\n"
+    "        vec3 R = reflect(-V, N);\n"
+    "        vec3 skyRef = mix(uSkyHorizon.rgb * 1.15, uSkyZenith.rgb * 0.95, clamp(R.y * 1.5, 0.0, 1.0));\n"
+    "        float fSky = 0.05 + 0.95 * pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 4.0);\n"
+    "        color += skyRef * fSky * wet * 0.95;\n"
+    "    }\n"
+    "    vec3 volFog = vec3(0.0);\n"
+    "    for (int i = 0; i < 12; ++i) {\n"
+    "        if (i >= uLightCount) break;\n"
+    "        vec3 lp = uLightPosRange[i].xyz;\n"
+    "        float range = uLightPosRange[i].w;\n"
+    "        vec3 lc = uLightColorInt[i].rgb * uLightColorInt[i].w;\n"
+    "        vec3 sdir = uLightDirCone[i].xyz;\n"
+    "        float cone = uLightDirCone[i].w;\n"
+    "        vec3 toL = lp - fragWorldPos;\n"
+    "        float d = length(toL);\n"
+    "        if (d < range && d > 0.02) {\n"
+    "            vec3 L = toL / d;\n"
+    "            float att = clamp(1.0 - d / range, 0.0, 1.0);\n"
+    "            att = (att * att) / (1.0 + 0.035 * d * d);\n"
+    "            float spot = 1.0;\n"
+    "            if (cone > -0.5) {\n"
+    "                vec3 sd = sdir / max(length(sdir), 1e-5);\n"
+    "                float ca = dot(-L, sd);\n"
+    "                spot = smoothstep(cone - 0.14, cone + 0.10, ca);\n"
+    "            }\n"
+    "            color += evalPbrLight(N, V, L, lc * att * spot, albedo, rough, metal, F0, snowWrap);\n"
+    "        }\n"
+    "        color += evalWetReflection(fragWorldPos, N, V, wet, lp, lc, range, sdir, cone);\n"
+    "        if (i < 4) volFog += evalSpotFog(uCameraPos, fragWorldPos, lp, lc, sdir, cone, range);\n"
+    "    }\n",
+
+    "    color += albedo * emiss;\n"
+    "    float dist = length(uCameraPos - fragWorldPos);\n"
+    "    float hFactor = exp(-max(fragWorldPos.y, 0.0) * 0.045);\n"
+    "    float fogAmt = 1.0 - exp(-dist * uMatExtra.w * (0.55 + 0.45 * hFactor));\n"
+    "    vec3 fogCol = mix(uSkyHorizon.rgb, uSkyZenith.rgb, clamp((fragWorldPos.y - 2.0) * 0.03, 0.0, 0.6));\n"
+    "    color = mix(color, fogCol, clamp(fogAmt, 0.0, 0.86)) + volFog;\n"
+    "    finalColor = vec4(max(color, vec3(0.0)), colDiffuse.a);\n"
+    "}\n"
+};
+
+/* ── Shader 2: HDR Bright-Pass + Separable 9-Tap Gaussian Bloom (GLSL 330) ─ */
+static const char *const k_sp_bloom_fs_chunks[] = {
+    "#version 330\n"
+    "in vec2 fragTexCoord;\n"
+    "in vec4 fragColor;\n"
+    "uniform sampler2D texture0;\n"
+    "uniform vec2 uTexelDir;\n"
+    "uniform int uPassMode;\n"
+    "out vec4 finalColor;\n"
+    "vec3 brightExtract(vec3 c) {\n"
+    "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+    "    float knee = smoothstep(0.92, 1.85, l);\n"
+    "    return c * knee;\n"
+    "}\n"
+    "void main() {\n"
+    "    const float w[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);\n"
+    "    vec3 c0 = texture(texture0, fragTexCoord).rgb;\n"
+    "    if (uPassMode == 0) c0 = brightExtract(c0);\n"
+    "    vec3 acc = c0 * w[0];\n"
+    "    for (int i = 1; i < 5; ++i) {\n"
+    "        vec2 off = uTexelDir * float(i) * 1.65;\n"
+    "        vec3 cp = texture(texture0, fragTexCoord + off).rgb;\n"
+    "        vec3 cm = texture(texture0, fragTexCoord - off).rgb;\n"
+    "        if (uPassMode == 0) { cp = brightExtract(cp); cm = brightExtract(cm); }\n"
+    "        acc += (cp + cm) * w[i];\n"
+    "    }\n"
+    "    finalColor = vec4(acc, 1.0);\n"
+    "}\n"
+};
+
+/* ── Shader 3: HDR Composite + ACES Filmic Tone Mapping + Grade (GLSL 330) ─ */
+static const char *const k_sp_tonemap_fs_chunks[] = {
+    "#version 330\n"
+    "in vec2 fragTexCoord;\n"
+    "in vec4 fragColor;\n"
+    "uniform sampler2D texture0;\n"
+    "uniform sampler2D uBloomTex;\n"
+    "uniform float uExposure;\n"
+    "uniform float uBloomStrength;\n"
+    "out vec4 finalColor;\n"
+    "vec3 acesFilmic(vec3 x) {\n"
+    "    const float a = 2.51;\n"
+    "    const float b = 0.03;\n"
+    "    const float c = 2.43;\n"
+    "    const float d = 0.59;\n"
+    "    const float e = 0.14;\n"
+    "    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);\n"
+    "}\n"
+    "void main() {\n"
+    "    vec3 hdr = texture(texture0, fragTexCoord).rgb;\n"
+    "    vec3 bloom = texture(uBloomTex, fragTexCoord).rgb;\n"
+    "    vec3 col = (hdr + bloom * uBloomStrength) * uExposure;\n"
+    "    col = acesFilmic(col);\n"
+    "    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
+    "    vec3 blueGrade = mix(vec3(0.90, 0.96, 1.08), vec3(1.04, 1.00, 0.94), smoothstep(0.25, 0.85, luma));\n"
+    "    col *= blueGrade;\n"
+    "    vec2 uv = fragTexCoord * 2.0 - 1.0;\n"
+    "    float vig = 1.0 - dot(uv * vec2(0.55, 0.45), uv * vec2(0.55, 0.45)) * 0.24;\n"
+    "    col = clamp(col * vig, 0.0, 1.0);\n"
+    "    col = pow(col, vec3(1.0 / 2.2));\n"
+    "    finalColor = vec4(col, 1.0);\n"
+    "}\n"
+};
+
+#endif

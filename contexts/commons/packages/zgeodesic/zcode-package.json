@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zgeodesic/zgeodesic",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgeodesic/zgeodesic.h",
+    "src/geometry.c",
+    "src/internal.h",
+    "src/zgeodesic.c",
+    "tests/test_zgeodesic.c",
+    "zcode-package.json"
+  ]
+}

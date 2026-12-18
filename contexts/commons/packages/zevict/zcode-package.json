@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zevict/zevict",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zevict/zevict.h",
+    "src/zev_internal.h",
+    "src/zevict.c",
+    "src/zevict_admit.c",
+    "src/zevict_evict.c",
+    "src/zevict_list.c",
+    "tests/test_zevict.c",
+    "zcode-package.json"
+  ]
+}

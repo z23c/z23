@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the opt-in separate-wallet resolver. */
+ZCL_MODULE_CAPABILITY("contexts/wallet/modules/wallet/src/wallet_sqlite_prepare.c", CAP_NONE, "pure orchestration: creates or opens only the standalone wallet.db under the datadir through the slice-1/-2 primitives (never overwrites, never re-extracts); every filesystem and SQLite reach happens in the called modules, this object holds no direct classified call")

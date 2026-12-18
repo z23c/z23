@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "name": "zworldjoin/zworldjoin",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zaoi/zaoi",
+      "root": "e96e28a311fd1f549ef8a241ec12c0b1a68ab0870d2abbe857a359c6a5a078e1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "znetworld/znetworld",
+      "root": "07a934411baa81d4ff496ab431de184db4793a73ca01f3580b66ed8c406a3a23",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zreplicate/zreplicate",
+      "root": "9cde80e13f509da7a6d5334ed6b60c026b1a4f4154e2a10ba9797aede2c02c6e",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsession/zsession",
+      "root": "a9171d1d40c9fdbfed8e33eca9386c19bd15420519f8fe74ea6649c60eb04d33",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zworldjoin/zworldjoin.h",
+    "src/baseline.c",
+    "src/delta.c",
+    "src/digest.c",
+    "src/handoff.c",
+    "src/reconcile.c",
+    "src/session.c",
+    "src/zworldjoin.c",
+    "src/zworldjoin_internal.h",
+    "tests/test_zworldjoin.c",
+    "zcode-package.json"
+  ]
+}

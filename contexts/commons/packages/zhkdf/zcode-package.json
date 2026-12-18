@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zhkdf/zhkdf",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zsha256/zsha256",
+      "root": "d94d1e51beddf9b58bc16b8541ccfbbcee337f09b31c80bea0da0b5b0e23e181",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zhkdf/zhkdf.h",
+    "src/zhkdf.c",
+    "tests/test_zhkdf.c",
+    "zcode-package.json"
+  ]
+}

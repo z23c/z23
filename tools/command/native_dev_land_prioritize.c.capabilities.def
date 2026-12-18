@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+/* Co-located capability proof for tools/command/native_dev_land_prioritize.c. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_prioritize.c", CAP_NONE, "reprioritizes queued land rows only through the land leaf's locked row editor and audit logger; opens no file and starts no process")

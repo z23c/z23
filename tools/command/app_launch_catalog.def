@@ -1,0 +1,47 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * Built-in launchable desktop programs for `z23 app open`.
+ *
+ * ZCL_APP_LAUNCH(id, aliases, executable, argv, ready_marker, raise,
+ *                build_hint, preview_argv, preview_file)
+ *   id            lower-case name the launcher reports
+ *   aliases       comma-separated other names, "" for none
+ *   executable    basename, resolved ONLY in the directory that holds the
+ *                 running z23 binary; never PATH, never the network
+ *   argv          ZCL_APP_ARGV(...) fixed arguments after argv[0]; no shell
+ *   ready_marker  substring of the program's own log that proves its window
+ *                 exists; "" means "still running after the settle time"
+ *   raise         ZCL_APP_RAISE_SIGUSR1 when the program handles SIGUSR1 by
+ *                 bringing its window to the front, else
+ *                 ZCL_APP_RAISE_UNSUPPORTED. The launcher never signals an
+ *                 app that does not declare it (SIGUSR1's default action
+ *                 ends the process).
+ *   build_hint    what to run when the executable is missing
+ *   preview_argv  ZCL_APP_ARGV(...) the PREVIEW run of a built copy's image
+ *                 (never used by `app open`); one "%s" slot takes the capture
+ *                 path, or ZCL_APP_ARGV() for no preview
+ *   preview_file  the DEFAULT capture file name app_launch_preview uses, "" for
+ *                 none; app build instead writes the capture to
+ *                 <datadir>/app_build/previews/<image sha3>.png through
+ *                 app_launch_preview_as
+ *
+ * ZCL_APP_LAUNCH_CAPS adds explicit network and profile grants for a trusted
+ * built-in. Selected and operator-supplied images never inherit those grants.
+ *
+ * Launch commands are data compiled into this binary or read from the
+ * operator's own apps.tsv. They never come from the board, wiki, packages
+ * or fetched source.
+ */
+
+/* raylib prints this from InitPlatform() once the window and GL context
+ * exist (vendor/raylib/src/platforms/rcore_desktop_rgfw.c), then flushes.
+ * The game installs its SIGUSR1 handler (sky_game_raise_open) before
+ * InitWindow and restores its window from the main loop, so it declares raise. */
+ZCL_APP_LAUNCH("skycombat", "sky,sky-combat,airplane", "z23-skycombat",
+               ZCL_APP_ARGV(), "DISPLAY: Device initialized successfully",
+               ZCL_APP_RAISE_SIGUSR1, "make game",
+               ZCL_APP_ARGV("--qa-frames=12", "--capture=%s"), "preview.png")
+
+ZCL_APP_LAUNCH_CAPS("tasks", "task,ztasks", "z23", ZCL_APP_ARGV("app", "tasks", "open"), "",
+               ZCL_APP_RAISE_UNSUPPORTED, "z23 app copy tasks",
+               ZCL_APP_ARGV(), "", true, true)

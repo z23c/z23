@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("engine/controllers/src/sync_controller_persistence.c", CAP_FS_WRITE, "Mempool persistence restore helpers; CAP_FS_WRITE from zcl_realloc stderr OOM diagnostic for deferred parent-child reload buffer.")

@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "name": "zvisdraw/zvisdraw",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcmdbuf/zcmdbuf",
+      "root": "5e35b6efd782b435238c507f6791592b14c4ce7a6c744d326f075010786b5fe8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmeshlet/zmeshlet",
+      "root": "74594c0ccf7c2f1aee1289b76383785951d85ce30472cbf7e48ddf1da681c717",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zrender/zrender",
+      "root": "87d1d7beb946893e4756d12c7860cf7d7edde133a0f923d7bf73f6a1649e6409",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvirtualmesh/zvirtualmesh",
+      "root": "facf36b34fa29ce8daa9300027f423abbc00d2d7cabccecb9582cf506dd3b82c",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvisdraw/zvisdraw.h",
+    "src/pages_glsl.c",
+    "src/zvisdraw.c",
+    "tests/scene.h",
+    "tests/test_zvisdraw.c",
+    "zcode-package.json"
+  ]
+}

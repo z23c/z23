@@ -1,0 +1,47 @@
+# accel_oracle_registry.txt — every ISA-dispatched implementation file that the
+# sealed consensus core reaches, and the differential oracle that pins it to a
+# portable reference. Enforced by tools/lint/lintc/gate_accel_oracle_pinned.c
+# (z23-lint check-accel-oracle-pinned; make lint gate `check-accel-oracle-pinned`).
+#
+# WHY THIS FILE EXISTS
+# core/{consensus,chainparams,params,math} is byte-sealed by core/MANIFEST.sha3.
+# The seal covers the TEXT of the consensus predicates. It does not cover the
+# arithmetic underneath them: core/math/src/hash.c calls core/modules/crypto's SHA-256,
+# core/consensus/src/equihash.c calls core/modules/crypto's batched BLAKE2b, and the
+# Sapling commitment tree reached through coins/coins.h calls core/modules/sapling's
+# Montgomery multiply. Editing any of those changes what the sealed predicate
+# DOES without moving a byte inside core/, so check-core-seal stays green.
+#
+# Freezing them is the wrong answer — their whole purpose is to get faster.
+# What must hold instead is a PROPERTY: every such file is pinned, by a test in
+# the suite, to a portable reference implementation that produces the same
+# bytes. That is what the rows below assert and the gate verifies.
+#
+# FORMAT — one row per (implementation, oracle) pair, whitespace separated:
+#     <impl .c path>   <oracle test .c path>   <test_parallel group name>
+# An implementation may appear in more than one row; all listed oracles must
+# be present. The oracle file must carry the marker line
+#     ACCEL-ORACLE: <impl .c path>
+# and must reference at least one symbol the implementation exports, so a
+# renamed entry point cannot leave the oracle testing nothing.
+#
+# ADDING A ROW is the normal path when you write a new accelerator: the gate
+# fails until the oracle exists. Deleting a row is only correct when the
+# implementation itself is gone or is no longer reachable from core/; the gate
+# fails on a stale row too.
+
+core/modules/crypto/src/sha256.c          tests/harness/src/test_sha256_isa_parity.c      sha256_isa_parity
+core/modules/crypto/src/sha512.c          tests/harness/src/test_sha512_isa_parity.c      sha512_isa_parity
+core/modules/crypto/src/chacha20poly1305.c tests/harness/src/test_chacha20_isa_parity.c   chacha20_isa_parity
+core/modules/crypto/src/blake2b_avx2.c    tests/harness/src/test_blake2b_batch_parity.c   blake2b_batch_parity
+core/modules/crypto/src/sha3_256_x4.c     tests/harness/src/test_sha3_256_x4.c            sha3_256_x4
+core/modules/crypto/src/sha3_avx512.c     tests/harness/src/test_sha3_512_x4.c            sha3_512_x4
+core/modules/sapling/src/bn254_accel.c    tests/harness/src/test_bn254_accel.c            bn254_accel
+core/modules/sapling/src/bn254.c         tests/harness/src/test_bn254_engine_parity.c    bn254_engine_parity
+core/modules/sapling/src/fr_avx512.c      tests/harness/src/test_fr_mont_parity.c         fr_mont_parity
+core/modules/sapling/src/fr.c             tests/harness/src/test_sapling_crypto.c         sapling_crypto
+core/modules/crypto/src/simd_dispatch.c   tests/harness/src/test_simd_os_support.c        simd_os_support
+platform/modules/util/src/crc32c.c        tests/harness/src/test_arm_hw_tiers.c           arm_hw_tiers
+core/modules/sapling/src/bls12_381.c      tests/harness/src/test_bls12_381_fp_addsub_parity.c bls12_381_fp_addsub_parity
+core/modules/sapling/src/bls12_381.c      tests/harness/src/test_bls12_381_final_exp_parity.c bls12_381_final_exp_parity
+core/modules/sapling/src/bls12_381.c      tests/harness/src/test_bls12_381_subgroup_parity.c bls12_381_subgroup_parity

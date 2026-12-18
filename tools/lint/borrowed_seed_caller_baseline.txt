@@ -1,0 +1,12 @@
+# Borrowed-seed caller baseline — the SHRINK-ONLY ratchet for
+# coins_kv_seed_from_node_db (the path that COPIES zclassicd's chainstate into
+# coins_kv instead of self-deriving it; docs/work/self-verified-tip-plan.md
+# Act 3). The sovereign cure DELETES these callers; this baseline may only
+# shrink as it does. A NEW caller (a file not listed here) FAILS the gate.
+#
+# Enforced by tools/lint/lintc/gate_ratchet_ports.c (make lint ->
+# check-no-new-borrowed-seed). Remove a line when its caller is deleted; never
+# add one.
+engine/services/src/reindex_epilogue.c
+engine/services/src/utxo_recovery_restore.c
+engine/composition/src/boot_refold_staged.c

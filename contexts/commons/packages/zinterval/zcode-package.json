@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zinterval/zinterval",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zinterval/zinterval.h",
+    "src/zinterval.c",
+    "src/zinterval_internal.h",
+    "src/zinterval_order.c",
+    "src/zinterval_query.c",
+    "src/zinterval_sap.c",
+    "tests/test_zinterval.c",
+    "zcode-package.json"
+  ]
+}

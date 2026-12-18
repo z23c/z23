@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/mesh_vpn_socks5_cases.c", CAP_NETWORK, "Loopback TCP SOCKS5 overlay proxy test cases on 127.0.0.1:0")

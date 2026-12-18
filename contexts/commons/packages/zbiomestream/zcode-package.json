@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "zbiomestream/zbiomestream",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zbiome/zbiome",
+      "root": "d8d806cae7972c919e42bce0492e7e94cdf3401c1c4a3964295a057c6b9ce685",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zinstancing/zinstancing",
+      "root": "3ff930daf94a8eff76c48f633eb694fad3f10c36d935514e2ad1fcabe3120ffa",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zterrain/zterrain",
+      "root": "c8cdcbe33d983311181ee2cc986a2f1b3d97f82402a11fcad4fd2df477912025",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvegagen/zvegagen",
+      "root": "c1760761fd52fab52416d287f0e1ab2be830916eeaf6c10b54f75cbfc21d3ed7",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zwindfield/zwindfield",
+      "root": "d3519c7752745f79c6e50ed6caf31d0dc5b4ef9595e966428eb2ed9524cb94a3",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zbiomestream/zbiomestream.h",
+    "src/zbiomestream.c",
+    "src/zbs_draw.c",
+    "src/zbs_internal.h",
+    "src/zbs_ring.c",
+    "src/zbs_tile.c",
+    "src/zbs_validate.c",
+    "src/zbs_wind.c",
+    "tests/test_zbiomestream.c",
+    "zcode-package.json"
+  ]
+}

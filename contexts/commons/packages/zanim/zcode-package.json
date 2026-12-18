@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zanim/zanim",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zanim/zanim.h",
+    "src/clip_codec.c",
+    "src/dqs_skin.c",
+    "src/ik.c",
+    "src/material.c",
+    "src/mesh.c",
+    "src/normals.c",
+    "src/pose_graph.c",
+    "src/zanim.c",
+    "src/zanim_internal.h",
+    "tests/geometry.h",
+    "tests/legacy.h",
+    "tests/test_zanim.c",
+    "zcode-package.json"
+  ]
+}

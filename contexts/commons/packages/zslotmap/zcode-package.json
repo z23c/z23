@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zslotmap/zslotmap",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zslotmap/zslotmap.h",
+    "src/zslotmap.c",
+    "src/zslotmap_internal.h",
+    "src/zslotmap_iter.c",
+    "src/zslotmap_ops.c",
+    "tests/test_zslotmap.c",
+    "zcode-package.json"
+  ]
+}

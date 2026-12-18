@@ -1,0 +1,9 @@
+getblockchaininfo	200	0	-1	../send_z23/getblockchaininfo.json
+getinfo	200	0	-1	../send_z23/getinfo.json
+getnetworkinfo	200	0	-1	../send_z23/getnetworkinfo.json
+getnetworksolps	200	0	-1	../send_z23/getnetworksolps.json
+listunspent	200	0	-1	../send_z23/listunspent.json
+walletsummary	200	0	-1	../send_z23/walletsummary.json
+z_listunspent	200	0	-1	../send_z23/z_listunspent.json
+z_sendmany	200	0	-1	../send_op_failed/z_sendmany.json
+z_getoperationstatus	200	0	-1	../send_conflicting_release/z_getoperationstatus.json

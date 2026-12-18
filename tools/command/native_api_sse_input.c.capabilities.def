@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for the ops.api STREAM input contract. */
+ZCL_MODULE_CAPABILITY("tools/command/native_api_sse_input.c", CAP_NONE, "validates STREAM max_events, last_event_id and event before any socket opens; no network or filesystem reach of its own")

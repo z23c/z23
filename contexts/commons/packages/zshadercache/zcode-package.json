@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zshadercache/zshadercache",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshadercache/zshadercache.h",
+    "src/hash.c",
+    "src/zshadercache.c",
+    "tests/test_zshadercache.c",
+    "zcode-package.json"
+  ]
+}

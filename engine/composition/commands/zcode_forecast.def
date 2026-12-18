@@ -1,0 +1,53 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+/* Passive advisory forecast market leaves under zcode.focus.
+ * Zero money, zero tokens, zero wallets, zero execution/scheduling authority. */
+
+ZCL_COMMAND_READY_COMMAND(
+    "zcode.focus.forecast", "zcode.focus", "",
+    "Seal one passive advisory forecast into workspace CAS",
+    "Seals an immutable 424-byte zcl.forecast.v1 and optional 248-byte "
+    "zcl.forecast.provenance.v1 into the workspace CAS for one of the 5 "
+    "forecast domains. Strictly advisory-only: grants no execution, "
+    "acceptance, scheduling, or deployment authority.",
+    ZCL_COMMAND_RESULT_BUDGET,
+    "zcode,focus,forecast,advisory,cas,calibration",
+    "zcl.zcode_focus_forecast.input.v1",
+    "zcl.zcode_focus_forecast.v1",
+    "workspace,domain,prob_bp,horizon_unix,predictor_id,work,subject_kind,"
+    "subject_root,submitted_tip,remote_base,threshold,rationale,focus_root,"
+    "story_graph_root,attention_bid_root,created_unix,context_digest,"
+    "model_family,host_id,parent_lineage_id,evidence_roots,prompt_tokens,"
+    "completion_tokens,forecast_latency_ms",
+    "workspace,domain,prob_bp,horizon_unix,predictor_id",
+    "z23 zcode focus forecast --input='{...}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_zcode_focus_forecast)
+
+ZCL_COMMAND_READY_READ(
+    "zcode.focus.calibrate", "zcode.focus", "",
+    "Project read-only forecast calibration, correlation, and baseline skill",
+    "Walks workspace CAS forecasts and provenances read-only to report "
+    "integer Brier/log calibration, Kish effective sample size n_eff_bp, "
+    "causal rolling historical baseline skill (bss_bp, lss_mnat_delta), and "
+    "measured overhead. Never writes CAS or fabricates missing baselines.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "zcode,focus,calibrate,forecast,correlation,baseline,readonly",
+    "zcl.zcode_focus_calibrate.input.v1",
+    "zcl.zcode_focus_calibrate.v1",
+    "workspace,work,subject_root,domain,threshold,predictor_id,outcomes,"
+    "baseline_window,now",
+    "workspace",
+    "z23 zcode focus calibrate --input='{\"workspace\":\".\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE,
+    zcl_native_handle_zcode_focus_calibrate)

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zframegraph/zframegraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zframegraph/zframegraph.h",
+    "src/zfg_alias.c",
+    "src/zfg_dependency.c",
+    "src/zfg_internal.h",
+    "src/zfg_schedule.c",
+    "src/zfg_sync.c",
+    "src/zframegraph.c",
+    "tests/test_zframegraph.c",
+    "zcode-package.json"
+  ]
+}

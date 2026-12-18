@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zpack2d/zpack2d",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpack2d/zpack2d.h",
+    "src/zpack2d.c",
+    "tests/test_zpack2d.c",
+    "zcode-package.json"
+  ]
+}

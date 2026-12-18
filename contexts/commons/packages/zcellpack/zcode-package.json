@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "name": "zcellpack/zcellpack",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcell/zcell",
+      "root": "9f6ab1dd498dd46cfa4deac31f8ea3c5573948d51190f80b553388161e8895a8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zchunkcache/zchunkcache",
+      "root": "1ee3913ac35ab40c35eb020c0c4320e0351f96530f96217a7e7fd2d598903785",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zgeomstream/zgeomstream",
+      "root": "83489434ab4da1ae8b50b2f1eaa8dda9dc80b479453ada48a90e7c87e7f020c2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zhlod/zhlod",
+      "root": "4f7004e8ed6401585d4f9eee92f2f327591d9cf1f501156548caccbc18d00756",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zstream/zstream",
+      "root": "beaf3aad3817607e0446c42d9ceba86b6a7da731c82adeb19f1c5cddfb8246d5",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztexstream/ztexstream",
+      "root": "764836d076943f6e66f572440b8e923309c8a111715b5bc407fcbf4369b3edac",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zcellpack/zcellpack.h",
+    "src/manager.c",
+    "src/manager_schedule.c",
+    "src/manager_tick.c",
+    "src/package.c",
+    "src/sha3.c",
+    "src/zcellpack.c",
+    "src/zcellpack_internal.h",
+    "tests/test_zcellpack.c",
+    "zcode-package.json"
+  ]
+}

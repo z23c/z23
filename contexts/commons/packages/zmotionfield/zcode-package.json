@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "name": "zmotionfield/zmotionfield",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zdenoise/zdenoise",
+      "root": "d8483b85581b1db4f8bb641d0cccc693f708952fa1f544481316d55d815fbae2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmotionblur/zmotionblur",
+      "root": "17ea64e548eb741de632c7cafe41cf1c1fa1df95df4a389e1e344f27bc149d6f",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zskinmesh/zskinmesh",
+      "root": "04bbebcba22673d2e800fe63c66a535de93a3e83a8ccd01275d6016bd48b6eec",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztaa/ztaa",
+      "root": "911be451aa9e4130b723c798c3fb5d5e1f752bf68d3925ab5a6579fea5d8b91b",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmotionfield/zmotionfield.h",
+    "src/zmotionfield.c",
+    "tests/scenarios.h",
+    "tests/test_zmotionfield.c",
+    "zcode-package.json"
+  ]
+}

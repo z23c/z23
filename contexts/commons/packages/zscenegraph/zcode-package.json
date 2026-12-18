@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zscenegraph/zscenegraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zscenegraph/zscenegraph.h",
+    "src/zscenegraph.c",
+    "src/zsg_decompose.c",
+    "src/zsg_internal.h",
+    "src/zsg_math.c",
+    "src/zsg_query.c",
+    "src/zsg_update.c",
+    "tests/test_zscenegraph.c",
+    "zcode-package.json"
+  ]
+}

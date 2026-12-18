@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare filesystem read capability for bundle manifest cache. */
+ZCL_MODULE_CAPABILITY("engine/composition/src/state_offer_service_manifest.c",
+    CAP_FS_READ,
+    "Stats and opens registered consensus bundle files to cache manifest metadata for state_offer_service.")

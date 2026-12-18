@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zvirtualmesh/zvirtualmesh",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvirtualmesh/zvirtualmesh.h",
+    "src/paged_dag.c",
+    "src/paged_residency.c",
+    "src/zvirtualmesh.c",
+    "tests/scene.h",
+    "tests/test_zvirtualmesh.c",
+    "zcode-package.json"
+  ]
+}

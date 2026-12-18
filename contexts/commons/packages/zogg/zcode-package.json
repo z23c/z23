@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zogg/zogg",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zogg/zogg.h",
+    "src/zogg.c",
+    "src/zogg_crc.c",
+    "src/zogg_internal.h",
+    "src/zogg_page.c",
+    "src/zogg_reasm.c",
+    "src/zogg_span.c",
+    "tests/test_zogg.c",
+    "zcode-package.json"
+  ]
+}

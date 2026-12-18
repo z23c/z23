@@ -1,0 +1,4 @@
+# check_silent_bool_errors RATCHET baseline (shrink-only).
+# Stable key = <relpath>::<guarded_call>. A swallowed call failure:
+#   if (!call(...)) return false;   with no LOG_* and no // raw-return-ok:
+# Regenerate after fixing some: ZCL_LINT_MODE=UPDATE ./build/bin/z23-lint check-silent-errors-bool

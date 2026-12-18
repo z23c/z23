@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_init_wintask_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated test-tmp worker, task XML, and symlink fixtures (mkdtemp, private_file, symlink on POSIX). Never a live datadir")

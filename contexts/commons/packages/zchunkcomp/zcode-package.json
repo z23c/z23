@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zchunkcomp/zchunkcomp",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zchunkcomp/zchunkcomp.h",
+    "src/zchunkcomp.c",
+    "tests/test_zchunkcomp.c",
+    "zcode-package.json"
+  ]
+}

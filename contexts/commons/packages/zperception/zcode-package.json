@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "zperception/zperception",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zperception/zperception.h",
+    "src/zperception.c",
+    "tests/test_zperception.c",
+    "zcode-package.json"
+  ]
+}

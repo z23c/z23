@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zmeshpack/zmeshpack",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmeshpack/zmeshpack.h",
+    "src/zmeshpack.c",
+    "src/zmp_bits.c",
+    "src/zmp_index.c",
+    "src/zmp_internal.h",
+    "src/zmp_norm.c",
+    "src/zmp_pos.c",
+    "tests/test_zmeshpack.c",
+    "zcode-package.json"
+  ]
+}

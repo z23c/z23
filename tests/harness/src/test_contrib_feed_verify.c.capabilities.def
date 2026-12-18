@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_feed_verify.c", CAP_NONE, "In-memory URL, ETag and maintainer-signature feed proofs over known-answer vectors: no filesystem, network or process reach")

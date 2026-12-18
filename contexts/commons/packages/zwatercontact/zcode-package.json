@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "name": "zwatercontact/zwatercontact",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zocean/zocean",
+      "root": "8383fb4aba63722b5958ec74fd5f02ed6c83a8dbf0a2ec1a687b57e5ac5516d1",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": [
+    "app/main.c"
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zwatercontact/zwatercontact.h",
+    "src/step.c",
+    "src/zwatercontact.c",
+    "src/zwc_internal.h",
+    "tests/test_zwatercontact.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_contrib_host_guard.c", CAP_FS_READ|CAP_CLOCK, "Verdict cases are pure in-memory. The live smoke case reads one host snapshot (sysfs battery, /proc/meminfo, statvfs) and the local wall minute through the guard sampler. No network, process, or write reach")

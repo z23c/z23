@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "name": "zvirtualtex/zvirtualtex",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvirtualtex/zvirtualtex.h",
+    "src/zvirtualtex.c",
+    "src/zvt_atlas.c",
+    "src/zvt_feedback.c",
+    "src/zvt_pagetable.c",
+    "tests/test_zvirtualtex.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zwater/zwater",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zwater/zwater.h",
+    "src/wat_absorb.c",
+    "src/wat_caustics.c",
+    "src/wat_refract.c",
+    "src/zwater.c",
+    "src/zwtr_internal.h",
+    "tests/test_zwater.c",
+    "zcode-package.json"
+  ]
+}

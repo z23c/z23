@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: pure in-memory diff inspection. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_qualify.c", CAP_NONE, "Inspects a unified diff and an owned-path allowlist in memory, reuses the shared restricted-path predicate, and builds a JSON report; no filesystem, network, or process reach")

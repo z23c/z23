@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "name": "zvehicleaudio/zvehicleaudio",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zchassis/zchassis",
+      "root": "f59f607e9185e0ef2c2808df7e57c42351f9abaaddbcfb2020b762e1118a11bb",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zreverb/zreverb",
+      "root": "dbeedde286b5c77ee27648ce63f89851c1df65334857639dd8c93c4446839afe",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zspataudio/zspataudio",
+      "root": "6d4cecdb39a5caccf4e53e9aaa027cb2edf69bcc0c8c97ad05428e086a93dd75",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "ztire/ztire",
+      "root": "079060ea42994d03735644dbb866a2393d9dd36db04a0dd2ed1b32ad07c4a6b9",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvehicleaudio/zvehicleaudio.h",
+    "src/zva_engine.c",
+    "src/zva_internal.h",
+    "src/zva_num.c",
+    "src/zva_space.c",
+    "src/zva_tire.c",
+    "src/zva_trans.c",
+    "src/zva_validate.c",
+    "src/zva_wind.c",
+    "src/zvehicleaudio.c",
+    "tests/test_zvehicleaudio.c",
+    "tests/zva_fail_closed.h",
+    "tests/zva_hardening.h",
+    "zcode-package.json"
+  ]
+}

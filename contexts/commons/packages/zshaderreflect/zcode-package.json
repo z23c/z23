@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zshaderreflect/zshaderreflect",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zshaderreflect/zshaderreflect.h",
+    "src/zshaderreflect.c",
+    "src/zsr_internal.h",
+    "src/zsr_layout.c",
+    "src/zsr_opcodes.h",
+    "src/zsr_resolve.c",
+    "src/zsr_spirv.c",
+    "tests/test_zshaderreflect.c",
+    "zcode-package.json"
+  ]
+}

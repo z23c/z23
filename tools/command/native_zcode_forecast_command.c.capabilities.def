@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_zcode_forecast_command.c", CAP_NONE, "All CAS reads/writes, task-index scans, outcome reads, and wall-clock queries are mediated by classified in-tree owners.")

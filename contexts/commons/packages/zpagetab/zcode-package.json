@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zpagetab/zpagetab",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpagetab/zpagetab.h",
+    "src/pagetab_fault.c",
+    "src/pagetab_frames.c",
+    "src/pagetab_residency.c",
+    "src/zpagetab.c",
+    "src/zpagetab_internal.h",
+    "tests/test_zpagetab.c",
+    "tests/zpt_test_checks.h",
+    "tests/zpt_test_guards.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "name": "zmeshcook/zmeshcook",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zassetgraph/zassetgraph",
+      "root": "9fe5dcc70ebcf66765ba3e3552300d69498b5892bdfa1207f9690e0a5817c563",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zgeomstream/zgeomstream",
+      "root": "83489434ab4da1ae8b50b2f1eaa8dda9dc80b479453ada48a90e7c87e7f020c2",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmeshlet/zmeshlet",
+      "root": "74594c0ccf7c2f1aee1289b76383785951d85ce30472cbf7e48ddf1da681c717",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zmeshopt/zmeshopt",
+      "root": "364765293edf8751f4a606e7762a8807e67f1807d322e0eae3ce3d4a799f19f0",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zsimplify/zsimplify",
+      "root": "4fbace87827741d8af6c34c1fc7670038bfea151c28752d5f1160c3a36b0ce1c",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvirtualmesh/zvirtualmesh",
+      "root": "facf36b34fa29ce8daa9300027f423abbc00d2d7cabccecb9582cf506dd3b82c",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmeshcook/zmeshcook.h",
+    "src/zmc_adjacency.c",
+    "src/zmc_geometry.c",
+    "src/zmc_internal.h",
+    "src/zmc_pages.c",
+    "src/zmc_reduce.c",
+    "src/zmc_runtime.c",
+    "src/zmeshcook.c",
+    "tests/test_zmeshcook.c",
+    "tests/zmc_boundaries.h",
+    "tests/zmc_checks.h",
+    "tests/zmc_fixture.h",
+    "zcode-package.json"
+  ]
+}

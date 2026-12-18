@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "zroadedit/zroadedit",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zroadedit/zroadedit.h",
+    "src/digest.c",
+    "src/geometry.c",
+    "src/internal.h",
+    "src/validate.c",
+    "src/zroadedit.c",
+    "tests/test_edges.h",
+    "tests/test_zroadedit.c",
+    "zcode-package.json"
+  ]
+}

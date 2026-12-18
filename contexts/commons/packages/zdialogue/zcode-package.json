@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zdialogue/zdialogue",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdialogue/zdialogue.h",
+    "src/zdialogue.c",
+    "src/zdialogue_check.c",
+    "src/zdialogue_exec.c",
+    "src/zdialogue_pred.c",
+    "src/zdialogue_util.h",
+    "tests/test_zdialogue.c",
+    "zcode-package.json"
+  ]
+}

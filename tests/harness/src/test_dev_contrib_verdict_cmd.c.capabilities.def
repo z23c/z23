@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/test_dev_contrib_verdict_cmd.c", CAP_FS_READ|CAP_FS_WRITE, "Writes a private verdicts log in a temp directory, including a symlink, and checks the verdict command.")

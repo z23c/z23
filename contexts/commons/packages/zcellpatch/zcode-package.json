@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "zcellpatch/zcellpatch",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zassetgraph/zassetgraph",
+      "root": "9fe5dcc70ebcf66765ba3e3552300d69498b5892bdfa1207f9690e0a5817c563",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcell/zcell",
+      "root": "9f6ab1dd498dd46cfa4deac31f8ea3c5573948d51190f80b553388161e8895a8",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zpersistence/zpersistence",
+      "root": "c0bec89a6a5e01a11d43400285ddfddb7d0fac24c198f4a630d36c3a2183edc6",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zworldcrdt/zworldcrdt",
+      "root": "ba037d3547472496981d5fb5cbd5377a5192e7ebff47a0aac9391e90ec0b894f",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zcellpatch/zcellpatch.h",
+    "src/zcellpatch.c",
+    "src/zcp_codec.c",
+    "src/zcp_edit.c",
+    "src/zcp_internal.h",
+    "src/zcp_merge.c",
+    "src/zcp_store.c",
+    "tests/test_zcellpatch.c",
+    "tests/zcp_hardening.h",
+    "tests/zcp_persistence.h",
+    "tests/zcp_validation.h",
+    "zcode-package.json"
+  ]
+}

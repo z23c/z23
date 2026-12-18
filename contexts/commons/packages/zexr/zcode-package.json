@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zexr/zexr",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zexr/zexr.h",
+    "src/zexr.c",
+    "src/zexr_half.c",
+    "src/zexr_hdr.c",
+    "src/zexr_hw.c",
+    "src/zexr_internal.h",
+    "src/zexr_io.c",
+    "src/zexr_scan.c",
+    "tests/test_zexr.c",
+    "zcode-package.json"
+  ]
+}

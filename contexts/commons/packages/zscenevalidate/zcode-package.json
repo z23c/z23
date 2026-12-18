@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "name": "zscenevalidate/zscenevalidate",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zassetgraph/zassetgraph",
+      "root": "9fe5dcc70ebcf66765ba3e3552300d69498b5892bdfa1207f9690e0a5817c563",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcollision/zcollision",
+      "root": "c11b65bfbd855cbeb0907b9908cee0eca65657c399a307e2db8761bf56f12d5d",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    },
+    {
+      "name": "zscene/zscene",
+      "root": "192c7029a610934d52edb3c7b699644605057f7f912b83605c62330653d137a1",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zscenevalidate/zscenevalidate.h",
+    "src/zscenevalidate.c",
+    "src/zsv_internal.h",
+    "src/zsv_issues.c",
+    "src/zsv_relations.c",
+    "src/zsv_spatial.c",
+    "src/zsv_transform.c",
+    "tests/scenario.h",
+    "tests/test_zscenevalidate.c",
+    "zcode-package.json"
+  ]
+}

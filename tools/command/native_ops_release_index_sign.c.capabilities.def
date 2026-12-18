@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare read/write filesystem capability for ops.release.index-sign. */
+ZCL_MODULE_CAPABILITY("tools/command/native_ops_release_index_sign.c",
+    CAP_FS_READ|CAP_FS_WRITE,
+    "Reads canonical z23-pindex-v1 and 0600 SLH-DSA seed files and writes detached z23-pindex-sig-v1 files without overwriting.")

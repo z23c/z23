@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "zaudio/zaudio",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zaudio/zaudio.h",
+    "src/audio_doppler.c",
+    "src/audio_mixer.c",
+    "src/audio_reverb.c",
+    "src/audio_spatial.c",
+    "src/zaudio.c",
+    "src/zaudio_gen.c",
+    "src/zaudio_internal.h",
+    "src/zaudio_render.c",
+    "src/zinput.c",
+    "tests/test_zaudio.c",
+    "tests/zaudio_input_cases.h",
+    "tests/zaudio_mixer_cases.h",
+    "tests/zaudio_spatial_cases.h",
+    "zcode-package.json"
+  ]
+}

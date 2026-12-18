@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_roi_freshness.c", CAP_FS_READ, "Reads regular owned files to compare SHA3-256 pins before a volunteer claim. Refuses symlinks, directories, and files over 512 KiB. No writes, network, or process reach.")

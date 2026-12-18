@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_autopilot_cli_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Direct autopilot handler cases use an isolated test-tmp checkout, a mock driver, and a symlink refusal. Never a live datadir")

@@ -1,0 +1,13 @@
+/* The standalone stranger-facing application is package ten in the Commons
+ * graph. It uses the same row shape as zcode_package_registry.def so every
+ * generic graph consumer can append it without an application-specific
+ * runner. The key is a deterministic public alpha fixture identity, never an
+ * owner or stable-release key. */
+ZCODE_PACKAGE("zclassic23/commons-demo", "contexts/commons/modules/commons_demo", 18,
+    "3cdce56f9933257ecafa4e8e78cf40d463fdbea5d9eb26951622e839d90d53e4",
+    "3dd6522ad12a69741142d8ebb3bf1da1cb05bc965c446a5343c59df14173f852",
+    "8c59ac8051fc8cc00756930ea2104079bd5fc3d15eb825d679892ebec8b275ac",
+    "5248ed185e660715f1e9250e60f432df7601fc95ac70c4ba71a4b00db1c5cbdb",
+    "772140125030b70046d385ad60301af90ab5acac86160d58b7612cf075c8f4ed",
+    "021492bc6a132ac91cb8b9f57d2b809dd2bdb8e1a294d3edbb6c6f7fc03bf11cac",
+    "86cf432f40d449236c460d530e37b8b887fea97129e8e5c11f9dea414152d5b15f3ff170cc18aa8783bf1955d3e89358f5d1a2e725ca6e7c65cee347ba57f441")

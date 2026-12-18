@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zspataudio/zspataudio",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zspataudio/zspataudio.h",
+    "src/zspa_doppler.c",
+    "src/zspa_ear.c",
+    "src/zspa_internal.h",
+    "src/zspa_level.c",
+    "src/zspa_mix.c",
+    "src/zspa_num.c",
+    "src/zspataudio.c",
+    "tests/test_zspataudio.c",
+    "zcode-package.json"
+  ]
+}

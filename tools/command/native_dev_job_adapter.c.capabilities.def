@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_job_adapter.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "Performs replay-proof SHA3-256 challenge-response framing over a connected stream, appends audit lines, validates canonical repo path, checks owned job PID liveness, and dispatches typed start/wait/cancel via local dev.fleet.job")

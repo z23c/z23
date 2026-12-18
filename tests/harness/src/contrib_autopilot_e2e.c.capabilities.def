@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_autopilot_e2e.c", CAP_FS_READ, "Checks the mode of a bundle written under an isolated test-tmp state dir. The git fixture and mock driver live in contrib_runner_e2e_support.c")

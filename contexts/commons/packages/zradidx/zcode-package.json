@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zradidx/zradidx",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zradidx/zradidx.h",
+    "src/zradidx.c",
+    "src/zradidx_morton.c",
+    "src/zradidx_query.c",
+    "src/zradidx_sort.c",
+    "src/zradidx_tree.c",
+    "src/zri_internal.h",
+    "tests/test_zradidx.c",
+    "tests/zradidx_oracle.h",
+    "zcode-package.json"
+  ]
+}

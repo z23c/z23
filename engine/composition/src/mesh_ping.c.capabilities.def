@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_ping.c", CAP_CLOCK, "Authenticated mesh ping service over mesh_stream: measures monotonic RTT and wall responder timestamps, waits on condition variables up to a bounded timeout")

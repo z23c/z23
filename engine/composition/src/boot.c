@@ -1,0 +1,3731 @@
+/* Copyright (c) 2009-2010 Satoshi Nakamoto
+ * Copyright (c) 2009-2014 The Bitcoin Core developers
+ * Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Distributed under the MIT software license, see the accompanying
+ * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
+#include "platform/socket_compat.h"
+#include "platform/directory_compat.h"
+#include "platform/time_compat.h"
+#include "config/boot_blkidx_ladder.h"
+#include "config/boot_block_tree_cache.h"
+#include "config/boot_ballot_catalog.h"
+#include "config/boot_blocktree_cleanup.h"
+#include "config/boot_flight_recorder.h"
+#include "config/flysync_island.h"
+#include "config/bundle_exporter.h"
+#include "config/boot_cursor_state.h"
+#include "config/boot_datadir_lock.h"
+#include "config/boot_internal.h"
+#include "config/boot_rpc_retry.h"
+#include "config/boot_wallet_pending_restore.h"
+#include "config/boot_wallet_cutover_replay.h"
+#include "config/boot_wallet_cutover_publish.h"
+#include "controllers/wallet_private_broadcast.h"
+#include "services/wallet_private_relay.h"
+#include "models/wallet_tx.h"
+#include "storage/wallet_projection.h"
+#include "storage/event_log_singleton.h"
+#include "controllers/wallet_helpers.h"
+#include "config/boot_projection_hole_scan.h"
+#include "config/boot_legacy_blocks.h"
+#include "config/boot_memory_guard.h"
+#include "config/boot_postmortem.h"
+#include "config/boot_error.h"
+#include "config/boot_refusal_reports.h"
+#include "config/boot_block_files_fingerprint.h"
+#include "config/boot_shutdown_marker.h"
+#include "util/shutdown_stagewatch.h"
+#include "config/boot_fast_restart.h"
+#include "config/boot_snapshot_failure_memory.h"
+#include "config/boot_snapshot_import.h"
+#include "config/boot_snapshot_install.h"
+#include "config/boot_stale_locks.h"
+#include "config/boot_first_run_banner.h"
+#include "config/boot_wallet_phrase.h"
+#include "config/boot_wallet_db_separate.h"
+#include "boot_timing_marks_internal.h"
+#include "boot_block_index_scan_internal.h"
+#include "support/cleanse.h"
+#include "net/snapshot_sync_contract.h"
+#include "services/chain_activation_service.h"
+#include "services/chain_restore_boot_snapshot.h"
+#include "services/chain_restore_executor.h"
+#include "services/chain_restore_integrity.h"
+#include "services/chain_restore_repair.h"
+#include "services/chain_state_service.h"
+#include "services/nullifier_backfill_service.h"
+#include "util/service_state.h"
+#include "services/service_state_driver.h"
+#include "services/chain_tip.h"
+#include "services/sync_benchmark_service.h"
+#include "services/recovery_policy.h"
+#include "services/utxo_recovery_service.h"
+#include "supervisors/staged_sync_supervisor.h"
+#include "storage/progress_store.h"
+#include "storage/anchor_kv.h"  /* seed the verified Sapling anchor frontier at boot */
+#include "storage/nullifier_kv.h"
+#include "jobs/reducer_frontier.h"
+#include "jobs/refold_progress.h"  /* refold_progress_mark_started_from_anchor (B2) */
+#include "jobs/stage_repair.h"
+#include "jobs/tip_finalize_stage.h"
+#include "storage/utxo_reimport_flag.h"
+#include "storage/boot_auto_reindex.h"   /* #6 B1: terminal mark on dead-end */
+#include "storage/boot_auto_refold.h"    /* A1: consume the escalator's armed refold */
+#include "config/consensus_state_install_runtime.h" /* 1b/1c: sovereign complete-state install */
+#include "config/boot_crashonly.h"
+#include "services/header_probe.h"
+#include "services/block_index_integrity.h"
+#include "services/sovereign_promotion_service.h"
+#include "services/wallet_backup_service.h"
+#include "services/disk_monitor.h"
+#include "services/binary_staleness_service.h"
+#include "services/storage_housekeeping.h"
+#include "config/boot_asset_swarm.h"
+#include "services/binary_ab_fallback.h"
+#include "services/ibd_throttle.h"
+#include "services/db_maintenance.h"
+#include "config/boot_network_monitor.h"
+#include "controllers/wallet_scan.h"
+#include "util/blocker.h"
+#include "util/boot_status.h"
+#include "util/ar_step_readonly.h"
+#include "util/signal_handler.h"
+#include "util/self_backtrace.h"
+#include "util/thread_registry.h"
+#include "util/sync.h"
+#include "util/safe_alloc.h"
+#include "util/boot_phase.h"
+#include "util/boot_scan.h"
+#include "util/sysinit.h"
+#include "platform/os_sandbox.h"
+#include "platform/private_directory.h"
+#include "util/util.h"
+#include "net/msgprocessor.h"
+#include "chain/chainparams.h"
+#include "keys/key.h"
+#include "keys/pubkey.h"
+#include "coins/coins_view.h"
+#include "coins/utxo_commitment.h"
+#include "chain/checkpoints.h"
+#include "storage/coins_view_sqlite.h"
+#include "storage/coins_view_kv.h"
+#include "base/serialize_le.h"
+#include "storage/coins_kv.h"
+#include "storage/consensus_db.h"
+#include "storage/coins_db.h"
+#include "storage/ldb_snapshot.h"
+#include "consensus/validation.h"
+#include "controllers/blockchain_controller.h"
+#include "controllers/repair_controller.h"
+#include "controllers/chain_inspect_controller.h"
+#include "controllers/misc_controller.h"
+#include "controllers/network_controller.h"
+#include "rpc/httpserver.h"
+#include "controllers/mining_controller.h"
+#include "controllers/transaction_controller.h"
+#include "rpc/server.h"
+#include "storage/block_index_db.h"
+#include "storage/block_index_projection.h"
+#include "storage/disk_block_io.h"
+#include "services/block_index_loader.h"
+#include "validation/chainstate.h"
+#include "validation/main_state.h"
+#include "validation/process_block.h"
+#include "validation/contextual_check_tx.h"
+#include "net/connman.h"
+#include "net/netbase.h"
+#include "keys/key_io.h"
+#include "mining/gen.h"
+#include "script/standard.h"
+#include "controllers/api_controller.h"
+#include "controllers/explorer_internal.h"
+#include "controllers/explorer_controller.h"
+#include "controllers/wallet_controller.h"
+#include "controllers/zslp_controller.h"
+#include "wallet/wallet.h"
+#include "wallet/wallet_sqlite.h"
+#include "wallet/wallet_keystore.h"
+#include "wallet/wallet_lock.h"
+#include "wallet/wallet_canary.h"
+#include "wallet/wallet_db.h"
+#include "sapling/params_init.h"
+#include "config/boot_params_gate.h"
+#include "metrics/metrics.h"
+#include "chain/pow.h"
+#include "controllers/sync_controller.h"
+#include "controllers/legacy_import.h"
+#include "controllers/snapshot_controller.h"
+#include "validation/update_coins.h"
+#include "validation/connect_block.h"
+/* LevelDB dbwrapper only used for legacy import paths */
+#include "net/tor_integration.h"
+#include "net/https_server.h"
+#include "net/fast_sync.h"
+#include "net/peer_strategy.h"
+#include "event/event.h"
+#include "controllers/event_controller.h"
+#include "models/block.h"
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <signal.h>
+#include <time.h>
+#include <pthread.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <limits.h>
+#include <sqlite3.h>
+#include "boot_steps_internal.h"
+#include "boot_cutover_startup_internal.h"
+static struct main_state g_state;
+static struct coins_view_sqlite g_coins_sqlite;
+/* Read authority for the coins_tip cache backing: a read-only coins_view over
+ * coins_kv (canonical UTXO set in progress.kv, authored in-txn by the reducer —
+ * atomically consistent with the stage cursor on every crash). The legacy
+ * g_coins_sqlite is still opened for legacy damage-recovery best-block reads
+ * below; retiring that fallback is remaining one-write-path debt. */
+static struct coins_view_kv g_coins_read_view;
+static struct coins_view_cache g_coins_tip;
+static struct chain_activation_controller g_activation_ctl;
+struct chain_activation_controller *boot_activation_controller(void)
+{
+    return &g_activation_ctl;
+}
+static struct block_tree_db g_block_tree;
+/* g_active_block_tree is defined in core/modules/validation (declared in
+ * <validation/process_block.h>); boot publishes g_block_tree into it once
+ * the tree is open. */
+static bool g_block_tree_open = false;
+static struct tx_mempool g_mempool;
+static struct rpc_table g_rpc_table;
+static struct msg_processor g_msg_processor;
+static struct connman g_connman;
+static struct wallet g_wallet;
+static struct gen_context g_gen;
+static struct wallet_sqlite g_wallet_sqlite;
+static bool g_wallet_sapling_load_ok;
+static struct node_db g_node_db;
+static struct boot_wallet_db_separate g_wallet_db_separate;
+
+void boot_wallet_db_separate_shutdown(void)
+{ boot_wallet_db_separate_detach(&g_wallet_db_separate, &g_node_db); }
+
+bool boot_wallet_cutover_startup_node_db_matches(const struct node_db *ndb)
+{
+    return ndb == &g_node_db && boot_stage_is(BOOT_STAGE_BLOCK_INDEX_LOADED);
+}
+
+bool boot_wallet_cutover_recovery_context_matches(const struct node_db *ndb,
+    const struct wallet_sqlite *ws)
+{
+    return ndb == &g_node_db && ws == &g_wallet_sqlite &&
+        (boot_stage_is(BOOT_STAGE_WALLET_LOADED) ||
+         boot_stage_is(BOOT_STAGE_BLOCK_INDEX_LOADED));
+}
+
+bool boot_wallet_cutover_startup_context_matches(const struct node_db *ndb,
+    const struct wallet_sqlite *ws, const struct wallet *wallet,
+    const struct main_state *main)
+{
+    return boot_wallet_cutover_startup_node_db_matches(ndb) &&
+           ws == &g_wallet_sqlite && wallet == &g_wallet && main == &g_state;
+}
+
+bool boot_wallet_cutover_replay_context_matches(const struct node_db *ndb,
+    const struct wallet_sqlite *ws, const struct wallet *wallet, const struct main_state *main)
+{
+    return boot_stage_is(BOOT_STAGE_CHAIN_TIP_RESOLVED) && ndb == &g_node_db &&
+        ws == &g_wallet_sqlite && wallet == &g_wallet && main == &g_state;
+}
+
+bool boot_wallet_allows_coin_repair(void)
+{
+    if (!g_wallet_sqlite.db) return false;
+    struct wallet_cutover_binding binding;
+    return wallet_sqlite_cutover_read(&g_wallet_sqlite, &binding) ==
+           WALLET_CUTOVER_ABSENT;
+}
+
+struct zcl_result boot_install_startup_bundle(struct node_db *ndb,
+    struct main_state *ms, const char *bundle_path, const char *datadir,
+    struct consensus_state_install_runtime_result *out)
+{
+    bool startup = boot_wallet_cutover_startup_context_matches(
+        ndb, &g_wallet_sqlite, &g_wallet, ms);
+    struct zcl_result result = consensus_state_install_from_bundle_guarded(ndb, ms, bundle_path,
+        datadir, &g_wallet_sqlite, &g_wallet, out);
+    if (!startup && out) out->owner_gate_refused = true;
+    return result;
+}
+
+struct zcl_result boot_install_terminal_bundle(struct node_db *ndb,
+    struct main_state *ms, const char *bundle_path, const char *datadir,
+    struct consensus_state_install_runtime_result *out)
+{
+    return consensus_state_install_from_bundle_terminal_guarded(ndb, ms, bundle_path,
+        datadir, &g_wallet_sqlite, &g_wallet, out);
+}
+
+#ifdef ZCL_TESTING
+void boot_wallet_cutover_test_slots(struct node_db **ndb, struct wallet_sqlite **ws,
+                                    struct wallet **wallet, struct main_state **main)
+{
+    *ndb = &g_node_db; *ws = &g_wallet_sqlite; *wallet = &g_wallet; *main = &g_state;
+}
+#endif
+
+static struct db_service g_db_service;
+static struct app_runtime_context g_boot_runtime;
+static const char *g_datadir = NULL;
+static const struct app_context *g_boot_app_ctx;
+const char *g_blog_datadir = NULL;
+static _Atomic bool g_running = false;
+static struct wallet_backup_config g_wallet_backup_cfg;
+static struct disk_monitor_config g_disk_monitor_cfg;
+static struct binary_staleness_config g_binary_staleness_cfg;
+static struct ibd_throttle_config g_ibd_throttle_cfg;
+static struct zcl_service_kernel g_guard_kernel;
+static struct zcl_service_kernel g_maintenance_kernel;
+static struct zcl_service_kernel g_boot_db_kernel;
+static struct db_service *boot_runtime_db_service(void)
+{
+    return db_service_is_started(&g_db_service) ? &g_db_service : NULL;
+}
+/* Policy-gated UTXO wipe moved to utxo_recovery_service.c.
+ * boot_policy_wipe_utxos → utxo_recovery_wipe(&g_node_db, reason) */
+static bool boot_db_enter_turbo_mode(void)
+{
+    struct db_service *dbsvc = boot_runtime_db_service();
+    if (dbsvc)
+        return db_service_ibd_turbo_mode(dbsvc);
+    return g_node_db.open && node_db_ibd_turbo_mode(&g_node_db);
+}
+static bool boot_db_restore_normal_mode(void)
+{
+    struct db_service *dbsvc = boot_runtime_db_service();
+    if (dbsvc)
+        return db_service_normal_mode(dbsvc);
+    return g_node_db.open && node_db_normal_mode(&g_node_db);
+}
+static bool boot_db_set_sync_batch_size(int batch_size)
+{
+    struct db_service *dbsvc = boot_runtime_db_service();
+    if (dbsvc)
+        return db_service_set_sync_batch_size(dbsvc, batch_size);
+    if (!g_node_db.open)
+        return false;
+    node_db_set_sync_batch_size(&g_node_db, batch_size);
+    return true;
+}
+/* Shielded backfill moved to utxo_recovery_service.c — utxo_recovery_backfill_shielded(). */
+static struct metrics_context g_metrics;
+/* SQLite tuning and file operations now live in the model layer:
+ *   node_db_ibd_turbo_mode(), node_db_normal_mode() — database.h
+ *   file_copy(), dir_copy()                         — file_ops.h
+ */
+/* Background ZK param loading */
+static char g_params_dir_buf[1024];
+static _Atomic bool g_params_loaded = false;
+static struct boot_svc_ctx g_svc;
+/* Single source of truth for the live boot service context — the &g_svc handed
+ * to app_init_services; boot_services.c's main.c-facing entry points read it. */
+struct boot_svc_ctx *boot_active_svc(void) { return &g_svc; }
+#ifdef ZCL_TESTING
+void boot_test_bind_app_context(const struct app_context *ctx);
+void boot_test_bind_app_context(const struct app_context *ctx) { g_boot_app_ctx = ctx; }
+#endif
+void *load_params_thread(void *arg)
+{
+    (void)arg;
+    printf("Loading verification keys (background)...\n");
+    if (sapling_init_params(g_params_dir_buf)) {
+        atomic_store(&g_params_loaded, true);
+        printf("Verification keys loaded.\n");
+        return NULL;
+    }
+    /* Present-but-refused. Absent and refused cost the same one capability,
+     * so both are decided in boot_params_gate.c; it installs the compiled-in
+     * verifying keys, names the capability, and tells us whether shielded
+     * proof VALIDATION is armed. */
+    if (boot_params_gate_on_load_refused(g_params_dir_buf))
+        atomic_store(&g_params_loaded, true);
+    return NULL;
+}
+/* Block index, chainstate rebuild, and address backfill are in
+ * boot_index.c. Service startup (P2P, RPC, Tor) and shutdown
+ * are in boot_services.c. */
+/* ── boot.c decomposition ──────────────────────────────────────────
+ * app_init is split into named, single-responsibility `boot_step_*`
+ * static functions returning bool — true to continue, false to bail.
+ * Contract: either the precondition holds and the step succeeds, or
+ * the process exits non-zero before any other subsystem can observe
+ * partial state. */
+static bool boot_step_init_observability(void)
+{
+    /* Install fatal-signal handler BEFORE any thread is spawned so the
+     * handler is inherited process-wide. Any SIGABRT/SIGSEGV/SIGBUS/SIGFPE
+     * gets a logged backtrace before systemd sees the exit. */
+    if (signal_handler_install() != 0) {
+        boot_report_signal_handler_install_failed();
+        return false;
+    }
+    /* Arm the live self-backtrace handler (SIGRTMIN+2) before threads spawn so
+     * every worker inherits it. Non-fatal: a diagnostic surface, not a
+     * correctness gate. Enables `ops.debug.backtrace` to dump all threads on a
+     * running node without perf/gdb. */
+    if (!self_backtrace_install())
+        fprintf(stderr, "WARNING: self_backtrace_install failed; "
+                        "ops.debug.backtrace will be unavailable\n");
+    db_service_init(&g_db_service);
+    /* Initialize event log first — everything after this is observable */
+    event_log_init();
+    event_install_crash_handler();
+    /* Start async observer thread + register error accumulator.
+     * Captures DB errors, block rejections, flush failures for
+     * instant health queries via /api/health and healthcheck RPC. */
+    if (!event_async_start())
+        fprintf(stderr, "WARNING: failed to start async event dispatcher\n");
+    struct error_ring *er = error_ring_global();
+    event_observe_async(EV_DB_ERROR, error_ring_observer, er);
+    event_observe_async(EV_COINS_FLUSH_FAILED, error_ring_observer, er);
+    event_observe_async(EV_BLOCK_REJECTED, error_ring_observer, er);
+    event_observe_async(EV_UTXO_CHECKPOINT_FAIL, error_ring_observer, er);
+    /* Observe validation failures as errors too */
+    event_observe_async(EV_MODEL_VALIDATION_FAILED, error_ring_observer, er);
+    /* Typed blocker registry: init BEFORE the restore/import producers.
+     * blocker_module_init memsets the registry; if it first ran AFTER
+     * restore it would silently wipe any band/producer blockers recorded
+     * during restore. Idempotent — the boot_services call remains as a
+     * backstop. */
+    blocker_module_init();
+    /* If the native launcher (`zcl-nodectl launch`) fell back to the
+     * last-known-good binary after a boot-failure streak, surface the
+     * degraded-but-alive state as a typed blocker as early as the registry
+     * is live — so `z23 status` shows it throughout this boot, not
+     * only once we reach ready. Sibling of the stale-binary blocker above.
+     * No-op when launched directly (env unset). */
+    binary_ab_raise_fallback_blocker_env();
+    event_emitf(EV_NODE_STARTING, 0, "z23 1.0.0");
+    return true;
+}
+static bool boot_step_select_chain_and_datadir(struct app_context *ctx)
+{
+    if (ctx->testnet_profile) {
+        if (!boot_research_profile_select(ctx)) {
+            fprintf(stderr, "FATAL: unable to select the requested test network\n");
+            return false;
+        }
+    } else if (ctx->regtest)
+        chain_params_select(CHAIN_REGTEST);
+    else if (ctx->testnet)
+        chain_params_select(CHAIN_TESTNET);
+    else
+        chain_params_select(CHAIN_MAIN);
+    boot_apply_regtest_shielded(ctx->regtest_shielded, ctx->regtest);
+    /* Auto-create datadir if it doesn't exist.
+     *
+     * The mkdir return value used to be discarded and "Created data
+     * directory: X" printed unconditionally — so a create that FAILED (a
+     * missing parent, a read-only mount, a denied path) still claimed
+     * success, and the operator's first real signal was the datadir lock a
+     * few lines below reporting a bare errno on a directory the log had just
+     * said was created. Name the create failure where it happens. EEXIST is
+     * not a failure: another process (or the stat race) won. */
+    struct stat st;
+    bool datadir_existed = stat(ctx->datadir, &st) == 0;
+    if (!SetDataDir(ctx->datadir)) {
+        int e = errno;
+        boot_report_datadir_create_failed(ctx->datadir, e);
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                    "datadir_create_failed errno=%d", e);
+        return false;
+    }
+    g_datadir = ctx->datadir;
+    g_blog_datadir = ctx->datadir;
+    boot_first_run_banner_print(ctx, datadir_existed); /* banner: tty only */
+    /* Now that the datadir is known, point the crash handler at a durable,
+     * fsync'd crash log there. Until this call a crash still lands on stderr;
+     * after it, the backtrace also survives in $datadir/crash_log.txt
+     * independent of systemd's stderr routing. */
+    {
+        char crash_path[600];
+        snprintf(crash_path, sizeof(crash_path), "%s/crash_log.txt",
+                 ctx->datadir);
+        signal_handler_set_crash_log(crash_path);
+    }
+    if (!boot_datadir_lock_acquire(ctx->datadir))
+        return false;
+    boot_stage_advance_to(BOOT_STAGE_DATADIR_LOCKED);
+    return true;
+}
+static void boot_step_backfill_shielded_if_needed(struct app_context *ctx,
+                                                   struct block_index *tip)
+{
+    /* Populate blocks.{sprout,sapling}_value through the tip when an LDB import
+     * left them empty. The service is cursor-gated (`shielded_backfill_height`),
+     * so a fresh 2-step datadir skips the O(chain) disk walk and RPC binds
+     * fast. Skipped in no_services mode (speedrun / benchmarking). */
+    if (!(g_node_db.open && tip && tip->nHeight > 1000 && !ctx->no_services))
+        return;
+    utxo_recovery_backfill_shielded_if_needed(&g_node_db,
+        boot_runtime_db_service(), &g_state, g_datadir, (int)tip->nHeight);
+}
+static void boot_step_build_svc_ctx(struct app_context *ctx,
+                                     struct boot_svc_ctx *svc)
+{
+    *svc = (struct boot_svc_ctx){
+        .state = &g_state,
+        .coins_sqlite = &g_coins_sqlite,
+        .coins_tip = &g_coins_tip,
+        .mempool = &g_mempool,
+        .rpc_table = &g_rpc_table,
+        .msg_processor = &g_msg_processor,
+        .connman = &g_connman,
+        .wallet = &g_wallet,
+        .gen = &g_gen,
+        .wallet_sqlite = &g_wallet_sqlite,
+        .node_db = &g_node_db,
+        .mesh_db = g_boot_runtime.mesh_db,
+        .db_service = &g_db_service,
+        .metrics = &g_metrics,
+        .running = &g_running,
+        .datadir = g_datadir,
+        .params_thread = g_svc.params_thread,
+        .params_thread_started = g_svc.params_thread_started,
+        .params_loaded = &g_params_loaded,
+        .block_tree_open = g_block_tree_open,
+        .block_tree = &g_block_tree,
+        .want_address_backfill = false,
+        .want_snapshot_tx_index = ctx->tx_index || ctx->snapshot_dir != NULL,
+        .defer_payment_service = false,
+        .defer_offer_service = false,
+    };
+    if (g_node_db.open) {
+        int64_t addr_done = 0;
+        node_db_state_get_int(&g_node_db, "addresses_backfilled", &addr_done);
+        svc->want_address_backfill = (addr_done == 0);
+    }
+}
+static bool boot_step_finalize_chain_state(void)
+{
+    if (g_node_db.open &&
+        (!boot_db_restore_normal_mode() || !boot_db_set_sync_batch_size(1))) {
+        LOG_ERROR("boot", "cannot restore normal database settings");
+        return false;
+    }
+    /* Flush every 500 blocks during normal sync. */
+    set_flush_policy(3600, 500000, 500);
+    struct block_index *tip = active_chain_tip(&g_state.chain_active);
+    if (tip && tip->phashBlock) {
+        if (g_node_db.open &&
+            !boot_projection_finalize_cursor(&g_node_db, &g_state.chain_active, NULL)) {
+            LOG_ERROR("boot", "cannot persist final chain tip");
+            return false;
+        }
+        char hex[65];
+        uint256_get_hex(tip->phashBlock, hex);
+        printf("Chain tip: height=%d hash=%s\n", tip->nHeight, hex);
+        boot_status_set_height(tip->nHeight);
+        event_emitf(EV_BOOT_ACTIVATE, 0, "done tip=%d", tip->nHeight);
+    } else {
+        printf("Chain tip: genesis\n");
+    }
+    return true;
+}
+static bool boot_promote_tip_via_csr_internal(struct block_index *tip,
+                                              const char *reason,
+                                              bool persist_coins_best,
+                                              bool update_header_tip)
+{
+    if (!tip || !tip->phashBlock)
+        return false;
+    struct chain_state_rollback_authorization rollback_auth = {
+        .source = CSR_ROLLBACK_SOURCE_BOOT_REPAIR,
+        .decision = POLICY_ALLOW,
+        .from_height = active_chain_height(&g_state.chain_active),
+        .to_height = tip->nHeight,
+        .max_depth = INT64_MAX,
+        .evidence_class = "boot_repair_verified",
+        .reason = reason ? reason : "boot_repair",
+    };
+    struct chain_state_commit commit = {
+        .new_tip = tip,
+        .new_coins_best = *tip->phashBlock,
+        .expected_utxo_count = 0,
+        .update_header_tip = update_header_tip,
+        .persist_coins_best = persist_coins_best,
+        .rollback_auth = &rollback_auth,
+        .wallet_scan_height = -1,
+        .reason = reason ? reason : "boot_repair",
+    };
+    enum csr_result rc = csr_commit_tip(csr_instance(), &commit);
+    if (rc != CSR_OK) {
+        fprintf(stderr, // obs-ok:pre-existing-diagnostic
+                "[boot] csr rejected boot repair promotion (%s) "
+                "reason=%s h=%d\n",
+                csr_result_name(rc), reason ? reason : "", tip->nHeight);
+        return false;
+    }
+    return true;
+}
+bool boot_promote_tip_via_csr(struct block_index *tip,
+                              const char *reason,
+                              bool persist_coins_best)
+{
+    return boot_promote_tip_via_csr_internal(
+        tip, reason, persist_coins_best, true);
+}
+bool boot_promote_tip_preserving_header_via_csr(
+    struct block_index *tip,
+    const char *reason,
+    bool persist_coins_best)
+{
+    return boot_promote_tip_via_csr_internal(
+        tip, reason, persist_coins_best, false);
+}
+static bool boot_promote_header_via_csr(struct block_index *header,
+                                        const char *reason)
+{
+    if (!header || !header->phashBlock)
+        return false;
+    struct chain_state_rollback_authorization rollback_auth = {
+        .source = CSR_ROLLBACK_SOURCE_BOOT_REPAIR,
+        .decision = POLICY_ALLOW,
+        .from_height = g_state.pindex_best_header
+            ? g_state.pindex_best_header->nHeight : -1,
+        .to_height = header->nHeight,
+        .max_depth = INT64_MAX,
+        .evidence_class = "boot_header_verified",
+        .reason = reason ? reason : "boot_header",
+    };
+    struct chain_state_header_commit commit = {
+        .new_header_tip = header,
+        .rollback_auth = &rollback_auth,
+        .reason = reason ? reason : "boot_header",
+    };
+    enum csr_result rc = csr_commit_header_tip(csr_instance(), &commit);
+    if (rc != CSR_OK) {
+        fprintf(stderr, // obs-ok:pre-existing-diagnostic
+                "[boot] csr rejected header promotion (%s) "
+                "reason=%s h=%d\n",
+                csr_result_name(rc), reason ? reason : "", header->nHeight);
+        return false;
+    }
+    return true;
+}
+static void boot_init_deferred_proof_validation(const struct app_context *ctx, const struct chain_params *params)
+{
+    if (ctx->defer_proof_validation_below && strcmp(ctx->defer_proof_validation_below, "0") == 0) {
+        g_deferred_proof_validation_below_height = -1;
+        printf("Deferred proof validation: disabled (verifying all proofs)\n");
+    } else if (ctx->defer_proof_validation_below) {
+        /* Resolve user-provided hash after block index loads (deferred) */
+    } else if (params->checkpointData.nEntries > 0) {
+        /* Default: latest checkpoint height */
+        g_deferred_proof_validation_below_height =
+            params->checkpointData.entries[params->checkpointData.nEntries - 1].height;
+        printf("Deferred proof validation: height %d (latest checkpoint)\n",
+               g_deferred_proof_validation_below_height);
+    }
+}
+static bool boot_step_init_crypto_and_state(struct app_context *ctx,
+                                             const struct chain_params *params)
+{
+    /* Assumevalid is set after block index loads (see below — first the
+     * default-from-checkpoint case fires here, the user-provided-hash
+     * case is deferred). The implementation in contextual_check_tx.c
+     * handles both script verification (connect_block.c) and Sapling
+     * proof verification (contextual_check_tx.c) via
+     * g_deferred_proof_validation_below_height. */
+    ecc_start();
+    ecc_verify_init();
+    /* SHA-256 hardware self-test */
+    if (!sha256_selftest())
+        printf("WARNING: SHA-256 SHA-NI self-test FAILED — using portable fallback\n");
+    printf("SHA-256: %s\n", sha256_implementation());
+    /* Report field arithmetic acceleration */
+    extern const char *fr_accel_implementation(void);
+    printf("Field arithmetic: %s\n", fr_accel_implementation());
+    main_state_init(&g_state);
+    g_state.fTxIndex = ctx->tx_index;
+    g_state.fCheckpointsEnabled = ctx->checkpoints_enabled;
+    /* Initialize chain activation controller — single authority for when the
+     * reducer activation path can run. Must be before any chain work. */
+    activation_controller_init(&g_activation_ctl, &g_state, &g_coins_tip,
+                               params, ctx->datadir);
+    activation_set_state(&g_activation_ctl, ACTIVATION_BOOT_PENDING,
+                         "boot_start");
+    /* -deferproofvalidationbelow: skip Groth16/Sapling proof verification for blocks
+     * at or below the specified hash's height. Default: latest checkpoint.
+     * Pass -deferproofvalidationbelow=0 to disable (verify everything). */
+    boot_init_deferred_proof_validation(ctx, params);
+    /* Defer ZK key loading to background thread — not needed for RPC startup.
+     * Keys load in parallel while block index + wallet initialize. */
+    if (!boot_params_join_owned(&g_svc)) return false;
+    atomic_store(&g_params_loaded, false);
+    if (ctx->params_dir)
+        snprintf(g_params_dir_buf, sizeof(g_params_dir_buf), "%s", ctx->params_dir);
+    /* zk-parameter gate. A missing ~/.zcash-params costs exactly one
+     * capability — creating shielded transactions — because validation reads
+     * only the compiled-in verifying keys. See engine/composition/src/boot_params_gate.c
+     * for the full argument and docs/PARAMS.md for the operator view. */
+    bool params_files_present = true;
+    switch (boot_params_gate_evaluate(ctx, params, g_params_dir_buf)) {
+    case BOOT_PARAMS_GATE_PARK:
+        /* This binary cannot verify shielded proofs at all. */
+        return boot_park_until_shutdown("crypto_params_missing");
+    case BOOT_PARAMS_GATE_EMBEDDED: case BOOT_PARAMS_GATE_PAIR:
+        params_files_present = false;
+        break;
+    case BOOT_PARAMS_GATE_PRESENT:
+        break;
+    }
+    /* Only start the loader when the files are actually there. With them
+     * missing we already installed the compiled-in verifying keys above, and
+     * running the loader would do nothing but fail and re-page the operator
+     * for a condition already named as shielded_spend_unavailable. */
+    if (ctx->params_dir && params_files_present) {
+        /* One-shot ZK params loader; joined at shutdown via
+         * app_shutdown's params_thread field. raw-pthread-ok */
+        if (pthread_create(&g_svc.params_thread, NULL, load_params_thread, NULL) == 0) {
+            /* Own the worker even if an offline/early path never builds svc. */
+            g_svc.params_thread_started = true;
+        }
+        else if (boot_params_thread_failure_is_fatal(
+                     ctx, params ? params->strNetworkID : NULL)) {
+            struct blocker_record rec;
+            if (blocker_init(&rec, "params_missing", "crypto.params",
+                             BLOCKER_PERMANENT,
+                             "mainnet zk params loader thread failed to start "
+                             "— proof validation cannot run") &&
+                blocker_set(&rec) == 0)
+                event_emitf(EV_OPERATOR_NEEDED, 0,
+                            "check=params_missing reason=params_loader_thread_start_failed dir=%s",
+                            g_params_dir_buf);
+            LOG_WARN("crypto.params",
+                     "[crypto.params] failed to start zk params loader thread "
+                     "for mainnet dir=%s — NOT advancing CRYPTO_READY; parking "
+                     "alive-degraded after paging the operator",
+                     g_params_dir_buf);
+            return boot_park_until_shutdown("crypto_params_loader_thread");
+        } else {
+            fprintf(stderr,
+                    "WARNING: failed to start ZK params loader thread\n");
+        }
+    }
+    boot_stage_advance_to(BOOT_STAGE_CRYPTO_READY);
+    return true;
+}
+static bool boot_disk_monitor_service_start(void *ctx)
+{
+    const char *datadir = ctx;
+    if (!datadir)
+        return false;
+    disk_monitor_config_defaults(&g_disk_monitor_cfg);
+    g_disk_monitor_cfg.datadir = datadir;
+    struct zcl_result dr = disk_monitor_start(&g_disk_monitor_cfg);
+    if (dr.ok) {
+        printf("Disk monitor started (warn=%lldGB refuse=%lldGB)\n",
+               (long long)(g_disk_monitor_cfg.warn_free_bytes >> 30),
+               (long long)(g_disk_monitor_cfg.refuse_free_bytes >> 30));
+        return true;
+    }
+    fprintf(stderr, "[boot] %s:%d disk_monitor_start failed: code=%d %s\n",
+            dr.source_file, dr.source_line, dr.code, dr.message);
+    return false;
+}
+static void boot_disk_monitor_service_stop(void *ctx)
+{
+    (void)ctx;
+    disk_monitor_stop();
+}
+static bool boot_ibd_throttle_service_start(void *ctx)
+{
+    (void)ctx;
+    ibd_throttle_config_defaults(&g_ibd_throttle_cfg);
+    ibd_throttle_config_from_env(&g_ibd_throttle_cfg);
+    struct zcl_result ir = ibd_throttle_start(&g_ibd_throttle_cfg);
+    if (ir.ok) {
+        printf("IBD throttle started (rate=%lld/s burst=%lld)\n",
+               (long long)g_ibd_throttle_cfg.blocks_per_sec,
+               (long long)g_ibd_throttle_cfg.burst);
+        return true;
+    }
+    fprintf(stderr, "[boot] %s:%d ibd_throttle_start failed: code=%d %s\n",
+            ir.source_file, ir.source_line, ir.code, ir.message);
+    return false;
+}
+static void boot_ibd_throttle_service_stop(void *ctx)
+{
+    (void)ctx;
+    ibd_throttle_stop();
+}
+static bool boot_wallet_backup_service_start(void *ctx)
+{
+    struct node_db *db = ctx;
+    static char backup_dir[1024];
+    if (g_boot_app_ctx && g_boot_app_ctx->wallet_backup_off) {
+        printf("Wallet backup is off (-walletbackup=0)\n");
+        return true;
+    }
+    if (!db || !db->open || !db->db) {
+        printf("Wallet backup deferred until node DB is open\n");
+        return true;
+    }
+    /* Defaults apply the WALLET_BACKUP_PASSWORD encryption policy. */
+    wallet_backup_config_defaults(&g_wallet_backup_cfg);
+    if (!g_wallet_backup_cfg.backup_dir) {
+        /* Non-mainnet networks get their own subdirectory so their
+         * rotation can never delete mainnet backups. */
+        char parent[1024];
+        if (!wallet_backup_default_dir(getenv("HOME"),
+                                       chain_params_get()->strNetworkID,
+                                       backup_dir, sizeof(backup_dir),
+                                       parent, sizeof(parent))) {
+            fprintf(stderr, "[boot] wallet backup dir refused: invalid"
+                            " network id or path too long\n");
+            return false;
+        }
+        /* mkdir is not recursive: make the shared parent private first. */
+        if (parent[0] && !platform_private_directory_ensure(parent)) {
+            fprintf(stderr, "[boot] cannot create private backup dir %s\n",
+                    parent);
+            return false;
+        }
+        g_wallet_backup_cfg.backup_dir = backup_dir;
+    }
+    struct zcl_result br = wallet_backup_start(&g_wallet_backup_cfg, db);
+    if (br.ok) {
+        printf("Wallet backup started (interval=%ds max=%d encrypt=%s)\n",
+               g_wallet_backup_cfg.interval_seconds, g_wallet_backup_cfg.max_versions,
+               g_wallet_backup_cfg.encrypt ? "on" : "off");
+        return true;
+    }
+    fprintf(stderr, "[boot] %s:%d wallet_backup_start failed: code=%d %s\n",
+            br.source_file, br.source_line, br.code, br.message);
+    return br.code == -33;
+}
+static void boot_wallet_backup_service_stop(void *ctx)
+{
+    (void)ctx;
+    wallet_backup_stop();
+}
+#ifdef ZCL_TESTING
+bool boot_test_wallet_backup_start(struct node_db *db)
+{
+    return boot_wallet_backup_service_start(db);
+}
+#endif
+/* node.db WAL bound: ON by default; see "Boot policy" in services/db_maintenance.h. */
+static bool boot_db_maintenance_service_start(void *ctx)
+{
+    struct node_db *db = ctx;
+    if (!db || !db->open)
+        return true;
+    if (db_maintenance_boot_opted_out()) {
+        fprintf(stderr, "[boot] DB maintenance DISABLED: the node.db WAL"
+                " now has no size-triggered checkpoint\n");
+        return true;
+    }
+    struct db_maintenance_schedule dbm_sched;
+    db_maintenance_schedule_wal_cap_only(&dbm_sched);
+    struct zcl_result _dbm_r = db_maintenance_start(db, &dbm_sched);
+    if (_dbm_r.ok) {
+        printf("DB maintenance started (wal=%lldMB size cap; periodic via "
+               "db_service; analyze/vacuum exempt)\n",
+               (long long)(DB_MAINT_DEFAULT_WAL_MAX_BYTES >> 20));
+        return true;
+    }
+    fprintf(stderr, "db_maintenance_start failed: %s\n", _dbm_r.message);
+    return false;
+}
+static void boot_db_maintenance_service_stop(void *ctx)
+{
+    (void)ctx;
+    db_maintenance_stop();
+}
+static bool boot_binary_staleness_service_start(void *ctx)
+{
+    (void)ctx;
+    binary_staleness_config_defaults(&g_binary_staleness_cfg);
+    struct zcl_result bsr = binary_staleness_start(&g_binary_staleness_cfg);
+    if (bsr.ok) {
+        printf("Binary staleness monitor started (poll=%ds)\n",
+               g_binary_staleness_cfg.poll_seconds);
+        return true;
+    }
+    fprintf(stderr,
+            "[boot] %s:%d binary_staleness_start failed: code=%d %s\n",
+            bsr.source_file, bsr.source_line, bsr.code, bsr.message);
+    /* Registered ZCL_SERVICE_OPTIONAL below — the kernel marks this
+     * service FAILED and continues booting rather than aborting: stale-
+     * binary detection is an observability signal, not a consensus or
+     * data-safety dependency. */
+    return false;
+}
+static void boot_binary_staleness_service_stop(void *ctx)
+{
+    (void)ctx;
+    binary_staleness_stop();
+}
+static bool boot_register_guard_services(const char *datadir)
+{
+    const struct zcl_service_spec disk_spec = {
+        .name = "disk_monitor",
+        .start = boot_disk_monitor_service_start,
+        .stop = boot_disk_monitor_service_stop,
+        .ctx = (void *)datadir,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    const struct zcl_service_spec ibd_spec = {
+        .name = "ibd_throttle",
+        .start = boot_ibd_throttle_service_start,
+        .stop = boot_ibd_throttle_service_stop,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    return zcl_service_kernel_register(&g_guard_kernel, &disk_spec) &&
+           zcl_service_kernel_register(&g_guard_kernel, &ibd_spec);
+}
+static bool boot_register_maintenance_services(void)
+{
+    const struct zcl_service_spec wallet_backup_spec = {
+        .name = "wallet_backup",
+        .start = boot_wallet_backup_service_start,
+        .stop = boot_wallet_backup_service_stop,
+        .ctx = &g_node_db,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    const struct zcl_service_spec db_maintenance_spec = {
+        .name = "db_maintenance",
+        .start = boot_db_maintenance_service_start,
+        .stop = boot_db_maintenance_service_stop,
+        .ctx = &g_node_db,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    const struct zcl_service_spec binary_staleness_spec = {
+        .name = "binary_staleness",
+        .start = boot_binary_staleness_service_start,
+        .stop = boot_binary_staleness_service_stop,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    sovereign_promotion_service_register();
+    /* -profile=light: a personal node publishes no consensus bundles. */
+    const bool light = g_boot_app_ctx && g_boot_app_ctx->runtime_profile == ZCL_RUNTIME_LIGHT;
+    return zcl_service_kernel_register(&g_maintenance_kernel, &wallet_backup_spec) &&
+           zcl_service_kernel_register(&g_maintenance_kernel, &db_maintenance_spec) &&
+           storage_housekeeping_register_service(&g_maintenance_kernel, g_datadir) &&
+           boot_asset_swarm_register_node(&g_maintenance_kernel, g_boot_app_ctx) &&
+           zcl_service_kernel_register(&g_maintenance_kernel, &binary_staleness_spec) &&
+           (light ||
+            bundle_exporter_register_service(&g_maintenance_kernel, g_datadir)) &&
+           boot_register_network_observability_services(
+               &g_maintenance_kernel, &g_node_db);
+}
+static void boot_step_start_disk_and_ibd_guards(const char *datadir)
+{
+    zcl_service_kernel_init(&g_guard_kernel);
+    if (!boot_register_guard_services(datadir) ||
+        !zcl_service_kernel_start_all(&g_guard_kernel)) {
+        fprintf(stderr, "WARNING: failed to start boot guard services\n");
+    }
+}
+static void boot_step_start_maintenance_services(void)
+{
+    zcl_service_kernel_init(&g_maintenance_kernel);
+    if (!boot_register_maintenance_services() ||
+        !zcl_service_kernel_start_all(&g_maintenance_kernel)) {
+        fprintf(stderr, "WARNING: failed to start maintenance services\n");
+    }
+}
+/* ── SYSINIT records: the boot-stage boundaries between DB_OPEN and READY ──
+ *
+ * These convert boot.c's literal call order into declarative records the
+ * boot-stage machine advances through (util/sysinit.h). Each record's init
+ * runs at its true boundary and either establishes/verifies the stage's
+ * guarantee or is fail-closed. app_init calls sysinit_run_stage() at the point
+ * the guarantee becomes true; run_stage advances the stage only if the records
+ * succeed. Registered order does not matter — the deterministic (stage, order,
+ * name) sort (pinned by tools/lint/lintc/gate_tree_walk.c) does.
+ *
+ * ctx: WALLET_LOADED / BLOCK_INDEX_LOADED / CHAIN_TIP_RESOLVED /
+ * SERVICES_RUNNING receive the `struct app_context *`; NETWORK_READY (run from
+ * boot_services.c app_init_services) receives the `struct boot_svc_ctx *`. */
+static struct zcl_result sr_wallet_loaded(void *ctx)
+{
+    (void)ctx;
+    /* STATE C/D/E/F handling above has already aborted on a wallet that
+     * could not be opened/verified; reaching here means wallet_init +
+     * (load or create) completed and the keystore is the authority. */
+    if (!g_node_db.open)
+        return ZCL_OK;  /* STATE A: no node.db — keypool generated in RAM */
+    return ZCL_OK;
+}
+static struct zcl_result sr_block_index_loaded(void *ctx)
+{
+    (void)ctx;
+    /* The selected loader authenticated the index and passed the sidecar
+     * integrity gate. A genesis-only map is legitimate on a fresh datadir. */
+    return ZCL_OK;
+}
+static struct zcl_result sr_chain_tip_resolved(void *ctx)
+{
+    (void)ctx;
+    /* Restore normal SQLite mode, persist the resolved tip and stamp
+     * boot_status: coins/block-index reconciliation is complete here. */
+    if (!boot_step_finalize_chain_state())
+        return ZCL_ERR(-1, "chain tip finalization failed");
+    return ZCL_OK;
+}
+#ifdef ZCL_TESTING
+bool boot_chain_tip_resolved_test(void)
+{
+    return sr_chain_tip_resolved(NULL).ok;
+}
+#endif
+static struct zcl_result sr_network_ready(void *ctx)
+{
+    const struct boot_svc_ctx *svc = ctx;
+    if (!svc || !svc->connman)
+        return ZCL_ERR(-1, "network boundary reached without a connman");
+    return ZCL_OK;
+}
+// supervisor-ok:paced-arena-reage - registry-owned 1 s-tick worker; exits on the shutdown flag and is joined by the registry.
+static _Atomic bool g_arena_reage_worker_live;
+static void *arena_reage_main(void *arg)
+{
+    (void)arg;
+    while (!thread_registry_shutdown_requested()) {
+        struct timespec ts = { .tv_sec = BLOCK_INDEX_ARENA_REFAULT_POLL_SECONDS, .tv_nsec = 0 };
+        nanosleep(&ts, NULL);
+        if (!thread_registry_shutdown_requested())
+            (void)block_index_flat_periodic_reage(
+                &g_state, active_chain_height(&g_state.chain_active),
+                boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
+        if (!thread_registry_shutdown_requested())
+            (void)block_index_flat_reclaim_if_refaulted(
+                &g_state, boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
+    }
+    return NULL;
+}
+
+static struct zcl_result sr_services_running(void *ctx)
+{
+    (void)ctx;
+    boot_step_start_maintenance_services();
+    /* Windowed arena aging (replaces the former whole-arena release):
+     * keep the newest blocks' tip window hot and drop the ~700 MB cold
+     * prefix (kernel-reclaimable); self-guarding no-op for the anonymous
+     * fallback arena. Also the paced re-age baseline: the worker above
+     * repeats it on an elapsed-time cadence even at an unchanged tip,
+     * so later full-chain scans can be followed by another release. */
+    chain_integrity_prime_cold_prefix(&g_state);
+    (void)block_index_flat_periodic_reage(
+        &g_state, active_chain_height(&g_state.chain_active),
+        boot_clock_ms(), BLOCK_INDEX_ARENA_HOT_WINDOW_BYTES);
+    bool live = false;
+    if (atomic_compare_exchange_strong(&g_arena_reage_worker_live, &live,
+                                       true) &&
+        // thread-supervision-ok:registry-owned-reage — exits on the shutdown flag and is reaped by the registry join at shutdown; 1 s tick, no locks held.
+        thread_registry_spawn("bil_arena_reage", arena_reage_main, NULL,
+                              NULL) != 0) {
+        atomic_store(&g_arena_reage_worker_live, false);
+        fprintf(stderr, "WARNING: arena re-age worker did not start; "
+                "periodic cold-prefix re-aging disabled\n");
+    }
+    return ZCL_OK;
+}
+static struct zcl_result sr_sandbox_enter(void *ctx)
+{
+    return boot_sandbox_enter(ctx, g_datadir);
+}
+/* The boot boundary table. One record per line so the golden lint gate can
+ * parse (stage, order, name) without a C compile. `order` reserves headroom
+ * for future per-subsystem records at each boundary; the single record per
+ * stage today keeps the sort trivial. */
+static const struct sysinit_record k_boot_sysinit_records[] = {
+    { .subsystem = "wallet",      .stage = BOOT_STAGE_WALLET_LOADED,      .order = 10, .init = sr_wallet_loaded,      .fini = NULL, .name = "wallet_loaded" },
+    { .subsystem = "block_index", .stage = BOOT_STAGE_BLOCK_INDEX_LOADED, .order = 10, .init = sr_block_index_loaded, .fini = NULL, .name = "block_index_loaded" },
+    { .subsystem = "chain",       .stage = BOOT_STAGE_CHAIN_TIP_RESOLVED, .order = 10, .init = sr_chain_tip_resolved, .fini = NULL, .name = "chain_tip_resolved" },
+    { .subsystem = "net",         .stage = BOOT_STAGE_NETWORK_READY,      .order = 10, .init = sr_network_ready,      .fini = NULL, .name = "network_ready" },
+    { .subsystem = "services",    .stage = BOOT_STAGE_SERVICES_RUNNING,   .order = 10, .init = sr_services_running,   .fini = NULL, .name = "services_running" },
+    { .subsystem = "sandbox",     .stage = BOOT_STAGE_SERVICES_RUNNING,   .order = 90, .init = sr_sandbox_enter,      .fini = NULL, .name = "sandbox" },
+};
+static void boot_sysinit_register_all(void)
+{
+    for (size_t i = 0; i < sizeof(k_boot_sysinit_records) /
+                           sizeof(k_boot_sysinit_records[0]); i++)
+        (void)sysinit_register(&k_boot_sysinit_records[i]);
+}
+static void boot_stop_platform_services(void)
+{
+    zcl_service_kernel_stop_all(&g_maintenance_kernel);
+    zcl_service_kernel_stop_all(&g_guard_kernel);
+    zcl_service_kernel_reset(&g_maintenance_kernel);
+    zcl_service_kernel_reset(&g_guard_kernel);
+}
+static bool boot_db_worker_service_init(struct zcl_service_kernel *kernel,
+                                        void *ctx)
+{
+    (void)kernel;
+    (void)ctx;
+    return db_service_attach(&g_db_service, &g_node_db);
+}
+static bool boot_db_worker_service_start(void *ctx)
+{
+    (void)ctx;
+    if (db_service_start(&g_db_service)) {
+        g_boot_runtime.db_service = &g_db_service;
+        app_runtime_set_current(&g_boot_runtime);
+        return true;
+    }
+    return false;
+}
+static void boot_db_worker_service_stop(void *ctx)
+{
+    (void)ctx;
+    db_service_stop(&g_db_service);
+}
+static bool boot_step_start_db_service(void)
+{
+    const struct zcl_service_spec db_spec = {
+        .name = "db_service",
+        .init = boot_db_worker_service_init,
+        .start = boot_db_worker_service_start,
+        .stop = boot_db_worker_service_stop,
+    };
+    zcl_service_kernel_init(&g_boot_db_kernel);
+    return zcl_service_kernel_register(&g_boot_db_kernel, &db_spec) &&
+           zcl_service_kernel_start_all(&g_boot_db_kernel);
+}
+void boot_stop_db_service_kernel(void)
+{
+    zcl_service_kernel_stop_all(&g_boot_db_kernel);
+    zcl_service_kernel_reset(&g_boot_db_kernel);
+}
+bool boot_export_mode_active(void) /* boot_refuse.c's view of static g_boot_app_ctx */
+{
+    return g_boot_app_ctx && g_boot_app_ctx->export_consensus_bundle;
+}
+/* ── The node's boot sequence, as named steps ──────────────────────
+ *
+ * app_init used to be one 2,600-line function: every startup bug in the
+ * node lived somewhere inside it and nothing named where. It is now a
+ * list of eleven ordered phases, each a named static below, each phase a
+ * short list of named steps. The order, the log lines, the exit paths and
+ * the refusals are unchanged — only the naming is new.
+ *
+ * A step returns false exactly where the old inline code did `return
+ * false` from app_init; app_init stops at the first false. The handful of
+ * steps that used to `return true` early (the one-shot backfill verbs)
+ * set boot_seq::done instead. */
+
+/* State the boot phases hand to each other. Every field was a local of
+ * app_init; nothing here is written before the step that used to
+ * initialise it. */
+struct boot_seq {
+    bool replay_pending;
+    struct shielded_replay_session replay_session;
+    int64_t t_boot_start;              /* whole-boot clock; the "total" mark */
+    int64_t t_finalize_build;          /* finalize-and-build span start */
+    const struct chain_params *params; /* resolved once in the prologue */
+    /* Set when the block index + tip were rebuilt purely from the
+     * log-derived projection (-rebuildfromlog); the legacy UTXO importer
+     * and the fast-restart decision are both skipped on that path. */
+    bool rebuilt_from_log;
+    /* The coins/UTXO authority (fast restart or chain restore) installed a
+     * tip; genesis-init and the initial activation must not undo it. */
+    bool boot_restored_authority_tip;
+    int boot_restored_authority_height;
+    struct uint256 boot_restored_authority_hash;
+    int index_repaired;                /* block-index repairs this boot */
+    struct block_index *tip;           /* tip resolved before the one-shot verbs */
+    bool done;                         /* a one-shot verb completed the boot */
+};
+
+/* Observability, chain/datadir selection, postmortem, the
+ * unclean-shutdown probe, disk/IBD guards, crypto + chain state. */
+static bool boot_seq_prologue(struct app_context *ctx, struct boot_seq *s)
+{
+    int64_t t_sub = s->t_boot_start;
+    if (!boot_step_init_observability())
+        return false;
+    boot_sysinit_register_all();
+    t_sub = boot_submark("prologue.observability", t_sub);
+    if (!boot_ballot_catalog_consent(ctx) ||
+        !boot_step_select_chain_and_datadir(ctx) || !boot_ballot_catalog_load(ctx))
+        return false;
+    boot_rpc_http_start_early(ctx, &g_rpc_table);
+    t_sub = boot_submark("prologue.select_chain", t_sub);
+    if (!ctx->mint_anchor && !ctx->ratify_mint_anchor &&
+        !ctx->export_consensus_bundle && !ctx->verify_consensus_bundle &&
+        !ctx->verify_rom && !boot_mint_anchor_normal_boot_preflight(ctx->datadir))
+        return false;
+    t_sub = boot_submark("prologue.mint_anchor_preflight", t_sub);
+    if (!boot_refold_staged_preflight(ctx->refold_staged)) return false;
+    t_sub = boot_submark("prologue.refold_preflight", t_sub);
+    const struct chain_params *params = chain_params_get();
+    s->params = params;
+    boot_postmortem_start(ctx->datadir);
+    boot_shutdown_marker_detect_unclean(ctx->datadir);
+    boot_fast_restart_arm_quick_check_skip_probe();
+    t_sub = boot_submark("prologue.postmortem_probe", t_sub);
+    boot_step_start_disk_and_ibd_guards(ctx->datadir);
+    t_sub = boot_submark("prologue.disk_ibd_guards", t_sub);
+    if (!boot_step_init_crypto_and_state(ctx, params))
+        return false;
+    t_sub = boot_submark("prologue.crypto_state", t_sub);
+    boot_topmark("prologue", s->t_boot_start);
+    return true;
+}
+
+#ifdef ZCL_TESTING
+static void (*boot_test_after_node_db_open)(sqlite3 *);
+#endif
+
+/* Open and migrate node.db, then start the DB service. */
+static bool boot_seq_open_node_db(struct app_context *ctx)
+{
+    set_rpc_warmup_status("Opening database");
+    boot_stale_locks_preflight(ctx->datadir);
+    int64_t t_phase = boot_clock_ms();
+    boot_node_db_open_step_begin();  /* see boot_node_db_gate.c */
+    if (node_db_sync_init(&g_node_db, ctx->datadir)) {
+#ifdef ZCL_TESTING
+        if (boot_test_after_node_db_open)
+            boot_test_after_node_db_open(g_node_db.db);
+#endif
+        int migrate_rc = node_db_migrate(&g_node_db, ctx->datadir);
+        if (!boot_node_db_migration_accept(&g_node_db, migrate_rc)) return false;
+        if (!app_runtime_open_mesh_db(&g_boot_runtime, ctx->datadir)) return false;
+        process_block_set_node_db(&g_node_db);
+        if (!db_service_is_started(&g_db_service)) {
+            if (!boot_step_start_db_service()) {
+                fprintf(stderr,
+                    "Warning: DB service unavailable during boot; "
+                    "activation metadata writes will use direct SQLite\n");
+            }
+        }
+        boot_stage_advance_to(BOOT_STAGE_DB_OPEN);
+        int db_tip = node_db_sync_get_tip_height(&g_node_db);
+        if (db_tip >= 0) {
+            printf("SQLite tip: height=%d\n", db_tip);
+            event_emitf(EV_BOOT_DB_OPEN, 0, "schema=%d tip=%d",
+                        node_db_schema_version(&g_node_db), db_tip);
+        }
+        boot_shutdown_marker_set_schema_version(
+            node_db_schema_version(&g_node_db));
+    } else {
+        return boot_node_db_open_failed_gate(ctx->datadir);
+    }
+    boot_step_done();
+    boot_topmark("sqlite_open_migrate", t_phase);
+    return true;
+}
+
+#ifdef ZCL_TESTING
+bool boot_test_open_node_db(struct app_context *ctx, void (*after_open)(sqlite3 *),
+                            bool *closed)
+{
+    boot_test_after_node_db_open = after_open;
+    bool ok = boot_seq_open_node_db(ctx);
+    boot_test_after_node_db_open = NULL;
+    *closed = !g_node_db.open;
+    if (g_node_db.open) node_db_close(&g_node_db);
+    return ok;
+}
+#endif
+
+/* Shared mode attaches nothing. Separate mode attaches wallet.db first. */
+static void boot_wallet_open_persistence(struct app_context *ctx,
+                                         int64_t *out_key_rows,
+                                         bool *out_sqlite_open)
+{
+    char wdb_err[256];
+    wallet_init_zeroed(&g_wallet); /* static bss: already zero, do not fault 65 MiB */
+    boot_wallet_credential_register_or_die();
+    if (g_node_db.open)
+        boot_cursor_install_reorg_clamp(&g_node_db);
+    wdb_err[0] = '\0';
+    if (!boot_wallet_db_separate_attach(&g_wallet_db_separate, ctx->wallet_db_mode,
+            ctx->datadir, &g_node_db, wdb_err, sizeof(wdb_err))) {
+        boot_error_report(BOOT_ERROR_FATAL, "WALLET_DB_SEPARATE_PREPARE_FAILED",
+            "wallet_load", wdb_err[0] ? wdb_err : "separate wallet.db prepare failed",
+            NULL, 0, "mode=%s", boot_wallet_db_mode_label(ctx->wallet_db_mode));
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+            "wallet_db_separate_prepare_failed mode=%s",
+            boot_wallet_db_mode_label(ctx->wallet_db_mode));
+        exit(1);
+    }
+    int64_t pre_open_key_rows = boot_wallet_key_rows_or_exit(&g_node_db);
+    struct zcl_result wsql_open_r = {0};
+    bool sqlite_open = false;
+    if (g_node_db.open) {
+        wsql_open_r = wallet_sqlite_open_r(&g_wallet_sqlite, node_db_wallet_sqlite(&g_node_db));
+        sqlite_open = wsql_open_r.ok;
+        if (sqlite_open)
+            wallet_lock_note_live_wallet();
+    }
+    const int64_t held = boot_wallet_rows_at_risk(&g_node_db, pre_open_key_rows);
+    if (!sqlite_open && held > 0) {
+        /* STATE D: keys, a seed or Sapling keys on disk but the persistence
+         * layer will not open. The ONLY safe action is to refuse the boot
+         * and preserve the datadir. Silently generating a fresh keypool
+         * here is what caused 0.4 ZCL to become unspendable. */
+        boot_report_wallet_persistence_open_failed(
+            ctx->datadir, &wsql_open_r, (long long)held);
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                    "wallet_persistence_open_failed code=%d rows=%lld",
+                    wsql_open_r.code, (long long)held);
+        exit(1);
+    }
+    *out_key_rows = pre_open_key_rows;
+    *out_sqlite_open = sqlite_open;
+}
+
+#ifdef ZCL_TESTING
+static enum wallet_db_mode g_boot_wallet_mode_test;
+void boot_wallet_mode_test_set(enum wallet_db_mode mode)
+{ g_boot_wallet_mode_test = mode; }
+void boot_wallet_open_persistence_test(const char *datadir, int64_t *rows, bool *opened)
+{
+    struct app_context ctx = {.datadir = datadir, .wallet_db_mode = g_boot_wallet_mode_test};
+    boot_wallet_open_persistence(&ctx, rows, opened);
+}
+void boot_wallet_separate_cleanup_test(void)
+{ boot_wallet_db_separate_shutdown(); g_boot_wallet_mode_test = WALLET_DB_MODE_SHARED; }
+#endif
+
+/* STATE C — load keys, keypool, txs, sapling keys, scripts and scan height,
+ * then run the canary and the keystore-count invariant. */
+static void boot_wallet_read_persisted_state(struct app_context *ctx,
+                                             int64_t pre_open_key_rows)
+{
+    {
+        struct zcl_result _r = wallet_sqlite_read_keys_r(
+            &g_wallet_sqlite, &g_wallet);
+        if (!_r.ok) {
+            boot_error_report(BOOT_ERROR_FATAL, "WALLET_KEY_LOAD_FAILED", "wallet_load",
+                              "Wallet keys could not be loaded; startup stopped.",
+                              NULL, 0, "read_keys_code=%d", _r.code);
+            exit(1);
+        }
+    }
+    boot_wallet_read_keypool_or_exit(&g_wallet_sqlite, &g_wallet);
+    if (!wallet_sqlite_read_txs(&g_wallet_sqlite, &g_wallet)) {
+        boot_error_report(BOOT_ERROR_FATAL, "WALLET_TX_LOAD_FAILED", "wallet_load",
+                          "Wallet transaction metadata could not be loaded; startup stopped.",
+                          NULL, 0, "read_txs=false");
+        exit(1);
+    }
+    wallet_rebuild_spent_set(&g_wallet);
+    g_wallet_sapling_load_ok = wallet_sqlite_read_sapling_keys(&g_wallet_sqlite, &g_wallet);
+    boot_wallet_adopt_seed_if_it_governs(&g_wallet);
+    wallet_sqlite_read_scripts(&g_wallet_sqlite, &g_wallet);
+    wallet_sqlite_read_watch_only(&g_wallet_sqlite, &g_wallet);
+    /* Scan height plus any retry an earlier boot catch-up left pending. */
+    if (wallet_sqlite_read_scan_state_checked(&g_wallet_sqlite, &g_wallet) ==
+        WALLET_SCAN_STATE_ERROR) {
+        boot_error_report(BOOT_ERROR_FATAL, "WALLET_SCAN_LOAD_FAILED", "wallet_load",
+                          "Wallet scan metadata could not be loaded; startup stopped.",
+                          NULL, 0, "scan_state=error");
+        exit(1);
+    }
+    printf("Wallet loaded: %zu keys, %zu sapling keys, %zu scripts, "
+           "%zu watch-only, %zu txs, scan height %d, scanned through %d.\n",
+           g_wallet.keystore.num_keys,
+           g_wallet.sapling_keys.num_keys,
+           g_wallet.keystore.num_scripts,
+           g_wallet.keystore.num_watching,
+           g_wallet.num_wallet_tx,
+           g_wallet.best_block_height,
+           wallet_scanned_through_height(&g_wallet));
+    /* Backward compat: an existing wallet opens regardless of the
+     * at-rest policy, but without a passphrase its keys are plaintext
+     * on disk — warn every boot rather than imply it is encrypted. */
+    if (boot_wallet_keys_plaintext_at_rest(pre_open_key_rows))
+        fprintf(stderr, "WARNING: wallet private keys are stored "
+            "UNENCRYPTED at rest in node.db (no ZCL_WALLET_PASSPHRASE); "
+            "anyone with datadir read access can drain every coin.\n");
+    /* STATE E: canary self-test. Writes then reads a fresh random
+     * probe through the same sqlite handle the node will use for
+     * user RPCs. A failure here is STATE E — if keys exist on
+     * disk, abort rather than risk a silent overwrite. */
+    struct wallet_canary_status cs;
+    int crc = wallet_canary_run(node_db_wallet_sqlite(&g_node_db), &cs);
+    if (crc != WALLET_CANARY_OK) {
+        if (pre_open_key_rows > 0) {
+            boot_report_wallet_canary_failed(
+                ctx->datadir, crc, cs.error,
+                (long long)pre_open_key_rows);
+            event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                        "wallet_canary_failed code=%d rows=%lld",
+                        crc, (long long)pre_open_key_rows);
+            exit(1);
+        }
+        fprintf(stderr,
+            "WARNING: wallet canary failed (code=%d): %s —"
+            " continuing on empty wallet.\n", crc, cs.error);
+    }
+    /* STATE F: invariant — the keystore count loaded from disk
+     * must equal the row count we observed before opening. A
+     * mismatch means read_keys dropped rows or the table changed
+     * under us. Either is a bug that would become silent data
+     * loss on the next flush. */
+    if (pre_open_key_rows > 0 &&
+        (int64_t)g_wallet.keystore.num_keys != pre_open_key_rows) {
+        boot_report_wallet_keystore_count_mismatch(
+            ctx->datadir, (long long)pre_open_key_rows,
+            g_wallet.keystore.num_keys);
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                    "wallet_keystore_count_mismatch rows=%lld loaded=%zu",
+                    (long long)pre_open_key_rows,
+                    g_wallet.keystore.num_keys);
+        exit(1);
+    }
+    boot_wallet_migrate_envelopes_or_exit(ctx->datadir, &g_wallet_sqlite, &g_wallet);
+    boot_wallet_top_up_legacy_keypool_or_exit(
+        pre_open_key_rows, &g_wallet_sqlite, &g_wallet);
+}
+
+#ifdef ZCL_TESTING
+void boot_wallet_read_persisted_test(const char *datadir)
+{
+    struct app_context ctx = {.datadir = datadir};
+    boot_wallet_read_persisted_state(&ctx, 0);
+}
+#endif
+
+/* One-time import of a legacy LevelDB wallet/ directory. */
+static void boot_wallet_migrate_from_leveldb(struct app_context *ctx)
+{
+    /* One-time wallet migration: if SQLite wallet is empty but LevelDB
+     * wallet/ directory exists, import keys/txs from LevelDB. Only
+     * runs when pre_open_key_rows <= 0 (no existing user keys), so no
+     * conflict with the state machine. */
+    if (boot_wallet_is_first_run(&g_wallet_sqlite, g_wallet.keystore.num_keys) &&
+        !boot_wallet_is_sealed(&g_wallet)) {
+        char wallet_path[1024];
+        snprintf(wallet_path, sizeof(wallet_path), "%s/wallet", ctx->datadir);
+        struct stat wst;
+        if (stat(wallet_path, &wst) == 0) {
+            struct wallet_db legacy_wdb;
+            if (wallet_db_open(&legacy_wdb, wallet_path)) {
+                printf("Migrating wallet from LevelDB...\n");
+                wallet_db_read_keys(&legacy_wdb, &g_wallet);
+                wallet_db_read_txs(&legacy_wdb, &g_wallet);
+                wallet_rebuild_spent_set(&g_wallet);
+                wallet_db_read_sapling_keys(&legacy_wdb, &g_wallet);
+                wallet_db_read_scripts(&legacy_wdb, &g_wallet);
+                int saved_height = 0;
+                if (wallet_db_read_scan_height(&legacy_wdb, &saved_height))
+                    g_wallet.best_block_height = saved_height;
+                wallet_db_close(&legacy_wdb);
+                /* Persist to SQLite and check the result — a silent
+                 * failure here is exactly what the boot state machine's
+                 * never-silent invariant forbids. */
+                if (g_wallet_sqlite.open) {
+                    struct zcl_result _r = wallet_sqlite_flush_r(
+                        &g_wallet_sqlite, &g_wallet);
+                    if (!_r.ok) {
+                        fprintf(stderr,
+                            "\nFATAL: LevelDB wallet migration flush failed.\n"
+                            "       code=%d message=%s\n"
+                            "       source=%s:%d\n"
+                            "       REFUSING to proceed — keys would be RAM-only.\n\n",
+                            _r.code, _r.message,
+                            _r.source_file ? _r.source_file : "?",
+                            _r.source_line);
+                        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                                    "wallet_migration_flush_failed code=%d",
+                                    _r.code);
+                        exit(1);
+                    }
+                }
+                printf("Wallet migrated: %zu keys, %zu sapling keys\n",
+                       g_wallet.keystore.num_keys,
+                       g_wallet.sapling_keys.num_keys);
+            }
+        }
+    }
+}
+
+/* First run — mint a keypool only on an explicit passphrase or opt-in. */
+static void boot_wallet_mint_first_keypool(struct app_context *ctx)
+{
+    if (boot_wallet_may_mint(&g_wallet_sqlite, g_wallet.keystore.num_keys) &&
+        !boot_wallet_is_sealed(&g_wallet)) {
+        /* Genuinely empty wallet — first-run. A wallet decision must NOT be a
+         * precondition for syncing, and plaintext keys must NEVER be minted
+         * silently. So REFUSE (no passphrase, no -allow-plaintext-wallet opt-in
+         * on a canonical/unknown node) means "boot KEYLESS (no-spend) and sync"
+         * — mint nothing; only an explicit passphrase (encrypt) or opt-in
+         * (plaintext) mints a keypool. */
+        enum wallet_boot_wallet_action act =
+            wallet_at_rest_boot_decision(wallet_at_rest_creation_policy(),
+                                         ctx->mint_anchor, ctx->operator_lane);
+        wallet_at_rest_boot_report(act, ctx->operator_lane);
+        if (act == WALLET_BOOT_REFUSE) {
+            /* No-spend: sync now (NAMED via EV_BOOT_PHASE), never a required flag. */
+            event_emitf(EV_BOOT_PHASE, 0, "wallet_no_spend keyless_sync");
+            printf("Wallet: NO-SPEND mode (0 keys) — syncing.\n");
+        } else if (!boot_wallet_create_new(&g_wallet, &g_wallet_sqlite,
+                                           &g_node_db, act,
+                                           ctx->operator_lane,
+                                           ctx->datadir)) {
+            exit(1);   /* refusal already NAMED its blocker in the beacon */
+        }
+    }
+}
+
+/* Wallet identity, persistence and the WALLET_LOADED boundary. */
+static bool boot_seq_load_wallet(struct app_context *ctx, struct boot_seq *s)
+{
+    set_rpc_warmup_status("Loading wallet");
+    if (!boot_wallet_identity_ensure(&g_node_db, s->params->consensus.hashGenesisBlock.data, app_operator_lane_name(ctx->operator_lane))) return false;
+    /* Wallet opens only after node.db. Shared mode keeps wallet rows in
+     * node.db. Separate mode attaches wallet.db inside
+     * boot_wallet_open_persistence. STATE D/E/F abort instead of minting
+     * over keys that would not load:
+     *   A absent node.db: mint.  B empty wallet_keys: flush.
+     *   C keys present and open: load, canary, count.
+     *   D keys present and open fails.  E canary fails.  F count mismatch. */
+    int64_t t_phase = boot_clock_ms();
+    int64_t pre_open_key_rows = 0;
+    bool sqlite_open = false;
+    boot_wallet_open_persistence(ctx, &pre_open_key_rows, &sqlite_open);
+    if (sqlite_open) { /* STATE C: load everything. */
+        boot_wallet_read_persisted_state(ctx, pre_open_key_rows);
+    } else {
+        /* STATE A/B: new datadir, no user keys at risk. */
+        printf("New wallet created.\n");
+    }
+    boot_wallet_migrate_from_leveldb(ctx);
+    boot_wallet_mint_first_keypool(ctx);
+    printf("Wallet has %zu keys.\n", g_wallet.keystore.num_keys);
+    boot_topmark("wallet_load", t_phase);
+    struct zcl_result wr = sysinit_run_stage(BOOT_STAGE_WALLET_LOADED, ctx);
+    if (wr.ok && g_svc.params_thread_started && !atomic_load(&g_params_loaded))
+        set_rpc_warmup_status("Loading Sapling parameters");
+    return wr.ok;
+}
+
+/* Open progress.kv, finalize the consensus.db flip and restore the prior
+ * operational mode. Each phase emits a progress.* sub-mark as it finishes.
+ * The step total is a top-level mark on the success path only: on the
+ * mint-anchor gate refusal (return false) no total and no gate sub-mark are
+ * emitted; the sub-marks measured before the refusal were already printed. */
+static bool boot_step_open_progress_store(struct app_context *ctx)
+{
+    int64_t t_step = boot_clock_ms();
+    int64_t t = t_step;
+    /* Upload the onion descriptor in parallel with block-index hydration. */
+    if (boot_onion_tor_should_start_early(ctx)) (void)boot_onion_tor_start_early(ctx);
+    t = boot_submark("progress.tor_start_early", t);
+    /* Keep staged-sync cursors in progress.kv, independent of node.db. */
+    bool progress_open = progress_store_open(ctx->datadir);
+    t = boot_submark("progress.store_open", t);
+    boot_snapshot_install_gate_boot(progress_open, ctx->load_snapshot_at_own_height);
+    if (progress_open && !flysync_island_boot_register(ctx->datadir)) return false;
+    t = boot_submark("progress.install_gate", t);
+    if (progress_open) {
+        /* Wave A3 flip, second half: progress_store_open() already migrated a
+         * legacy progress.kv kernel into consensus.db and opened it. Prune the
+         * migrated tables from progress.kv + stamp the flip marker. Idempotent,
+         * crash-safe, NON-fatal — consensus.db is the sole authority regardless;
+         * the next boot retries. */
+        char flip_err[256] = "";
+        if (!consensus_db_finalize_flip(ctx->datadir, progress_store_db(),
+                                        flip_err, sizeof(flip_err)))
+            fprintf(stderr,  // obs-ok:helper-context-logged
+                    "[boot] consensus.db flip finalize deferred: %s\n",
+                    flip_err[0] ? flip_err : "(no message)");
+        t = boot_submark("progress.finalize_flip", t);
+        if (!ctx->mint_anchor && !ctx->ratify_mint_anchor &&
+            !ctx->export_consensus_bundle && !ctx->verify_consensus_bundle &&
+            !ctx->verify_rom && !boot_mint_anchor_normal_boot_gate(progress_store_db()))
+            return false;
+        t = boot_submark("progress.mint_anchor_gate", t);
+        /* Restore the prior operational mode (non-fatal; boot overwrites below). */
+        (void)service_state_restore_from_progress_store();
+        t = boot_submark("progress.service_state_restore", t);
+        /* Refresh BOTH refold caches (refold_in_progress + refold_from_anchor,
+         * B2) from the durable progress.kv keys — a mid-fold restart resumes the
+         * correct floor without re-running the reset. mark_started here is the
+         * from-GENESIS arm only (refold_staged); the from-ANCHOR mark is set
+         * inside boot_refold_from_anchor_reset below. */
+        boot_refold_staged_init(ctx->refold_staged);  /* cache refold_in_progress + refold_from_anchor */
+        t = boot_submark("progress.refold_staged_init", t);
+    }
+    boot_topmark("progress_store_open", t_step);
+    return true;
+}
+
+/* -snapshot: create a snapshot of a legacy datadir and import it. */
+bool boot_step_create_legacy_snapshot(struct app_context *ctx, struct node_db *ndb, struct wallet *wallet)
+{
+    /* -snapshot: Create snapshot of legacy data dir, import in parallel,
+     * then start normally with P2P sync to catch up any delta. */
+    if (ctx->snapshot_dir) {
+        if (!ndb->open) {
+            boot_report_legacy_snapshot_failure(false, ctx->snapshot_dir, ctx->datadir);
+            return false;
+        }
+        /* Step 1: Create snapshot (hardlink block files, copy LevelDB) */
+        const char *snap = snapshot_create(ctx->snapshot_dir,
+                                           ctx->datadir, 2);
+        if (!snap) {
+            boot_report_legacy_snapshot_failure(true, ctx->snapshot_dir, ctx->datadir);
+            return false;
+        }
+        /* Step 2: Parallel import (block index + UTXOs + wallet) */
+        if (snapshot_import(snap, ctx->datadir,
+                            ndb, wallet) < 0) {
+            fprintf(stderr, "Warning: snapshot import failed; the blocks table "
+                    "may be partial and the import must be rerun\n");
+        }
+        /* Step 3: Build transaction index after runtime services take
+         * ownership of background jobs, so shutdown can join it cleanly. */
+    }
+    return true;
+}
+
+/* Open the block tree DB after clearing stale filesystem artifacts. */
+static void boot_step_open_block_tree(struct app_context *ctx)
+{
+    /* Open block index database after removing stale filesystem artifacts left
+     * behind by interrupted legacy import/copy paths. */
+    char blocktree_path[1024];
+    struct boot_blocktree_cleanup_result blocktree_cleanup =
+        boot_blocktree_cleanup_prepare(ctx->datadir, blocktree_path,
+                                       sizeof(blocktree_path));
+    if (!blocktree_cleanup.blocktree_path_ready)
+        fprintf(stderr, "Warning: block tree path unavailable for datadir %s\n",
+                ctx->datadir ? ctx->datadir : "(null)");
+    /* Bind the RAM-class LRU cap before the open; operator env wins. */
+    boot_block_tree_cache_limits_apply_class(hw_profile_ram_class_of(hw_profile_ram_bytes()));
+    if (block_tree_db_open(&g_block_tree, blocktree_path,
+                           boot_block_tree_cache_size(), false, false)) {
+        g_block_tree_open = true;
+        g_active_block_tree = &g_block_tree;
+    } else {
+        fprintf(stderr, "Warning: Could not open block tree DB at %s\n",
+                blocktree_path);
+    }
+}
+
+/* Block bodies use the network directory; authority stores use ctx->datadir. */
+static bool boot_reindex_inputs_available(void)
+{
+    char body_datadir[2048] = {0};
+    GetDataDir(true, body_datadir, sizeof(body_datadir));
+    return body_datadir[0] &&
+        boot_index_reindex_replay_executable(&g_state, &g_block_tree,
+                                             g_block_tree_open, body_datadir);
+}
+
+/* Consume a prior boot's crash-only reindex request and, when one is in
+ * flight, clear the coins state before the integrity gate reads it. */
+static void boot_coins_consume_reindex_request(struct app_context *ctx)
+{
+    /* Sticky boot (#6 — B1 fix): CONSUME a prior boot's crash-only reindex
+     * request HERE, before the coins-clear and the coins-view integrity
+     * gate. boot_crashonly_storage_gate() (the coins_view / progress_kv /
+     * block_index gates below) records a -reindex-chainstate request and
+     * exits; the NEXT boot must turn that request into an ACTUAL reindex.
+     * MUST run before the coins-view gate: consuming up front sets
+     * ctx->reindex_chainstate so (1) boot_index_clear_coins_state wipes the
+     * stale/torn coins state, (2) coins_view_sqlite_open then opens cleanly
+     * (the gate does not re-fire), and (3) reindex_chainstate(...) actually
+     * re-derives the UTXO set from blocks/ at the post-block-index site.
+     * The request file is a top-level sentinel (no DB needed), so it is safe
+     * to read before the coins view opens. */
+    if (!ctx->reindex_chainstate) {
+        struct boot_derived_coins_best pre_reindex_dcb;
+        if (boot_derive_coins_best(&pre_reindex_dcb)) {
+            (void)boot_crashonly_clear_reindex_request_if_covered(
+                ctx->datadir, pre_reindex_dcb.height,
+                pre_reindex_dcb.hash_found);
+        }
+        if (boot_crashonly_consume_reindex_request(ctx->datadir))
+            ctx->reindex_chainstate = true;
+    }
+    /* -reindex-chainstate explicitly rebuilds the UTXO set from on-disk
+     * block data, discarding the stored coins state. Clear that state
+     * BEFORE the coins-integrity gate runs — otherwise a torn coins anchor
+     * FATAL-halts boot before reindex_chainstate (which
+     * performs the same wipe idempotently, ~line 2539) can run the rebuild
+     * the operator asked for. Guarded strictly on the explicit request: a
+     * normal boot never wipes a recoverable coins set here. */
+    /* Verb check BEFORE the wipe (never wipe state we cannot rebuild from
+     * local inputs): a from-genesis replay needs genesis-side block data.
+     * On a cold-import / bodyless datadir the wipe would delete the coins
+     * mirror + anchors and then reindex_chainstate's own verb check would
+     * refuse — leaving nothing to fold forward from. Skip the early clear
+     * there; the mirror is preserved and the reducer reconciles forward. */
+    if (ctx->reindex_chainstate) {
+        if (!boot_reindex_inputs_available())
+            fprintf(stderr,
+                "[boot] -reindex-chainstate: genesis-side block data "
+                "unreadable (cold-import window) — NOT clearing coins state "
+                "before the verb check; preserving the seed to fold "
+                "forward\n");
+        else if (!chain_research_profile_current() && boot_index_clear_coins_state(&g_node_db))
+            fprintf(stderr,
+                "[boot] -reindex-chainstate: cleared coins state before the "
+                "integrity gate; UTXO set will be rebuilt from block data\n");
+    }
+}
+
+/* Open the coins view, healing a torn legacy anchor once, else drive the
+ * bounded crash-only re-derive ladder. */
+static bool boot_coins_open_view_or_gate(struct app_context *ctx)
+{
+    /* Wave 2: on canonical datadirs (coins_applied_height present) the
+     * coins-best fact is DERIVED from coins_kv's own co-committed state —
+     * the legacy anchor caches cannot wedge boot, so the legacy repair
+     * rungs (stale-cursor repair W4, torn-anchor heal W5 — both
+     * node_state-key writers) are skipped entirely. Legacy datadirs keep
+     * both rungs unchanged. */
+    struct boot_derived_coins_best boot_dcb;
+    bool boot_dcb_found = boot_derive_coins_best(&boot_dcb);
+    if (boot_dcb_found)
+        printf("[boot] derived coins-best h=%d hash_found=%d (coins_kv "
+               "authority) — skipping legacy anchor-repair rungs\n",
+               boot_dcb.height, boot_dcb.hash_found ? 1 : 0);
+    else
+        (void)utxo_recovery_repair_stale_cursor_from_sync_projection(
+            &g_node_db);
+    /* On open failure, try L1 torn-legacy-coins recovery (§3 dual-store
+     * tear, utxo_recovery_torn_anchor.c — reset-safe, refuses unless
+     * coins_kv is the proven authority, so the FATAL never weakens), then
+     * retry. If neither path recovers, refuse to start with a crash event. */
+    if (!coins_view_sqlite_open(&g_coins_sqlite, g_node_db.db) &&
+        !(!boot_dcb_found &&
+          utxo_recovery_heal_torn_legacy_coins_anchor(
+              &g_node_db, progress_store_db(), ctx->datadir) &&
+          coins_view_sqlite_open(&g_coins_sqlite, g_node_db.db))) {
+        fprintf(stderr,
+            "WARNING: coins view integrity check failed — the "
+            "UTXO set is inconsistent with the stored tip anchor and the "
+            "auto-rewind guard did not recover it. Entering bounded "
+            "crash-only re-derive instead of FATAL-crash-looping.\n");
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                    "coins_view tip mismatch exceeds auto-rewind guard");
+        /* Sticky boot (#6 — B1): if a reindex is ALREADY in flight (this is
+         * the consuming boot), do NOT re-arm the gate — the coins clear ran
+         * just above and the reindex_chainstate execution below re-derives
+         * the UTXO set from blocks/. Re-requesting here would exit before
+         * the reindex runs and dead-end the bounded ladder. Just continue. */
+        if (!ctx->reindex_chainstate) {
+            /* A derived coins-view incoherence is the reindex-recoverable
+             * class — re-derive the UTXO set from blocks/ via a bounded
+             * -reindex-chainstate request rather than _exit()ing into a
+             * Restart=always crash-loop. While the budget allows, exit
+             * cleanly so the restart consumes the request and rebuilds; once
+             * exhausted, park alive-degraded (paged once), never power-cycle. */
+            if (boot_crashonly_storage_gate(ctx->datadir,
+                    "coins_view_integrity",
+                    boot_reindex_inputs_available())
+                    == BOOT_GATE_PARK_DEGRADED)
+                return boot_park_until_shutdown("coins_view_integrity");
+            return false;
+        }
+        /* Reindex pending but the coins view STILL won't open even after the
+         * clear — without g_coins_sqlite.db the reindex below cannot run.
+         * Park (paged) rather than continue into a NULL-coins reindex. */
+        fprintf(stderr, "[boot] coins_view_integrity: open failed even with "
+                "reindex pending — parking alive-degraded.\n");
+        (void)boot_auto_reindex_mark_terminal(ctx->datadir, 0);
+        event_emitf(EV_OPERATOR_NEEDED, 0,
+            "condition=coins_view_open_failed_under_reindex");
+        return boot_park_until_shutdown("coins_view_integrity");
+    }
+    return true;
+}
+
+/* The coins-view open gate. */
+static bool boot_step_open_coins_view(struct app_context *ctx, bool replay_pending)
+{
+    /* Open coins view on the SHARED sqlite3 handle.
+     * Both node_db and coins_view_sqlite use the same connection.
+     * Transaction coordination is handled by flush_coins_if_needed
+     * which commits node_db's batch before the coins flush runs
+     * its own BEGIN/COMMIT. One connection = no WAL lock contention. */
+    if (!g_node_db.open)
+        return true;
+    if (replay_pending) {
+        if (coins_view_sqlite_open(&g_coins_sqlite, g_node_db.db)) return true;
+        LOG_ERROR("boot", "unfinished replay coins view cannot open safely; preserving state");
+        return false;
+    }
+    boot_coins_consume_reindex_request(ctx);
+    return boot_coins_open_view_or_gate(ctx);
+}
+
+/* Report on the legacy coins_best_block cache and arm any UTXO reimport. */
+static void boot_step_check_coins_best_cache(struct app_context *ctx)
+{
+    /* One-time migration: import UTXOs from LevelDB chainstate into SQLite.
+     * The old LevelDB had the authoritative UTXO set; SQLite's utxos table
+     * may be incomplete. Check for migration flag in node_state. */
+    if (g_node_db.open && g_coins_sqlite.db) {
+        /* Do not seed coins_best_block from the sync projection cursor.
+         * Only do this if UTXOs exist AND no LDB chainstate is available.
+         * If chainstate/ exists, the LDB import will set coins_best_block
+         * correctly — seeding from a projection cursor would create a mismatch
+         * (UTXO data from LDB height ~3M labeled as chain tip ~2M). */
+        struct boot_derived_coins_best seed_dcb;
+        if (boot_derive_coins_best(&seed_dcb)) {
+            /* Canonical datadir: the unset/stale cache key is irrelevant —
+             * the coins-best fact is derived. Nothing to seed or refuse. */
+            printf("[boot] coins_best_block cache check skipped — derived "
+                   "coins-best h=%d (coins_kv authority)\n", seed_dcb.height);
+        } else {
+            struct uint256 coins_check;
+            memset(&coins_check, 0, sizeof(coins_check));
+            if (!coins_view_sqlite_get_best_block(&g_coins_sqlite,
+                                                  &coins_check)
+                || uint256_is_null(&coins_check)) {
+                /* Check if LDB chainstate exists — if so, skip the seed
+                 * and let LDB import set coins_best_block properly. */
+                char cs_path[576];
+                snprintf(cs_path, sizeof(cs_path), "%s/chainstate",
+                         ctx->datadir);
+                struct stat cs_st;
+                bool has_chainstate = (stat(cs_path, &cs_st) == 0 &&
+                                        S_ISDIR(cs_st.st_mode));
+                int64_t utxo_count = node_db_utxo_count(&g_node_db);
+                if (has_chainstate)
+                    printf("[boot] chainstate/ exists — skipping "
+                           "coins_best_block seed (LDB import will set it)\n");
+                else if (utxo_count > 0)
+                    printf("[boot] coins_best_block is unset with %lld "
+                           "UTXOs; refusing to seed it from sync "
+                           "projection\n", (long long)utxo_count);
+            }
+        }
+        /* Auto-recovery: check for needs_reimport flag */
+        if (utxo_reimport_flag_check_and_clear(ctx->datadir))
+            ctx->reimport_utxos = true;
+        /* (Crash-only reindex request is consumed EARLIER, above the coins
+         * clear + the coins-view integrity gate — see boot_index.c reorder
+         * note near the block-index open. Consuming it here would be too late:
+         * the coins-view gate already ran and would re-fire before the reindex,
+         * dead-ending the bounded re-derive ladder.) */
+        /* -reimport-utxos: force re-import from LevelDB chainstate */
+        if (ctx->reimport_utxos) {
+            if (!utxo_recovery_prepare_reimport(&g_node_db).ok)
+                ctx->reimport_utxos = false;
+        }
+        /* LDB UTXO import deferred to post-block-index (see below). */
+    }
+}
+
+/* Publish the event log and bind the coins_kv-backed read view. */
+static bool boot_step_bind_coins_read_view(struct app_context *ctx)
+{
+    /* coins_kv-backed read authority: the coins_tip RAM cache resolves
+     * misses against coins_kv (canonical UTXO set in progress.kv), authored
+     * in-txn by the reducer so it is atomically consistent with the stage
+     * cursor on every crash — durability a separate-WAL projection lacks,
+     * which is what guards against the tip-wedge tear class.
+     * We open + publish the event_log here (no-op reuse of the later
+     * boot_start_projection_storage open) so the singleton is available before
+     * the coins read view + the other projections bind. FATAL only if
+     * progress.kv (the coins_kv home) is not open — coins_view_kv binds
+     * progress_store_db() lazily at read time. */
+    int64_t t_bind = boot_clock_ms();
+    (void)boot_ensure_event_log(ctx->datadir);
+    t_bind = boot_submark("coins.bind_event_log", t_bind);
+    if (!progress_store_db() ||
+        !coins_view_kv_init(&g_coins_read_view)) {
+        fprintf(stderr,
+                "WARNING: progress.kv (coins_kv) not open; cannot serve coins "
+                "reads. Entering bounded crash-only re-derive instead of "
+                "FATAL-crash-looping.\n");
+        event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                    "coins_kv unavailable for coins read view");
+        /* Sticky boot (#6): progress.kv (the coins_kv home) failing to open is
+         * NOT in-process reindex-recoverable — reindex_epilogue_derive REQUIRES
+         * progress_store_db() to be open to reseed coins_kv, and continuing here
+         * would also use an uninitialized read view. So drive the bounded ladder
+         * directly: request -reindex-chainstate and exit while the budget allows
+         * (the next boot retries the open after the restart re-opens progress.kv),
+         * and once the shared boot-storage budget is exhausted PARK alive-degraded
+         * (paged once). This does NOT dead-end: even on the consuming boot the
+         * gate re-fires and counts a strike against the SAME episode anchor (0),
+         * so it climbs 1→2→3 and parks rather than _exit()ing into a crash-loop.
+         * The reindex sentinel is harmless if progress.kv later opens — it is
+         * consumed up front and the reindex_chainstate execution rebuilds. */
+        if (boot_crashonly_storage_gate(ctx->datadir, "progress_kv_open",
+                boot_reindex_inputs_available())
+                == BOOT_GATE_PARK_DEGRADED)
+            return boot_park_until_shutdown("progress_kv_open");
+        return false;
+    }
+    return true;
+}
+
+/* Wire the process-lifetime chain_state_repository and the UTXO commitment. */
+static bool boot_step_wire_repository(struct app_context *ctx)
+{
+    int64_t t_wire = boot_clock_ms();
+    coins_view_cache_init(&g_coins_tip, &g_coins_read_view.view);
+    t_wire = boot_submark("coins.wire_coins_cache", t_wire);
+    /* Hoist the block_index_projection open next to the event-log open
+     * so load_block_index_from_projection (under -rebuildfromlog) has the
+     * caught-up projection available BEFORE the block-index load below.
+     * The phase-4 fan-out re-call in
+     * boot_start_projection_storage is a no-op reuse (first opener wins).
+     * Non-fatal if it cannot open: -rebuildfromlog simply falls through to
+     * the legacy loaders. */
+    enum boot_projection_result projection_status = BOOT_PROJECTION_UNAVAILABLE;
+    (void)boot_ensure_block_index_projection_stoppable(ctx->datadir, &projection_status);
+    if (projection_status == BOOT_PROJECTION_STOPPED ||
+        projection_status == BOOT_PROJECTION_ERROR) return false;
+    t_wire = boot_submark("coins.wire_blkidx_projection", t_wire);
+    /* Wire the process-lifetime chain_state_repository singleton now
+     * that g_coins_tip is alive. From this point on, call-site
+     * migrations can go through csr_commit_tip() and get all six
+     * sources of truth updated atomically under one mutex. Wallet
+     * scan height is unwired (NULL) — the wallet manages its own
+     * scan state and must not be driven through the repository. */
+    csr_init(csr_instance(),
+             &g_state.map_block_index,
+             &g_state.chain_active,
+             &g_state.pindex_best_header,
+             &g_coins_tip,
+             &g_node_db,
+             NULL);
+    csr_set_db_service(csr_instance(), &g_db_service);
+    /* Wire UTXO commitment: load from SQLite and set pointer for
+     * persistence on flush. */
+    set_coins_sqlite_for_commitment(&g_coins_sqlite);
+    if (coins_view_sqlite_read_commitment(&g_coins_sqlite, &g_coins_tip.commitment)) {
+        printf("Loaded UTXO commitment from SQLite (count=%llu)\n",
+               (unsigned long long)g_coins_tip.commitment.count);
+    }
+    /* skip_activate removed — activation controller is the authority */
+    return true;
+}
+
+/* Progress store, snapshots, block tree, coins view and the
+ * chain_state_repository. */
+static bool boot_seq_open_coins_state(struct app_context *ctx, struct boot_seq *s)
+{
+    if (!boot_step_open_progress_store(ctx))
+        return false;
+    int64_t t_sub = boot_clock_ms();
+    struct zcl_result prepared =
+        boot_prepare_snapshot_first(&g_node_db, ctx->datadir, NULL);
+    if (!prepared.ok) {
+        LOG_ERROR("boot", "%s", prepared.message);
+        return false;
+    }
+    if (!shielded_history_read_full_replay(progress_store_db(),
+            &s->replay_session, &s->replay_pending)) {
+        LOG_ERROR("boot", "invalid unfinished shielded replay session; preserving state");
+        return false;
+    }
+    if (s->replay_pending) ctx->reindex_chainstate = true;
+    t_sub = boot_submark("coins.snapshot_first", t_sub);
+    if (!s->replay_pending && !boot_step_create_legacy_snapshot(ctx, &g_node_db, &g_wallet))
+        return false;
+    boot_step_open_block_tree(ctx);
+    if (!boot_step_open_coins_view(ctx, s->replay_pending))
+        return false;
+    t_sub = boot_submark("coins.view_open_gate", t_sub);
+    if (!s->replay_pending) boot_step_check_coins_best_cache(ctx);
+    t_sub = boot_submark("coins.best_cache", t_sub);
+    if (!boot_step_bind_coins_read_view(ctx))
+        return false;
+    t_sub = boot_submark("coins.bind_read_view", t_sub);
+    if (!boot_step_wire_repository(ctx)) return false;
+    if (!flysync_island_boot_rehydrate(&g_state)) {
+        LOG_ERROR("boot", "verified island reconstruction failed; recovery required");
+        return false;
+    }
+    /* Block index is now cached in SQLite (load_block_index_sqlite).
+     * The full index is saved on shutdown/save, enabling instant restart
+     * without the 10-15s LevelDB scan. */
+    t_sub = boot_submark("coins.wire_repository", t_sub);
+    /* OOM protection: estimate block index memory before loading.
+     * Warn if it would exceed 50% of system RAM. */
+    {
+        int64_t est_count = g_node_db.open
+            ? db_block_max_height(&g_node_db)
+            : 0;
+        boot_block_index_memory_warn(est_count);
+    }
+    (void)boot_submark("blkidx.mem_estimate", t_sub);
+    return true;
+}
+
+/* Run the ordered block-index load ladder, then the legacy pull, the
+ * projection/node.db top-ups and the nChainTx propagation. */
+static bool boot_step_load_block_index_ladder(struct app_context *ctx,
+                                              const struct chain_params *params,
+                                              struct boot_seq *s)
+{
+    const int64_t t_load = boot_clock_ms();
+    bool rebuilt_from_log = false;
+    struct boot_blkidx_load_ctx blkidx = {
+        .ctx = ctx, .st = &g_state, .ndb = &g_node_db, .params = params,
+        .block_tree = &g_block_tree, .block_tree_open = g_block_tree_open,
+    };
+    /* Ordered ladder and per-rung counters live in boot_blkidx_ladder.c. */
+    boot_blkidx_run_ladder(&blkidx);
+    if (blkidx.genesis_failed) return false;
+    int64_t t_rest = boot_submark("blkidx.load_ladder", t_load);
+    rebuilt_from_log = blkidx.rebuilt_from_log;
+    /* If block index is much smaller than the chain, try loading
+     * from zclassicd's LevelDB. This gives us 3M+ entries with
+     * correct heights and pprev chains in seconds. Triggers when
+     * we have <10% of expected entries (e.g., 3K vs 3M chain).
+     * Skipped on the log-rebuild path: the log/projection is the sole
+     * authority there, so no legacy LevelDB read is performed. */
+    if (!rebuilt_from_log && !ctx->no_legacy_auto_import)
+        boot_blkidx_pull_legacy_zclassicd(ctx, &g_state, &g_node_db);
+    t_rest = boot_submark("blkidx.legacy_pull", t_rest);
+    /* Save recent blocks to SQLite (skip for large indexes —
+     * the flat file handles 3M+ entries in 1-3s and the SQLite
+     * cache path uses 10GB+ RAM causing OOM kills) */
+    if (g_node_db.open && g_state.map_block_index.size > 1000
+        && g_state.map_block_index.size < 500000)
+        save_block_index_recent(&g_node_db, &g_state);
+    t_rest = boot_submark("blkidx.recent_save", t_rest);
+    /* Ensure block files from zclassicd are available.
+     * Hard-link (instant, same FS) or skip (cross-FS handled above).
+     * This runs every boot to catch the case where block_index.bin
+     * was loaded from a previous session but blocks/ was wiped. */
+    if (!ctx->no_legacy_auto_import &&
+        g_state.map_block_index.size > 1000) {
+        const char *home = getenv("HOME");
+        char zcd_blk[1024];
+        if (!boot_legacy_default_blocks_dir(zcd_blk,
+                                            sizeof(zcd_blk))) {
+            if (home)
+                snprintf(zcd_blk, sizeof(zcd_blk),
+                         "%s/.zclassic/blocks", home);
+            else
+                snprintf(zcd_blk, sizeof(zcd_blk), ".zclassic/blocks");
+        }
+        struct boot_legacy_block_file_link_result link_files =
+            boot_legacy_link_missing_block_files(zcd_blk,
+                                                 ctx->datadir, 256);
+        if (link_files.linked > 0)
+            printf("Linked %d block files from zclassicd\n",
+                   link_files.linked);
+    }
+    (void)boot_submark("blkidx.link_files", t_rest);
+    s->rebuilt_from_log = rebuilt_from_log;
+    return boot_blkidx_run_topups(&blkidx, rebuilt_from_log, t_load);
+}
+
+
+/* Quarantine a corrupt block index and drive the bounded re-derive ladder,
+ * unless the operator opted out with ZCL_ALLOW_CORRUPT_INDEX=1. */
+static bool boot_handle_corrupt_block_index(struct app_context *ctx,
+                                            enum bii_verdict v, const char *err)
+{
+    const char *allow = getenv("ZCL_ALLOW_CORRUPT_INDEX");
+    if (allow && allow[0] == '1') {
+        bii_record_recovery_status(v, BII_RECOVERY_OVERRIDE,
+                                   err[0] ? err : bii_verdict_name(v),
+                                   true, true);
+        fprintf(stderr, "WARNING: block index integrity: %s "
+                "(continuing — ZCL_ALLOW_CORRUPT_INDEX=1)\n", err);
+    } else {
+        bii_record_recovery_status(v, BII_RECOVERY_QUARANTINED,
+                                   err[0] ? err : bii_verdict_name(v),
+                                   true, false);
+        fprintf(stderr, "WARNING: block index integrity: %s\n"
+                "Entering bounded crash-only re-derive (or set "
+                "ZCL_ALLOW_CORRUPT_INDEX=1 to override).\n", err);
+        bii_quarantine_corrupt(ctx->datadir, v);
+        /* Sticky boot (#6): the quarantined-index class returned false
+         * here, which under Restart=always is a crash-loop with no
+         * in-binary remedy. Drive the SAME bounded re-derive ladder:
+         * request -reindex-chainstate so the restart rebuilds the index
+         * from blocks/; once the budget is exhausted, park
+         * alive-degraded (paged once) instead of looping. */
+        if (boot_crashonly_storage_gate(ctx->datadir,
+                "block_index_integrity",
+                boot_reindex_inputs_available())
+                == BOOT_GATE_PARK_DEGRADED)
+            return boot_park_until_shutdown("block_index_integrity");
+        return false;
+    }
+    return true;
+}
+
+/* Verify the block-index sidecar SHA3 after all loads. */
+static bool boot_step_gate_block_index_integrity(struct app_context *ctx, bool replay_pending)
+{
+    /* Block index integrity — verify sidecar SHA3 after all loads.
+     *
+     * File integrity failures are still quarantined before boot can
+     * continue. SQLite cross-check mismatches are different: the loaded
+     * block index may be ahead of the SQL metadata during legacy/body-pull
+     * recovery, and refusing boot there forces operators into the unsafe
+     * ZCL_ALLOW_CORRUPT_INDEX path. Record the mismatch as degraded
+     * reconciliation state and let the guarded boot pipeline repair or
+     * fill SQL without publishing evidence by fiat. */
+    struct block_index *tip = active_chain_tip(&g_state.chain_active);
+    char err[256] = "";
+    enum bii_verdict v = bii_verify(ctx->datadir, &g_node_db,
+                                     tip, err, sizeof(err));
+    if (v == BII_OK) {
+        bii_record_recovery_status(v, BII_RECOVERY_ACCEPTED,
+                                   tip ? "block index sidecar and SQL tip match"
+                                       : "block index sidecar valid; no active tip yet",
+                                   false, false);
+    } else if (v == BII_SIDECAR_MISSING || v == BII_BODY_MISSING) {
+        bii_record_recovery_status(v, BII_RECOVERY_ACCEPTED,
+                                   err[0] ? err : "first run or index will be rebuilt",
+                                   false, false);
+    } else if (tip &&
+               (v == BII_TIP_MISSING_IN_SQL ||
+                v == BII_TIP_HEIGHT_MISMATCH)) {
+        bii_record_recovery_status(v, BII_RECOVERY_RECONCILE_REQUIRED,
+                                   err[0] ? err : bii_verdict_name(v),
+                                   true, false);
+        fprintf(stderr,
+                "WARNING: block index integrity: %s "
+                "(continuing in degraded reconcile mode)\n",
+                err[0] ? err : bii_verdict_name(v));
+    } else if (replay_pending) {
+        LOG_ERROR("boot", "unfinished replay block index integrity refused: %s", err);
+        return false;
+    } else if (!boot_handle_corrupt_block_index(ctx, v, err)) {
+        return false;
+    }
+    return true;
+}
+
+/* Load, repair and integrity-gate the block index. */
+static bool boot_seq_load_block_index(struct app_context *ctx, struct boot_seq *s)
+{
+    int64_t t_phase = boot_clock_ms();
+    if (!flysync_island_boot_loader_allowed(ctx->boot_from_log)) {
+        LOG_ERROR("boot", "projection tip publication is unavailable during island recovery");
+        return false;
+    }
+    if (!boot_step_load_block_index_ladder(ctx, s->params, s)) return false;
+    if (!flysync_island_boot_materialize(&g_state)) {
+        LOG_ERROR("boot", "verified island map materialization failed");
+        return false;
+    }
+    boot_topmark("block_index_load", t_phase);
+    char body_datadir[4096];
+    GetDataDir(true, body_datadir, sizeof(body_datadir));
+    if (!boot_blkidx_repair_block_index(ctx, &g_state, &g_node_db,
+                                        body_datadir, &s->index_repaired))
+        return false;
+    if (!boot_step_gate_block_index_integrity(ctx, s->replay_pending))
+        return false;
+    /* The verified index is ready. UTXO import and tip restoration follow. */
+    struct zcl_result br = sysinit_run_stage(BOOT_STAGE_BLOCK_INDEX_LOADED, ctx);
+    return br.ok;
+}
+
+/* Import the legacy LevelDB UTXO set (skipped on the log-rebuild path). */
+static void boot_step_import_legacy_utxos(struct app_context *ctx,
+                                          const struct chain_params *params,
+                                          bool rebuilt_from_log)
+{
+    /* ── LDB UTXO import (runs AFTER block index load) ──
+     * Skipped on the log-rebuild path: the UTXO projection (bound as the
+     * coins read view above) is the sole money authority there; reading the
+     * legacy ~/.zclassic chainstate LevelDB into coins.db would re-introduce
+     * the legacy seed this path exists to eliminate. */
+    if (!rebuilt_from_log && !ctx->no_legacy_auto_import &&
+        !ctx->no_legacy_utxo_import) {
+        struct utxo_recovery_ctx uctx = {
+            .state = &g_state,
+            .coins_sqlite = &g_coins_sqlite,
+            .coins_tip = &g_coins_tip,
+            .ndb = &g_node_db,
+            .datadir = ctx->datadir,
+            .params = params,
+            .activation_ctl = &g_activation_ctl,
+            .db_service = boot_runtime_db_service(),
+        };
+        struct utxo_import_result ir = utxo_recovery_import_ldb(&uctx);
+        if (!ir.status.ok)
+            fprintf(stderr, "[boot] UTXO import failed: %s\n",
+                    ir.status.message);
+        if (ir.skip_activate) {
+            if (ir.anchor_reason[0])
+                activation_set_anchor_active(&g_activation_ctl,
+                                              ir.anchor_reason);
+        }
+    }
+}
+
+/* Resolve -deferproofvalidationbelow=<hash> now the block index is loaded. */
+static void boot_step_resolve_deferred_proof_height(struct app_context *ctx)
+{
+    /* Resolve -deferproofvalidationbelow=<hash> now that block index is loaded */
+    if (ctx->defer_proof_validation_below && strcmp(ctx->defer_proof_validation_below, "0") != 0) {
+        struct uint256 av_hash;
+        if (strlen(ctx->defer_proof_validation_below) == 64) {
+            /* Parse hex hash (reversed byte order like block explorer) */
+            for (int bi = 0; bi < 32; bi++) {
+                unsigned int byte;
+                sscanf(ctx->defer_proof_validation_below + bi * 2, "%02x", &byte);
+                av_hash.data[31 - bi] = (uint8_t)byte;
+            }
+            struct block_index *pav = block_map_find(&g_state.map_block_index,
+                                                      &av_hash);
+            if (pav) {
+                g_deferred_proof_validation_below_height = pav->nHeight;
+                printf("Deferred proof validation: height %d (from hash)\n",
+                       g_deferred_proof_validation_below_height);
+            } else {
+                printf("Deferred proof validation: hash not found in block index, "
+                       "using checkpoint default\n");
+            }
+        } else {
+            fprintf(stderr, "Warning: -deferproofvalidationbelow hash must be 64 hex chars\n");
+        }
+    }
+}
+
+/* ── Single-pass block index scan ────────────────────────────
+ * Previously 6+ separate O(n) scans of 3M entries (15-20s).
+ * Now ONE pass that: clears BLOCK_FAILED, finds best header,
+ * finds fallback (most chain work with HAVE_DATA+nChainTx),
+ * finds reindex target, tracks max HAVE_DATA height. */
+static void boot_step_scan_block_index(struct boot_index_scan *scan)
+{
+    boot_scan_block_index_map(&g_state, scan);
+    if (scan->cleared_failed > 0)
+        printf("Cleared BLOCK_FAILED from %d block index entries\n",
+               scan->cleared_failed);
+    if (scan->missing_header_data > 0)
+        printf("Block index has %d HAVE_DATA entries with missing headers; "
+               "will hydrate from block files\n",
+               scan->missing_header_data);
+}
+
+/* Tier-2 P2 fast-restart decision (helper does verify + in-memory install;
+ * any mismatch ⇒ full dirty-boot path). Never on reindex/log-rebuild/mint/
+ * refold/snapshot — those intentionally rebuild. */
+static void boot_step_try_fast_restart(struct app_context *ctx,
+                                       struct boot_seq *s,
+                                       struct block_index *scan_best_header,
+                                       bool rebuilt_from_log,
+                                       bool *fast_restart)
+{
+    if (ctx->reindex_chainstate || rebuilt_from_log ||
+        ctx->mint_anchor || ctx->refold_from_anchor || ctx->refold_staged ||
+        ctx->load_snapshot_at_own_height != NULL)
+        return;
+    struct block_index *fr_tip = NULL;
+    if (boot_fast_restart_try(&g_state, &fr_tip) && fr_tip) {
+        *fast_restart = true;
+        s->boot_restored_authority_tip = true;
+        s->boot_restored_authority_height = fr_tip->nHeight;
+        if (fr_tip->phashBlock)
+            s->boot_restored_authority_hash = *fr_tip->phashBlock;
+        if (scan_best_header)
+            (void)boot_promote_header_via_csr(scan_best_header,
+                                              "fast_restart");
+    }
+}
+
+/* Refuse a from-genesis reindex whose local bodies cannot cover the span. */
+static void boot_step_gate_reindex_coverage(struct app_context *ctx,
+                                            struct block_index *scan_reindex_best,
+                                            int scan_max_have_data_h,
+                                            int scan_have_data_count)
+{
+    /* Coverage gate: a -reindex-chainstate (explicit or sentinel-consumed)
+     * replays from genesis and cannot skip a missing body. When coins are
+     * already seeded but local bodies materially fail to cover [0..target] (a
+     * cold-import seed), the replay would wipe the seed and then stall on the
+     * first missing body. Prefer fold-forward-from-seed: refuse the reindex,
+     * clear the sentinel so it does not re-arm, and fall through to the restore
+     * path (the else-if chain below). Uses only facts the single-pass scan
+     * already computed — no new O(chain) pass. */
+    if (ctx->reindex_chainstate && scan_reindex_best) {
+        struct boot_derived_coins_best cov_dcb;
+        bool seeded = boot_derive_coins_best(&cov_dcb) ||
+                      node_db_utxo_count(&g_node_db) > 0;
+        if (!boot_crashonly_reindex_coverage_ok(ctx->datadir,
+                scan_reindex_best->nHeight, scan_max_have_data_h,
+                scan_have_data_count, seeded))
+            ctx->reindex_chainstate = false;
+    }
+}
+
+/* -reindex-chainstate: replay the UTXO set from on-disk block data. */
+static void boot_step_run_reindex_chainstate(struct app_context *ctx,
+                                             struct block_index *scan_reindex_best,
+                                             struct block_index *scan_best_header)
+{
+    char body_datadir[2048] = {0};
+    GetDataDir(true, body_datadir, sizeof(body_datadir));
+    if (!body_datadir[0]) {
+        fprintf(stderr, "Warning: reindex block-body directory unavailable\n");
+        return;
+    }
+    if (scan_reindex_best) {
+        if (boot_promote_tip_via_csr(scan_reindex_best,
+                                     "scan_reindex_best", false)) {
+            printf("Reindex target: height=%d\n",
+                   scan_reindex_best->nHeight);
+        }
+    } else {
+        printf("Reindex: no best found (total=%zu)\n",
+               g_state.map_block_index.size);
+    }
+    if (!reindex_chainstate(&g_state, &g_coins_sqlite, &g_coins_tip,
+                             &g_node_db, ctx->datadir, body_datadir)) {
+        /* Replay-from-blocks/ failed. Warn-and-continue: the post-restore
+         * integrity gate + boot_crashonly_handle_unrecoverable own the
+         * BOUNDED reindex budget (a genuinely-corrupt datadir climbs to
+         * BOOT_AUTO_REINDEX_MAX there and persists the terminal marker ->
+         * stays-up-degraded). The errors==0 epilogue-derivation-failure case
+         * (boot_index.c) is deliberately retry-forever-with-paging on a
+         * FIXABLE failure, so we must NOT advance the budget here. */
+        fprintf(stderr, "Warning: Chainstate reindex had errors\n");
+    }
+    /* Raise pindex_best_header to the real header frontier after a reindex.
+     * The reindex restores the coins/active tip (scan_reindex_best) but
+     * leaves pindex_best_header pinned at that height; the branch that
+     * promotes the most-work header (scan_best_header) lives only in the
+     * non-reindex path below and is never reached here. Without this, a node
+     * that reindexed while behind the network stays pinned at the replayed
+     * coins tip: gap_fill (gap_fill_service.c best_h<=tip_h) requests no
+     * bodies and tip_finalize's is_canonical_header_successor rejects the
+     * next height (new_tip->nHeight > best_header->nHeight), so the node
+     * stalls below the network tip and never catches up (observed live:
+     * stuck at 3162166 with headers known to 3162641). Mirror the
+     * non-reindex promotion; csr's boot rollback-auth carve-out installs it,
+     * and the guard makes it a no-op when there is no gap. */
+    if (scan_best_header)
+        (void)boot_promote_header_via_csr(scan_best_header,
+                                          "scan_best_header_reindex");
+}
+
+/* Restore the chain tip from the coins authority (unclean-restart path). */
+static void boot_step_restore_chain_tip(struct app_context *ctx,
+                                        struct boot_seq *s,
+                                        const struct chain_params *params,
+                                        int index_repaired,
+                                        struct block_index *scan_fallback,
+                                        struct block_index *scan_best_header)
+{
+    struct utxo_recovery_ctx uctx = {
+        .state = &g_state,
+        .coins_sqlite = &g_coins_sqlite,
+        .coins_tip = &g_coins_tip,
+        .ndb = &g_node_db,
+        .datadir = ctx->datadir,
+        .params = params,
+        .activation_ctl = &g_activation_ctl,
+        .db_service = boot_runtime_db_service(),
+    };
+    /* O(delta) unclean-restart recovery (docs/agent/AGENT_TRAPS.md). This branch
+     * runs on every UNCLEAN restart (crash / kill -9 / OOM). When the just-
+     * run block-index repair proved the in-memory index consistent, engage
+     * the trust fastpath so the restore's internal chain_restore_finalize
+     * takes the O(tip) pprev walk instead of the ~74s O(chain) disk header
+     * re-read + block-file rescan. Scoped + cleared; the post-restore
+     * integrity check stays the fail-safe. The full disk walk is the last-
+     * resort rung — reached only when index_repaired > 0 (behind the named
+     * block-index-repair blocker), never the default. */
+    bool restore_trust =
+        chain_restore_index_verified_consistent(
+            index_repaired, g_state.map_block_index.size) &&
+        !chain_restore_trust_index_fastpath();
+    if (restore_trust) {
+        printf("[boot] index verified consistent (0 repairs, %zu entries) "
+               "— unclean-restart recovery trusting in-memory pprev walk "
+               "(O(delta)); skipping disk header re-read + block-file "
+               "rescan\n", g_state.map_block_index.size);
+        fflush(stdout);
+        chain_restore_set_trust_index_fastpath(true);
+    }
+    struct chain_restore_result cr =
+        utxo_recovery_restore_chain_tip(&uctx, scan_fallback);
+    if (restore_trust)
+        chain_restore_set_trust_index_fastpath(false);
+    if (!cr.status.ok)
+        fprintf(stderr, "[boot] UTXO chain restore failed: %s\n",
+                cr.status.message);
+    if (cr.restored && cr.restored_height > 0) {
+        s->boot_restored_authority_tip = true;
+        s->boot_restored_authority_height = cr.restored_height;
+        s->boot_restored_authority_hash = cr.restored_hash;
+        if (!active_chain_tip(&g_state.chain_active) &&
+            !uint256_is_null(&s->boot_restored_authority_hash)) {
+            struct block_index *restored = block_map_find(
+                &g_state.map_block_index, &s->boot_restored_authority_hash);
+            /* HEIGHT-AGREEMENT BELT (Invariant A consumer side): the
+             * restore result's hash must map to an index block AT the
+             * recorded height before it may become the live tip. Without
+             * this, a floor row whose recorded height disagrees with the
+             * index would raw-install fabricated state and end in
+             * crash-only reindex. */
+            if (restored && restored->nHeight == cr.restored_height) {
+                int populated = chain_restore_rebuild_active_chain(
+                    &g_state, restored, NULL);
+                fprintf(stderr,
+                    "[boot] restored authority tip h=%d had no active "
+                    "chain slot after restore; reinstalled populated=%d\n",
+                    restored->nHeight, populated);
+            } else if (restored) {
+                fprintf(stderr,
+                    "[boot] restored authority hash maps to h=%d but the "
+                    "recorded restore height is %d — refusing raw tip "
+                    "install (hash/height disagreement; waiting for "
+                    "P2P)\n",
+                    restored->nHeight, cr.restored_height);
+                event_emitf(EV_RECOVERY_ACTION, 0,
+                    "action=restore_reinstall_refused mapped_h=%d "
+                    "recorded_h=%d", restored->nHeight,
+                    cr.restored_height);
+            }
+        }
+    }
+    if (cr.skip_activate) {
+        if (cr.anchor_reason[0])
+            activation_set_anchor_active(&g_activation_ctl,
+                                          cr.anchor_reason);
+    }
+    if (scan_best_header)
+        (void)boot_promote_header_via_csr(scan_best_header,
+                                          "scan_best_header");
+}
+
+/* Restore chain tip from coins DB best block hash */
+static void boot_step_resolve_chain_tip(struct app_context *ctx,
+                                        struct boot_seq *s,
+                                        const struct chain_params *params,
+                                        int index_repaired,
+                                        bool fast_restart,
+                                        const struct boot_index_scan *scan)
+{
+    if (ctx->reindex_chainstate) {
+        boot_step_run_reindex_chainstate(ctx, scan->reindex_best,
+                                         scan->best_header);
+    } else if (fast_restart) {
+        /* Tier-2 fast restart already installed the verified tip. */
+    } else if (g_state.map_block_index.size > 1) {
+        boot_step_restore_chain_tip(ctx, s, params, index_repaired,
+                                    scan->fallback, scan->best_header);
+    }
+}
+
+/* Ensure the genesis block is always properly initialized. */
+static void boot_step_ensure_genesis(struct boot_seq *s,
+                                     const struct chain_params *params)
+{
+    /* Ensure genesis block is always properly initialized.
+     * On a fresh start, load_block_index creates genesis. On restart,
+     * LevelDB may have entries but genesis might lack BLOCK_HAVE_DATA
+     * or chain_active might not have a tip set. Fix both. */
+    struct block_index *genesis = block_map_find(
+        &g_state.map_block_index, &params->consensus.hashGenesisBlock);
+    if (!genesis) {
+        genesis = chainstate_insert_block_index(
+            (struct chainstate *)&g_state,
+            &params->consensus.hashGenesisBlock);
+    }
+    if (genesis) {
+        if (genesis->nHeight != 0)
+            genesis->nHeight = 0;
+        if (!(genesis->nStatus & BLOCK_HAVE_DATA)) {
+            genesis->nStatus |= BLOCK_HAVE_DATA;
+            genesis->nStatus = (genesis->nStatus & ~BLOCK_VALID_MASK) |
+                                BLOCK_VALID_SCRIPTS;
+            genesis->nTx = 1;
+            genesis->nChainTx = 1;
+            printf("Genesis block: marked BLOCK_HAVE_DATA\n");
+        }
+        if (arith_uint256_is_zero(&genesis->nChainWork))
+            genesis->nChainWork = GetBlockProof(genesis);
+        /* Set chain tip to genesis on true fresh boots only. If the
+         * coins/UTXO authority restored a non-genesis tip, never turn a
+         * cache-rebuild failure into a rollback to height 0: that makes
+         * valid historical UTXOs look stale and triggers destructive
+         * recovery paths. */
+        if (!active_chain_tip(&g_state.chain_active)) {
+            int durable_h = -1; uint8_t durable_hash[32];
+            if (s->boot_restored_authority_tip) {
+                fprintf(stderr,
+                    "[boot] skipped genesis_init: restored authority "
+                    "tip h=%d remains authoritative while active_chain "
+                    "is being rebuilt\n",
+                    s->boot_restored_authority_height);
+                event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                            "skip_genesis_init restored_authority_tip=%d",
+                            s->boot_restored_authority_height);
+            } else if (tip_finalize_stage_resolve_durable_tip(
+                           progress_store_db(), &durable_h, durable_hash) &&
+                       durable_h > 0) {
+                /* Defensive belt (kill-9-at-genesis): durable finalized
+                 * tip > 0 but coins never installed an active tip. Skip
+                 * genesis_init (transient tip + misleading rollback_auth);
+                 * the genesis-root forward-seed installs the real tip. */
+                fprintf(stderr, "[boot] skipped genesis_init: durable "
+                    "finalized tip h=%d pending forward-seed\n", durable_h);
+            } else if (boot_promote_tip_via_csr(genesis, "genesis_init",
+                                                false)) {
+                printf("Chain tip: initialized to genesis (height 0)\n");
+            }
+        }
+    }
+}
+
+/* One row of the near-tip block-index repair scan: -1 = row skipped (no
+ * usable hash, or the block is not in the map), 0 = examined unchanged,
+ * 1 = examined and repaired. */
+static int boot_repair_index_row_from_sqlite(sqlite3_stmt *sel)
+{
+    const void *hash_blob = sqlite3_column_blob(sel, 0);
+    int hash_len = sqlite3_column_bytes(sel, 0);
+    int file_num = sqlite3_column_int(sel, 1);
+    int data_pos = sqlite3_column_int(sel, 2);
+    int status = sqlite3_column_int(sel, 3);
+    if (!hash_blob || hash_len != 32) return -1;
+    struct uint256 hash;
+    memcpy(hash.data, hash_blob, 32);
+    struct block_index *bi = block_map_find(
+        &g_state.map_block_index, &hash);
+    if (!bi) return -1;
+    bool changed = false;
+    /* Fix file positions */
+    if (bi->nFile != file_num || bi->nDataPos != (unsigned)data_pos) {
+        if (file_num >= 0 && data_pos > 0) {
+            bi->nFile = file_num;
+            bi->nDataPos = (unsigned)data_pos;
+            changed = true;
+        }
+    }
+    /* Promote validation status from SQLite. A prior import
+     * (e.g. -cold-import) may have persisted BLOCK_HAVE_DATA,
+     * BLOCK_HAVE_UNDO, and BLOCK_VALID_SCRIPTS into the
+     * SQLite block_index ahead of this in-memory load. */
+    if (status > 0 && (bi->nStatus & BLOCK_VALID_MASK) <
+        (unsigned)(status & BLOCK_VALID_MASK)) {
+        bi->nStatus = (bi->nStatus & ~(unsigned)BLOCK_VALID_MASK) |
+                      ((unsigned)status & (BLOCK_VALID_MASK |
+                       BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO));
+        changed = true;
+    }
+    return changed ? 1 : 0;
+}
+
+/* Repair the near-tip block index from SQLite after a legacy import. */
+static void boot_step_repair_index_from_sqlite(void)
+{
+    /* Repair block index from SQLite.
+     * After legacy import, blocks in the LevelDB index may lack BLOCK_VALID_SCRIPTS
+     * (they were validated by zclassicd but our index doesn't know that).
+     * Without this, reducer activation won't extend the chain past
+     * previously-connected blocks because it only follows fully-validated
+     * entries. Also fix any stale file positions. */
+    if (!g_node_db.open || g_state.map_block_index.size <= 1000)
+        return;
+    /* Only repair blocks near the tip (within 1000 of chain height).
+     * The flat file load already has correct data for most blocks.
+     * Full 3M-row scan was taking 8+ minutes — this takes <100ms. */
+    int repair_from = active_chain_height(&g_state.chain_active) - 1000;
+    if (repair_from < 0) repair_from = 0;
+    sqlite3_stmt *sel = NULL;
+    char repair_sql[256];
+    snprintf(repair_sql, sizeof(repair_sql),
+        "SELECT hash, file_num, data_pos, status FROM blocks "
+        "WHERE file_num >= 0 AND data_pos >= 0 AND height >= %d",
+        repair_from);
+    int rc = sqlite3_prepare_v2(g_node_db.db, repair_sql, -1, &sel, NULL);
+    if (rc != SQLITE_OK || !sel)
+        return;
+    int repaired = 0, checked = 0;
+    while (AR_STEP_ROW_READONLY(sel) == SQLITE_ROW) {
+        int r = boot_repair_index_row_from_sqlite(sel);
+        if (r < 0)
+            continue;
+        checked++;
+        if (r > 0)
+            repaired++;
+    }
+    sqlite3_finalize(sel);
+    if (repaired > 0) {
+        printf("Block index repair: updated %d/%d entries from SQLite\n",
+               repaired, checked);
+        fflush(stdout);
+    }
+}
+
+/* Validate coins/chain agreement and execute recovery. */
+static void boot_step_execute_utxo_recovery(struct app_context *ctx,
+                                            const struct chain_params *params)
+{
+    struct boot_validation_result vr =
+        validate_coins_chain_agreement(&g_state, &g_coins_tip,
+                                       ctx->datadir);
+    struct utxo_recovery_ctx uctx = {
+        .state = &g_state,
+        .coins_sqlite = &g_coins_sqlite,
+        .coins_tip = &g_coins_tip,
+        .ndb = &g_node_db,
+        .datadir = ctx->datadir,
+        .params = params,
+        .activation_ctl = &g_activation_ctl,
+        .db_service = boot_runtime_db_service(),
+    };
+    struct recovery_exec_result rr = utxo_recovery_execute(&uctx, &vr);
+    if (!rr.status.ok)
+        fprintf(stderr, "[boot] UTXO recovery execution failed: %s\n",
+                rr.status.message);
+    (void)rr.skip_activate; /* activation controller handles state */
+    /* Turbo DROPS every index — only worth it before a bulk reload. */
+    if (rr.bulk_reload_pending &&
+        (vr.action == BOOT_RECOVER_REIMPORT ||
+         vr.action == BOOT_RECOVER_WIPE_WAIT) &&
+        g_node_db.open) {
+        if (!boot_db_enter_turbo_mode())
+            fprintf(stderr, "boot: failed to enter turbo mode\n");
+        if (!boot_db_set_sync_batch_size(1000))
+            fprintf(stderr, "boot: failed to set sync batch size\n");
+    }
+}
+
+/* Clear stale HAVE_DATA above tip — targeted; returns the cleared count. */
+static int boot_step_clear_stale_have_data(int scan_max_have_data_h)
+{
+    /* Only needed if max HAVE_DATA height > chain tip (from the
+     * single-pass scan above). Skip when block index has 1M+ entries
+     * — that means it was loaded from zclassicd's LDB with correct
+     * nFile/nDataPos, and clearing HAVE_DATA would force re-download
+     * of 3M blocks that are already on disk. */
+    int cleared = 0;
+    int tip_h = active_chain_height(&g_state.chain_active);
+    if (scan_max_have_data_h > tip_h && tip_h > 0 &&
+        g_state.map_block_index.size < 1000000) {
+        size_t ci = 0;
+        struct block_index *cp;
+        while (block_map_next(&g_state.map_block_index, &ci, NULL, &cp)) {
+            if (cp && cp->nHeight > tip_h &&
+                (cp->nStatus & BLOCK_HAVE_DATA)) {
+                cp->nStatus &= ~BLOCK_HAVE_DATA;
+                cleared++;
+            }
+        }
+        if (cleared > 0)
+            printf("Cleared stale HAVE_DATA from %d blocks above tip %d\n",
+                   cleared, tip_h);
+    }
+    return cleared;
+}
+
+/* Does the loaded index still need an on-disk block-file scan? */
+static bool boot_scan_block_files_needed(const struct boot_index_scan *sc)
+{
+    return (sc->max_have_data_h < 100 &&
+            g_state.map_block_index.size > 1000) ||
+           g_state.map_block_index.size < 100 ||
+           sc->missing_header_data > 0 ||
+           (sc->best_header &&
+            sc->best_header->nHeight > 1000 &&
+            sc->contiguous_data_h + 1000 <
+                sc->best_header->nHeight);
+}
+
+/* Mark on-disk block data (flat save gated on mutation), then the ladder. */
+static void boot_step_scan_block_files(struct app_context *ctx,
+                                       const struct chain_params *params,
+                                       const struct boot_index_scan *sc,
+                                       int cleared, bool fast_restart)
+{
+    if (!boot_scan_block_files_needed(sc))
+        return;
+    if (boot_scan_block_files_unchanged(ctx->datadir, fast_restart, cleared))
+        return;
+    bool have_block_files = false;
+    for (int ci = 0; ci < 3 && !have_block_files; ci++) {
+        char check_path[576];
+        snprintf(check_path, sizeof(check_path),
+                 "%s/blocks/blk%05d.dat", ctx->datadir, ci);
+        struct stat check_st;
+        if (stat(check_path, &check_st) == 0 && check_st.st_size > 0)
+            have_block_files = true;
+    }
+    if (!have_block_files)
+        return;
+    int marked = scan_block_files_mark_data(
+        &g_state, ctx->datadir,
+        g_state.map_block_index.size < 1000 ? params : NULL);
+    fflush(stdout);
+    save_block_index_flat_if_mutated(ctx->datadir, &g_state, marked, cleared);
+    /* Wave 2: on canonical datadirs the post-scan anchor ladder
+     * below is GUESSWORK over caches (node_state anchor, mirror
+     * MAX(height), "most work scanned") that manufactured wedges;
+     * the coins-best fact is derived from coins_kv and the
+     * regular restore path (now derivation-gated) installs the
+     * tip. Skip the whole ladder. Legacy datadirs keep it.
+     * (ladder body = wave-3 delete) */
+    struct boot_derived_coins_best scan_dcb;
+    if (boot_derive_coins_best(&scan_dcb)) {
+        printf("[boot] post-scan anchor ladder skipped — derived "
+               "coins-best h=%d (coins_kv authority)\n",
+               scan_dcb.height);
+        return;
+    }
+    boot_post_scan_anchor_ladder(&g_state, &g_node_db, &g_coins_sqlite,
+                                 g_datadir, params);
+}
+
+/* Legacy UTXO import, the single-pass index scan, tip resolution,
+ * genesis, the near-tip repairs and the on-disk block-file scan. */
+static bool boot_seq_reconcile_chain_state(struct app_context *ctx,
+                                           struct boot_seq *s)
+{
+    int64_t t_phase = boot_clock_ms();
+    if (!s->replay_pending)
+        boot_step_import_legacy_utxos(ctx, s->params, s->rebuilt_from_log);
+    boot_topmark("utxo_import", t_phase);
+    int64_t t_reconcile_blockindex = boot_clock_ms();
+    int64_t t_reconcile_sub = t_reconcile_blockindex;
+    boot_step_resolve_deferred_proof_height(ctx);
+    struct boot_index_scan scan = {0};
+    boot_step_scan_block_index(&scan);
+    t_reconcile_sub = boot_submark("blkidx.scan", t_reconcile_sub);
+    bool fast_restart = false;
+    if (!s->replay_pending)
+        boot_step_try_fast_restart(ctx, s, scan.best_header, s->rebuilt_from_log,
+                                   &fast_restart);
+    if (s->replay_pending) {
+        if (!scan.reindex_best && scan.best_header && scan.best_header->nHeight == 0)
+            scan.reindex_best = block_map_find(&g_state.map_block_index,
+                &s->params->consensus.hashGenesisBlock);
+        char body_datadir[2048] = {0};
+        GetDataDir(true, body_datadir, sizeof(body_datadir));
+        if (!boot_index_pending_replay_unchanged(&s->replay_session) ||
+            !boot_index_pending_replay_preflight(scan.reindex_best,
+                &s->replay_session, body_datadir))
+            return false;
+    } else {
+        boot_step_gate_reindex_coverage(ctx, scan.reindex_best,
+                                        scan.max_have_data_h,
+                                        scan.have_data_count);
+    }
+    if (!boot_index_research_reindex_valid(ctx->reindex_chainstate, scan.reindex_best, s->params)) return false;
+    boot_step_resolve_chain_tip(ctx, s, s->params, s->index_repaired,
+                                fast_restart, &scan);
+    struct shielded_replay_session remaining;
+    bool pending = false;
+    if (!shielded_history_read_full_replay(progress_store_db(), &remaining, &pending) || pending) {
+        LOG_ERROR("boot", "shielded replay remains unfinished after tip resolution; refusing services");
+        return false;
+    }
+    boot_step_ensure_genesis(s, s->params);
+    t_reconcile_sub = boot_submark("blkidx.restore_tip", t_reconcile_sub);
+    if (!boot_seed_oneshot_headers_preflight(ctx, &g_state)) return false; /* D3: seed one-shot headers-prereq fast-fail, boot_seed_gate.c */
+    boot_step_repair_index_from_sqlite();
+    /* Option A: phashBlock now references per-node block_index.hashBlock
+     * (stable, never freed by bucket realloc), seeded at every insert.
+     * The old bucket-identity relink pass is intentionally removed: under
+     * Option A 'phashBlock != &bucket.hash' is ALWAYS true, so it would
+     * re-point every node BACK into the reallocatable bucket array and
+     * re-introduce the UAF. No relink is needed. */
+    /* Validate coins/chain agreement and execute recovery */
+    t_reconcile_sub = boot_submark("blkidx.repair_relink", t_reconcile_sub);
+    boot_step_execute_utxo_recovery(ctx, s->params);
+    int64_t t_part = boot_submark("blkidx.utxo_recovery", t_reconcile_sub);
+    int stale_cleared = boot_step_clear_stale_have_data(scan.max_have_data_h);
+    t_part = boot_submark("blkidx.clear_stale_have_data", t_part);
+    boot_step_scan_block_files(ctx, s->params, &scan, stale_cleared,
+                               fast_restart);
+    (void)boot_submark("blkidx.scan_block_files", t_part);
+    if (!boot_index_research_startup_valid(active_chain_tip(&g_state.chain_active), s->params)) return false;
+    (void)boot_submark("blkidx.validate_recover", t_reconcile_sub);
+    boot_topmark("block_index_reconcile", t_reconcile_blockindex);
+    return true;
+}
+
+/* Load and verify the Sapling commitment tree. */
+static bool boot_seq_load_sapling_tree(struct app_context *ctx)
+{
+    int64_t t_phase = boot_clock_ms();
+    /* Wire the flat-file sapling checkpoint. Tells
+     * process_block.c where to flush every 10K blocks; separate from
+     * the node_state-backed path because the flat file is immune to
+     * the P14 savepoint contention class. */
+    set_sapling_checkpoint_datadir(g_datadir);
+    boot_sapling_tree_boot_load(ctx, &g_state, &g_node_db, g_datadir);
+    boot_topmark("sapling_tree_load", t_phase);
+    return true;
+}
+
+/* Clear failed-above-tip, reconcile coins/chain heights and clean the
+ * activation anchor. */
+static void boot_step_reconcile_utxo_chain(void)
+{
+    /* Timing only (no behavior change): mark the start of the
+     * UTXO/chain reconcile span — clear-failed-above-tip, the
+     * coins-vs-chain height mismatch repair, clean-above-tip, and the
+     * activation anchor cleanup. This stretch sat between the
+     * sapling_tree_load marker and the reducer activation boot phase and was
+     * part of the warm-start unattributed gap. */
+    int64_t t_reconcile_utxochain = boot_clock_ms();
+    /* Clear BLOCK_FAILED flags above the chain tip on boot.
+     * After a UTXO repair or crash recovery, blocks may be marked
+     * BLOCK_FAILED_VALID/BLOCK_FAILED_CHILD from a prior session where
+     * the UTXO set was incomplete. With the UTXO set now repaired,
+     * these blocks should be re-validated. Without this, reducer activation
+     * skips them and the node is permanently stuck. */
+    chain_restore_clear_failed_above_tip(&g_state);
+    /* Safety: verify chain tip matches UTXO set height (coins anchor
+     * promotion + coins_best/tip reconcile, every real-block promotion
+     * gated by the Invariant A trust-root check). Body lives in
+     * boot_index.c. */
+    boot_index_verify_coins_tip_consistency(&g_state, &g_coins_sqlite,
+                                            &g_node_db);
+    /* Clean up UTXOs above chain tip only after the mismatch repair above
+     * has had a chance to promote a durable snapshot/coins anchor. Running
+     * this earlier can delete the high-water UTXO rows that prove where an
+     * immutable historical snapshot actually lands. */
+    utxo_recovery_clean_above_tip(&g_node_db, &g_state);
+    /* Activate best chain via controller (single authority).
+     * The controller checks: anchor state, shutdown, UTXO availability.
+     * Replaces the old skip_activate boolean with state machine. */
+    if (activation_get_state(&g_activation_ctl) == ACTIVATION_BOOT_PENDING)
+        activation_boot_complete(&g_activation_ctl, "boot_done");
+    /* If anchor exists but chain tip is already past it (previous boot
+     * synced successfully), clear the anchor so blocks can connect. */
+    if (activation_get_state(&g_activation_ctl) == ACTIVATION_ANCHOR_ACTIVE) {
+        struct block_index *tip = active_chain_tip(&g_state.chain_active);
+        struct block_index *anc = snapsync_get_anchor();
+        if (!anc) {
+            printf("Restore anchor cleared during boot finalize — enabling activation\n");
+            activation_clear_anchor(&g_activation_ctl, "restore_anchor_cleared");
+        } else if (tip && anc && tip->nHeight > anc->nHeight) {
+            printf("Anchor at h=%d below chain tip h=%d — clearing\n",
+                   anc->nHeight, tip->nHeight);
+            snapsync_set_anchor(NULL);
+            activation_clear_anchor(&g_activation_ctl, "tip_past_anchor");
+        }
+    }
+    boot_topmark("utxo_chain_reconcile", t_reconcile_utxochain);
+}
+
+/* -full-fold / -mint-anchor: reset the staged reducer before the fold. */
+static void boot_step_reset_for_fold_verbs(struct app_context *ctx)
+{
+    /* Reducer cursor/coins desync reconcile — runs AFTER coins_best is durable
+     * (utxo_chain_reconcile above) and BEFORE the staged reducer Jobs init in
+     * app_init_services, so the stages load a corrected cursor. If an unclean
+     * restart left the tip_finalize cursor AHEAD of the applied coins tip,
+     * tip_finalize idles and the connect gate rejects every block as
+     * "block-not-finalized-by-reducer", wedging the chain. Clamp tip_finalize
+     * down to the served-tip floor (coins_best == the applied tip's OWN height,
+     * NOT coins_best+1 — the served-tip cursor convention) so it re-finalizes
+     * forward. Reset-safe: deletes no log rows,
+     * so the public tip can never drop below coins_best (proven in
+     * test_stage_reducer_unwedge). No-op unless the cursor is ahead. */
+    if (ctx->full_fold)
+        /* GENESIS-FOLD-TO-TIP: same offline driver as -mint-anchor, but the fold
+         * ceiling/target is the local header TIP (or the -full-fold-target=<H>
+         * pin, when not above the tip) and the terminal checkpoint ceremony is
+         * skipped. full_fold implies mint_anchor, pre-empting the reset below. */
+        boot_full_fold_reset(&g_node_db, &g_state, ctx->full_fold_target);
+    else if (ctx->mint_anchor) boot_mint_anchor_reset(&g_node_db, ctx->mint_anchor_fast); /* ANCHOR-SET MINT: genesis reset + fold-cap at the anchor; fast => crypto pass-through */
+}
+
+/* Offline TERMINAL verbs — each validates then _exit()s (never returns). */
+static void boot_step_run_offline_terminal_verbs(struct app_context *ctx)
+{
+    /* Offline TERMINAL verbs, placed here so the header chain is loaded for the
+     * chain-binding evidence; each validates then _exit()s (never returns). */
+    if (ctx->verify_consensus_bundle)
+        boot_verify_consensus_bundle(ctx->verify_consensus_bundle, ctx->datadir);
+    if (ctx->install_consensus_bundle)
+        boot_install_consensus_bundle(&g_node_db, &g_state,
+                                      ctx->install_consensus_bundle,
+                                      ctx->datadir);
+    if (ctx->ratify_mint_anchor)
+        boot_ratify_mint_anchor(ctx->datadir);
+    if (ctx->verify_rom)
+        boot_verify_rom(ctx->datadir);
+    if (ctx->export_consensus_bundle)
+        boot_export_consensus_bundle(&g_node_db, &g_state, ctx->datadir);
+    if (ctx->promote_shielded_history)  /* -> wedged COPY, header-bound Sapling */
+        boot_promote_shielded_history(&g_state, ctx->datadir,
+                                      ctx->promote_shielded_history);
+    /* Explicit recovery: load digest-verified assisted state at its own header
+     * height and fold forward. File integrity is not state provenance; posture
+     * remains assisted until full-history promotion. */
+}
+
+/* -load-snapshot-at-own-height: seed digest-verified assisted state. */
+static void boot_step_seed_from_snapshot(struct app_context *ctx,
+                                         char *snapshot_fail_marker)
+{
+    if (ctx->load_snapshot_at_own_height) {
+        boot_load_snapshot_at_own_height_reset(&g_node_db,
+                                               ctx->load_snapshot_at_own_height,
+                                               ctx->datadir,
+                                               &g_state,
+                                               !ctx->no_legacy_auto_import);
+        /* No early return may continue with a journaled partial generation. */
+        boot_snapshot_install_require_complete();
+    }
+    /* The reset above ran anchor_kv_reset_mark_empty_below_in_tx(seed_h) with no
+     * initial frontier; pre-seed the verified Sapling frontier at the seed cursor when
+     * the in-RAM frontier aligns (else the runtime condition seeds it). */
+    if (ctx->load_snapshot_at_own_height)
+        boot_seed_sapling_anchor_frontier_after_reset(&g_state);
+    /* The snapshot seed returned cleanly (the loader _exit()s on failure, so
+     * reaching here means success) — drop the failure-memory marker (autodetect
+     * OR explicit) so a later deliberate re-seed of the same bundle is allowed. */
+    boot_snapshot_failure_memory_clear(snapshot_fail_marker);
+}
+
+/* Reset the staged reducer to the SHA3 anchor and fold the anchor->tip delta. */
+static bool boot_step_refold_from_anchor(struct app_context *ctx,
+                                         bool consumed_auto_refold);
+
+/* UTXO/chain reconcile, the offline verbs, and the state-source
+ * selection that decides between a bundle install and a from-anchor refold. */
+static bool boot_seq_select_state_source(struct app_context *ctx, bool *installed)
+{
+    if (boot_install_bundle_request_refused(ctx->datadir)) return false;
+    boot_step_reconcile_utxo_chain();
+    boot_step_reset_for_fold_verbs(ctx);
+    /* Zero-flag starter-pack bootstrap. Auto-selects a bundled seed only when
+     * the current coins authority is absent or below that seed; the loader still
+     * self-SHA3-verifies + anchor-binds before any trust. */
+    bool snap_from_autodetect = false;
+    char snapshot_fail_marker[BOOT_SNAPSHOT_FAILURE_MARKER_MAX] = {0};
+    int32_t starter_coins_applied = -1;
+    bool starter_coins_proven =
+        coins_kv_is_proven_authority(progress_store_db(),
+                                     &starter_coins_applied);
+    (void)boot_snapshot_failure_memory_prepare(
+        ctx,
+        starter_coins_proven,
+        starter_coins_applied,
+        &snap_from_autodetect,
+        snapshot_fail_marker,
+        sizeof(snapshot_fail_marker));
+    boot_step_run_offline_terminal_verbs(ctx);
+    boot_step_seed_from_snapshot(ctx, snapshot_fail_marker);
+    /* The from-anchor reset (LOAD+VERIFY the SHA3 anchor set into coins_kv, then
+     * fold ONLY the anchor->tip delta) runs when EITHER:
+     *   (a) the explicit -refold-from-anchor override is set, OR
+     *   (b) -load-verify-boot is set AND a baked snapshot is present whose
+     *       recomputed SHA3 == the compiled checkpoint AND coins_kv is not yet the
+     *       proven authority (boot_load_verify_snapshot_eligible — pure probe).
+     * (b) is ADDITIVE + SAFE-FALLBACK: with no verified snapshot the predicate is
+     * false, so a normal boot runs its current path exactly and the cold-import
+     * seed runs. The reset itself binds expected_sha3 = the compiled checkpoint inside
+     * the loader AND hard-asserts the re-seeded set, so a mismatched/forged
+     * snapshot can NEVER seed coins_kv and a from-genesis re-fold is never reached
+     * as a silent fallback. */
+    /* 1b/1c + A1 + from-anchor selection — boot_select_state_source (in engine/composition/src/boot_auto_install_bundle.c): install a
+     * complete-state bundle (a durable request OR <datadir>/bundles/<name>.sqlite) via the atomic installer, which SUPERSEDES the
+     * transparent-only from-anchor reset; then consume any armed refold request and compute do_from_anchor. Fail-closed + marker-guarded. */
+    /* Arm the fold-span LOCAL body rebind: on a from-anchor / post-install
+     * body-span gap (a header-only import carries hashes/heights but not body
+     * positions), boot_refold_body_span_contiguous scans <datadir>/blocks so it
+     * marks HAVE_DATA from the on-disk bodies before naming refold.body_gap.
+     * Set here (before the install + do_from_anchor gates that consult it) so
+     * the self-heal covers those callers without threading datadir through the
+     * install-runtime seam. */
+    boot_refold_body_rebind_set_datadir(ctx->datadir);
+    sync_benchmark_init(ctx->datadir); /* zcl.sync_benchmark.v1: arms this boot's phase receipt right before state-source selection (mirrors the manual ops.debug.rom_fetch.bundle command's own init call; idempotent). */
+    struct boot_state_source_selection ssel;
+    boot_select_state_source(&g_node_db, &g_state, ctx, &ssel);
+    *installed = ssel.auto_installed_bundle;
+    if (ssel.do_from_anchor)
+        return boot_step_refold_from_anchor(ctx, ssel.consumed_auto_refold);
+    return !ssel.refused;
+}
+
+/* Reset the staged reducer to the SHA3 anchor and fold the anchor->tip delta. */
+static bool boot_step_refold_from_anchor(struct app_context *ctx,
+                                         bool consumed_auto_refold)
+{
+    /* B2 — reset the staged reducer to the SHA3 anchor (FULL coins_kv reset +
+     * re-seed + HARD-ASSERT; FATALs inside on a mismatch), then mark the
+     * from-anchor signal so the L0 floor holds at the anchor and the
+     * self-repair is suspended until utxo_apply reaches the resume target
+     * (the active tip we are about to fold up to). */
+    const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
+    int32_t resume_target = (int32_t)active_chain_height(&g_state.chain_active);
+    if (cp && boot_refold_from_anchor_refused_by_marker(ctx->datadir, cp->height)) return false;
+    if (cp) {
+        int32_t first_missing = -1;
+        if (!boot_refold_body_span_contiguous(
+                &g_state, cp->height, resume_target, &first_missing,
+                /*raise_blocker=*/true)) {
+            fprintf(stderr,
+                    "WARNING: refold-from-anchor: fold span (%d..%d] "
+                    "has a missing block body at h=%d — refusing the "
+                    "explicit cutover before resetting coins_kv. Fill the "
+                    "body span and retry.\n",
+                    cp->height, resume_target, first_missing);
+            event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                        "refold_from_anchor body_gap anchor=%d "
+                        "resume_target=%d first_missing=%d",
+                        cp->height, resume_target, first_missing);
+            return false;
+        }
+    }
+    boot_refold_from_anchor_reset(&g_node_db);
+    /* The reset committed the verified anchor set (it _exit()s on mismatch,
+     * so reaching here = success) — clear the consumed refold request so a
+     * future healthy boot does not re-run it. */
+    if (consumed_auto_refold)
+        boot_auto_refold_clear(ctx->datadir);
+    /* The from-anchor reset cleared node_state["sapling_tree"]; re-derive +
+     * VERIFY the tree before the fold: sapling_tree_rebuild resolves its own
+     * coins-applied endpoint, fail-closes (< 0) on a root mismatch, returns
+     * SAPLING_TREE_REBUILD_ABORTED on shutdown. g_datadir is the live dir. */
+    if (g_datadir) {
+        atomic_store(&g_sapling_tree_rebuilding, true);
+        int sret = sapling_tree_rebuild(&g_node_db, &g_state.chain_active,
+                                        g_datadir);
+        atomic_store(&g_sapling_tree_rebuilding, false);
+        if (sret == SAPLING_TREE_REBUILD_ABORTED) {
+            /* Shutdown, not incoherence: skip the crash-only gate. */
+            fprintf(stderr, "[boot] refold-from-anchor: sapling rebuild "
+                    "aborted for shutdown — deferred to next boot.\n");
+            return false;
+        }
+        if (sret < 0) {
+            fprintf(stderr,
+                    "WARNING: refold-from-anchor: sapling_tree_rebuild "
+                    "failed (returned %d) — refusing to fold on an "
+                    "unverified Sapling commitment tree. Entering bounded "
+                    "crash-only re-derive instead of FATAL-crash-looping.\n",
+                    sret);
+            event_emitf(EV_BOOT_VALIDATION_FAILED, 0,
+                        "refold_from_anchor sapling_tree_rebuild_failed "
+                        "rc=%d", sret);
+            /* Sticky boot (#6): a failed post-anchor sapling rebuild is a
+             * derived-state incoherence (the re-seeded anchor's commitment
+             * tree did not reproduce a per-height root). -reindex-chainstate
+             * re-derives the chainstate (and the from-anchor reset re-runs)
+             * on the restart; bounded so a genuinely corrupt base parks
+             * alive-degraded rather than _exit()ing into a crash-loop. */
+            if (boot_crashonly_storage_gate(ctx->datadir,
+                    "refold_sapling_rebuild",
+                    boot_reindex_inputs_available())
+                    == BOOT_GATE_PARK_DEGRADED)
+                return boot_park_until_shutdown("refold_sapling_rebuild");
+            return false;
+        }
+        /* Reload the verified tree into the live in-memory state. */
+        uint8_t tbuf[8192];
+        size_t tlen = 0;
+        if (node_db_state_get(&g_node_db, "sapling_tree",
+                              tbuf, sizeof(tbuf), &tlen) && tlen > 0) {
+            struct byte_stream ts2;
+            stream_init_from_data(&ts2, tbuf, tlen);
+            sapling_tree_init(&g_state.sapling_tree);
+            if (incremental_tree_deserialize(&g_state.sapling_tree, &ts2))
+                set_sapling_tree_for_flush(&g_state.sapling_tree);
+        }
+    }
+    /* The from-anchor reset ran anchor_kv_reset_mark_empty_below_in_tx(anchor)
+     * with no initial frontier; sapling_tree_rebuild just re-derived + verified the
+     * Sapling frontier to the anchor (== activation cursor), so seed it now
+     * and the first shielded block above the anchor folds without stalling
+     * (else the runtime condition is the backstop). */
+    boot_seed_sapling_anchor_frontier_after_reset(&g_state);
+    (void)refold_progress_mark_started_from_anchor(progress_store_db(),
+                                                   resume_target);
+    return true;
+}
+
+/* Clamp a tip_finalize cursor left ahead of the applied coins tip. */
+static void boot_step_clamp_reducer_cursor(void)
+{
+    /* SINGLE SOURCE OF TRUTH (docs/node/tip-durability-collapse.md):
+     * floor on the GENUINE coins frontier. Wave 2: that frontier is
+     * DERIVED — coins_applied_height-1 straight from progress.kv's own
+     * co-committed state (no hash->block_map->height roundtrip through
+     * the node_state cache). Legacy fallback: height(coins_best_block
+     * HASH). Under-rewind is SAFE (more forward re-finalize, never
+     * ahead); no rows deleted. */
+    int64_t coins_best = -1;
+    struct boot_derived_coins_best clamp_dcb;
+    if (boot_derive_coins_best(&clamp_dcb)) {
+        coins_best = clamp_dcb.height;
+    } else {
+        struct uint256 cbh; uint256_set_null(&cbh);
+        if (g_coins_sqlite.db) coins_view_sqlite_get_best_block(&g_coins_sqlite, &cbh);
+        struct block_index *cb = uint256_is_null(&cbh) ? NULL : block_map_find(&g_state.map_block_index, &cbh);
+        coins_best = cb ? (int64_t)cb->nHeight : -1;
+    }
+    if (coins_best >= 0) {
+        struct sqlite3 *pdb = progress_store_db();
+        struct stage_reconcile_result rr;
+        if (pdb &&
+            stage_reconcile_clamp_tip_finalize_to_floor(
+                pdb, (int)coins_best, &rr) && rr.clamped) {
+            printf("[boot] reducer reconcile: clamped tip_finalize cursor "
+                   "to served-tip floor=%d (own height of the applied "
+                   "coins frontier / deepest finalized row) — "
+                   "re-finalizing forward\n",
+                   rr.floor);
+            service_state_transition_and_persist(SERVICE_STATE_RECONCILE,
+                                  "reducer cursor/coins desync reconcile");
+        }
+    }
+}
+
+/* Activate the best chain via the controller (single authority). */
+static void boot_step_activate_best_via_controller(struct boot_seq *s)
+{
+    int restored_h = active_chain_height(&g_state.chain_active);
+    if (s->boot_restored_authority_tip && restored_h > 1000) {
+        printf("[boot] skipping initial reducer activation after "
+               "authority restore h=%d; coordinator will advance after "
+               "RPC/P2P start\n",
+               restored_h);
+        event_emitf(EV_BOOT_ACTIVATE, 0,
+                    "skip_initial_activate restored_authority_tip=%d",
+                    restored_h);
+    } else {
+        struct boot_phase bp_act;
+        boot_phase_begin(&bp_act, "reducer_activation");
+        struct activation_exec_outcome outcome;
+        activation_request_connect(&g_activation_ctl, ACTIVATION_SRC_BOOT,
+                                   NULL, &outcome);
+        if (outcome.result == ACTIVATION_EXEC_FAILED)
+            fprintf(stderr, "Warning: Failed to activate best chain: %s\n",
+                    outcome.reason);
+        boot_phase_end(&bp_act);
+    }
+}
+
+/* Structural corruption with no operator opt-in: drive the bounded reindex
+ * ladder, or serve degraded once the budget is exhausted. */
+static bool boot_finalize_gate_unrecoverable(struct app_context *ctx, int tip_h,
+                                             struct chain_integrity_result integ)
+{
+    /* Crash-only: the reindex-recoverable shape (zero_nbits==0, a
+     * derived tip above the validated index extent) auto-requests a
+     * self-rebuild; structural corruption / exhausted budget pages.
+     * Verb check first: replay-from-blocks/ needs genesis-side
+     * block data, which a cold-import datadir does not have —
+     * probe h=1 readability so the classifier never exits into an
+     * impossible rebuild. */
+    bool reindex_ok = false;
+    {
+        struct block_index *probe =
+            active_chain_at(&g_state.chain_active, 1);
+        struct block pblk;
+        if (probe && read_block_from_disk_index(&pblk, probe,
+                                                ctx->datadir)) {
+            block_free(&pblk);
+            reindex_ok = true;
+        }
+    }
+    if (boot_crashonly_handle_unrecoverable(ctx->datadir, tip_h,
+            integ.zero_nbits_count, integ.active_chain_mismatches,
+            integ.first_mismatch_height, reindex_ok))
+        return false;
+    /* handle_unrecoverable returned false => stay-up-degraded, not
+     * exit. Either the reindex was unexecutable (cold-import window)
+     * or the bounded reindex budget is EXHAUSTED at a stable anchor
+     * (terminal marker persisted; operator paged once). In BOTH
+     * cases the page already fired and operator_needed is latched;
+     * serve DEGRADED so the reducer reconciles forward instead of
+     * crash-looping. The DEGRADED_SERVING state gates the advance to
+     * SYNCING (only the clean-integrity else-branch below transitions
+     * to SYNCING), so the node never serves a bad tip while
+     * degraded. */
+    service_state_transition_and_persist(
+        SERVICE_STATE_DEGRADED_SERVING,
+        "index-link repair in place, reindex unexecutable, or "
+        "repair budget exhausted; operator needed");
+    return true;
+}
+
+/* Post-restore finalize + integrity classification. */
+static bool boot_step_finalize_post_restore(struct app_context *ctx,
+                                            int index_repaired)
+{
+    struct boot_phase bp_fin;
+    boot_phase_begin(&bp_fin, "chain_restore_finalize");
+    service_state_advance(SERVICE_STATE_RECONCILE,
+                          "post-restore finalize gate");
+    struct zcl_result finalize_r = chain_restore_finalize_verified(
+        &g_state, ctx->datadir, index_repaired, g_state.map_block_index.size);
+    bool finalize_ok = finalize_r.ok;
+    if (!finalize_ok)
+        fprintf(stderr,
+                "[boot] chain_restore_finalize failed: code=%d msg=%s\n",
+                finalize_r.code, finalize_r.message);
+    boot_phase_end(&bp_fin);
+    int  tip_h = active_chain_height(&g_state.chain_active);
+    /* Mint/refold flags reset the staged reducer to genesis (or the SHA3
+     * anchor) and re-fold over on-disk bodies — boot_*_reset above ALREADY
+     * discarded the upper active chain these flags exist to rebuild. So the
+     * post-restore integrity of that upper chain is moot: failing it here
+     * would abort init (crash-only -reindex-chainstate request) BEFORE the
+     * fold ever runs, on damage the fold replaces. Downgrade the failure to
+     * a logged warning and skip the abort/degraded gate so boot proceeds to
+     * the reset+fold. A normal boot (no flag) is unchanged: the gate below
+     * stays fatal on UNRECOVERABLE integrity. */
+    bool mint_or_refold =
+        ctx->mint_anchor || ctx->refold_from_anchor || ctx->refold_staged ||
+        ctx->load_snapshot_at_own_height != NULL;
+    if (mint_or_refold && !finalize_ok) {
+        fprintf(stderr,
+            "[boot] mint/refold flag set: skipping the chain_restore_finalize "
+            "integrity abort at tip_h=%d — the reset above already discarded "
+            "the upper chain; the genesis->anchor fold rebuilds it.\n",
+            tip_h);
+        event_emitf(EV_BOOT_ACTIVATE, 0,
+            "finalize_integrity_skipped_for_refold tip=%d", tip_h);
+        finalize_ok = true;  /* take the clean-integrity branch below */
+    }
+    /* Classify the post-restore integrity result on its structured
+     * breakdown — the finalize bool discards it. A RECONCILABLE
+     * divergence (active_chain window holes, with no zero-nbits and
+     * no height/pprev mismatch) is normal coins-application lag:
+     * headers/bodies are ahead of the applied tip, NOT corruption.
+     * It is NEVER fatal — the node enters DEGRADED_SERVING and the
+     * condition engine reconciles it forward, so the process always
+     * boots into an observable state instead of crash-looping. Only
+     * true structural corruption (zero nbits in the tip window, or
+     * active_chain height/pprev mismatches) stays fatal, and then
+     * LOUD + observable, never a silent loop.
+     *
+     * This does NOT weaken any consensus gate: the integrity check
+     * only counts NULL active_chain[] slots. The consensus gates
+     * (connect_block prevhash, CSR rejection, find_most_work_chain
+     * validity/HAVE_DATA filters, PoW/sig/proof verification) are
+     * untouched and still reject bad blocks. */
+    if (!finalize_ok && tip_h > 1000) {
+        struct chain_integrity_result integ;
+        chain_integrity_check_post_restore(&integ, &g_state);
+        enum chain_integrity_class cls = chain_integrity_classify(&integ);
+        if (cls == CHAIN_INTEGRITY_UNRECOVERABLE && !ctx->allow_degraded) {
+            if (!boot_finalize_gate_unrecoverable(ctx, tip_h, integ))
+                return false;
+        } else if (cls == CHAIN_INTEGRITY_UNRECOVERABLE) {
+            fprintf(stderr,
+                "[boot] WARNING: post-restore structural corruption at "
+                "tip_h=%d; serving DEGRADED because -allow-degraded was "
+                "set.\n", tip_h);
+            event_emitf(EV_BOOT_ACTIVATE, 0,
+                "degraded_serving allow_degraded_corruption tip=%d",
+                tip_h);
+            service_state_transition_and_persist(SERVICE_STATE_DEGRADED_SERVING,
+                "allow-degraded over structural corruption");
+        } else {
+            /* RECONCILABLE: coins-application lag. Self-heal; never
+             * exit. The node serves at the contiguous applied tip
+             * while the condition engine reconciles forward. */
+            fprintf(stderr,
+                "[boot] post-restore integrity: reconcilable divergence "
+                "at tip_h=%d (tip_window_holes=%d first_hole_h=%d) — "
+                "entering DEGRADED_SERVING; condition engine reconciles "
+                "forward. Not fatal.\n",
+                tip_h, integ.tip_window_holes,
+                integ.first_tip_window_hole);
+            event_emitf(EV_BOOT_ACTIVATE, 0,
+                "degraded_serving reconcilable_integrity tip=%d holes=%d",
+                tip_h, integ.tip_window_holes);
+            service_state_advance(SERVICE_STATE_DEGRADED_SERVING,
+                "reconcilable post-restore divergence");
+        }
+        (void)service_state_persist_to_progress_store();
+    } else {
+        /* Clean integrity — the rebuild (if any) converged; clear the budget. */
+        boot_crashonly_clear(ctx->datadir);
+        service_state_transition_and_persist(SERVICE_STATE_SYNCING,
+                              "post-restore integrity clean");
+    }
+    return true;
+}
+
+/* Auto-scan the wallet for transactions in connected blocks. */
+static void boot_step_scan_wallet_blocks(struct app_context *ctx)
+{
+    /* Auto-scan wallet for transactions in connected blocks.
+     * This ensures balance shows immediately after LDB import or
+     * snapshot sync — no manual replaywalletfromchain needed.
+     * A power node should just work. */
+    int tip_h = active_chain_height(&g_state.chain_active);
+    if (tip_h > 0 && g_node_db.open) {
+        struct boot_phase bp_ws;
+        boot_phase_begin(&bp_ws, "wallet_scan_blocks");
+        /* O(delta) boot: cursor-gated so each boot scans only [cursor+1,
+         * tip] (full scan only on a missing cursor or a changed keyset). */
+        int found = boot_cursor_scan_wallet(&g_node_db,
+            &g_state.chain_active, &g_wallet, ctx->datadir, tip_h);
+        boot_phase_end(&bp_ws);
+        if (found > 0)
+            printf("Wallet: auto-discovered %d transactions "
+                   "(blocks 0-%d)\n", found, tip_h);
+    }
+}
+
+/* Reducer clamp, activation, placeholder rewind, the post-restore
+ * integrity gate and the wallet block scan. */
+static bool boot_seq_finalize_chain(struct app_context *ctx, struct boot_seq *s)
+{
+    /* final sweep. Post-activation is the last point at
+     * which block_map and active_chain could still carry the anchor-
+     * restore limp (nBits==0 entries, chain_active holes below tip); the
+     * finalize also covers the block-file-scan + `Post-activation: fixed
+     * N pprev heights from anchor` path in msg_headers that runs before
+     * reducer activation completes. No-op when the integrity check
+     * passes; logs a loud stderr line + fills what it can when it does
+     * not. Safe on every boot — O(block_map) + one disk read per nBits
+     * gap; the real live-node shape is ≤200 reads.
+     * Part L: honor the return value. A failed post-restore check at
+     * a non-trivial tip height means the on-disk state is corrupted
+     * past automatic repair (e.g. 3M holes in active_chain). The user
+     * framing — "be brutal, fail fast" — means we refuse to proceed
+     * into a half-loaded state. Operators who want the legacy "log
+     * loud, continue" behavior must opt in with -allow-degraded. */
+    boot_step_clamp_reducer_cursor();
+    boot_step_activate_best_via_controller(s);
+    boot_step_rewind_placeholder_tip(&g_state, &g_node_db);
+    reducer_frontier_provable_tip_seed_high_water(active_chain_height(&g_state.chain_active));
+    if (!boot_step_finalize_post_restore(ctx, s->index_repaired))
+        return false;
+    boot_step_scan_wallet_blocks(ctx);
+    return true;
+}
+
+static struct boot_cutover_env boot_cutover_environment(void);
+/* CHAIN_TIP_RESOLVED, then the one-shot backfill verbs that end
+ * the boot on their own. */
+static bool boot_seq_resolve_tip(struct app_context *ctx, struct boot_seq *s)
+{
+    /* Timing only (no behavior change): mark the start of the
+     * finalize-and-build span — finalize_chain_state, shielded backfill,
+     * and svc-ctx build — which sat uninstrumented between the
+     * wallet_scan_blocks boot_phase and the p2p_services_start marker. */
+    s->t_finalize_build = boot_clock_ms();
+    /* CHAIN_TIP_RESOLVED boundary: finalize (restore normal SQLite mode,
+     * persist the resolved tip, stamp boot_status) runs as this stage's
+     * record. */
+    struct zcl_result cr = sysinit_run_stage(BOOT_STAGE_CHAIN_TIP_RESOLVED, ctx);
+    if (!cr.ok) return false;
+    s->tip = active_chain_tip(&g_state.chain_active);
+    struct boot_cutover_env readiness_env = boot_cutover_environment();
+    if (!boot_cutover_publish_completed(&readiness_env, ctx, false)) return false;
+    /* -reindex-explorer: truncate + rewind AFTER finalize re-stamped the tip
+     * so the backfill re-walks genesis..tip (node.db only, boot_index.c). */
+    if (ctx->reindex_explorer && g_node_db.open)
+        boot_reindex_explorer(&g_node_db);
+    /* -backfill-nullifiers / ZCL_NULLIFIER_BACKFILL=1: one-shot
+     * populate-only remediation for the nullifier activation gap. Runs
+     * before P2P/RPC/runtime services and exits through main.c. */
+    if (ctx->backfill_nullifiers) {
+        struct nullifier_backfill_config nbc = {
+            .main = &g_state, .ndb = &g_node_db,
+            .progress_db = progress_store_db(),
+            .datadir = ctx->datadir,
+        };
+        struct nullifier_backfill_report nbr;
+        struct zcl_result r =
+            nullifier_backfill_service_run(&nbc, &nbr);
+        if (!r.ok) {
+            fprintf(stderr, // obs-ok:nullifier-backfill-terminal-fatal
+                    "FATAL: nullifier backfill failed: code=%d %s\n",
+                    r.code, r.message);
+            return false;
+        }
+        printf("Nullifier backfill: complete=%s already_complete=%s "
+               "range=[%lld,%lld) scanned=%lld\n",
+               nbr.completed ? "true" : "false",
+               nbr.already_complete ? "true" : "false",
+               (long long)nbr.start_height,
+               (long long)nbr.target_exclusive,
+               (long long)nbr.blocks_scanned);
+        s->done = true;
+        return true;
+    }
+    /* -backfill-zslp: one-shot re-derive of zslp_* from op_returns (no full
+     * block re-walk), then exit before services. The helper guards db-open. */
+    if (ctx->backfill_zslp) {
+        boot_backfill_zslp(&g_node_db);
+        s->done = true;
+        return true;
+    }
+    return true;
+}
+
+/* Shielded backfill, the offline mint driver, and the runtime
+ * services (mempool, P2P, RPC, Tor, wallet sync). */
+static bool boot_recover_wallet_projection(void)
+{
+    if (!g_node_db.open) return true;
+    event_log_t *log = event_log_singleton();
+    if (!log) return false;
+    wallet_projection_set_event_log(log);
+    if (db_wallet_utxo_reemit_all(&g_node_db)) return true;
+    LOG_ERROR("wallet", "public wallet view recovery failed; canonical wallet state preserved");
+    return false;
+}
+
+static bool boot_seq_start_services(struct app_context *ctx, struct boot_seq *s)
+{
+    set_rpc_warmup_status("Starting services");
+    boot_step_backfill_shielded_if_needed(ctx, s->tip);
+    /* -mint-anchor is a one-shot offline reducer driver. app_init has already
+     * opened storage, restored chain/index state, applied the genesis reset and
+     * anchor cap, and initialized the activation controller. Stop here: the
+     * fast-mint variant arms a crypto pass-through for script/proof stages, so
+     * starting P2P/RPC/runtime services before the driver runs violates the
+     * offline-only boundary. Initialize the eight stages without supervisor
+     * children and let main.c call boot_mint_anchor_run(). */
+    if (ctx->mint_anchor) {
+        if (!staged_sync_supervisor_init_stages_offline(&g_state)) {
+            fprintf(stderr,
+                    "FATAL: -mint-anchor: offline reducer stage init failed\n");
+            return false;
+        }
+        printf("[boot] -mint-anchor: offline reducer stages initialized; "
+               "skipping frontend/P2P/runtime services\n");
+        boot_topmark("total", s->t_boot_start);
+        boot_flight_recorder_finish(&g_node_db);
+        boot_stage_advance_to(BOOT_STAGE_READY);
+        return true;
+    }
+    /* Skip services if no_services flag is set (speedrun / benchmarking) */
+    if (ctx->no_services) {
+        printf("Boot complete (no_services mode). "
+               "Chain tip: height=%d\n",
+               active_chain_height(&g_state.chain_active));
+        return true;
+    }
+    if (!boot_recover_wallet_projection()) return false;
+    /* Runtime services: mempool, P2P, RPC, Tor, wallet sync (boot_services.c) */
+    struct boot_svc_ctx svc;
+    boot_step_build_svc_ctx(ctx, &svc);
+    /* g_svc is stored so app_shutdown can access it */
+    g_svc = svc;
+    /* Emit crash recovery complete if boot succeeded */
+    {
+        int chain_h = active_chain_height(&g_state.chain_active);
+        event_emitf(EV_CRASH_RECOVERY_COMPLETE, 0,
+            "chain_height=%d", chain_h);
+    }
+    boot_topmark("finalize_and_build", s->t_finalize_build);
+    int64_t t_phase = boot_clock_ms();
+    bool svc_ok = app_init_services(ctx, s->params, &g_svc);
+    boot_topmark("p2p_services_start", t_phase);
+    boot_topmark("total", s->t_boot_start);
+    boot_flight_recorder_finish(&g_node_db);
+    boot_scan_log_summary("boot-complete");
+    if (svc_ok) {
+        /* SERVICES_RUNNING boundary: background maintenance services
+         * (disk_monitor/ibd_throttle already up; db_maintenance/wallet_backup/
+         * sync_watchdog started here) come up BEFORE the node advertises READY.
+         * NETWORK_READY was advanced inside app_init_services. */
+        struct zcl_result sr =
+            sysinit_run_stage(BOOT_STAGE_SERVICES_RUNNING, ctx);
+        if (!sr.ok) return false;
+        /* READY means serving + rpc_bound: wait for the frontend start thread
+         * (bound or degraded) first. A shutdown request ends the wait; boot
+         * returns and shutdown joins the thread. */
+        if (!boot_frontend_async_gate_ready("READY")) return svc_ok;
+        boot_stage_advance_to(BOOT_STAGE_READY);
+        /* Deferred quick_checks run now, in the background, fail-closed. */
+        boot_fast_restart_start_bg_quick_check(g_datadir);
+        boot_start_projection_bg_quick_check();
+    }
+    return svc_ok;
+}
+static struct boot_cutover_env boot_cutover_environment(void)
+{
+    return (struct boot_cutover_env){.state = &g_state, .node = &g_node_db,
+        .wallet = &g_wallet, .wallet_db = &g_wallet_sqlite,
+        .sapling_load_ok = g_wallet_sapling_load_ok,
+        .coins_view = &g_coins_read_view, .coins_tip = &g_coins_tip,
+        .coins_sqlite = &g_coins_sqlite, .block_tree = &g_block_tree,
+        .block_tree_open = &g_block_tree_open, .db_service = &g_db_service,
+        .gate_index = boot_step_gate_block_index_integrity, .build_svc = boot_step_build_svc_ctx};
+}
+#ifdef ZCL_TESTING
+static bool boot_wallet_cutover_preflight(const char *datadir, bool *pending)
+{
+    struct boot_cutover_env env = boot_cutover_environment();
+    return boot_cutover_preflight(&env, datadir, pending);
+}
+bool boot_wallet_cutover_preflight_test(const char *datadir, bool *pending)
+{ return boot_wallet_cutover_preflight(datadir, pending); }
+#endif
+
+enum boot_cutover_exit_action { BOOT_CUTOVER_EXIT_NONE, BOOT_CUTOVER_EXIT_RESTART, BOOT_CUTOVER_EXIT_STOP };
+static enum boot_cutover_exit_action g_cutover_exit_action;
+static struct wallet_cutover_binding g_old_cutover_restart_binding;
+bool boot_wallet_cutover_stop_context_matches(const struct node_db *ndb, const struct wallet_sqlite *ws)
+{
+    return g_cutover_exit_action == BOOT_CUTOVER_EXIT_STOP &&
+        boot_stage_is(BOOT_STAGE_CHAIN_TIP_RESOLVED) && ndb == &g_node_db && ws == &g_wallet_sqlite;
+}
+
+/* OLD retry keeps the wallet fence and never enters network services. */
+static bool boot_retry_old_cutover(struct app_context *ctx, struct boot_seq *seq,
+                                   const struct wallet_cutover_binding *binding)
+{
+    struct boot_cutover_env env = boot_cutover_environment();
+    if (boot_cutover_retry_old(&env, ctx, seq->params, binding)) boot_cutover_restart_arm(binding);
+    return false;
+}
+
+static bool boot_pending_finish(struct app_context *ctx, struct boot_seq *seq,
+                                const struct wallet_cutover_binding *binding)
+{
+    seq->t_finalize_build = boot_clock_ms();
+    if (!sysinit_run_stage(BOOT_STAGE_CHAIN_TIP_RESOLVED, ctx).ok) return false;
+    reducer_frontier_provable_tip_seed_high_water(active_chain_height(&g_state.chain_active));
+    struct boot_cutover_env env = boot_cutover_environment();
+    enum boot_pending_replay_result replay = boot_cutover_replay_and_retire(&env, ctx, seq->params, binding);
+    if (replay == BOOT_PENDING_STOPPED) {
+        g_old_cutover_restart_binding = *binding;
+        g_cutover_exit_action = BOOT_CUTOVER_EXIT_STOP;
+    }
+    if (replay != BOOT_PENDING_COMPLETE) return false;
+    if (boot_pending_island_restart_due(binding)) { boot_cutover_restart_arm(binding); return false; }
+    activation_boot_complete(&g_activation_ctl, "wallet_cutover_complete");
+    return boot_seq_start_services(ctx, seq);
+}
+
+static bool boot_seq_load_chain(struct app_context *ctx, struct boot_seq *seq)
+{
+    if (!boot_seq_open_coins_state(ctx, seq)) return false;
+    set_rpc_warmup_status("Loading block index");
+    if (!boot_seq_load_block_index(ctx, seq)) return false;
+    set_rpc_warmup_status("Restoring chain state");
+    boot_blocktree_cleanup_after_verified(ctx->datadir);
+    if (!flysync_island_boot_after_index(ctx, &g_state)) return false;
+    if (flysync_island_phase() != FLYSYNC_OFF)
+        block_index_flat_cold_span_mark_scan_dirty(&g_state, NULL);
+    if (!boot_seq_reconcile_chain_state(ctx, seq)) return false;
+    if (!boot_seq_load_sapling_tree(ctx)) return false;
+    bool installed = false; struct wallet_cutover_binding installed_fence;
+    if (!boot_seq_select_state_source(ctx, &installed)) return false;
+    struct boot_cutover_env readiness_env = boot_cutover_environment();
+    if (boot_cutover_installed_restart(&readiness_env, ctx->datadir, installed, &installed_fence)) return false;
+    if (!boot_cutover_publish_readiness(&readiness_env, ctx)) return false;
+    if (!boot_seq_finalize_chain(ctx, seq)) return false;
+    return boot_seq_resolve_tip(ctx, seq);
+}
+
+static bool boot_init(struct app_context *ctx)
+{
+    boot_projection_startup_reset();
+    chain_restore_boot_snapshot_begin_boot();
+    g_boot_app_ctx = ctx;
+    netbase_set_onlynet_onion(ctx->onlynet_onion);
+    struct boot_seq seq = {
+        .t_boot_start = boot_clock_ms(),
+        .boot_restored_authority_height = -1,
+    };
+    if (!boot_seq_prologue(ctx, &seq)) return false;
+    if (!boot_seq_open_node_db(ctx)) return false;
+    if (!boot_seq_load_wallet(ctx, &seq)) return false;
+    enum boot_cutover_preflight_kind cutover_kind;
+    struct wallet_cutover_binding cutover_binding;
+    struct boot_cutover_env cutover_env = boot_cutover_environment();
+    if (!boot_cutover_preflight_classify(&cutover_env, ctx->datadir,
+                                         &cutover_kind, &cutover_binding)) return false;
+    if (cutover_kind == BOOT_CUTOVER_OLD_RETRY)
+        return boot_retry_old_cutover(ctx, &seq, &cutover_binding);
+    if (cutover_kind == BOOT_CUTOVER_COMMITTED) {
+        if (!boot_cutover_mode_supported(ctx)) {
+            LOG_ERROR("wallet", "pending wallet recovery requires normal startup");
+            return false;
+        }
+        if (!boot_cutover_load_chain(&cutover_env, ctx, seq.params, &seq.tip)) return false;
+        return boot_pending_finish(ctx, &seq, &cutover_binding);
+    }
+    enum boot_bound_dispatch_result bound = boot_bound_dispatch(&cutover_env, ctx, seq.params, &seq.tip, &cutover_binding, &g_activation_ctl);
+    if (bound == BOOT_BOUND_DISPATCH_INSTALLED) {
+        g_old_cutover_restart_binding = cutover_binding;
+        g_cutover_exit_action = BOOT_CUTOVER_EXIT_RESTART;
+        return false;
+    }
+    if (bound == BOOT_BOUND_DISPATCH_COMPLETED) {
+        reducer_frontier_provable_tip_seed_high_water(active_chain_height(&g_state.chain_active));
+        seq.t_finalize_build = boot_clock_ms();
+        return boot_seq_start_services(ctx, &seq);
+    }
+    if (bound != BOOT_BOUND_DISPATCH_UNARMED || !boot_seq_load_chain(ctx, &seq)) return false;
+    if (seq.done) return true;
+    return boot_seq_start_services(ctx, &seq);
+}
+
+bool app_init(struct app_context *ctx)
+{
+    if (boot_init(ctx))
+        return true;
+    boot_frontend_async_stop();
+    boot_rpc_retry_disarm(&g_svc.frontend_kernel);
+    boot_rpc_http_stop_if_running();
+    return false;
+}
+/* AS-safe SIGALRM backstop. app_shutdown_svc drives a per-stage stagewatch
+ * (util/shutdown_stagewatch.h); a fired per-stage deadline lands here and the
+ * stagewatch decides truthfully: re-arm a bounded grace for a durability-
+ * critical stall, or force a truthful exit (code 0 once durability is secured,
+ * code 1 only if it was never reached) after writing a terminal receipt. If
+ * the stagewatch was never begun (a shutdown path that armed a raw alarm), it
+ * falls back to the legacy loud forced exit. Async-signal-safe throughout. */
+#ifndef _WIN32
+static void shutdown_alarm_abort(int sig)
+{
+    (void)sig;
+    shutdown_stagewatch_on_alarm();
+}
+#endif
+static void boot_shutdown_deadline_handler_install(void)
+{
+#ifndef _WIN32
+    signal(SIGALRM, shutdown_alarm_abort);
+#else
+    /* Win32 has no SIGALRM. The shutdown stagewatch remains the owner of
+     * per-stage deadlines; its native lane uses service-stop events/timers
+     * rather than installing a process signal handler here. */
+#endif
+}
+/* app_shutdown delegates to boot_services.c */
+void app_shutdown(void)
+{
+    boot_stage_advance_to(BOOT_STAGE_SHUTDOWN_REQUESTED);
+    /* Backstop must be live BEFORE app_shutdown_svc arms alarm(90). */
+    boot_shutdown_deadline_handler_install();
+    boot_stop_platform_services();
+    app_shutdown_svc(&g_svc);
+    boot_postmortem_stop();
+    /* app_shutdown_svc completed the marker + receipt durability barrier. */
+    boot_datadir_lock_release();
+    boot_stage_advance_to(BOOT_STAGE_SHUTDOWN_COMPLETE);
+}
+static void boot_shutdown_offline_internal(bool output_already_durable, bool preserve_pending, bool clean_allowed)
+{
+    bool durability_ok = clean_allowed;
+    boot_stage_advance_to(BOOT_STAGE_SHUTDOWN_REQUESTED);
+    boot_shutdown_deadline_handler_install();
+    shutdown_stagewatch_begin(g_datadir);
+    boot_offline_arm_worker_drain_stage(output_already_durable);
+    thread_registry_request_shutdown();
+    event_async_stop();
+    boot_stop_platform_services();
+    boot_stop_db_service_kernel();
+    staged_sync_supervisor_shutdown_stages();
+    boot_offline_join_workers_or_exit(g_datadir);
+    if (!boot_params_join_owned(&g_svc)) {
+        fprintf(stderr, "[shutdown] parameter loader join failed; exiting unclean\n");
+        _exit(1);
+    }
+    sqlite3 *pending_db = node_db_wallet_sqlite(&g_node_db);
+    if (preserve_pending && (!pending_db || g_node_db.sync_in_batch ||
+        !sqlite3_get_autocommit(pending_db))) {
+        fprintf(stderr, "[shutdown] pending wallet database is not quiescent\n");
+        _exit(1);
+    }
+    coins_view_cache_free(&g_coins_tip);
+    coins_view_sqlite_close(&g_coins_sqlite);
+    if (g_wallet_sqlite.open) {
+        struct zcl_result r = preserve_pending ? ZCL_OK : wallet_sqlite_flush_r(&g_wallet_sqlite, &g_wallet);
+        if (!r.ok) {
+            durability_ok = false;
+            fprintf(stderr,
+                    "[shutdown] offline wallet flush failed: code=%d "
+                    "message=%s source=%s:%d\n",
+                    r.code,
+                    r.message[0] ? r.message : "wallet_sqlite_flush_r failed",
+                    r.source_file ? r.source_file : "?", r.source_line);
+        }
+        wallet_sqlite_close(&g_wallet_sqlite);
+    }
+    boot_wallet_db_separate_shutdown();
+    wallet_free(&g_wallet);
+    main_state_free(&g_state);
+    sapling_free_params();
+    if (!boot_offline_persist_runtime(&g_node_db))
+        durability_ok = false;
+    ecc_verify_destroy();
+    ecc_stop();
+    boot_postmortem_stop();
+    boot_offline_complete_durability_or_exit(g_datadir, durability_ok);
+    boot_datadir_lock_release();
+    boot_stage_advance_to(BOOT_STAGE_SHUTDOWN_COMPLETE);
+}
+void app_shutdown_offline(bool output_already_durable)
+{
+    boot_shutdown_offline_internal(output_already_durable, false, true);
+}
+
+void boot_cutover_restart_arm(const struct wallet_cutover_binding *binding)
+{ if (binding) { g_old_cutover_restart_binding = *binding; g_cutover_exit_action = BOOT_CUTOVER_EXIT_RESTART; } }
+bool boot_old_cutover_restart_pending(void) { return g_cutover_exit_action == BOOT_CUTOVER_EXIT_RESTART; }
+
+#ifdef ZCL_TESTING
+void boot_old_cutover_test_arm(const struct wallet_cutover_binding *binding, const char *datadir)
+{
+    if (!binding || !datadir) return;
+    g_datadir = datadir;
+    g_old_cutover_restart_binding = *binding;
+    g_cutover_exit_action = BOOT_CUTOVER_EXIT_RESTART;
+}
+void boot_pending_stop_test_arm(const struct wallet_cutover_binding *binding, const char *datadir)
+{
+    if (!binding || !datadir) return;
+    g_datadir = datadir;
+    g_old_cutover_restart_binding = *binding;
+    g_cutover_exit_action = BOOT_CUTOVER_EXIT_STOP;
+}
+#endif
+
+static bool boot_cutover_exit_cleanup(enum boot_cutover_exit_action action)
+{
+    struct boot_cutover_env env = boot_cutover_environment();
+    if (g_cutover_exit_action != action || !g_node_db.db || g_node_db.sync_in_batch ||
+        !sqlite3_get_autocommit(g_node_db.db) ||
+        !(action == BOOT_CUTOVER_EXIT_STOP ? boot_cutover_verify_committed_stop(&env, g_datadir, &g_old_cutover_restart_binding) :
+          (boot_cutover_verify_committed(&env, g_datadir, &g_old_cutover_restart_binding) ||
+           boot_pending_island_handoff_ready(&env, &g_old_cutover_restart_binding))))
+        return false;
+    g_cutover_exit_action = BOOT_CUTOVER_EXIT_NONE;
+    boot_shutdown_offline_internal(false, true, true);
+    return true;
+}
+
+bool boot_old_cutover_restart_cleanup(void)
+{
+    return boot_cutover_exit_cleanup(BOOT_CUTOVER_EXIT_RESTART);
+}
+
+bool boot_pending_stop_cleanup(void)
+{
+    return boot_cutover_exit_cleanup(BOOT_CUTOVER_EXIT_STOP);
+}
+
+void app_shutdown_offline_unclean(void)
+{
+    boot_shutdown_offline_internal(false, false, false);
+}
+
+bool app_is_running(void) { return atomic_load(&g_running); }
+#ifdef ZCL_TESTING
+bool app_test_set_running(bool running) { return atomic_exchange(&g_running, running); }
+#endif
+/* app_add_node, app_start_metrics, app_stop_metrics: boot_services.c */

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zvtex/zvtex",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zvtex/zvtex.h",
+    "src/vtex_atlas.c",
+    "src/vtex_feedback.c",
+    "src/vtex_table.c",
+    "src/zvtex.c",
+    "src/zvtx_internal.h",
+    "tests/test_zvtex.c",
+    "zcode-package.json"
+  ]
+}

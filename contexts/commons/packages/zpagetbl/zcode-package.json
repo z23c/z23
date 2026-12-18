@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zpagetbl/zpagetbl",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zpagetbl/zpagetbl.h",
+    "src/pt_geopage.c",
+    "src/pt_probe_idx.c",
+    "src/zpagetbl.c",
+    "src/zpt_internal.h",
+    "tests/test_zpagetbl.c",
+    "zcode-package.json"
+  ]
+}

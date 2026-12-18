@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "zbilliards/zbilliards",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "apps/shots.h",
+    "apps/zbilliards_demo.c",
+    "include/zbilliards/zbilliards.h",
+    "manifest.json",
+    "src/internal.h",
+    "src/zbilliards.c",
+    "src/zbilliards_collide.c",
+    "src/zbilliards_physics.c",
+    "src/zbilliards_rack.c",
+    "src/zbilliards_rules.c",
+    "tests/test_zbilliards.c",
+    "zcode-package.json"
+  ]
+}

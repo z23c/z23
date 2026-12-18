@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tests/harness/src/contrib_card_cmd_cases.c", CAP_FS_READ|CAP_FS_WRITE, "Isolated test-tmp fixtures for fleet.contrib.card: mkdtemp, fopen, symlink, unlink. Never a live datadir.")

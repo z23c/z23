@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zmotionmatch/zmotionmatch",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmotionmatch/zmotionmatch.h",
+    "src/inertialize.c",
+    "src/quat_squad.c",
+    "src/search.c",
+    "src/warp_retarget.c",
+    "src/zmotionmatch.c",
+    "tests/qualification.h",
+    "tests/test_zmotionmatch.c",
+    "zcode-package.json"
+  ]
+}

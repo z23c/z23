@@ -1,0 +1,5 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: declare boundary-root storage capabilities. */
+ZCL_MODULE_CAPABILITY("engine/modules/storage/src/coins_kv_boundary_roots.c",
+    CAP_FS_READ|CAP_FS_WRITE,
+    "Reads and writes progress_meta boundary roots and scans them by height.")

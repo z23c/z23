@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability: feeder harvest delegation. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_contrib_feeder_harvest.c", CAP_NONE, "Validates the repo with the harvest path checks and scans it through in-tree zcl_harvest_scan; opens no file and spawns nothing itself")

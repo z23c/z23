@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "zbowldyn/zbowldyn",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbowldyn/zbowldyn.h",
+    "src/motion.c",
+    "src/zbowldyn.c",
+    "tests/test_zbowldyn.c",
+    "zcode-package.json"
+  ]
+}

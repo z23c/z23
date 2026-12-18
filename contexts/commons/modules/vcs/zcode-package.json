@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "name": "zclassic23/package",
+  "semver": "0.1.0-alpha.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "root": "3ba502f0c75223925fdd53c4cc016ed7b8348b826473defe1adb94c180c42bf5",
+      "name": "zclassic23/base",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "c2a389c56b3554af9e1b5e43c0bc9c9a76b5566b3cb3741d52ac266d237a4a2c",
+      "name": "zclassic23/codec",
+      "semver": "0.1.0-dev.1"
+    },
+    {
+      "root": "bef73686320375cdcf294ca927fe525f50a9111a9c51ef1982afe94f3cc6d016",
+      "name": "zclassic23/sha3",
+      "semver": "0.1.0-dev.1"
+    }
+  ],
+  "capabilities": [
+    "CAP_FS_READ",
+    "CAP_FS_WRITE"
+  ],
+  "files": [
+    "LICENSE",
+    "include/vcs/package_build.h",
+    "include/vcs/package_manifest.h",
+    "include/vcs/package_recipe.h",
+    "include/vcs/package_reproduce.h",
+    "src/package_build.c",
+    "src/package_manifest.c",
+    "src/package_manifest_internal.h",
+    "src/package_recipe.c",
+    "src/package_reproduce.c",
+    "src/vcs_priv.h",
+    "tests/test_package_primitives.c",
+    "zcode-package.json"
+  ]
+}

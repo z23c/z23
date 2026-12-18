@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "name": "zweatherlight/zweatherlight",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zatmosphere/zatmosphere",
+      "root": "4dee6027ae12c4e0ee1479bd946e52a6774014cbc854d2a76032e2144191acee",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zclouds/zclouds",
+      "root": "120d2a41d2e19424a4e99421ae3245912ee3bb3ffcf91906b9593e0088e110aa",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zocean/zocean",
+      "root": "8383fb4aba63722b5958ec74fd5f02ed6c83a8dbf0a2ec1a687b57e5ac5516d1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zskyatmos/zskyatmos",
+      "root": "0f7dd7cf9279508ccb3665a0ac8303efae6476a34a54fe4f3b825fe8ec20e9d7",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zvolfog/zvolfog",
+      "root": "268ae5136310fe89c7cb6ca33536b72b5f54fe57a5990a9328ef499f665a82c1",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zweather/zweather",
+      "root": "14b40988ef1a158da4429ca58b6bb300c2b345ce353d66be8d10fdf895a02d59",
+      "semver": "0.1.0"
+    },
+    {
+      "name": "zwindfield/zwindfield",
+      "root": "d3519c7752745f79c6e50ed6caf31d0dc5b4ef9595e966428eb2ed9524cb94a3",
+      "semver": "0.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zweatherlight/zweatherlight.h",
+    "src/zweatherlight.c",
+    "tests/scenario.h",
+    "tests/test_zweatherlight.c",
+    "zcode-package.json"
+  ]
+}

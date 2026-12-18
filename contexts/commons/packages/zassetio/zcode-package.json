@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "name": "zassetio/zassetio",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/fixture.h",
+    "app/main.c",
+    "include/zassetio/zassetio.h",
+    "src/gltf_access.c",
+    "src/gltf_digest.c",
+    "src/gltf_glb.c",
+    "src/gltf_graph.c",
+    "src/gltf_internal.h",
+    "src/gltf_json.c",
+    "src/gltf_mesh.c",
+    "src/gltf_parse.c",
+    "src/mtl.c",
+    "src/text.h",
+    "src/wav.c",
+    "src/zassetio.c",
+    "tests/gltf.h",
+    "tests/test_zassetio.c",
+    "tests/wav.h",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zinput/zinput",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zinput/zinput.h",
+    "src/action_map.c",
+    "src/input_buffer.c",
+    "src/stick_curve.c",
+    "src/zinput.c",
+    "tests/test_zinput.c",
+    "zcode-package.json"
+  ]
+}

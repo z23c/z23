@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zanimpack/zanimpack",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zanimpack/zanimpack.h",
+    "src/zanimpack.c",
+    "src/zanimpack_dec.c",
+    "src/zanimpack_enc.c",
+    "src/zanimpack_plan.c",
+    "src/zanimpack_priv.h",
+    "tests/test_zanimpack.c",
+    "zcode-package.json"
+  ]
+}

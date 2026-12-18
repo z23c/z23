@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "name": "zvfxgraph/zvfxgraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zcontract/zcontract",
+      "root": "c5ea8be070dd2c426b2b16071b7e595a9242cee794ddb9ad0f0910d20330bef4",
+      "semver": "1.1.0"
+    }
+  ],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "app/scenario.h",
+    "include/zvfxgraph/zvfxgraph.h",
+    "src/zvfx_digest.c",
+    "src/zvfx_emit.c",
+    "src/zvfx_extract.c",
+    "src/zvfx_forces.c",
+    "src/zvfx_internal.h",
+    "src/zvfx_step.c",
+    "src/zvfxgraph.c",
+    "tests/test_zvfxgraph.c",
+    "zcode-package.json"
+  ]
+}

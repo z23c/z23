@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zbmptga/zbmptga",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbmptga/zbmptga.h",
+    "src/zbmp.c",
+    "src/zbmptga.c",
+    "src/zbmptga_util.h",
+    "src/ztga.c",
+    "tests/test_zbmptga.c",
+    "zcode-package.json"
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zskin/zskin",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zskin/zskin.h",
+    "src/mat_foliage.c",
+    "src/mat_hair_bcsdf.c",
+    "src/mat_skin_sss.c",
+    "src/zskin.c",
+    "src/zskn_internal.h",
+    "tests/test_zskin.c",
+    "zcode-package.json"
+  ]
+}

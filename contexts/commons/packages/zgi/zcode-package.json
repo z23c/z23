@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zgi/zgi",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgi/zgi.h",
+    "src/zgi.c",
+    "src/zgi_near.c",
+    "src/zgi_probes.c",
+    "src/zgi_shader.c",
+    "src/zgi_sky.c",
+    "tests/cedar.h",
+    "tests/test_zgi.c",
+    "zcode-package.json"
+  ]
+}

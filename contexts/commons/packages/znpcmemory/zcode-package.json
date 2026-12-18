@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "znpcmemory/znpcmemory",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znpcmemory/znpcmemory.h",
+    "src/znm_internal.h",
+    "src/znm_persistence.c",
+    "src/znpcmemory.c",
+    "tests/test_edges.h",
+    "tests/test_znpcmemory.c",
+    "zcode-package.json"
+  ]
+}

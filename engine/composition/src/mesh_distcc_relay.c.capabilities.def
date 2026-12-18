@@ -1,0 +1,6 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ *
+ * purpose: declared module capabilities for mesh_distcc_relay.c (1-hop
+ * "Z23C" relay fallback bridge enforcing MESH_PAIRING_CAP_COMPILE).
+ */
+ZCL_MODULE_CAPABILITY("engine/composition/src/mesh_distcc_relay.c", CAP_NONE, "Pure C23 1-hop Z23C relay fallback bridge enforcing MESH_PAIRING_CAP_COMPILE via existing platform/mesh_relay/mesh_distcc authorities")

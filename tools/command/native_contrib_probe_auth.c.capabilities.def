@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_contrib_probe_auth.c", CAP_FS_READ, "stat of login config paths and non-empty auth env checks. Never opens a credential file or copies an env value")

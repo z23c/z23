@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zportal/zportal",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zportal/zportal.h",
+    "src/portal_clip.c",
+    "src/portal_graph.c",
+    "src/portal_traverse.c",
+    "src/zportal.c",
+    "src/zprt_internal.h",
+    "tests/test_zportal.c",
+    "tests/zprt_oracle.h",
+    "zcode-package.json"
+  ]
+}

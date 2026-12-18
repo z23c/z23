@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "zprobesh/zprobesh",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zprobesh/zprobesh.h",
+    "src/zprobesh.c",
+    "tests/test_zprobesh.c",
+    "zcode-package.json"
+  ]
+}

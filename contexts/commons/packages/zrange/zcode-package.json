@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "zrange/zrange",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zsemver/zsemver",
+      "root": "25d0914b276ecb026e172f552c77ac66cf7122ff49182a77d5921ab83aee3886",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zrange/zrange.h",
+    "src/zrange.c",
+    "tests/test_zrange.c",
+    "zcode-package.json"
+  ]
+}

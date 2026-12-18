@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "znavgraph/znavgraph",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/znavgraph/znavgraph.h",
+    "src/znavgraph.c",
+    "src/znavgraph_heap.c",
+    "src/znavgraph_internal.h",
+    "src/znavgraph_region.c",
+    "src/znavgraph_search.c",
+    "tests/test_znavgraph.c",
+    "tests/znavgraph_oracle.inc",
+    "zcode-package.json"
+  ]
+}

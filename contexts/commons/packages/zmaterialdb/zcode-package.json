@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "zmaterialdb/zmaterialdb",
+  "semver": "0.2.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zmaterialdb/zmaterialdb.h",
+    "src/asset_digest.c",
+    "src/asset_validate.c",
+    "src/eng_catalog.c",
+    "src/eng_props.c",
+    "src/eng_registry.c",
+    "src/eng_validate.c",
+    "src/mat_hotswap.c",
+    "src/surface_presets.c",
+    "src/zmaterialdb.c",
+    "src/zmdb_internal.h",
+    "tests/engineering_checks.h",
+    "tests/test_zmaterialdb.c",
+    "zcode-package.json"
+  ]
+}

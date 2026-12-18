@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zbiome/zbiome",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zbiome/zbiome.h",
+    "src/biome_climate.c",
+    "src/poisson_scatter.c",
+    "src/road_spline.c",
+    "src/zbio_internal.h",
+    "src/zbiome.c",
+    "tests/test_zbiome.c",
+    "zcode-package.json"
+  ]
+}

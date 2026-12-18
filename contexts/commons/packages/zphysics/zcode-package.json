@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "zphysics/zphysics",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zphysics/zphysics.h",
+    "src/broadphase.c",
+    "src/contacts.c",
+    "src/internal6.h",
+    "src/islands.c",
+    "src/legacy_grid.h",
+    "src/rigid6dof.c",
+    "src/solver6dof.c",
+    "src/zphysics.c",
+    "tests/test_zphysics.c",
+    "zcode-package.json"
+  ]
+}

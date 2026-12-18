@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "zdatastore/zdatastore",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdatastore/zdatastore.h",
+    "src/zdatastore.c",
+    "tests/test_zdatastore.c",
+    "zcode-package.json"
+  ]
+}

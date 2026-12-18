@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "name": "zdelaunay/zdelaunay",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdelaunay/zdelaunay.h",
+    "src/internal.h",
+    "src/predicates.c",
+    "src/voronoi.c",
+    "src/zdelaunay.c",
+    "tests/test_zdelaunay.c",
+    "zcode-package.json"
+  ]
+}

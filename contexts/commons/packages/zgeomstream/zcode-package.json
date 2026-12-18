@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "zgeomstream/zgeomstream",
+  "semver": "0.1.0",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [],
+  "programs": ["app/main.c"],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zgeomstream/zgeomstream.h",
+    "src/gs_budget.c",
+    "src/gs_internal.h",
+    "src/gs_priority.c",
+    "src/gs_stream.c",
+    "src/zgeomstream.c",
+    "tests/test_zgeomstream.c",
+    "zcode-package.json"
+  ]
+}

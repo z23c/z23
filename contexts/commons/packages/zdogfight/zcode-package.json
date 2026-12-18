@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "zdogfight/zdogfight",
+  "semver": "0.1.1",
+  "language": "c23",
+  "license": "Apache-2.0",
+  "include_dir": "include",
+  "source_dir": "src",
+  "dependencies": [
+    {
+      "name": "zprng/zprng",
+      "root": "20a8e73520eb1b60db102772baf4f1e59c189ffe2ca41a0ecf982f51a1f2eb56",
+      "semver": "0.1.0"
+    }
+  ],
+  "files": [
+    "LICENSE",
+    "README.md",
+    "app/main.c",
+    "include/zdogfight/zdogfight.h",
+    "src/zdogfight.c",
+    "src/zdogfix.c",
+    "src/zdogfix.h",
+    "tests/test_zdogfight.c",
+    "zcode-package.json"
+  ]
+}

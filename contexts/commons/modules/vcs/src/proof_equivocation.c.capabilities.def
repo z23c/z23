@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/proof_equivocation.c", CAP_FS_WRITE, "Allocation failure diagnostics write to stderr")
